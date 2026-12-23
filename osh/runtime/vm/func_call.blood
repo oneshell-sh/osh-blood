@@ -1,0 +1,297 @@
+namespace osh.vm
+
+priv fn push_extdebug_bash_argv(
+    fargs: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> (Vec<osh.core.ByteStr>, Vec<osh.core.ByteStr>) {
+    let prev_argv: Vec<osh.core.ByteStr> = []
+    let prev_argc: Vec<osh.core.ByteStr> = []
+    let ak = osh.core.ByteStr.from_str("BASH_ARGV")
+    let ck = osh.core.ByteStr.from_str("BASH_ARGC")
+    for k in st.core.scopes.array_keys(ak) {
+        if (try { std.num.parse_i64(k.to_str_lossy())? }).ok() is .Some(idx) {
+            if st.core.scopes.get_indexed_elem(ak, idx) is .Some(v) { prev_argv.push(v) }
+        }
+    }
+    for k in st.core.scopes.array_keys(ck) {
+        if (try { std.num.parse_i64(k.to_str_lossy())? }).ok() is .Some(idx) {
+            if st.core.scopes.get_indexed_elem(ck, idx) is .Some(v) { prev_argc.push(v) }
+        }
+    }
+    let next_argv: Vec<osh.core.ByteStr> = []
+    let j = fargs.len()
+    while j > 0u64 {
+        j -= 1u64
+        next_argv.push(fargs[j].clone())
+    }
+    for v in prev_argv { next_argv.push(v.clone()) }
+    let next_argc: Vec<osh.core.ByteStr> = []
+    let cnt = osh.core.ByteStr.empty()
+    cnt.push_u64(fargs.len())
+    next_argc.push(move cnt)
+    for v in prev_argc { next_argc.push(v.clone()) }
+    let _ = try { st.core.scopes.set_indexed_array(ak, next_argv, false, false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_indexed_array(ck, next_argc, false, false)? } catch { _ => () }
+    (prev_argv, prev_argc)
+}
+
+priv fn restore_extdebug_bash_argv(
+    saved: (Vec<osh.core.ByteStr>, Vec<osh.core.ByteStr>),
+    mut st: osh.state.ShellState,
+) {
+    let ak = osh.core.ByteStr.from_str("BASH_ARGV")
+    let ck = osh.core.ByteStr.from_str("BASH_ARGC")
+    let (prev_argv, prev_argc) = saved
+    let _ = try { st.core.scopes.set_indexed_array(ak, prev_argv, false, false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_indexed_array(ck, prev_argc, false, false)? } catch { _ => () }
+}
+
+pub fn run_function_with_redirs(
+    u: osh.hir.HirUnit,
+    argv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
+    redirs: Vec<osh.hir.RedirId>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    let entry_unit: osh.hir.HirUnit = match st.core.functions.get_view(argv[0]) {
+        .Some(fe) => fe.unit.clone(),
+        .None => return .None,
+    }
+    let entry_body: osh.hir.StmtId = match st.core.functions.get_view(argv[0]) {
+        .Some(fe) => fe.body,
+        .None => return .None,
+    }
+    let frame_opt: Option<SavedFdFrame> = if redirs.len() > 0 { .Some(SavedFdFrame.new()) } else { .None }
+    let (rok, f2) = apply_redirs(u, redirs, mut st, frame_opt)
+    if !rok {
+        if f2 is .Some(fr) { fr.restore(mut st) }
+        st.core.last_status = 1u8
+        return .None
+    }
+    let fargs: Vec<osh.core.ByteStr> = []
+    for i in 1..argv.len() { fargs.push(argv[i].clone()) }
+    let saved_ext_argv: Option<(Vec<osh.core.ByteStr>, Vec<osh.core.ByteStr>)> = if !(st.core.options.dialect is .Zsh) && ((st.core.shopt.extra_bits >> 21u64) & 1u64) != 0u64 {
+        .Some(push_extdebug_bash_argv(fargs.clone(), mut st))
+    } else { .None }
+    st.core.scopes.push_frame(fargs)
+    let saved_env = apply_temp_env_ex(extra_env, false, mut st)
+    let caller_line = st.core.cur_line
+    let saved_fn_start = st.core.func_start_line
+    let saved_err_fired = st.core.err_trap_fired
+    st.core.err_trap_fired = false
+    st.core.func_stack.push(argv[0].clone())
+    st.core.call_lines.push(caller_line)
+    st.core.func_depth += 1
+    let fn_hdr_line = calc_fn_return_line(entry_unit, entry_body, .None, caller_line)
+    st.core.func_start_line = fn_hdr_line
+    if st.core.options.functrace && st.core.traps.len() > 0u64 { trace_at_line(mut st, fn_hdr_line) }
+    let saved_arg0 = st.core.arg0.clone()
+    let saved_optind: Option<osh.core.ByteStr> = if st.core.options.dialect is .Zsh {
+        let prev = st.core.scopes.get_str("OPTIND")
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("OPTIND"), osh.core.ByteStr.from_str("1"), false)? } catch { _ => () }
+        prev
+    } else { .None }
+    if (st.core.options.dialect is .Zsh) && !st.session.zsh.get_opt("nofunctionargzero") {
+        let fn0 = argv[0].as_slice()
+        let is_anon = fn0.len >= 11u64 && osh.core.bytes_eq(fn0[0u64..11u64], "__osh_anon_")
+        if !is_anon { st.core.arg0 = argv[0].clone() }
+    }
+    let saved_zsh_exit = zsh_push_func_exit_trap(mut st)
+    let saved_sticky_opts = apply_sticky_func_opts(argv[0], mut st)
+    let eb = match entry_unit.stmts[entry_body.idx()] { .BraceGroup { body: inner, .. } => inner, _ => entry_body }
+    if st.core.options.dialect is .Zsh && entry_unit.stmts[eb.idx()] is .Empty { st.core.last_status = 0u8 }
+    let chunk = compile_hir(entry_unit, entry_body)
+    let cf = exec_bytecode(entry_unit, chunk, mut st)
+    restore_sticky_func_opts(saved_sticky_opts, mut st)
+    let forced_exit_ret = zsh_pop_func_exit_trap_cf(mut st, move saved_zsh_exit, match cf { .Some(.Exit(c)) => c, .Some(.Return(c)) => c, _ => st.core.last_status })
+    if forced_exit_ret is .Some(.Return(trc)) {
+        cf = .Some(.Return(trc))
+        st.core.last_status = trc
+    }
+    if st.core.options.functrace && st.core.traps.len() > 0u64 {
+        let is_explicit_ret = cf is .Some(.Return(_))
+        if cf is .Some(.Return(rc)) { st.core.last_status = rc }
+        let rline = calc_fn_return_line(entry_unit, entry_body, cf, st.core.cur_line)
+        let has_ret_trap = match st.core.traps.get_view(1003) { .Some(h) => !h.is_empty(), .None => false }
+        if !is_explicit_ret && !has_ret_trap { trace_at_line(mut st, rline) }
+        run_return_trap(mut st, rline)
+    }
+    st.core.func_depth -= 1
+    if st.core.func_stack.len() > 0 { let _ = try { st.core.func_stack.pop()? } }
+    if st.core.call_lines.len() > 0 { let _ = try { st.core.call_lines.pop()? } }
+    st.core.cur_line = caller_line; st.core.arg0 = move saved_arg0
+    st.core.func_start_line = saved_fn_start
+    if st.core.last_status == 0u8 { st.core.err_trap_fired = saved_err_fired }
+    st.core.scopes.pop_frame()
+    if saved_ext_argv is .Some(sa) { restore_extdebug_bash_argv(sa, mut st) }
+    if st.core.options.dialect is .Zsh {
+        let restore_oi = saved_optind ?? osh.core.ByteStr.from_str("1")
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("OPTIND"), move restore_oi, false)? } catch { _ => () }
+    }
+    restore_temp_env_ex(saved_env, mut st)
+    if f2 is .Some(fr) { fr.restore(mut st) }
+    if forced_exit_ret is .Some(.Return(trc)) {
+        st.core.last_status = trc
+        return .Some(.Return(trc))
+    }
+    match cf {
+        .Some(.Return(code)) => {
+            st.core.last_status = code
+            .None
+        },
+        .Some(.Break(_) | .Continue(_)) if (st.core.options.dialect is .Zsh) && st.core.loop_depth == 0u32 => {
+            st.core.last_status = 1u8
+            .None
+        },
+        other => other,
+    }
+}
+
+/// Runs a multi-stage pipeline with proper pipe FD closure and optional negation / pipefail.
+pub fn exec_pipeline(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    let .Pipeline { stages, negated } = u.stmts[sid.idx()] else { return .None }
+    let n = stages.len()
+    if n == 0 { return .None }
+    let pline = first_stmt_line_pub(u, stages[0])
+    if pline > 0u32 { st.core.cur_line = pline }
+    if n == 1 {
+        if negated {
+            let old = st.core.suppress_errexit
+            st.core.suppress_errexit = true
+            let chunk = compile_hir(u, stages[0])
+            let cf = exec_bytecode(u, chunk, mut st)
+            st.core.suppress_errexit = old
+            st.core.last_status = if st.core.last_status == 0u8 { 1u8 } else { 0u8 }
+            return cf
+        }
+        return .None
+    }
+    let use_lastpipe = st.core.shopt.lastpipe && !st.core.options.monitor
+    let fork_end = if use_lastpipe { n - 1 } else { n }
+    let pids: Vec<i32> = []
+    let pipe_pgid: i32 = 0
+    let took_tty = false
+    let prev_read: Option<i32> = .None
+    for i in 0..fork_end {
+        let is_last = i + 1 == n
+        let next_pipe: Option<osh.sys.PipeFds> = if !is_last {
+            try { .Some(osh.sys.FdIo.pipe(false)?) } catch { _ => .None }
+        } else {
+            .None
+        }
+        let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
+        if pid == 0 {
+            prepare_child_jobctl(st, pipe_pgid)
+            if prev_read is .Some(pr) && pr != 0 {
+                let _ = try { osh.sys.FdIo.dup2(pr, 0)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+            }
+            if next_pipe is .Some(np) {
+                let _ = try { osh.sys.FdIo.close(np.read_fd)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.dup2(np.write_fd, 1)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
+            }
+            st.core.subshell_depth += 1
+            let _ = st.core.traps.remove(0)
+            if !st.core.options.errtrace { let _ = st.core.traps.remove(1002) }
+            if negated { st.core.suppress_errexit = true }
+            let chunk = compile_hir(u, stages[i])
+            let cf = exec_bytecode(u, chunk, mut st)
+            let code = match cf {
+                .Some(.Exit(c)) => c,
+                .Some(.Return(c)) => c,
+                _ => st.core.last_status,
+            }
+            osh.sys.ProcessOps.exit_raw(run_exit_trap(mut st, code).to_i32())
+        }
+        if prev_read is .Some(pr) {
+            let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+        }
+        prev_read = match next_pipe {
+            .Some(np) => {
+                let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
+                .Some(np.read_fd)
+            },
+            .None => .None,
+        }
+        if pid > 0 {
+            if register_pipeline_pgid(st, pid, pipe_pgid) { took_tty = true }
+            if pipe_pgid == 0 { pipe_pgid = pid }
+            pids.push(pid)
+        }
+    }
+    let lp_code: u8 = 0u8
+    let lp_cf: Option<osh.builtins.ControlFlow> = .None
+    if use_lastpipe {
+        let lp_frame = SavedFdFrame.new()
+        let lp_close_0 = false
+        if prev_read is .Some(pr) {
+            if pr != 0 {
+                let _ = try { save_target_fd(mut lp_frame, 0, mut st)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.dup2(pr, 0)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+            } else {
+                lp_close_0 = true
+            }
+        }
+        let old_lp_sup = st.core.suppress_errexit
+        if negated { st.core.suppress_errexit = true }
+        let chunk = compile_hir(u, stages[n - 1])
+        let cf = exec_bytecode(u, chunk, mut st)
+        st.core.suppress_errexit = old_lp_sup
+        lp_code = match cf {
+            .Some(.Exit(c)) => { st.core.exit_requested = .Some(c); c },
+            .Some(.Return(c)) => c,
+            _ => st.core.last_status,
+        }
+        lp_cf = cf
+        if lp_close_0 {
+            let _ = try { osh.sys.FdIo.close(0)? } catch { _ => () }
+        } else {
+            lp_frame.restore(mut st)
+        }
+    }
+    finish_pipeline(pids, use_lastpipe, lp_code, negated, mut st)
+    if took_tty { reclaim_fg_tty(st) }
+    lp_cf
+}
+
+pub fn exec_subshell(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    let .Subshell { body, redirs } = u.stmts[sid.idx()] else { return }
+    let pid = try { osh.sys.ProcessOps.fork()? } catch {
+        _ => { st.core.last_status = 1u8; return },
+    }
+    if pid == 0 {
+        prepare_child_jobctl(st, 0)
+        st.core.options.monitor = false
+        let _ = st.core.traps.remove(0)
+        if !st.core.options.errtrace { let _ = st.core.traps.remove(1002) }
+        let sl = first_stmt_line_pub(u, body)
+        if sl > 0u32 { st.core.cur_line = sl }
+        let (rok, _) = apply_redirs(u, redirs, mut st, .None)
+        if !rok { osh.sys.ProcessOps.exit_raw(1) }
+        st.core.subshell_depth += 1
+        let chunk = compile_hir(u, body)
+        let cf = exec_bytecode(u, chunk, mut st)
+        let code = match cf {
+            .Some(.Exit(c)) => c,
+            .Some(.Return(c)) => c,
+            _ => st.core.last_status,
+        }
+        osh.sys.ProcessOps.exit_raw(run_exit_trap(mut st, code).to_i32())
+    }
+    let took_tty = handover_fg_tty(st, pid)
+    let wres = try { osh.sys.ProcessOps.waitpid(pid, false)? } catch {
+        _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
+    }
+    if took_tty { reclaim_fg_tty(st) }
+    st.core.last_status = wait_status_code(wres.status)
+}

@@ -227,6 +227,32 @@ pub fn builtin_zsystem(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
     1u8
 }
 
+priv fn zsys_find_flock(st: osh.state.ShellState, path: [u8]) -> Option<i32> {
+    let i: u64 = 0u64
+    while i < st.session.zsh.flock_paths.len() && i < st.session.zsh.flock_fds.len() {
+        if osh.core.bytes_eq(st.session.zsh.flock_paths[i].as_slice(), path) {
+            return .Some(st.session.zsh.flock_fds[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn zsys_remove_flock_fd(mut st: osh.state.ShellState, ufd: i32) {
+    let kept_p: Vec<osh.core.ByteStr> = []
+    let kept_f: Vec<i32> = []
+    let i: u64 = 0u64
+    while i < st.session.zsh.flock_paths.len() && i < st.session.zsh.flock_fds.len() {
+        if st.session.zsh.flock_fds[i] != ufd {
+            kept_p.push(st.session.zsh.flock_paths[i].clone())
+            kept_f.push(st.session.zsh.flock_fds[i])
+        }
+        i += 1u64
+    }
+    st.session.zsh.flock_paths = move kept_p
+    st.session.zsh.flock_fds = move kept_f
+}
+
 /// Zsh `zsh/system` `zsystem flock` backed by `osh.sys.FileLockTimeoutOps` (for VM dispatch hookup).
 pub fn builtin_zsystem_flock_sys(
     args: Vec<osh.core.ByteStr>,
@@ -237,15 +263,36 @@ pub fn builtin_zsystem_flock_sys(
         .Ok(o) => o,
         .Err(rc) => return rc,
     }
-    let fd: i32 = -1
     if opts.unlock_fd is .Some(ufd) {
-        fd = ufd
-        let _ = try { osh.sys.FileLockTimeoutOps.flock_timeout(fd, 8, 0i64, 0i64)? } catch { _ => return 1u8 }
+        let _ = try { osh.sys.FileLockTimeoutOps.flock_timeout(ufd, 8, 0i64, 0i64)? } catch { _ => return 1u8 }
+        zsys_remove_flock_fd(mut st, ufd)
         return 0u8
     }
     if opts.path is .Some(p) {
-        fd = try { osh.sys.FdIo.open(p.as_slice(), osh.sys.O_RDONLY | osh.sys.O_CREAT, 0o644u32)? } catch { _ => return 1u8 }
         let op_mask: i32 = if opts.read_lock { 1 } else { 2 }
+        if zsys_find_flock(st, p.as_slice()) is .Some(existing_fd) {
+            let relock_ok = try {
+                osh.sys.FileLockTimeoutOps.flock_timeout(existing_fd, op_mask, opts.timeout_ns, opts.interval_ns)?
+                true
+            } catch {
+                osh.sys.SysError { code, .. } => return if code == 11 || code == 110 { 2u8 } else { 1u8 },
+            }
+            if relock_ok {
+                if opts.fd_var is .Some(vn) {
+                    let out_fd = try { osh.sys.FdIo.dup_above(existing_fd, 10, true)? } catch { _ => existing_fd }
+                    if out_fd != existing_fd {
+                        st.session.zsh.flock_paths.push(p.clone())
+                        st.session.zsh.flock_fds.push(out_fd)
+                    }
+                    let fbs = osh.core.ByteStr.empty()
+                    fbs.push_i64(out_fd.to_i64())
+                    let _ = try { st.core.scopes.set_var(vn, move fbs, st.core.options.allexport)? } catch { _ => () }
+                }
+                return 0u8
+            }
+            return 1u8
+        }
+        let fd = try { osh.sys.FdIo.open(p.as_slice(), osh.sys.O_RDONLY | osh.sys.O_CREAT, 0o644u32)? } catch { _ => return 1u8 }
         let lock_ok = try {
             osh.sys.FileLockTimeoutOps.flock_timeout(fd, op_mask, opts.timeout_ns, opts.interval_ns)?
             true
@@ -256,6 +303,8 @@ pub fn builtin_zsystem_flock_sys(
             },
         }
         if lock_ok {
+            st.session.zsh.flock_paths.push(p.clone())
+            st.session.zsh.flock_fds.push(fd)
             if opts.fd_var is .Some(vn) {
                 let fbs = osh.core.ByteStr.empty()
                 fbs.push_i64(fd.to_i64())
@@ -412,6 +461,22 @@ pub fn builtin_zselect_sys(
     if res.ready_count > 0u64 { 0u8 } else { 1u8 }
 }
 
+priv fn strftime_bytes_c_locale(pre: [u8], epoch: i64, tz_str: str) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let pos: u64 = 0u64
+    while true {
+        let end = pos
+        while end < pre.len && pre[end] != 0u8 { end += 1u64 }
+        if end > pos {
+            out.push_other(format_printf_time(pre[pos..end], epoch, tz_str))
+        }
+        if end >= pre.len { break }
+        out.push_byte(0u8)
+        pos = end + 1u64
+    }
+    move out
+}
+
 /// Zsh `zsh/datetime` `strftime` backed by `osh.sys.StrftimeBytesOps` (preserves embedded `\0`).
 pub fn builtin_strftime_bytes_sys(
     args: Vec<osh.core.ByteStr>,
@@ -437,21 +502,123 @@ pub fn builtin_strftime_bytes_sys(
         osh.sys.write_stderr("${zsh_err_pfx(st)}strftime: bad option: -${zsh_byte_str(s[1])}\n")
         return 1u8
     }
-    if idx >= args.len() || (is_rev && idx + 1u64 >= args.len()) { return 1u8 }
-    let fmt = args[idx].as_slice()
     let now_sec = osh.sys.ProcessOps.clock_realtime_us().sec
+    if is_rev || idx >= args.len() {
+        return builtin_strftime_at(args, mut st, now_sec)
+    }
+    let fmt = args[idx].as_slice()
     let epoch = if idx + 1u64 < args.len() {
-        if args[idx + 1u64].is_empty() { return 1u8 }
+        if args[idx + 1u64].is_empty() {
+            osh.sys.write_stderr("${zm_err_pfx(st)}strftime: invalid epoch: \n")
+            return 1u8
+        }
         let parsed: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
-        match parsed { .Some(v) => v, .None => return 1u8 }
+        match parsed {
+            .Some(v) => v,
+            .None => {
+                osh.sys.write_stderr("${zm_err_pfx(st)}strftime: invalid epoch: ${args[idx + 1u64].to_str_lossy()}\n")
+                return 1u8
+            },
+        }
     } else { now_sec }
+    let nsec: u64 = 0u64
+    if idx + 2u64 < args.len() {
+        match zm_parse_nsec(args[idx + 2u64].as_slice()) {
+            .Some(nv) => nsec = nv,
+            .None => {
+                osh.sys.write_stderr("${zm_err_pfx(st)}strftime: invalid nanoseconds: ${args[idx + 2u64].to_str_lossy()}\n")
+                return 1u8
+            },
+        }
+    }
     let tz_bs = st.core.scopes.get_str("TZ") ?? osh.core.ByteStr.empty()
-    let formatted = match osh.sys.StrftimeBytesOps.format_time_bytes(epoch, fmt, tz_bs.as_slice()) {
-        .Some(b) => b,
-        .None => return builtin_strftime_at(args, mut st, now_sec),
+    let tz_str = tz_bs.to_str_lossy()
+    let lc_all = match st.core.scopes.get_str("LC_ALL") { .Some(v) => v.to_str_lossy(), .None => "" }
+    let lc_time = match st.core.scopes.get_str("LC_TIME") { .Some(v) => v.to_str_lossy(), .None => "" }
+    let is_c_locale = lc_all == "C" || lc_all == "POSIX" || (lc_all.is_empty() && (lc_time == "C" || lc_time == "POSIX"))
+    let formatted = if fmt.len == 0u64 {
+        osh.core.ByteStr.empty()
+    } else {
+        let pre = zsh_expand_strftime_ext(fmt, epoch, tz_str, nsec)
+        if is_c_locale {
+            strftime_bytes_c_locale(pre.as_slice(), epoch, tz_str)
+        } else {
+            match osh.sys.StrftimeBytesOps.format_time_bytes(epoch, pre.as_slice(), tz_bs.as_slice()) {
+                .Some(b) => b,
+                .None => strftime_bytes_c_locale(pre.as_slice(), epoch, tz_str),
+            }
+        }
     }
     if target_var is .Some(vn) { return zsh_set_scalar_var(mut st, vn, move formatted) }
     if trailing_nl { formatted.push_byte('\n') }
     let _ = try { osh.sys.write_all(1, formatted.as_slice())? } catch { _ => return 1u8 }
     0u8
+}
+
+/// Zsh `zsh/system` `sysread [-i fd] [-o outfd] [-s size] [-c countvar] [var]`.
+/// Exit codes per Zsh `zsh/system`: 0 ok, 2 read error, 3 write error, 5 EOF.
+pub fn builtin_sysread(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let in_fd: i32 = 0
+    let out_fd: i32 = -1
+    let max_bytes: u64 = 8192u64
+    let count_var: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        if a.eq_str("-i") && idx + 1u64 < args.len() {
+            let p: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
+            if p is .Some(v) { in_fd = v.to_i32() }
+            idx += 2u64; continue
+        }
+        if a.eq_str("-o") && idx + 1u64 < args.len() {
+            let p: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
+            if p is .Some(v) { out_fd = v.to_i32() }
+            idx += 2u64; continue
+        }
+        if a.eq_str("-s") && idx + 1u64 < args.len() {
+            let p: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
+            if p is .Some(v) && v > 0i64 { max_bytes = v.to_u64() }
+            idx += 2u64; continue
+        }
+        if a.eq_str("-c") && idx + 1u64 < args.len() {
+            count_var = .Some(args[idx + 1u64].clone())
+            idx += 2u64; continue
+        }
+        break
+    }
+    let has_param = idx < args.len()
+    let dest = if has_param { args[idx].clone() } else { osh.core.ByteStr.from_str("REPLY") }
+    let buf: Vec<u8> = []
+    let bi: u64 = 0u64
+    while bi < max_bytes { buf.push(0u8); bi += 1u64 }
+    let n = try { osh.sys.FdIo.read(in_fd, mut buf.slice_mut(0u64, max_bytes))? } catch {
+        _ => {
+            if count_var is .Some(cv) { let _ = zm_set_var(mut st, cv, zm_i64_bs(-1i64)) }
+            let _ = try { st.core.scopes.unset_var(dest)? } catch { _ => () }
+            return 2u8
+        },
+    }
+    if count_var is .Some(cv) { let _ = zm_set_var(mut st, cv, zm_u64_bs(n)) }
+    if n == 0u64 {
+        let _ = try { st.core.scopes.unset_var(dest)? } catch { _ => () }
+        return 5u8
+    }
+    let data = osh.core.ByteStr.from_bytes(buf.view_of()[0..n])
+    if out_fd >= 0 {
+        let wrote_ok = try {
+            osh.sys.write_all(out_fd, data.as_slice())?
+            true
+        } catch {
+            _ => false,
+        }
+        if wrote_ok {
+            let _ = try { st.core.scopes.unset_var(dest)? } catch { _ => () }
+            return 0u8
+        }
+        if has_param { let _ = zm_set_var(mut st, dest, move data) }
+        else { let _ = try { st.core.scopes.unset_var(dest)? } catch { _ => () } }
+        return 3u8
+    }
+    zm_set_var(mut st, dest, move data)
 }

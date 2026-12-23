@@ -84,3 +84,102 @@ test "zle editor undo redo auto-undo chord Ctrl-X Ctrl-U and vicmd bindings" {
     assert ed.handle_key(.Ctrl('r'), 80u64) == .None
     assert ed.buf.text_str().eq_str("hi")
 }
+
+test "zle undo transactions coalesced typing split-undo change_no and limit floor" {
+    let ring = UndoRing.new()
+    assert ring.change_no() == 0u64
+    let buf = LineBuffer.from_str("")
+    ring.record(buf)
+    let base_no = ring.change_no()
+    assert base_no == 1u64
+
+    // Consecutive typing edits coalesce into one undo snapshot.
+    buf.insert_bytes(osh.core.ByteStr.from_str("a").as_slice())
+    ring.record_typed(buf, .Typing)
+    buf.insert_bytes(osh.core.ByteStr.from_str("b").as_slice())
+    ring.record_typed(buf, .Typing)
+    buf.insert_bytes(osh.core.ByteStr.from_str("c").as_slice())
+    ring.record_typed(buf, .Typing)
+    assert ring.len() == 2u64
+    assert ring.change_no() > base_no
+
+    // split-undo forces the next typed run into a separate undo snapshot.
+    ring.split_undo()
+    buf.insert_bytes(osh.core.ByteStr.from_str("d").as_slice())
+    ring.record_typed(buf, .Typing)
+    buf.insert_bytes(osh.core.ByteStr.from_str("e").as_slice())
+    ring.record_typed(buf, .Typing)
+    assert ring.len() == 3u64
+
+    assert ring.undo(mut buf)
+    assert buf.text_str().eq_str("abc")
+    assert ring.undo(mut buf)
+    assert buf.text_str().eq_str("")
+    assert ring.redo(mut buf)
+    assert buf.text_str().eq_str("abc")
+
+    // Transaction coalesces multiple edits into one step and supports rollback.
+    ring.begin_tx(buf, osh.core.ByteStr.from_str("macro").as_slice())
+    assert ring.in_tx
+    buf.insert_bytes(osh.core.ByteStr.from_str("!").as_slice())
+    ring.record_typed(buf, .Typing)
+    buf.insert_bytes(osh.core.ByteStr.from_str("?").as_slice())
+    ring.record_typed(buf, .Typing)
+    assert ring.rollback_tx(mut buf)
+    assert !ring.in_tx
+    assert buf.text_str().eq_str("abc")
+
+    ring.begin_tx(buf, osh.core.ByteStr.from_str("batch").as_slice())
+    buf.insert_bytes(osh.core.ByteStr.from_str("1").as_slice())
+    ring.record_typed(buf, .Typing)
+    buf.insert_bytes(osh.core.ByteStr.from_str("2").as_slice())
+    ring.record_typed(buf, .Typing)
+    assert ring.commit_tx(buf)
+    assert !ring.in_tx
+    assert buf.text_str().eq_str("abc12")
+
+    // Undo limit floor prevents stepping past the barrier.
+    let floor_id = ring.change_no()
+    ring.set_limit(.Some(floor_id))
+    assert !ring.undo(mut buf)
+    assert buf.text_str().eq_str("abc12")
+    ring.set_limit(.None)
+    assert ring.undo(mut buf)
+    assert buf.text_str().eq_str("abc")
+}
+
+test "zle editor split-undo vi-undo-change transactions and inline redisplay" {
+    assert parse_zle_widget(osh.core.ByteStr.from_str("split-undo").as_slice()) == .SplitUndo
+    assert parse_zle_widget(osh.core.ByteStr.from_str("vi-undo-change").as_slice()) == .ViUndoChange
+
+    let ed = ZleEditor.new(ZleConfig.default_for("% "))
+    assert ed.undo_change_no() == 0u64
+
+    ed.begin_undo_tx(osh.core.ByteStr.from_str("paste-edit").as_slice())
+    ed.buf.insert_bytes(osh.core.ByteStr.from_str("foo").as_slice())
+    ed.undo_ring.mark_tx_edit()
+    ed.buf.insert_bytes(osh.core.ByteStr.from_str(" bar").as_slice())
+    ed.undo_ring.mark_tx_edit()
+    assert ed.commit_undo_tx()
+    assert ed.buf.text_str().eq_str("foo bar")
+    assert ed.undo_change_no() > 0u64
+
+    // split-undo widget invokes cleanly without clearing screen.
+    assert ed.invoke_widget(osh.core.ByteStr.from_str("split-undo").as_slice()) == .Redisplay
+    let rd = ed.renderer.build_redisplay(ed.current_frame(80u64))
+    assert !contains_clear_screen(rd.view_of())
+
+    // vi-undo-change reverts the entire committed transaction in one step.
+    assert ed.vi_undo_change()
+    assert ed.buf.text_str().eq_str("")
+    assert ed.redo()
+    assert ed.buf.text_str().eq_str("foo bar")
+
+    // rollback_undo_tx restores exact pre-tx buffer and cursor.
+    ed.buf.cursor = 3u64
+    ed.begin_undo_tx(osh.core.ByteStr.from_str("abort").as_slice())
+    ed.buf.insert_bytes(osh.core.ByteStr.from_str("ZZZ").as_slice())
+    assert ed.rollback_undo_tx()
+    assert ed.buf.text_str().eq_str("foo bar")
+    assert ed.buf.cursor == 3u64
+}

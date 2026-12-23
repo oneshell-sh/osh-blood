@@ -1,0 +1,150 @@
+namespace osh.vm
+
+pub fn lookup_param(mut st: osh.state.ShellState, name: osh.core.ByteStr) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    if name.eq_str("?") {
+        let b = osh.core.ByteStr.empty()
+        if (st.core.options.dialect is .Zsh) && st.session.zsh.last_signed_status is .Some(sv) {
+            b.push_i64(sv.to_i64())
+        } else {
+            b.push_u64(st.core.last_status.to_u64())
+        }
+        return .Some(move b)
+    }
+    if name.eq_str("#") {
+        let b = osh.core.ByteStr.empty(); b.push_u64(st.core.scopes.current_pos_params().len()); return .Some(move b)
+    }
+    if name.eq_str("$") {
+        let b = osh.core.ByteStr.empty(); b.push_i64(st.core.shell_pid.to_i64()); return .Some(move b)
+    }
+    if name.eq_str("!") {
+        if st.core.last_bg_pid == 0 { return .None }
+        let b = osh.core.ByteStr.empty(); b.push_i64(st.core.last_bg_pid.to_i64()); return .Some(move b)
+    }
+    if name.eq_str("-") {
+        return .Some(osh.core.ByteStr.from_str(st.core.options.flag_string()))
+    }
+    if name.eq_str("0") {
+        return match st.core.bash_argv0_override {
+            .Some(v) => .Some(v.clone()),
+            .None => .Some(st.core.arg0.clone()),
+        }
+    }
+    if name.eq_str("*") || name.eq_str("@") {
+        let params = st.core.scopes.current_pos_params()
+        if params.len() == 0 { return .None }
+        let ifs = st.get_ifs()
+        let utf8 = is_utf8_locale(st)
+        let out = osh.core.ByteStr.empty()
+        for i in 0..params.len() {
+            if i > 0 && !ifs.is_empty() { push_ifs_first_char(mut out, ifs, utf8) }
+            out.push_other(params[i])
+        }
+        return .Some(move out)
+    }
+    if name.len() > 0 && name.byte_at(0) >= '1' && name.byte_at(0) <= '9' {
+        let parsed_idx: Option<u64> = try { std.num.parse_u64(name.to_str_lossy())? }
+        if parsed_idx is .Some(idx) {
+            let params = st.core.scopes.current_pos_params()
+            if idx >= 1 && idx <= params.len() {
+                return .Some(params[idx - 1].clone())
+            }
+            return .None
+        }
+    }
+    if name.eq_str("GROUPS") || ((st.core.options.dialect is .Zsh) && (name.eq_str("EGID") || name.eq_str("GID"))) {
+        return lookup_groups_first()
+    }
+    if lookup_dyn_var(mut st, name) is .Some(dv) {
+        return .Some(move dv)
+    }
+    st.core.scopes.get_value(name)
+}
+
+pub fn is_in_ifs(ifs: [u8], b: u8) -> bool {
+    for i in 0..ifs.len { if ifs[i] == b { return true } }
+    false
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n'
+}
+
+pub fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellState) -> Vec<MaskedField> {
+    if is_utf8_locale(st) { return split_fields_utf8(segs, had_quoted, st) }
+    let ifs = st.get_ifs()
+    let ifs_s = ifs.as_slice()
+    let no_split = st.ifs_is_empty()
+
+    let out: Vec<MaskedField> = []
+    let cur_bytes = osh.core.ByteStr.empty()
+    let cur_q: Vec<bool> = []
+    let cur_has_content = false
+    let cur_had_quoted = false
+    let after_ws_flush = false
+    let after_nonws = false
+
+    for sg in segs {
+        if sg.field_break {
+            if cur_has_content || cur_had_quoted || after_nonws {
+                out.push(MaskedField {
+                    bytes: std.mem.replace(mut cur_bytes, osh.core.ByteStr.empty()),
+                    quoted: std.mem.take(mut cur_q),
+                })
+                cur_has_content = false
+                cur_had_quoted = false
+            }
+            after_ws_flush = false
+            after_nonws = false
+            continue
+        }
+        let seg_ifs = sg.ifs_snap ?? ifs
+        let seg_ifs_s = seg_ifs.as_slice()
+        let seg_no_split = match sg.ifs_snap { .Some(s) => s.is_empty(), .None => no_split }
+        if !sg.split || seg_no_split {
+            if sg.quoted { cur_had_quoted = true }
+            let bs = sg.bytes.as_slice()
+            for i in 0..bs.len {
+                cur_bytes.push_byte(bs[i])
+                cur_q.push(sg.quoted)
+                cur_has_content = true
+            }
+            if bs.len > 0 { after_ws_flush = false; after_nonws = false }
+        } else {
+            let bs = sg.bytes.as_slice()
+            for i in 0..bs.len {
+                let b = bs[i]
+                if is_in_ifs(seg_ifs_s, b) {
+                    if cur_has_content || cur_had_quoted {
+                        out.push(MaskedField {
+                            bytes: std.mem.replace(mut cur_bytes, osh.core.ByteStr.empty()),
+                            quoted: std.mem.take(mut cur_q),
+                        })
+                        cur_has_content = false
+                        cur_had_quoted = false
+                        let ws = is_ws_byte(b)
+                        after_ws_flush = ws
+                        after_nonws = !ws
+                    } else if !is_ws_byte(b) {
+                        if after_ws_flush {
+                            after_ws_flush = false
+                            after_nonws = true
+                        } else {
+                            out.push(MaskedField { bytes: osh.core.ByteStr.empty(), quoted: [] })
+                            after_nonws = true
+                        }
+                    }
+                } else {
+                    cur_bytes.push_byte(b)
+                    cur_q.push(false)
+                    cur_has_content = true
+                    after_ws_flush = false
+                    after_nonws = false
+                }
+            }
+        }
+    }
+    if cur_has_content || cur_had_quoted || (had_quoted && out.len() == 0) {
+        out.push(MaskedField { bytes: move cur_bytes, quoted: move cur_q })
+    }
+    out
+}

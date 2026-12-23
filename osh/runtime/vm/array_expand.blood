@@ -164,6 +164,20 @@ priv fn expand_array_slice(
         .None => return false,
     }
     let vals = st.core.scopes.array_values(pe.name)
+    if (st.core.options.dialect is .Zsh) && pe.extra_arg is .Some(ew) {
+        if expand_word_scalar(u, ew, mut st) is .Some(lraw) {
+            if eval_substr_arith(pe.name, lraw.as_slice(), mut st) is .Some(lv) && lv < 0i64 {
+                let total = vals.len().to_i64()
+                let start = if off < 0i64 { total + off } else { off }
+                let end = total + lv
+                if end < start {
+                    osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:${st.core.cur_line}: substring expression: ${end} < ${start}\n")
+                    st.core.last_status = 1u8
+                    return false
+                }
+            }
+        }
+    }
     if vals.len() == 0u64 { return true }
     let out: Vec<osh.core.ByteStr> = []
     let taken: u64 = 0u64
@@ -524,161 +538,6 @@ pub fn lookup_dyn_var(
     if name.eq_str("SHELLOPTS") { return .Some(format_shellopts(st)) }
     if name.eq_str("BASHOPTS") { return .Some(format_bashopts(st)) }
     .None
-}
-
-priv fn format_bg_cmd(u: osh.hir.HirUnit, sid: osh.hir.StmtId) -> osh.core.ByteStr {
-    let out = osh.core.ByteStr.empty()
-    if u.stmts[sid.idx()] is .Simple { words, .. } {
-        for wi in 0..words.len() {
-            if wi > 0u64 { out.push_byte(' ') }
-            for p in u.words[words[wi].idx()].parts {
-                match p {
-                    .Literal(b) | .Quoted(b) => out.push_other(b),
-                    _ => (),
-                }
-            }
-        }
-    }
-    if out.is_empty() {
-        return osh.core.ByteStr.from_str("job")
-    }
-    out
-}
-
-/// Registers a background job in `st.session.jobs` using the next unused job ID (`>= 1`).
-pub fn register_bg_job(
-    u: osh.hir.HirUnit,
-    sid: osh.hir.StmtId,
-    pid: i32,
-    mut st: osh.state.ShellState,
-) {
-    let next_id: u32 = 1u32
-    for j in st.session.jobs {
-        if j.id >= next_id { next_id = j.id + 1u32 }
-    }
-    let cmd = format_bg_cmd(u, sid)
-    st.session.jobs.push(osh.state.JobEntry { id: next_id, pid, cmd: move cmd, job_control: st.core.options.monitor })
-}
-
-/// Fast-path for `$(< file)` command substitution without forking a subshell.
-/// Returns `.None` when `src` is not a pure single `< file` redirection.
-pub fn try_read_cmd_subst(
-    src: [u8],
-    mut st: osh.state.ShellState,
-) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
-    let i: u64 = 0u64
-    while i < src.len && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
-        i += 1u64
-    }
-    if i >= src.len || src[i] != '<' { return .None }
-    if i + 1u64 < src.len {
-        let nxt = src[i + 1u64]
-        if nxt == '<' || nxt == '(' || nxt == '&' || nxt == '>' { return .None }
-    }
-    let unit = match try { osh.parse.parse_script_for_dialect(src, st.core.options.dialect)? } {
-        .Ok(u) => u,
-        .Err(_) => return .None,
-    }
-    let .Simple { assigns, words, redirs, .. } = unit.stmts[unit.root.idx()] else { return .None }
-    if assigns.len() > 0u64 || words.len() > 0u64 || redirs.len() != 1u64 { return .None }
-    let r = unit.redirs[redirs[0].idx()]
-    if !(r.op is .Read) { return .None }
-    match r.fd {
-        .None | .Some(0) => (),
-        _ => return .None,
-    }
-    let path = if !st.core.options.posix && !(st.core.options.dialect is .Posix) && !st.core.options.noglob {
-        match expand_word_to_fields(unit, r.target, mut st) {
-            .Some(fields) => {
-                if fields.len() == 1u64 {
-                    fields[0].clone()
-                } else if fields.len() > 1u64 {
-                    osh.sys.write_stderr("${diag_line_prefix(st)}ambiguous redirect\n")
-                    st.core.last_status = 1u8
-                    return .Some(osh.core.ByteStr.empty())
-                } else {
-                    match expand_word_scalar(unit, r.target, mut st) {
-                        .Some(p) => p,
-                        .None => {
-                            st.core.last_status = 1u8
-                            return .Some(osh.core.ByteStr.empty())
-                        },
-                    }
-                }
-            },
-            .None => {
-                st.core.last_status = 1u8
-                return .Some(osh.core.ByteStr.empty())
-            },
-        }
-    } else {
-        match expand_word_scalar(unit, r.target, mut st) {
-            .Some(p) => p,
-            .None => {
-                st.core.last_status = 1u8
-                return .Some(osh.core.ByteStr.empty())
-            },
-        }
-    }
-    let fd = try { osh.sys.FdIo.open(path.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
-        osh.sys.SysError { kind, .. } => {
-            osh.sys.write_stderr("${diag_line_prefix(st)}${path.to_str_lossy()}: ${kind.message()}\n")
-            st.core.last_status = 1u8
-            return .Some(osh.core.ByteStr.empty())
-        },
-    }
-    let out = try { osh.sys.read_all(fd)? } catch { _ => osh.core.ByteStr.empty() }
-    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
-    st.core.last_status = 0u8
-    .Some(out.strip_trailing_newlines())
-}
-
-/// Waits on forked pipeline stages, appends optional `lastpipe` status, and updates `PIPESTATUS` and `last_status`.
-pub fn finish_pipeline(
-    pids: Vec<i32>,
-    use_lastpipe: bool,
-    lp_code: u8,
-    negated: bool,
-    mut st: osh.state.ShellState,
-) needs { osh.sys.ProcessOps } {
-    let last_code: u8 = 0u8
-    let any_fail: u8 = 0u8
-    let pstat: Vec<osh.core.ByteStr> = []
-    for p in pids {
-        let wres = try { osh.sys.ProcessOps.waitpid(p, false)? } catch {
-            _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
-        }
-        let c = wait_status_code(wres.status)
-        if c != 0u8 { any_fail = c }
-        last_code = c
-        let cb = osh.core.ByteStr.empty()
-        cb.push_u64(c.to_u64())
-        pstat.push(move cb)
-    }
-    if use_lastpipe {
-        if lp_code != 0u8 { any_fail = lp_code }
-        last_code = lp_code
-        let cb = osh.core.ByteStr.empty()
-        cb.push_u64(lp_code.to_u64())
-        pstat.push(move cb)
-    }
-    let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("PIPESTATUS"), pstat.clone(), false, false)? } catch { _ => () }
-    if st.core.options.dialect is .Zsh { let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("pipestatus"), pstat, false, false)? } catch { _ => () } }
-    let raw = if st.core.options.pipefail && any_fail != 0u8 { any_fail } else { last_code }
-    st.core.last_status = if negated {
-        if raw == 0u8 { 1u8 } else { 0u8 }
-    } else {
-        raw
-    }
-}
-
-/// Converts a `WaitStatus` into its POSIX shell exit code (`128 + sig` for signals).
-pub fn wait_status_code(ws: osh.sys.WaitStatus) -> u8 {
-    match ws {
-        .Exited(c) => c,
-        .Signaled(sig) => (128 + sig).to_u8(),
-        _ => 1u8,
-    }
 }
 
 /// Returns true if any word part contains a command or process substitution.

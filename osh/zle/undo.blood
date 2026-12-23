@@ -17,15 +17,34 @@ priv fn clone_undo_snap(s: UndoSnapshot) -> UndoSnapshot {
     }
 }
 
-/// Pure non-FFI bounded undo/redo edit snapshot ring for `ZleEditor`.
-/// Maintains a linear history cursor over snapshots; recording a new edit after
-/// undoing truncates the redo tail, and `undo`/`redo` preserve exact UTF-8 byte cursors.
+/// Classification of an edit recorded into `UndoRing` for coalescing and `split-undo`.
+@derive(Copy, Eq, Show)
+pub enum UndoEditKind {
+    Discrete
+    Typing
+    Delete
+    Paste
+    Transaction
+}
+
+/// Pure non-FFI bounded undo/redo transaction history ring for `ZleEditor`.
+/// Maintains a linear history cursor over snapshots with optional coalesced typing,
+/// explicit `begin_tx`/`commit_tx`/`rollback_tx` transactions, `split-undo` barriers,
+/// `$UNDO_CHANGE_NO` tracking, and `$UNDO_LIMIT_NO` floor enforcement.
 pub struct UndoRing {
     snapshots: Vec<UndoSnapshot>
     cursor_idx: u64
     has_cursor: bool
     next_change_id: u64
     pub auto_undo: bool
+    pub in_tx: bool
+    tx_dirty: bool
+    tx_pre_text: osh.core.ByteStr
+    tx_pre_cursor: u64
+    pub tx_label: osh.core.ByteStr
+    pub split_pending: bool
+    last_kind: UndoEditKind
+    limit_no: Option<u64>
 }
 
 pub fn UndoRing.new() -> UndoRing {
@@ -35,6 +54,14 @@ pub fn UndoRing.new() -> UndoRing {
         has_cursor: false,
         next_change_id: 1u64,
         auto_undo: true,
+        in_tx: false,
+        tx_dirty: false,
+        tx_pre_text: osh.core.ByteStr.empty(),
+        tx_pre_cursor: 0u64,
+        tx_label: osh.core.ByteStr.empty(),
+        split_pending: false,
+        last_kind: .Discrete,
+        limit_no: .None,
     }
 }
 
@@ -43,6 +70,110 @@ pub fn UndoRing.reset(mut r: UndoRing) {
     r.cursor_idx = 0u64
     r.has_cursor = false
     r.next_change_id = 1u64
+    r.in_tx = false
+    r.tx_dirty = false
+    r.tx_pre_text = osh.core.ByteStr.empty()
+    r.tx_pre_cursor = 0u64
+    r.tx_label = osh.core.ByteStr.empty()
+    r.split_pending = false
+    r.last_kind = .Discrete
+    r.limit_no = .None
+}
+
+/// Returns the active snapshot's monotonic change number (`$UNDO_CHANGE_NO`, or `0` if empty).
+pub fn UndoRing.change_no(r: UndoRing) -> u64 {
+    if !r.has_cursor || r.cursor_idx >= r.snapshots.len() {
+        return 0u64
+    }
+    r.snapshots[r.cursor_idx].change_id
+}
+
+/// Sets the minimum change number (`$UNDO_LIMIT_NO`) past which `undo` will not revert.
+pub fn UndoRing.set_limit(mut r: UndoRing, min_change_id: Option<u64>) {
+    r.limit_no = min_change_id
+}
+
+/// Forces the next coalesced edit to start a new undo snapshot (`split-undo` widget).
+pub fn UndoRing.split_undo(mut r: UndoRing) {
+    r.split_pending = true
+    r.last_kind = .Discrete
+}
+
+/// Opens an undo transaction capturing the current buffer state so subsequent edits
+/// coalesce into a single undo step upon `commit_tx`.
+pub fn UndoRing.begin_tx(mut r: UndoRing, buf: LineBuffer, label: [u8]) {
+    if r.in_tx { return }
+    r.record(buf)
+    r.in_tx = true
+    r.tx_dirty = false
+    r.tx_pre_text = buf.text_str()
+    r.tx_pre_cursor = buf.cursor
+    r.tx_label = osh.core.ByteStr.from_bytes(label)
+    r.split_pending = false
+}
+
+/// Marks an open transaction as having performed at least one edit.
+pub fn UndoRing.mark_tx_edit(mut r: UndoRing) {
+    if r.in_tx { r.tx_dirty = true }
+}
+
+/// Commits an open transaction, recording a single combined snapshot if the buffer changed.
+pub fn UndoRing.commit_tx(mut r: UndoRing, buf: LineBuffer) -> bool {
+    if !r.in_tx { return false }
+    let pre = r.tx_pre_text.clone()
+    let dirty = r.tx_dirty
+    r.in_tx = false
+    r.tx_dirty = false
+    r.tx_label = osh.core.ByteStr.empty()
+    let cur_text = buf.text_str()
+    if !dirty && cur_text == pre {
+        return false
+    }
+    r.record(buf)
+    r.last_kind = .Transaction
+    r.split_pending = true
+    true
+}
+
+/// Cancels an open transaction and restores the pre-transaction buffer text and cursor.
+pub fn UndoRing.rollback_tx(mut r: UndoRing, mut buf: LineBuffer) -> bool {
+    if !r.in_tx { return false }
+    let pre = r.tx_pre_text.clone()
+    let pre_cur = r.tx_pre_cursor
+    r.in_tx = false
+    r.tx_dirty = false
+    r.tx_label = osh.core.ByteStr.empty()
+    r.split_pending = false
+    buf.set_text_and_cursor(pre.as_slice(), pre_cur)
+    true
+}
+
+/// Records an edit with optional coalescing for consecutive `.Typing` edits unless
+/// `split_undo()` was requested or a transaction is currently open.
+pub fn UndoRing.record_typed(mut r: UndoRing, buf: LineBuffer, kind: UndoEditKind) {
+    if r.in_tx {
+        r.tx_dirty = true
+        return
+    }
+    if !r.split_pending
+        && kind == .Typing
+        && r.last_kind == .Typing
+        && r.has_cursor
+        && r.cursor_idx + 1u64 == r.snapshots.len()
+        && r.snapshots.len() >= 2u64
+    {
+        let id = r.next_change_id
+        r.next_change_id += 1u64
+        r.snapshots[r.cursor_idx] = UndoSnapshot {
+            text: buf.text_str(),
+            cursor: buf.cursor,
+            change_id: id,
+        }
+        return
+    }
+    r.record(buf)
+    r.split_pending = false
+    r.last_kind = kind
 }
 
 pub fn UndoRing.len(r: UndoRing) -> u64 {
@@ -111,10 +242,23 @@ pub fn UndoRing.undo(mut r: UndoRing, mut buf: LineBuffer) -> bool {
     if r.cursor_idx == 0u64 {
         return false
     }
+    let prev_snap = r.snapshots[r.cursor_idx - 1u64]
+    if r.limit_no is .Some(min_id) {
+        if prev_snap.change_id < min_id {
+            return false
+        }
+    }
     r.cursor_idx -= 1u64
     let target = r.snapshots[r.cursor_idx]
     buf.set_text_and_cursor(target.text.as_slice(), target.cursor)
+    r.last_kind = .Discrete
     true
+}
+
+/// Zsh `vi-undo-change` action: reverts the most recent change respecting `limit_no`.
+pub fn UndoRing.vi_undo_change(mut r: UndoRing, mut buf: LineBuffer) -> bool {
+    r.split_undo()
+    r.undo(mut buf)
 }
 
 /// Steps forward one snapshot in `r` and restores `buf`.
@@ -125,5 +269,6 @@ pub fn UndoRing.redo(mut r: UndoRing, mut buf: LineBuffer) -> bool {
     r.cursor_idx += 1u64
     let target = r.snapshots[r.cursor_idx]
     buf.set_text_and_cursor(target.text.as_slice(), target.cursor)
+    r.last_kind = .Discrete
     true
 }

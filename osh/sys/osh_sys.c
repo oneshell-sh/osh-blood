@@ -1870,14 +1870,27 @@ int32_t osh_sys_set_ctype_locale(const uint8_t *loc, uint64_t len) {
     return 0;
 }
 
-static _Atomic int g_time_locale_ready = 0;
+static int is_utc_tz(const uint8_t *tz, uint64_t tz_len) {
+    if (tz_len == 1 && tz[0] == 'Z') return 1;
+    if (tz_len == 3 && (memcmp(tz, "UTC", 3) == 0 || memcmp(tz, "GMT", 3) == 0)) return 1;
+    if (tz_len == 4 && (memcmp(tz, "UTC0", 4) == 0 || memcmp(tz, "GMT0", 4) == 0)) return 1;
+    if (tz_len == 5 && (
+        memcmp(tz, "UTC+0", 5) == 0 || memcmp(tz, "UTC-0", 5) == 0 ||
+        memcmp(tz, "GMT+0", 5) == 0 || memcmp(tz, "GMT-0", 5) == 0
+    )) return 1;
+    if (tz_len == 6 && (
+        memcmp(tz, "UTC+00", 6) == 0 || memcmp(tz, "UTC-00", 6) == 0 ||
+        memcmp(tz, "GMT+00", 6) == 0 || memcmp(tz, "GMT-00", 6) == 0
+    )) return 1;
+    if (tz_len == 9 && (
+        memcmp(tz, "UTC+00:00", 9) == 0 || memcmp(tz, "UTC-00:00", 9) == 0 ||
+        memcmp(tz, "GMT+00:00", 9) == 0 || memcmp(tz, "GMT-00:00", 9) == 0
+    )) return 1;
+    return 0;
+}
 
-static void ensure_time_locale(void) {
-    if (atomic_load_explicit(&g_time_locale_ready, memory_order_acquire) != 0) {
-        return;
-    }
+static void refresh_time_locale(void) {
     (void)setlocale(LC_TIME, "");
-    atomic_store_explicit(&g_time_locale_ready, 1, memory_order_release);
 }
 
 int32_t osh_sys_strftime(
@@ -1906,16 +1919,8 @@ int32_t osh_sys_strftime(
     memcpy(fmt_c, fmt, (size_t)fmt_len);
     fmt_c[fmt_len] = '\0';
 
-    int is_utc = 0;
-    if (tz_len == 1 && tz[0] == 'Z') {
-        is_utc = 1;
-    } else if (tz_len == 3 && (memcmp(tz, "UTC", 3) == 0 || memcmp(tz, "GMT", 3) == 0)) {
-        is_utc = 1;
-    } else if (tz_len == 4 && (memcmp(tz, "UTC0", 4) == 0 || memcmp(tz, "GMT0", 4) == 0)) {
-        is_utc = 1;
-    }
-
-    ensure_time_locale();
+    int is_utc = is_utc_tz(tz, tz_len);
+    refresh_time_locale();
     time_t t = (time_t)epoch_sec;
     struct tm tm_buf;
     struct tm *tp = is_utc ? gmtime_r(&t, &tm_buf) : localtime_r(&t, &tm_buf);
@@ -1949,16 +1954,8 @@ int32_t osh_sys_strftime_bytes(
         if (tz[i] == 0) return EINVAL;
     }
 
-    int is_utc = 0;
-    if (tz_len == 1 && tz[0] == 'Z') {
-        is_utc = 1;
-    } else if (tz_len == 3 && (memcmp(tz, "UTC", 3) == 0 || memcmp(tz, "GMT", 3) == 0)) {
-        is_utc = 1;
-    } else if (tz_len == 4 && (memcmp(tz, "UTC0", 4) == 0 || memcmp(tz, "GMT0", 4) == 0)) {
-        is_utc = 1;
-    }
-
-    ensure_time_locale();
+    int is_utc = is_utc_tz(tz, tz_len);
+    refresh_time_locale();
     time_t t = (time_t)epoch_sec;
     struct tm tm_buf;
     struct tm *tp = is_utc ? gmtime_r(&t, &tm_buf) : localtime_r(&t, &tm_buf);
