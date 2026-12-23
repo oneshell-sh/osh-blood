@@ -613,6 +613,43 @@ int32_t osh_sys_stat(
     return 0;
 }
 
+int32_t osh_sys_stat_meta(
+    const uint8_t *path, uint64_t len, int32_t follow_links,
+    uint32_t *out_mode, uint32_t *out_uid, uint32_t *out_gid,
+    uint64_t *out_nlink, int64_t *out_size,
+    uint64_t *out_dev, uint64_t *out_ino,
+    int64_t *out_atime_sec, int64_t *out_mtime_sec, int64_t *out_ctime_sec,
+    int64_t *out_atime_nsec, int64_t *out_mtime_nsec, int64_t *out_ctime_nsec
+) {
+    char *cpath = dup_cstr(path, len);
+    if (cpath == NULL) return EINVAL;
+    struct stat st;
+    int rc = follow_links ? stat(cpath, &st) : lstat(cpath, &st);
+    int err = (rc < 0) ? errno : 0;
+    free(cpath);
+    if (rc < 0) return err;
+    if (out_mode) *out_mode = (uint32_t)st.st_mode;
+    if (out_uid) *out_uid = (uint32_t)st.st_uid;
+    if (out_gid) *out_gid = (uint32_t)st.st_gid;
+    if (out_nlink) *out_nlink = (uint64_t)st.st_nlink;
+    if (out_size) *out_size = (int64_t)st.st_size;
+    if (out_dev) *out_dev = (uint64_t)st.st_dev;
+    if (out_ino) *out_ino = (uint64_t)st.st_ino;
+    if (out_atime_sec) *out_atime_sec = (int64_t)st.st_atime;
+    if (out_mtime_sec) *out_mtime_sec = (int64_t)st.st_mtime;
+    if (out_ctime_sec) *out_ctime_sec = (int64_t)st.st_ctime;
+#ifdef __APPLE__
+    if (out_atime_nsec) *out_atime_nsec = (int64_t)st.st_atimespec.tv_nsec;
+    if (out_mtime_nsec) *out_mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+    if (out_ctime_nsec) *out_ctime_nsec = (int64_t)st.st_ctimespec.tv_nsec;
+#else
+    if (out_atime_nsec) *out_atime_nsec = (int64_t)st.st_atim.tv_nsec;
+    if (out_mtime_nsec) *out_mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+    if (out_ctime_nsec) *out_ctime_nsec = (int64_t)st.st_ctim.tv_nsec;
+#endif
+    return 0;
+}
+
 int32_t osh_sys_access(const uint8_t *path, uint64_t len, int32_t mode_mask) {
     char *cpath = dup_cstr(path, len);
     if (cpath == NULL) return EINVAL;

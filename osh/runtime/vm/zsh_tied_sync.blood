@@ -297,3 +297,88 @@ pub fn try_run_zstyle_eval(
     }
     .Some(.Done(osh.builtins.builtin_zstyle_eval_apply(args, mut st, reply_vals)))
 }
+
+/// Runs `$HOME/.bash_logout` and exits for Bash login shells invoked with `--login` / `-l`.
+pub fn try_run_bash_logout(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.BuiltinOutcome> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Bash) || (st.core.shopt.extra_bits & (1u64 << 37u64)) == 0u64 {
+        return .None
+    }
+    let exit_code: u8 = if args.len() > 0u64 {
+        let idx: u64 = if args[0].eq_str("--") { 1u64 } else { 0u64 }
+        if idx < args.len() {
+            let .Some(v) = (try { std.num.parse_i64(args[idx].to_str_lossy().trim())? }).ok() else {
+                return .None
+            }
+            (v & 255i64).to_u8()
+        } else {
+            st.core.last_status
+        }
+    } else {
+        st.core.last_status
+    }
+    if st.core.scopes.get_str("HOME") is .Some(home) {
+        let p = home.clone()
+        p.push_str("/.bash_logout")
+        if (try { osh.sys.FdIo.open(p.as_slice(), osh.sys.O_RDONLY, 0u32)? }).ok() is .Some(fd) {
+            let content = try { osh.sys.read_all(fd)? } catch { _ => osh.core.ByteStr.empty() }
+            let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+            if !content.is_empty() {
+                let _ = eval_script_cf(mut st, content.as_slice())
+            }
+        }
+    }
+    st.core.last_status = exit_code
+    st.core.exit_requested = .Some(exit_code)
+    .Some(.Control(.Exit(exit_code)))
+}
+
+/// When `wait` returns `127` due to a trapped signal (`EINTR`), consumes pending signals,
+/// dispatches their trap actions, and returns `128 + sig` (or `.None` if no signal was pending).
+pub fn try_dispatch_wait_interrupt_trap(
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.BuiltinOutcome> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    let mask = osh.sys.SignalOps.take_pending()
+    if mask == 0u64 { return .None }
+    let wait_status: u8 = 127u8
+    let out_cf: Option<osh.builtins.ControlFlow> = .None
+    for sig in 1..=63 {
+        let bit = 1u64 << (sig - 1)
+        if (mask & bit) != 0u64 {
+            wait_status = (128 + sig).to_u8()
+            st.core.last_status = wait_status
+            let act_opt: Option<osh.core.ByteStr> = match st.core.traps.get_view(sig.to_i32()) {
+                .Some(a) if !a.is_empty() => .Some(osh.core.ByteStr.from_bytes(a.as_slice())),
+                _ => .None,
+            }
+            if act_opt is .Some(action) {
+                let saved_trapsig = st.core.scopes.get_str("BASH_TRAPSIG")
+                let sig_bs = osh.core.ByteStr.empty()
+                sig_bs.push_i64(sig.to_i64())
+                let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("BASH_TRAPSIG"), move sig_bs, false)? } catch { _ => () }
+                let cf = eval_script_cf(mut st, action.as_slice())
+                match saved_trapsig {
+                    .Some(prev) => {
+                        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("BASH_TRAPSIG"), move prev, false)? } catch { _ => () }
+                    },
+                    .None => {
+                        let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("BASH_TRAPSIG"))? } catch { _ => () }
+                    },
+                }
+                if cf is .Some(_) {
+                    out_cf = cf
+                    break
+                }
+            }
+        }
+    }
+    match out_cf {
+        .Some(cf) => .Some(.Control(cf)),
+        .None => {
+            st.core.last_status = wait_status
+            .Some(.Done(wait_status))
+        },
+    }
+}

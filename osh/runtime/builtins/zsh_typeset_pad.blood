@@ -189,14 +189,42 @@ fn zsh_format_var_decl(name: osh.core.ByteStr, cell: osh.state.VarCell, as_types
         if cell.attrs.indexed {
             out.push_byte('(')
             if cell.indexed_elems is .Some(m) {
-                let keys: Vec<u64> = []
-                for k in m.keys_view() { keys.push(k) }
+                let max_k: u64 = 0u64
+                let has_any = false
+                for k in m.keys_view() {
+                    if !has_any || k > max_k { max_k = k; has_any = true }
+                }
+                if has_any {
+                    out.push_byte(' ')
+                    let k: u64 = if m.get_view(0u64).is_some() { 0u64 } else { 1u64 }
+                    let first = true
+                    while k <= max_k {
+                        if !first { out.push_byte(' ') }
+                        first = false
+                        match m.get_view(k) {
+                            .Some(v) => out.push_other(osh.core.posix_quote_if_needed(v.as_slice())),
+                            .None => out.push_str("''"),
+                        }
+                        k += 1u64
+                    }
+                    out.push_byte(' ')
+                }
+            }
+            out.push_byte(')')
+        } else if cell.attrs.assoc {
+            out.push_byte('(')
+            if cell.assoc_elems is .Some(m) {
+                let keys: Vec<osh.core.ByteStr> = []
+                for k in m.keys_view() { keys.push(k.clone()) }
                 keys.sort()
                 if keys.len() > 0u64 { out.push_byte(' ') }
                 let first = true
                 for k in keys {
                     if !first { out.push_byte(' ') }
                     first = false
+                    out.push_byte('[')
+                    out.push_other(osh.core.posix_quote_if_needed(k.as_slice()))
+                    out.push_str("]=")
                     if m.get_view(k) is .Some(v) { out.push_other(osh.core.posix_quote_if_needed(v.as_slice())) }
                 }
                 if keys.len() > 0u64 { out.push_byte(' ') }
@@ -229,14 +257,52 @@ fn zsh_find_tied_pair(st: osh.state.ShellState, name: osh.core.ByteStr) -> Optio
     .None
 }
 
+/// Formats a variable declaration for Zsh `export -p` / `readonly -p` with combined flags.
+fn zsh_format_attr_decl(name: osh.core.ByteStr, cell: osh.state.VarCell, is_local: bool) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let has_pad_or_float = cell.attrs.float_fmt != 0u8 || cell.attrs.pad_mode != 0u8
+    let any_flag = cell.attrs.assoc || cell.attrs.indexed || cell.attrs.integer || cell.attrs.readonly || cell.attrs.exported || has_pad_or_float
+    if !is_local && cell.attrs.exported && !cell.attrs.readonly && !cell.attrs.integer && !cell.attrs.indexed && !cell.attrs.assoc && !has_pad_or_float {
+        out.push_str("export ")
+    } else {
+        out.push_str(if is_local { "local" } else { "typeset" })
+        if any_flag {
+            out.push_str(" -")
+            if cell.attrs.assoc { out.push_byte('A') }
+            else if cell.attrs.indexed { out.push_byte('a') }
+            if cell.attrs.integer { out.push_byte('i') }
+            if cell.attrs.float_fmt == 1u8 { out.push_byte('F') }
+            else if cell.attrs.float_fmt == 2u8 { out.push_byte('E') }
+            if cell.attrs.pad_mode == 1u8 { out.push_byte('L') }
+            else if cell.attrs.pad_mode == 2u8 { out.push_str("LZ") }
+            else if cell.attrs.pad_mode == 3u8 { out.push_byte('R') }
+            else if cell.attrs.pad_mode == 4u8 { out.push_byte('Z') }
+            if cell.attrs.pad_mode != 0u8 && cell.attrs.pad_width > 0u32 {
+                out.push_i64(cell.attrs.pad_width.to_i64())
+            }
+            if cell.attrs.readonly { out.push_byte('r') }
+            if cell.attrs.exported { out.push_byte('x') }
+        }
+        out.push_byte(' ')
+    }
+    out.push_other(zsh_format_var_decl(name, cell, false))
+    if !cell.attrs.is_set && !cell.attrs.indexed && !cell.attrs.assoc && out.len() > 0u64 {
+        let trimmed = out.slice(0u64, out.len() - 1u64)
+        trimmed.push_str("=''\n")
+        return move trimmed
+    }
+    move out
+}
+
 /// Formats a tied variable declaration for Zsh `typeset -p` (e.g. `typeset -UT SCALAR array=( l o c a )`).
 fn zsh_format_tied_decl(st: osh.state.ShellState, name: osh.core.ByteStr, cell: osh.state.VarCell) -> Option<osh.core.ByteStr> {
     if zsh_find_tied_pair(st, name) is .Some((is_scalar, sc_name, arr_name)) {
         let out = osh.core.ByteStr.empty()
-        out.push_str("typeset -")
+        let as_export = is_scalar && cell.attrs.exported && cell.attrs.readonly && st.session.zsh.get_opt("posixbuiltins")
+        out.push_str(if as_export { "export -" } else { "typeset -" })
         if !is_scalar { out.push_byte('a') }
         if cell.attrs.readonly { out.push_byte('r') }
-        if cell.attrs.exported { out.push_byte('x') }
+        if cell.attrs.exported && !as_export { out.push_byte('x') }
         if cell.attrs.unique { out.push_byte('U') }
         out.push_str("T ")
         out.push_other(sc_name)
@@ -260,6 +326,35 @@ fn zsh_format_tied_decl(st: osh.state.ShellState, name: osh.core.ByteStr, cell: 
             }
         }
         out.push_byte('\n')
+        return .Some(move out)
+    }
+    if zsh_special_tied_peer(name.as_slice()) is .Some((true, peer_arr)) {
+        let as_export = cell.attrs.exported && cell.attrs.readonly && st.session.zsh.get_opt("posixbuiltins")
+        if !as_export { return .None }
+        let out = osh.core.ByteStr.empty()
+        out.push_str("export -rT ")
+        out.push_other(name)
+        out.push_byte(' ')
+        out.push_str(peer_arr)
+        out.push_str("=(")
+        let bs = cell.value.as_slice()
+        if bs.len > 0u64 {
+            out.push_byte(' ')
+            let start: u64 = 0u64
+            let i: u64 = 0u64
+            let first = true
+            while i <= bs.len {
+                if i == bs.len || bs[i] == ':' {
+                    if !first { out.push_byte(' ') }
+                    first = false
+                    out.push_other(osh.core.posix_quote_if_needed(bs[start..i]))
+                    start = i + 1u64
+                }
+                i += 1u64
+            }
+            out.push_byte(' ')
+        }
+        out.push_str(")\n")
         return .Some(move out)
     }
     .None

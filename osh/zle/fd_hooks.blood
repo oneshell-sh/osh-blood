@@ -1,0 +1,281 @@
+namespace osh.zle
+
+/// Composes the effective inline prompt prefix with optional `$PREDISPLAY` text.
+/// Never emits `\x1b[2J` or `\x1b[H`; cursor offset stays relative to `LineBuffer`.
+pub fn compose_predisplay_prompt(
+    prompt: osh.core.ByteStr,
+    predisplay: osh.core.ByteStr,
+) -> osh.core.ByteStr {
+    if predisplay.is_empty() {
+        return prompt.clone()
+    }
+    let out = prompt.clone()
+    out.push_other(predisplay)
+    out
+}
+
+/// Resolves effective inline ghost/`$POSTDISPLAY` tail text with suppression when
+/// completion menu or search mode is active.
+pub fn compose_postdisplay_tail(
+    ghost_text: osh.core.ByteStr,
+    postdisplay: osh.core.ByteStr,
+    auto_suggest_tail: osh.core.ByteStr,
+    suppressed: bool,
+) -> osh.core.ByteStr {
+    if suppressed {
+        return osh.core.ByteStr.empty()
+    }
+    if !ghost_text.is_empty() {
+        return ghost_text.clone()
+    }
+    if !postdisplay.is_empty() {
+        return postdisplay.clone()
+    }
+    auto_suggest_tail.clone()
+}
+
+/// Parsed `zle -F` subcommand (`-L`/list, register `[-w] <fd> <handler>`, or remove `<fd>`).
+@derive(Eq, Show)
+pub enum ZleFCmd {
+    List
+    Register { fd: i32, handler: osh.core.ByteStr, is_widget: bool }
+    Remove(i32)
+    Invalid
+}
+
+priv fn parse_fd_i32(bs: [u8]) -> Option<i32> {
+    if bs.len == 0u64 { return .None }
+    let val: i64 = 0i64
+    let i = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        val = val * 10i64 + (b - 0x30u8).to_i64()
+        if val > 1048576i64 { return .None }
+        i += 1u64
+    }
+    .Some(val.to_i32())
+}
+
+/// Parses arguments passed after `zle -F` (e.g. `["-w", "5", "my_cb"]`, `["-L"]`, `["5"]`).
+pub fn parse_zle_f_args(args: Vec<osh.core.ByteStr>) -> ZleFCmd {
+    let is_widget = false
+    let list_mode = false
+    let i = 0u64
+    while i < args.len() {
+        let cur = args[i].as_slice()
+        if cur.len >= 2u64 && cur[0u64] == '-' {
+            let j = 1u64
+            while j < cur.len {
+                if cur[j] == 'w' {
+                    is_widget = true
+                } else if cur[j] == 'L' {
+                    list_mode = true
+                } else {
+                    return .Invalid
+                }
+                j += 1u64
+            }
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let rem = args.len() - i
+    if list_mode {
+        if rem == 0u64 { return .List }
+        return .Invalid
+    }
+    if rem == 0u64 {
+        return .List
+    }
+    let fd = match parse_fd_i32(args[i].as_slice()) {
+        .Some(v) => v,
+        .None => return .Invalid,
+    }
+    if rem == 1u64 {
+        if is_widget { return .Invalid }
+        return .Remove(fd)
+    }
+    if rem == 2u64 {
+        let handler = args[i + 1u64].clone()
+        if handler.is_empty() { return .Invalid }
+        return .Register { fd, handler, is_widget }
+    }
+    .Invalid
+}
+
+priv fn push_dec_i32(mut out: osh.core.ByteStr, v: i32) {
+    if v <= 0 {
+        out.push_byte('0')
+        return
+    }
+    let digits: Vec<u8> = []
+    let n = v.to_u64()
+    while n > 0u64 {
+        digits.push(((n % 10u64) + 48u64).to_u8())
+        n /= 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+/// Formats `zle -F -L` declaration lines for all registered descriptor watches.
+pub fn format_zle_f_list(watches: FdWatchRegistry) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    for b in watches.list() {
+        let line = osh.core.ByteStr.from_str("zle -F ")
+        if b.is_widget {
+            line.push_str("-w ")
+        }
+        push_dec_i32(mut line, b.fd)
+        line.push_byte(' ')
+        line.push_other(b.widget_name)
+        out.push(move line)
+    }
+    out
+}
+
+/// Applies a parsed `ZleFCmd` to `watches`, returning `(ok, output_lines)`.
+pub fn apply_zle_f_cmd(
+    mut watches: FdWatchRegistry,
+    cmd: ZleFCmd,
+) -> (bool, Vec<osh.core.ByteStr>) {
+    match cmd {
+        .List => (true, format_zle_f_list(watches)),
+        .Register { fd, handler, is_widget } => {
+            watches.register(fd, handler.as_slice(), is_widget)
+            (true, [])
+        },
+        .Remove(fd) => {
+            let removed = watches.unregister(fd)
+            (removed, [])
+        },
+        .Invalid => (false, []),
+    }
+}
+
+/// Single fd-watch callback dispatch item emitted by `FdHookDispatcher`.
+pub struct FdDispatchItem {
+    pub fd: i32
+    pub handler: osh.core.ByteStr
+    pub is_widget: bool
+    pub is_error: bool
+}
+
+/// Fair round-robin callback dispatcher for `zle -F` descriptors (aligned with
+/// `ZleFdWatchFairness`: bounded per-step burst and rotating cursor so no fd starves).
+pub struct FdHookDispatcher {
+    pub rr_cursor: u64
+    pub dispatched_total: u64
+}
+
+pub fn FdHookDispatcher.new() -> FdHookDispatcher {
+    FdHookDispatcher {
+        rr_cursor: 0u64,
+        dispatched_total: 0u64,
+    }
+}
+
+/// Plans fair round-robin callback invocations for `ready_fds` and eviction callbacks
+/// for `evicted_fds`, removing evicted descriptors from `watches`.
+pub fn FdHookDispatcher.plan_fair_dispatch(
+    mut d: FdHookDispatcher,
+    mut watches: FdWatchRegistry,
+    ready_fds: Vec<i32>,
+    evicted_fds: Vec<i32>,
+    max_per_step: u32,
+) -> Vec<FdDispatchItem> {
+    let out: Vec<FdDispatchItem> = []
+    let cap: u64 = if max_per_step == 0u32 { 2u64 } else { max_per_step.to_u64() }
+    let rlen = ready_fds.len()
+    if rlen > 0u64 {
+        let start = d.rr_cursor % rlen
+        let seen = 0u64
+        let emitted = 0u64
+        while seen < rlen && emitted < cap {
+            let idx = (start + seen) % rlen
+            let fd = ready_fds[idx]
+            if watches.lookup(fd) is .Some(binding) {
+                out.push(FdDispatchItem {
+                    fd,
+                    handler: binding.widget_name.clone(),
+                    is_widget: binding.is_widget,
+                    is_error: false,
+                })
+                emitted += 1u64
+                d.dispatched_total += 1u64
+            }
+            seen += 1u64
+        }
+        d.rr_cursor = (start + seen) % rlen
+    }
+    for efd in evicted_fds {
+        if watches.lookup(efd) is .Some(binding) {
+            out.push(FdDispatchItem {
+                fd: efd,
+                handler: binding.widget_name.clone(),
+                is_widget: binding.is_widget,
+                is_error: true,
+            })
+            d.dispatched_total += 1u64
+        }
+        let _ = watches.unregister(efd)
+    }
+    out
+}
+
+/// Pre-invocation editor snapshot handed to a `zle -N` user widget function.
+pub struct WidgetCallSnapshot {
+    pub widget_name: osh.core.ByteStr
+    pub target_func: osh.core.ByteStr
+    pub params: ZleParamSnapshot
+    pub predisplay: osh.core.ByteStr
+    pub postdisplay: osh.core.ByteStr
+    pub region_highlight: Vec<osh.core.ByteStr>
+    pub prebuffer: osh.core.ByteStr
+    pub zle_state: osh.core.ByteStr
+    pub numeric: Option<i64>
+    pub prev_widget: osh.core.ByteStr
+    pub cur_widget: osh.core.ByteStr
+    pub keys: osh.core.ByteStr
+    pub status_msg: osh.core.ByteStr
+}
+
+/// Return payload produced by a `zle -N` user widget invocation.
+pub struct WidgetCallResult {
+    pub accepted: bool
+    pub params: ZleParamSnapshot
+    pub predisplay: osh.core.ByteStr
+    pub postdisplay: osh.core.ByteStr
+    pub region_highlight: Vec<osh.core.ByteStr>
+    pub status_msg: osh.core.ByteStr
+    pub request_redisplay: bool
+    pub invalidate_display: bool
+    pub unread_keys: osh.core.ByteStr
+}
+
+/// Builds a writable default `WidgetCallResult` cloned from `snap` for widget execution.
+pub fn WidgetCallSnapshot.to_result(snap: WidgetCallSnapshot) -> WidgetCallResult {
+    WidgetCallResult {
+        accepted: true,
+        params: ZleParamSnapshot {
+            buffer: snap.params.buffer.clone(),
+            lbuffer: snap.params.lbuffer.clone(),
+            rbuffer: snap.params.rbuffer.clone(),
+            cursor: snap.params.cursor,
+            mark: snap.params.mark,
+            region_active: snap.params.region_active,
+        },
+        predisplay: snap.predisplay.clone(),
+        postdisplay: snap.postdisplay.clone(),
+        region_highlight: snap.region_highlight.clone(),
+        status_msg: snap.status_msg.clone(),
+        request_redisplay: false,
+        invalidate_display: false,
+        unread_keys: osh.core.ByteStr.empty(),
+    }
+}

@@ -1,0 +1,179 @@
+namespace osh.zle
+
+test "zle PREDISPLAY POSTDISPLAY inline render and zle -F fair round-robin dispatch" {
+    let ed = ZleEditor.new(ZleConfig.default_for("% "))
+    ed.buf.set_text_and_cursor(osh.core.ByteStr.from_str("git st").as_slice(), 6u64)
+    ed.set_predisplay(osh.core.ByteStr.from_str("[pre] ").as_slice())
+    ed.set_postdisplay(osh.core.ByteStr.from_str("atus --short").as_slice())
+
+    let frame = ed.current_frame(80u64)
+    assert frame.prompt.eq_str("% [pre] ")
+    assert frame.line.eq_str("git st")
+    assert frame.cursor_byte == 6u64
+    let rendered = ed.render_inline_snapshot(80u64)
+    assert !contains_clear_screen(rendered.view_of())
+
+    // Clearing predisplay restores bare prompt while postdisplay suppression hides ghost during menu.
+    ed.clear_predisplay()
+    assert ed.current_frame(80u64).prompt.eq_str("% ")
+    let items: Vec<CompMenuItem> = [
+        CompMenuItem {
+            insertion: osh.core.ByteStr.from_str("status"),
+            display: osh.core.ByteStr.from_str("status"),
+            is_dir: false,
+            no_space: false,
+        },
+        CompMenuItem {
+            insertion: osh.core.ByteStr.from_str("stash"),
+            display: osh.core.ByteStr.from_str("stash"),
+            is_dir: false,
+            no_space: false,
+        },
+    ]
+    ed.trigger_completions(4u64, items)
+    let suppressed = compose_postdisplay_tail(
+        ed.ghost_text,
+        ed.hooks.postdisplay,
+        osh.core.ByteStr.from_str("tail"),
+        ed.menu.is_active(),
+    )
+    assert suppressed.is_empty()
+    ed.menu.clear()
+    ed.clear_postdisplay()
+    assert ed.hooks.postdisplay.is_empty()
+
+    // zle -F register, -w, -L listing, invalid rejection, and removal.
+    let (ok1, _) = ed.apply_zle_f_args([
+        osh.core.ByteStr.from_str("5"),
+        osh.core.ByteStr.from_str("cb_five"),
+    ])
+    assert ok1
+    let (ok2, _) = ed.apply_zle_f_args([
+        osh.core.ByteStr.from_str("-w"),
+        osh.core.ByteStr.from_str("7"),
+        osh.core.ByteStr.from_str("cb_seven"),
+    ])
+    assert ok2
+    let (ok3, _) = ed.apply_zle_f_args([
+        osh.core.ByteStr.from_str("9"),
+        osh.core.ByteStr.from_str("cb_nine"),
+    ])
+    assert ok3
+    let (bad, _) = ed.apply_zle_f_args([
+        osh.core.ByteStr.from_str("-w"),
+        osh.core.ByteStr.from_str("5"),
+    ])
+    assert !bad
+    let (ok_list, lines) = ed.apply_zle_f_args([osh.core.ByteStr.from_str("-L")])
+    assert ok_list
+    assert lines.len() == 3u64
+    assert lines[0u64].eq_str("zle -F 5 cb_five")
+    assert lines[1u64].eq_str("zle -F -w 7 cb_seven")
+    assert lines[2u64].eq_str("zle -F 9 cb_nine")
+
+    // Fair round-robin dispatch rotates across [5, 7, 9] with burst cap 2 so fd 9 is never starved.
+    let step1 = ed.dispatch_fd_watch_callbacks([5, 7, 9], [], 2u32)
+    assert step1.len() == 2u64
+    assert step1[0u64].fd == 5
+    assert !step1[0u64].is_widget
+    assert !step1[0u64].is_error
+    assert step1[1u64].fd == 7
+    assert step1[1u64].is_widget
+
+    let step2 = ed.dispatch_fd_watch_callbacks([5, 7, 9], [7], 2u32)
+    assert step2.len() == 3u64
+    assert step2[0u64].fd == 9
+    assert step2[1u64].fd == 5
+    assert step2[2u64].fd == 7
+    assert step2[2u64].is_error
+    assert ed.fd_watches.len() == 2u64
+    assert ed.fd_dispatcher.dispatched_total == 5u64
+
+    let (ok_rm, _) = ed.apply_zle_f_args([osh.core.ByteStr.from_str("5")])
+    assert ok_rm
+    assert ed.list_fd_watches().len() == 1u64
+    assert ed.list_fd_watches()[0u64].eq_str("zle -F 9 cb_nine")
+}
+
+test "zle -N user widget dispatch bridge snapshots accepts and rolls back cleanly" {
+    let ed = ZleEditor.new(ZleConfig.default_for("% "))
+    ed.buf.set_text_and_cursor(osh.core.ByteStr.from_str("echo hi").as_slice(), 7u64)
+    ed.set_predisplay(osh.core.ByteStr.from_str("PRE:").as_slice())
+    ed.set_postdisplay(osh.core.ByteStr.from_str(":POST").as_slice())
+    ed.hooks.set_region_highlight([osh.core.ByteStr.from_str("0 4 fg=green")])
+    ed.set_numeric_param(3i64)
+    ed.widgets.define_user(
+        osh.core.ByteStr.from_str("my-widget").as_slice(),
+        osh.core.ByteStr.from_str("my_widget_fn").as_slice(),
+    )
+    assert ed.widgets.define_alias(
+        osh.core.ByteStr.from_str("my-widget").as_slice(),
+        osh.core.ByteStr.from_str("mw-alias").as_slice(),
+    )
+    assert ed.begin_user_widget_call(
+        osh.core.ByteStr.from_str("missing-widget").as_slice(),
+        osh.core.ByteStr.empty().as_slice(),
+    ) is .None
+
+    // Successful call through alias applies mutated params, display hooks, and unread keys.
+    let snap = match ed.begin_user_widget_call(
+        osh.core.ByteStr.from_str("mw-alias").as_slice(),
+        osh.core.ByteStr.from_str("^X").as_slice(),
+    ) {
+        .Some(s) => s,
+        .None => { assert false; return },
+    }
+    assert snap.widget_name.eq_str("mw-alias")
+    assert snap.target_func.eq_str("my_widget_fn")
+    assert snap.params.buffer.eq_str("echo hi")
+    assert snap.params.cursor == 7u64
+    assert snap.predisplay.eq_str("PRE:")
+    assert snap.postdisplay.eq_str(":POST")
+    assert snap.zle_state.eq_str("insert")
+    assert snap.numeric == .Some(3i64)
+    assert snap.cur_widget.eq_str("mw-alias")
+    assert snap.keys.eq_str("^X")
+
+    let res = snap.to_result()
+    res.params.set_buffer(osh.core.ByteStr.from_str("echo ok!").as_slice())
+    res.params.set_cursor(8u64)
+    res.predisplay = osh.core.ByteStr.from_str("OK:")
+    res.postdisplay = osh.core.ByteStr.from_str("!")
+    res.region_highlight = [osh.core.ByteStr.from_str("0 4 fg=cyan")]
+    res.status_msg = osh.core.ByteStr.from_str("widget done")
+    res.request_redisplay = true
+    res.unread_keys = osh.core.ByteStr.from_str("Z")
+
+    assert ed.finish_user_widget_call(snap, res)
+    assert ed.buf.text_str().eq_str("echo ok!")
+    assert ed.buf.cursor == 8u64
+    assert ed.hooks.predisplay.eq_str("OK:")
+    assert ed.hooks.postdisplay.eq_str("!")
+    assert ed.runtime.status_msg.eq_str("widget done")
+    assert ed.runtime.has_unread()
+    assert ed.runtime.unread_len() == 1u64
+    let rd = ed.render_inline_snapshot(80u64)
+    assert !contains_clear_screen(rd.view_of())
+
+    // Rejected call restores pre-invocation buffer and display state cleanly.
+    let snap2 = match ed.begin_user_widget_call(
+        osh.core.ByteStr.from_str("my-widget").as_slice(),
+        osh.core.ByteStr.from_str("^Y").as_slice(),
+    ) {
+        .Some(s) => s,
+        .None => { assert false; return },
+    }
+    assert snap2.prev_widget.eq_str("mw-alias")
+    let bad_res = snap2.to_result()
+    bad_res.accepted = false
+    bad_res.params.set_buffer(osh.core.ByteStr.from_str("corrupted").as_slice())
+    bad_res.predisplay = osh.core.ByteStr.from_str("BAD:")
+    bad_res.postdisplay = osh.core.ByteStr.from_str(":BAD")
+    bad_res.status_msg = osh.core.ByteStr.from_str("bad msg")
+    assert !ed.finish_user_widget_call(snap2, bad_res)
+    assert ed.buf.text_str().eq_str("echo ok!")
+    assert ed.buf.cursor == 8u64
+    assert ed.hooks.predisplay.eq_str("OK:")
+    assert ed.hooks.postdisplay.eq_str("!")
+    assert ed.runtime.status_msg.eq_str("widget done")
+}
