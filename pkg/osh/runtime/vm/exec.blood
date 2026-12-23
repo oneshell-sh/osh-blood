@@ -1,52 +1,5 @@
 namespace osh.vm
 
-/// Searches `PATH` (or POSIX default path if `use_default_path`) for an executable file.
-pub fn find_in_path(
-    cmd: [u8],
-    st: osh.state.ShellState,
-    use_default_path: bool,
-) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps } {
-    let cb = osh.core.ByteStr.from_bytes(cmd)
-    if cb.contains_byte('/') {
-        if osh.sys.FsOps.access(cmd, osh.sys.X_OK) {
-            return .Some(move cb)
-        }
-        return .None
-    }
-    let path_str = if use_default_path {
-        osh.core.ByteStr.from_str("/bin:/usr/bin")
-    } else {
-        st.core.scopes.get_str("PATH") ?? osh.core.ByteStr.from_str("/bin:/usr/bin")
-    }
-    let pb = path_str.as_slice()
-    let start: u64 = 0
-    for i in 0..=pb.len {
-        if i == pb.len || pb[i] == ':' {
-            let dir = if i == start {
-                osh.core.ByteStr.from_str(".")
-            } else {
-                osh.core.ByteStr.from_bytes(pb[start..i])
-            }
-            let cand = dir
-            if cand.len() > 0 && cand.byte_at(cand.len() - 1) != '/' {
-                cand.push_byte('/')
-            }
-            cand.push_slice(cmd)
-            if osh.sys.FsOps.access(cand.as_slice(), osh.sys.X_OK) {
-                return .Some(move cand)
-            }
-            start = i + 1
-        }
-    }
-    .None
-}
-
-priv fn close_private_fds(st: osh.state.ShellState) needs { osh.sys.FdIo } {
-    for fd in st.core.private_fds.live_privates {
-        let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
-    }
-}
-
 priv fn reset_signals_for_child() needs { osh.sys.SignalOps } {
     osh.sys.SignalOps.clear_pending()
 }
@@ -111,9 +64,11 @@ priv fn exec_simple_inner(
     exec_direct: bool,
 ) -> (Option<osh.builtins.ControlFlow>, bool) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let .Simple { assigns, words, redirs, line } = u.stmts[sid.idx()] else { return (.None, false) }
+    if line > 0u32 { st.core.cur_line = line }
     if !st.core.in_debug_trap {
-        if line > 0u32 { st.core.cur_line = line }
-        st.core.cur_command = format_hir_command(u, assigns, words)
+        if words.len() > 0u64 || st.core.traps.len() > 0u64 || assigns_may_read_bash_command(u, assigns) {
+            st.core.cur_command = format_hir_command(u, assigns, words)
+        }
         if st.core.traps.len() > 0u64 && run_debug_trap(mut st) {
             return (.None, false)
         }
@@ -475,24 +430,36 @@ priv fn run_builtin_with_redirs(
             .None
         },
         .NeedType { argv: targv } => {
-            let found_all = true
-            for cname in targv {
-                if osh.builtins.lookup_builtin(cname.as_slice()).is_some() {
-                    osh.sys.write_stdout("${cname.to_str_lossy()} is a shell builtin\n")
-                } else if st.core.functions.contains(cname) {
-                    osh.sys.write_stdout("${cname.to_str_lossy()} is a shell function\n")
-                } else if find_in_path(cname.as_slice(), st, false) is .Some(p) {
-                    osh.sys.write_stdout("${cname.to_str_lossy()} is ${p.to_str_lossy()}\n")
-                } else {
-                    osh.sys.write_stdout("${cname.to_str_lossy()}: not found\n")
-                    found_all = false
-                }
-            }
-            st.core.last_status = if found_all { 0u8 } else { 1u8 }
+            st.core.last_status = exec_type_builtin(targv, st)
             .None
         },
         .NeedArith(exprs) => {
             st.core.last_status = exec_let_builtin(exprs, mut st)
+            .None
+        },
+        .NeedBuiltin { argv: bargv } => {
+            let bi: u64 = 0u64
+            if bi < bargv.len() && bargv[bi].eq_str("--") {
+                bi += 1u64
+            }
+            if bi < bargv.len() {
+                let bname = bargv[bi]
+                match osh.builtins.lookup_builtin(bname.as_slice()) {
+                    .Some(bk2) => {
+                        let sub_argv: Vec<osh.core.ByteStr> = []
+                        for j in bi..bargv.len() { sub_argv.push(bargv[j].clone()) }
+                        let res = run_builtin_with_redirs(u, bk2, sub_argv, extra_env, [], mut st, false, false)
+                        if f2 is .Some(fr) { fr.restore(mut st) }
+                        return res
+                    },
+                    .None => {
+                        osh.sys.write_stderr("${diag_line_prefix(st)}builtin: ${bname.to_str_lossy()}: not a shell builtin\n")
+                        st.core.last_status = 1u8
+                    },
+                }
+            } else {
+                st.core.last_status = 0u8
+            }
             .None
         },
     }
@@ -592,6 +559,7 @@ pub fn exec_pipeline(
                 let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
             }
             st.core.subshell_depth += 1
+            if negated { st.core.suppress_errexit = true }
             let chunk = compile_hir(u, stages[i])
             let cf = exec_bytecode(u, chunk, mut st)
             let code = match cf {
@@ -627,8 +595,11 @@ pub fn exec_pipeline(
                 lp_close_0 = true
             }
         }
+        let old_lp_sup = st.core.suppress_errexit
+        if negated { st.core.suppress_errexit = true }
         let chunk = compile_hir(u, stages[n - 1])
         let cf = exec_bytecode(u, chunk, mut st)
+        st.core.suppress_errexit = old_lp_sup
         lp_code = match cf {
             .Some(.Exit(c)) => { st.core.exit_requested = .Some(c); c },
             .Some(.Return(c)) => c,

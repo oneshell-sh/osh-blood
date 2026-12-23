@@ -1,0 +1,666 @@
+namespace osh.builtins
+
+/// Recorded `%n` assignment emitted during `printf` formatting.
+pub struct PrintfNAssign {
+    pub name: osh.core.ByteStr
+    pub count: u64
+}
+
+priv fn printf_range_err(err_pfx: str, arg: [u8]) needs { osh.sys.FdIo } {
+    osh.sys.write_stderr("${err_pfx}printf: ${std.text.from_utf8_lossy(arg)}: Numerical result out of range\n")
+}
+
+priv fn printf_invalid_num_err(err_pfx: str, arg: [u8]) needs { osh.sys.FdIo } {
+    osh.sys.write_stderr("${err_pfx}printf: ${std.text.from_utf8_lossy(arg)}: invalid number\n")
+}
+
+/// Parses a `printf` integer argument. Returns `(value, overflow, invalid)`.
+pub fn parse_printf_i64_full(s: [u8], has_arg: bool) -> (i64, bool, bool) {
+    if !has_arg { return (0, false, false) }
+    if s.len == 0 { return (0, false, true) }
+    if (s[0] == '\'' || s[0] == '"') && s.len >= 2 {
+        return (s[1].to_i64(), false, false)
+    }
+    let txt = std.text.from_utf8_lossy(s).trim()
+    let bs: [u8] = txt
+    if bs.len == 0 { return (0, false, true) }
+    let i: u64 = 0
+    let neg = false
+    if bs[0] == '-' { neg = true; i = 1 }
+    else if bs[0] == '+' { i = 1 }
+    if i >= bs.len { return (0, false, true) }
+    let base: u64 = 10
+    if bs[i] == '0' && i + 1 < bs.len {
+        if bs[i + 1] == 'x' || bs[i + 1] == 'X' {
+            base = 16
+            i += 2
+        } else if bs[i + 1] >= '0' && bs[i + 1] <= '7' {
+            base = 8
+            i += 1
+        }
+    }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    let max_pos: u64 = 9223372036854775807u64
+    let max_neg: u64 = 9223372036854775808u64
+    let limit = if neg { max_neg } else { max_pos }
+    while i < bs.len {
+        let d_opt: Option<u32> = if base == 16 {
+            hex_val(bs[i])
+        } else if bs[i] >= '0' && bs[i] < '0' + base.to_u8() {
+            .Some((bs[i] - '0').to_u32())
+        } else {
+            .None
+        }
+        match d_opt {
+            .Some(d) => {
+                let du = d.to_u64()
+                if acc > (limit - du) / base {
+                    return (if neg { -9223372036854775807i64 - 1i64 } else { 9223372036854775807i64 }, true, false)
+                }
+                acc = acc * base + du
+                digits += 1
+                i += 1
+            },
+            .None => break,
+        }
+    }
+    if digits == 0 {
+        return (0, false, true)
+    }
+    let invalid = i < bs.len
+    let val = if neg {
+        if acc >= max_neg { -9223372036854775807i64 - 1i64 } else { -(acc.to_i64()) }
+    } else {
+        acc.to_i64()
+    }
+    (val, false, invalid)
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn parse_printf_f64(s: [u8], has_arg: bool) -> (f64, bool) {
+    if !has_arg { return (0.0, false) }
+    if s.len == 0 { return (0.0, true) }
+    if (s[0] == '\'' || s[0] == '"') && s.len >= 2 {
+        return (s[1].to_f64(), false)
+    }
+    let txt = std.text.from_utf8_lossy(s).trim()
+    let bs: [u8] = txt
+    if bs.len == 0 { return (0.0, true) }
+    let i: u64 = 0
+    let neg = false
+    if bs[0] == '-' { neg = true; i = 1 }
+    else if bs[0] == '+' { i = 1 }
+    if i >= bs.len { return (0.0, true) }
+    let rem = bs.len - i
+    if rem >= 3 && ascii_lower(bs[i]) == 'n' && ascii_lower(bs[i + 1]) == 'a' && ascii_lower(bs[i + 2]) == 'n' {
+        let v = if neg { std.f64.copysign(std.f64.NAN, -1.0) } else { std.f64.NAN }
+        return (v, rem != 3)
+    }
+    if rem >= 3 && ascii_lower(bs[i]) == 'i' && ascii_lower(bs[i + 1]) == 'n' && ascii_lower(bs[i + 2]) == 'f' {
+        let v = if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+        let ok = rem == 3 || (rem == 8
+            && ascii_lower(bs[i + 3]) == 'i' && ascii_lower(bs[i + 4]) == 'n'
+            && ascii_lower(bs[i + 5]) == 'i' && ascii_lower(bs[i + 6]) == 't'
+            && ascii_lower(bs[i + 7]) == 'y')
+        return (v, !ok)
+    }
+    let start = i
+    let seen_digit = false
+    let seen_dot = false
+    while i < bs.len {
+        let b = bs[i]
+        if b >= '0' && b <= '9' { seen_digit = true; i += 1 }
+        else if b == '.' && !seen_dot { seen_dot = true; i += 1 }
+        else { break }
+    }
+    if !seen_digit { return (0.0, true) }
+    if i < bs.len && (bs[i] == 'e' || bs[i] == 'E') {
+        let esave = i
+        i += 1
+        if i < bs.len && (bs[i] == '+' || bs[i] == '-') { i += 1 }
+        let edig = false
+        while i < bs.len && bs[i] >= '0' && bs[i] <= '9' { edig = true; i += 1 }
+        if !edig { i = esave }
+    }
+    let invalid = i < bs.len
+    let num_slice = if neg { bs[0..i] } else { bs[start..i] }
+    let num_str = std.text.from_utf8_lossy(num_slice)
+    let val = try { std.num.parse_f64(num_str)? } catch { _ => 0.0 }
+    (val, invalid)
+}
+
+/// Decomposes a finite positive `f64` into `(digits, exp10)` where
+/// `value = (digits[0].digits[1]...) * 10^exp10`, using Blood's shortest formatter.
+priv fn decompose_f64_pos(abs_val: f64) -> (Vec<u8>, i32) {
+    let digits: Vec<u8> = []
+    if abs_val == 0.0 {
+        digits.push('0')
+        return (move digits, 0)
+    }
+    let s = "${abs_val}"
+    let bs: [u8] = s
+    let i: u64 = 0
+    if i < bs.len && (bs[i] == '-' || bs[i] == '+') { i += 1 }
+    let seen_dot = false
+    let dot_pos: i32 = 0
+    let first_nz: i32 = -1
+    let raw_count: i32 = 0
+    while i < bs.len && bs[i] != 'e' && bs[i] != 'E' {
+        let b = bs[i]
+        if b == '.' {
+            seen_dot = true
+            dot_pos = raw_count
+        } else if b >= '0' && b <= '9' {
+            if first_nz < 0 {
+                if b != '0' {
+                    first_nz = raw_count
+                    digits.push(b)
+                }
+            } else {
+                digits.push(b)
+            }
+            raw_count += 1
+        }
+        i += 1
+    }
+    if !seen_dot { dot_pos = raw_count }
+    let exp_part: i32 = 0
+    if i < bs.len && (bs[i] == 'e' || bs[i] == 'E') {
+        i += 1
+        let eneg = false
+        if i < bs.len && bs[i] == '-' { eneg = true; i += 1 }
+        else if i < bs.len && bs[i] == '+' { i += 1 }
+        while i < bs.len && bs[i] >= '0' && bs[i] <= '9' {
+            exp_part = exp_part * 10 + (bs[i] - '0').to_i32()
+            i += 1
+        }
+        if eneg { exp_part = -exp_part }
+    }
+    if first_nz < 0 || digits.len() == 0 {
+        digits.push('0')
+        return (move digits, 0)
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' {
+        let _ = try { digits.pop()? }
+    }
+    let exp10 = (dot_pos - first_nz - 1) + exp_part
+    (move digits, exp10)
+}
+
+/// Rounds significant decimal digits to `keep` digits using round-half-to-even.
+/// Returns `(rounded_digits, exp_bump)`.
+priv fn round_sig_digits(digits: Vec<u8>, keep: u64) -> (Vec<u8>, i32) {
+    let out: Vec<u8> = []
+    if keep == 0 {
+        out.push('0')
+        return (move out, 0)
+    }
+    let n = digits.len()
+    if n <= keep {
+        for d in digits { out.push(d) }
+        return (move out, 0)
+    }
+    for i in 0..keep { out.push(digits[i]) }
+    let nxt = digits[keep]
+    let round_up = false
+    if nxt > '5' {
+        round_up = true
+    } else if nxt == '5' {
+        let has_tail = false
+        for j in (keep + 1)..n {
+            if digits[j] != '0' { has_tail = true; break }
+        }
+        if has_tail {
+            round_up = true
+        } else {
+            let last_d = out[keep - 1] - '0'
+            if (last_d % 2u8) == 1u8 { round_up = true }
+        }
+    }
+    if !round_up { return (move out, 0) }
+    let k = keep
+    while k > 0 {
+        k -= 1
+        if out[k] < '9' {
+            out[k] = out[k] + 1u8
+            return (move out, 0)
+        }
+        out[k] = '0'
+    }
+    out[0] = '1'
+    (move out, 1)
+}
+
+priv fn render_fixed_digits(mut out: osh.core.ByteStr, digits: Vec<u8>, exp10: i32, frac_prec: u64, alt_form: bool, strip_zeros: bool) {
+    if digits.len() == 0 || (digits.len() == 1 && digits[0] == '0') {
+        out.push_byte('0')
+        if !strip_zeros && (frac_prec > 0 || alt_form) {
+            out.push_byte('.')
+            for _ in 0..frac_prec { out.push_byte('0') }
+        } else if alt_form {
+            out.push_byte('.')
+            for _ in 0..frac_prec { out.push_byte('0') }
+        }
+        return
+    }
+    let body = osh.core.ByteStr.empty()
+    let int_digits = exp10 + 1
+    if int_digits <= 0 {
+        body.push_byte('0')
+        let lead_zeros = (-int_digits).to_u64()
+        if frac_prec > 0 || alt_form {
+            body.push_byte('.')
+            for p in 0..frac_prec {
+                if p < lead_zeros {
+                    body.push_byte('0')
+                } else {
+                    let di = p - lead_zeros
+                    body.push_byte(if di < digits.len() { digits[di] } else { '0' })
+                }
+            }
+        }
+    } else {
+        let iu = int_digits.to_u64()
+        for p in 0..iu {
+            body.push_byte(if p < digits.len() { digits[p] } else { '0' })
+        }
+        if frac_prec > 0 || alt_form {
+            body.push_byte('.')
+            for p in 0..frac_prec {
+                let di = iu + p
+                body.push_byte(if di < digits.len() { digits[di] } else { '0' })
+            }
+        }
+    }
+    if strip_zeros && !alt_form {
+        if body.find_byte('.', 0).is_some() {
+            let blen = body.len()
+            while blen > 0 && body.byte_at(blen - 1) == '0' { blen -= 1 }
+            if blen > 0 && body.byte_at(blen - 1) == '.' { blen -= 1 }
+            out.push_slice(body.as_slice()[0..blen])
+            return
+        }
+    }
+    out.push_other(body)
+}
+
+priv fn render_sci_digits(mut out: osh.core.ByteStr, digits: Vec<u8>, exp10: i32, frac_prec: u64, upper: bool, alt_form: bool, strip_zeros: bool) {
+    let mant = osh.core.ByteStr.empty()
+    mant.push_byte(if digits.len() > 0 { digits[0] } else { '0' })
+    if frac_prec > 0 || alt_form {
+        mant.push_byte('.')
+        for p in 0..frac_prec {
+            let di = p + 1
+            mant.push_byte(if di < digits.len() { digits[di] } else { '0' })
+        }
+    }
+    if strip_zeros && !alt_form {
+        if mant.find_byte('.', 0).is_some() {
+            let mlen = mant.len()
+            while mlen > 0 && mant.byte_at(mlen - 1) == '0' { mlen -= 1 }
+            if mlen > 0 && mant.byte_at(mlen - 1) == '.' { mlen -= 1 }
+            out.push_slice(mant.as_slice()[0..mlen])
+        } else {
+            out.push_other(mant)
+        }
+    } else {
+        out.push_other(mant)
+    }
+    out.push_byte(if upper { 'E' } else { 'e' })
+    let eabs: u64 = if exp10 < 0 {
+        out.push_byte('-')
+        (-exp10).to_u64()
+    } else {
+        out.push_byte('+')
+        exp10.to_u64()
+    }
+    if eabs < 10u64 { out.push_byte('0') }
+    push_u64_base(mut out, eabs, 10, false)
+}
+
+/// Formats a floating-point value for `%f`, `%F`, `%e`, `%E`, `%g`, `%G`.
+/// Returns `(sign_prefix, body)`.
+pub fn format_printf_float(
+    val: f64,
+    spec: u8,
+    prec_opt: Option<u64>,
+    alt_form: bool,
+    plus_sign: bool,
+    space_sign: bool,
+) -> (osh.core.ByteStr, osh.core.ByteStr) {
+    let prefix = osh.core.ByteStr.empty()
+    let rendered = osh.core.ByteStr.empty()
+    let upper = spec == 'F' || spec == 'E' || spec == 'G'
+    if std.f64.is_nan(val) {
+        rendered.push_str(if upper { "NAN" } else { "nan" })
+        return (prefix, rendered)
+    }
+    let is_neg = (val.to_bits() >> 63u64) != 0u64
+    if is_neg { prefix.push_byte('-') }
+    else if plus_sign { prefix.push_byte('+') }
+    else if space_sign { prefix.push_byte(' ') }
+    if std.f64.is_infinite(val) {
+        rendered.push_str(if upper { "INF" } else { "inf" })
+        return (prefix, rendered)
+    }
+    let abs_val = if is_neg { -val } else { val }
+    let (raw_digits, raw_exp) = decompose_f64_pos(abs_val)
+    let is_zero = raw_digits.len() == 1 && raw_digits[0] == '0'
+    match spec {
+        'f' | 'F' => {
+            let frac_prec = prec_opt ?? 6u64
+            if is_zero {
+                render_fixed_digits(mut rendered, raw_digits, 0, frac_prec, alt_form, false)
+                return (prefix, rendered)
+            }
+            let keep_i = raw_exp.to_i64() + 1i64 + frac_prec.to_i64()
+            if keep_i < 0i64 {
+                let z: Vec<u8> = ['0']
+                render_fixed_digits(mut rendered, z, 0, frac_prec, alt_form, false)
+                return (prefix, rendered)
+            }
+            if keep_i == 0i64 {
+                let d0 = raw_digits[0]
+                let has_tail = false
+                for j in 1..raw_digits.len() { if raw_digits[j] != '0' { has_tail = true; break } }
+                if d0 > '5' || (d0 == '5' && has_tail) {
+                    let one: Vec<u8> = ['1']
+                    render_fixed_digits(mut rendered, one, raw_exp + 1, frac_prec, alt_form, false)
+                } else {
+                    let z: Vec<u8> = ['0']
+                    render_fixed_digits(mut rendered, z, 0, frac_prec, alt_form, false)
+                }
+                return (prefix, rendered)
+            }
+            let (rd, bump) = round_sig_digits(raw_digits, keep_i.to_u64())
+            render_fixed_digits(mut rendered, rd, raw_exp + bump, frac_prec, alt_form, false)
+        },
+        'e' | 'E' => {
+            let frac_prec = prec_opt ?? 6u64
+            if is_zero {
+                render_sci_digits(mut rendered, raw_digits, 0, frac_prec, upper, alt_form, false)
+                return (prefix, rendered)
+            }
+            let (rd, bump) = round_sig_digits(raw_digits, frac_prec + 1u64)
+            render_sci_digits(mut rendered, rd, raw_exp + bump, frac_prec, upper, alt_form, false)
+        },
+        'g' | 'G' => {
+            let sig = prec_opt ?? 6u64
+            if sig == 0u64 { sig = 1u64 }
+            if is_zero {
+                let fp = if sig > 0u64 { sig - 1u64 } else { 0u64 }
+                render_fixed_digits(mut rendered, raw_digits, 0, fp, alt_form, !alt_form)
+                return (prefix, rendered)
+            }
+            let (rd, bump) = round_sig_digits(raw_digits, sig)
+            let exp_final = raw_exp + bump
+            if exp_final < -4 || exp_final >= sig.to_i32() {
+                let fp = sig - 1u64
+                render_sci_digits(mut rendered, rd, exp_final, fp, upper, alt_form, !alt_form)
+            } else {
+                let fp_i = sig.to_i64() - 1i64 - exp_final.to_i64()
+                let fp = if fp_i > 0i64 { fp_i.to_u64() } else { 0u64 }
+                render_fixed_digits(mut rendered, rd, exp_final, fp, alt_form, !alt_form)
+            }
+        },
+        _ => (),
+    }
+    (prefix, rendered)
+}
+
+pub fn format_printf_core(
+    args: Vec<osh.core.ByteStr>,
+    fmt_idx: u64,
+    err_pfx: str,
+) -> (osh.core.ByteStr, u8, Vec<PrintfNAssign>) needs { osh.sys.FdIo } {
+    let fmt = args[fmt_idx].as_slice()
+    let ai: u64 = fmt_idx + 1
+    let out = osh.core.ByteStr.empty()
+    let n_assigns: Vec<PrintfNAssign> = []
+    let stop = false
+    let had_err = false
+    let int_max: u64 = 2147483647u64
+
+    loop {
+        let start_ai = ai
+        let fi: u64 = 0
+        while fi < fmt.len && !stop {
+            let c = fmt[fi]
+            if c == '\\' {
+                fi += 1
+                let (_, miss_hex) = parse_c_escape_ex(fmt, mut fi, mut out, false)
+                if miss_hex {
+                    osh.sys.write_stderr("${err_pfx}printf: missing hex digit for \\x\n")
+                    had_err = true
+                }
+                continue
+            }
+            if c != '%' { out.push_byte(c); fi += 1; continue }
+            let pct_start = fi
+            fi += 1
+            if fi >= fmt.len {
+                osh.sys.write_stderr("${err_pfx}printf: `${std.text.from_utf8_lossy(fmt[pct_start..fi])}': missing format character\n")
+                had_err = true
+                stop = true
+                break
+            }
+            if fmt[fi] == '%' { out.push_byte('%'); fi += 1; continue }
+            let left_align = false
+            let pad_zero = false
+            let plus_sign = false
+            let space_sign = false
+            let alt_form = false
+            while fi < fmt.len && (fmt[fi] == '-' || fmt[fi] == '0' || fmt[fi] == '+' || fmt[fi] == ' ' || fmt[fi] == '#') {
+                if fmt[fi] == '-' { left_align = true }
+                if fmt[fi] == '0' { pad_zero = true }
+                if fmt[fi] == '+' { plus_sign = true }
+                if fmt[fi] == ' ' { space_sign = true }
+                if fmt[fi] == '#' { alt_form = true }
+                fi += 1
+            }
+            let width: u64 = 0
+            if fi < fmt.len && fmt[fi] == '*' {
+                fi += 1
+                if ai < args.len() {
+                    let ws = args[ai].as_slice()
+                    ai += 1
+                    let (wv, ovf, inv) = parse_printf_i64_full(ws, true)
+                    if ovf || wv > 2147483647i64 || wv < -2147483647i64 {
+                        printf_range_err(err_pfx, ws); had_err = true
+                    } else {
+                        if inv { printf_invalid_num_err(err_pfx, ws); had_err = true }
+                        if wv < 0 { left_align = true; width = (-wv).to_u64() }
+                        else { width = wv.to_u64() }
+                    }
+                }
+            } else {
+                let wstart = fi
+                let w_ovf = false
+                while fi < fmt.len && fmt[fi] >= '0' && fmt[fi] <= '9' {
+                    let d = (fmt[fi] - '0').to_u64()
+                    if width > (int_max - d) / 10u64 { w_ovf = true } else { width = width * 10u64 + d }
+                    fi += 1
+                }
+                if w_ovf { printf_range_err(err_pfx, fmt[wstart..fi]); had_err = true; width = 0 }
+            }
+            let prec: Option<u64> = .None
+            if fi < fmt.len && fmt[fi] == '.' {
+                fi += 1
+                if fi < fmt.len && fmt[fi] == '*' {
+                    fi += 1
+                    if ai < args.len() {
+                        let ps = args[ai].as_slice()
+                        ai += 1
+                        let (pv, ovf, inv) = parse_printf_i64_full(ps, true)
+                        if ovf || pv > 2147483647i64 || pv < -2147483647i64 {
+                            printf_range_err(err_pfx, ps); had_err = true
+                        } else {
+                            if inv { printf_invalid_num_err(err_pfx, ps); had_err = true }
+                            if pv >= 0 { prec = .Some(pv.to_u64()) }
+                        }
+                    } else { prec = .Some(0u64) }
+                } else {
+                    let pstart = fi
+                    let pval: u64 = 0
+                    let p_ovf = false
+                    while fi < fmt.len && fmt[fi] >= '0' && fmt[fi] <= '9' {
+                        let d = (fmt[fi] - '0').to_u64()
+                        if pval > (int_max - d) / 10u64 { p_ovf = true } else { pval = pval * 10u64 + d }
+                        fi += 1
+                    }
+                    if p_ovf { printf_range_err(err_pfx, fmt[pstart..fi]); had_err = true } else { prec = .Some(pval) }
+                }
+            }
+            while fi < fmt.len && (fmt[fi] == 'l' || fmt[fi] == 'h' || fmt[fi] == 'j' || fmt[fi] == 't' || fmt[fi] == 'z') {
+                fi += 1
+            }
+            if fi >= fmt.len {
+                osh.sys.write_stderr("${err_pfx}printf: `${std.text.from_utf8_lossy(fmt[pct_start..fi])}': missing format character\n")
+                had_err = true
+                stop = true
+                break
+            }
+            let spec = fmt[fi]
+            fi += 1
+            let has_arg = ai < args.len()
+            let arg_empty = osh.core.ByteStr.empty()
+            let arg_view: [u8] = if has_arg {
+                let v = args[ai].as_slice()
+                ai += 1
+                v
+            } else {
+                arg_empty.as_slice()
+            }
+            let prefix = osh.core.ByteStr.empty()
+            let rendered = osh.core.ByteStr.empty()
+            let is_int = spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' || spec == 'X' || spec == 'o'
+            let is_flt = spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G'
+            match spec {
+                's' => {
+                    let take = match prec { .Some(p) if p < arg_view.len => p, _ => arg_view.len }
+                    rendered.push_slice(arg_view[0..take])
+                },
+                'b' => {
+                    let bi: u64 = 0
+                    while bi < arg_view.len {
+                        if arg_view[bi] == '\\' {
+                            bi += 1
+                            let (c_stop, miss_hex) = parse_c_escape_ex(arg_view, mut bi, mut rendered, true)
+                            if miss_hex {
+                                osh.sys.write_stderr("${err_pfx}printf: missing hex digit for \\x\n")
+                                had_err = true
+                            }
+                            if c_stop { stop = true; break }
+                        } else {
+                            rendered.push_byte(arg_view[bi])
+                            bi += 1
+                        }
+                    }
+                    if prec is .Some(p) {
+                        if p < rendered.len() { rendered = rendered.slice(0, p) }
+                    }
+                },
+                'c' => {
+                    if arg_view.len > 0 { rendered.push_byte(arg_view[0]) } else { rendered.push_byte(0u8) }
+                },
+                'q' => {
+                    let q = if alt_form { format_printf_q_single(arg_view) } else { format_printf_q(arg_view) }
+                    rendered.push_other(q)
+                    if prec is .Some(p) {
+                        if p < rendered.len() { rendered = rendered.slice(0, p) }
+                    }
+                },
+                'Q' => {
+                    let src_v = match prec { .Some(p) if p < arg_view.len => arg_view[0..p], _ => arg_view }
+                    let q = if alt_form { format_printf_q_single(src_v) } else { format_printf_q(src_v) }
+                    rendered.push_other(q)
+                },
+                'n' => {
+                    n_assigns.push(PrintfNAssign { name: osh.core.ByteStr.from_bytes(arg_view), count: out.len() })
+                    continue
+                },
+                'd' | 'i' => {
+                    let (iv, ovf, inv) = parse_printf_i64_full(arg_view, has_arg)
+                    if ovf { printf_range_err(err_pfx, arg_view); had_err = true }
+                    else if inv { printf_invalid_num_err(err_pfx, arg_view); had_err = true }
+                    let mag: u64 = if iv < 0 {
+                        prefix.push_byte('-')
+                        (0u64).wrapping_sub(iv.to_u64())
+                    } else {
+                        if plus_sign { prefix.push_byte('+') }
+                        else if space_sign { prefix.push_byte(' ') }
+                        iv.to_u64()
+                    }
+                    if !(prec is .Some(0u64) && mag == 0u64) { push_u64_base(mut rendered, mag, 10, false) }
+                },
+                'u' => {
+                    let (iv, ovf, inv) = parse_printf_i64_full(arg_view, has_arg)
+                    if ovf { printf_range_err(err_pfx, arg_view); had_err = true }
+                    else if inv { printf_invalid_num_err(err_pfx, arg_view); had_err = true }
+                    let uv = iv.to_u64()
+                    if !(prec is .Some(0u64) && uv == 0u64) { push_u64_base(mut rendered, uv, 10, false) }
+                },
+                'x' | 'X' => {
+                    let (iv, ovf, inv) = parse_printf_i64_full(arg_view, has_arg)
+                    if ovf { printf_range_err(err_pfx, arg_view); had_err = true }
+                    else if inv { printf_invalid_num_err(err_pfx, arg_view); had_err = true }
+                    let uv = iv.to_u64()
+                    if alt_form && uv != 0u64 { prefix.push_str(if spec == 'X' { "0X" } else { "0x" }) }
+                    if !(prec is .Some(0u64) && uv == 0u64) { push_u64_base(mut rendered, uv, 16, spec == 'X') }
+                },
+                'o' => {
+                    let (iv, ovf, inv) = parse_printf_i64_full(arg_view, has_arg)
+                    if ovf { printf_range_err(err_pfx, arg_view); had_err = true }
+                    else if inv { printf_invalid_num_err(err_pfx, arg_view); had_err = true }
+                    let uv = iv.to_u64()
+                    if alt_form && uv != 0u64 { prefix.push_byte('0') }
+                    if !(prec is .Some(0u64) && uv == 0u64) { push_u64_base(mut rendered, uv, 8, false) }
+                },
+                'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                    let (fv, inv) = parse_printf_f64(arg_view, has_arg)
+                    if inv { printf_invalid_num_err(err_pfx, arg_view); had_err = true }
+                    let (fp, fb) = format_printf_float(fv, spec, prec, alt_form, plus_sign, space_sign)
+                    prefix = move fp
+                    rendered = move fb
+                },
+                _ => {
+                    let bad = osh.core.ByteStr.empty()
+                    bad.push_byte(spec)
+                    osh.sys.write_stderr("${err_pfx}printf: `${bad.to_str_lossy()}': invalid format character\n")
+                    had_err = true
+                    stop = true
+                    break
+                },
+            }
+            if is_int {
+                if prec is .Some(p) {
+                    if p > rendered.len() {
+                        let zeros = osh.core.ByteStr.empty()
+                        for _ in 0..(p - rendered.len()) { zeros.push_byte('0') }
+                        zeros.push_other(rendered)
+                        rendered = move zeros
+                    }
+                }
+            }
+            let total_len = prefix.len() + rendered.len()
+            let pad_len = if width > total_len { width - total_len } else { 0 }
+            let use_zero_pad = pad_zero && !left_align && (is_flt || (prec.is_none() && is_int))
+            if use_zero_pad {
+                out.push_other(prefix)
+                for _ in 0..pad_len { out.push_byte('0') }
+                out.push_other(rendered)
+            } else {
+                if !left_align { for _ in 0..pad_len { out.push_byte(' ') } }
+                out.push_other(prefix)
+                out.push_other(rendered)
+                if left_align { for _ in 0..pad_len { out.push_byte(' ') } }
+            }
+        }
+        if stop || ai >= args.len() || ai == start_ai { break }
+    }
+    (out, if had_err { 1u8 } else { 0u8 }, move n_assigns)
+}

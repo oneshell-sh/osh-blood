@@ -1,0 +1,388 @@
+namespace osh.vm
+
+/// Searches `PATH` (or POSIX default path if `use_default_path`) for an executable file.
+pub fn find_in_path(
+    cmd: [u8],
+    st: osh.state.ShellState,
+    use_default_path: bool,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    let cb = osh.core.ByteStr.from_bytes(cmd)
+    if cb.contains_byte('/') {
+        if osh.sys.FsOps.access(cmd, osh.sys.X_OK) {
+            return .Some(move cb)
+        }
+        return .None
+    }
+    let path_str = if use_default_path {
+        osh.core.ByteStr.from_str("/bin:/usr/bin")
+    } else {
+        st.core.scopes.get_str("PATH") ?? osh.core.ByteStr.from_str("/bin:/usr/bin")
+    }
+    let pb = path_str.as_slice()
+    let start: u64 = 0
+    for i in 0..=pb.len {
+        if i == pb.len || pb[i] == ':' {
+            let dir = if i == start {
+                osh.core.ByteStr.from_str(".")
+            } else {
+                osh.core.ByteStr.from_bytes(pb[start..i])
+            }
+            let cand = dir
+            if cand.len() > 0 && cand.byte_at(cand.len() - 1) != '/' {
+                cand.push_byte('/')
+            }
+            cand.push_slice(cmd)
+            if osh.sys.FsOps.access(cand.as_slice(), osh.sys.X_OK) {
+                return .Some(move cand)
+            }
+            start = i + 1
+        }
+    }
+    .None
+}
+
+priv fn find_all_in_path(
+    cmd: [u8],
+    st: osh.state.ShellState,
+) -> Vec<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    let out: Vec<osh.core.ByteStr> = []
+    let cb = osh.core.ByteStr.from_bytes(cmd)
+    if cb.contains_byte('/') {
+        if osh.sys.FsOps.access(cmd, osh.sys.X_OK) {
+            out.push(move cb)
+        }
+        return out
+    }
+    let path_str = st.core.scopes.get_str("PATH") ?? osh.core.ByteStr.from_str("/bin:/usr/bin")
+    let pb = path_str.as_slice()
+    let start: u64 = 0
+    for i in 0..=pb.len {
+        if i == pb.len || pb[i] == ':' {
+            let dir = if i == start {
+                osh.core.ByteStr.from_str(".")
+            } else {
+                osh.core.ByteStr.from_bytes(pb[start..i])
+            }
+            let cand = dir
+            if cand.len() > 0 && cand.byte_at(cand.len() - 1) != '/' {
+                cand.push_byte('/')
+            }
+            cand.push_slice(cmd)
+            if osh.sys.FsOps.access(cand.as_slice(), osh.sys.X_OK) {
+                out.push(move cand)
+            }
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// Returns true if `s` is a Bash/POSIX reserved word (shell keyword).
+pub fn is_shell_keyword(s: str) -> bool {
+    match s {
+        "if" | "then" | "else" | "elif" | "fi" | "case" | "esac" |
+        "for" | "select" | "while" | "until" | "do" | "done" | "in" |
+        "function" | "time" | "{" | "}" | "!" | "[[" | "]]" => true,
+        _ => false,
+    }
+}
+
+/// Returns true if any word part in `parts` may inspect `BASH_COMMAND` at runtime.
+priv fn parts_may_read_bash_cmd(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>) -> bool {
+    for p in parts {
+        match p {
+            .CmdSubst(_) | .ProcSubst { .. } => return true,
+            .DoubleQuoted(inner) => if parts_may_read_bash_cmd(u, inner) { return true },
+            .Param(pe) => {
+                if pe.name.eq_str("BASH_COMMAND") || pe.op is .Indirect { return true }
+                if pe.arg is .Some(aw) && parts_may_read_bash_cmd(u, u.words[aw.idx()].parts) { return true }
+                if pe.extra_arg is .Some(ew) && parts_may_read_bash_cmd(u, u.words[ew.idx()].parts) { return true }
+                if pe.subscript is .Some(sw) && parts_may_read_bash_cmd(u, u.words[sw.idx()].parts) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Returns true if any assignment in `assigns` may inspect `BASH_COMMAND` at runtime.
+pub fn assigns_may_read_bash_command(u: osh.hir.HirUnit, assigns: Vec<osh.hir.Assign>) -> bool {
+    for a in assigns {
+        if parts_may_read_bash_cmd(u, u.words[a.value.idx()].parts) { return true }
+        if a.subscript is .Some(sw) && parts_may_read_bash_cmd(u, u.words[sw.idx()].parts) { return true }
+        if a.array_items is .Some(items) {
+            for iw in items {
+                if parts_may_read_bash_cmd(u, u.words[iw.idx()].parts) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Closes all private shell FDs in a child process before `execve`.
+pub fn close_private_fds(st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    for fd in st.core.private_fds.live_privates {
+        let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+    }
+}
+
+/// Returns true for Bash noassign dynamic variables (assignments silently ignored).
+pub fn is_noassign_var(name: osh.core.ByteStr) -> bool {
+    name.eq_str("GROUPS") || name.eq_str("FUNCNAME") || name.eq_str("BASH_LINENO") || name.eq_str("BASH_SOURCE")
+}
+
+/// Executes the `type [-afptP] name [name ...]` builtin.
+pub fn exec_type_builtin(
+    targv: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let flag_all = false
+    let flag_nofunc = false
+    let flag_path = false
+    let flag_force_path = false
+    let flag_type = false
+    let idx: u64 = 0u64
+    while idx < targv.len() {
+        let a = targv[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        for j in 1..s.len {
+            match s[j] {
+                'a' => flag_all = true,
+                'f' => flag_nofunc = true,
+                'p' => flag_path = true,
+                'P' => flag_force_path = true,
+                't' => flag_type = true,
+                _ => {
+                    let ch = osh.core.ByteStr.empty()
+                    ch.push_byte(s[j])
+                    osh.sys.write_stderr("${diag_line_prefix(st)}type: -${ch.to_str_lossy()}: invalid option\ntype: usage: type [-afptP] name [name ...]\n")
+                    return 2u8
+                },
+            }
+        }
+        idx += 1u64
+    }
+    if idx >= targv.len() { return 0u8 }
+
+    let alias_active = st.core.options.interactive || st.core.shopt.expand_aliases
+    let found_all = true
+    while idx < targv.len() {
+        let cname = targv[idx]
+        let cstr = cname.to_str_lossy()
+        let found = false
+        let stop = false
+
+        if !flag_force_path && alias_active {
+            if st.core.aliases.get_view(cname) is .Some(aval) {
+                found = true
+                if flag_type {
+                    osh.sys.write_stdout("alias\n")
+                } else if !flag_path {
+                    osh.sys.write_stdout("${cstr} is aliased to `${aval.to_str_lossy()}'\n")
+                }
+                if !flag_all { stop = true }
+            }
+        }
+        if !stop && !flag_force_path && is_shell_keyword(cstr) {
+            found = true
+            if flag_type {
+                osh.sys.write_stdout("keyword\n")
+            } else if !flag_path {
+                osh.sys.write_stdout("${cstr} is a shell keyword\n")
+            }
+            if !flag_all { stop = true }
+        }
+        if !stop && !flag_force_path && !flag_nofunc && st.core.functions.contains(cname) {
+            found = true
+            if flag_type {
+                osh.sys.write_stdout("function\n")
+            } else if !flag_path {
+                osh.sys.write_stdout("${cstr} is a function\n${cstr} () \n{\n    ...\n}\n")
+            }
+            if !flag_all { stop = true }
+        }
+        if !stop && !flag_force_path && osh.builtins.lookup_builtin(cname.as_slice()).is_some() {
+            found = true
+            if flag_type {
+                osh.sys.write_stdout("builtin\n")
+            } else if !flag_path {
+                osh.sys.write_stdout("${cstr} is a shell builtin\n")
+            }
+            if !flag_all { stop = true }
+        }
+        if !stop {
+            if flag_all {
+                let paths = find_all_in_path(cname.as_slice(), st)
+                for p in paths {
+                    found = true
+                    if flag_type {
+                        osh.sys.write_stdout("file\n")
+                    } else if flag_path || flag_force_path {
+                        osh.sys.write_stdout("${p.to_str_lossy()}\n")
+                    } else {
+                        osh.sys.write_stdout("${cstr} is ${p.to_str_lossy()}\n")
+                    }
+                }
+            } else {
+                let hashed_opt: Option<osh.core.ByteStr> = if !cname.contains_byte('/') {
+                    match st.session.cmd_hash.get_view(cname) {
+                        .Some(hp) => .Some(hp.to_owned()),
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                match hashed_opt {
+                    .Some(hp) => {
+                        found = true
+                        if flag_type {
+                            osh.sys.write_stdout("file\n")
+                        } else if flag_path || flag_force_path {
+                            osh.sys.write_stdout("${hp.to_str_lossy()}\n")
+                        } else {
+                            osh.sys.write_stdout("${cstr} is hashed (${hp.to_str_lossy()})\n")
+                        }
+                    },
+                    .None => {
+                        if find_in_path(cname.as_slice(), st, false) is .Some(p) {
+                            found = true
+                            if flag_type {
+                                osh.sys.write_stdout("file\n")
+                            } else if flag_path || flag_force_path {
+                                osh.sys.write_stdout("${p.to_str_lossy()}\n")
+                            } else {
+                                osh.sys.write_stdout("${cstr} is ${p.to_str_lossy()}\n")
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        if !found {
+            found_all = false
+            if !flag_type && !flag_path && !flag_force_path {
+                osh.sys.write_stderr("${diag_line_prefix(st)}type: ${cstr}: not found\n")
+            }
+        }
+        idx += 1u64
+    }
+    if found_all { 0u8 } else { 1u8 }
+}
+
+priv fn arith_binop_str(op: osh.hir.ArithBinOp) -> str {
+    match op {
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        .Pow => "**",
+        .Shl => "<<",
+        .Shr => ">>",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+        .Eq => "==",
+        .Ne => "!=",
+        .BitAnd => "&",
+        .BitXor => "^",
+        .BitOr => "|",
+        .LogAnd => "&&",
+        .LogOr => "||",
+        .Comma => ",",
+    }
+}
+
+priv fn arith_expr_to_str(u: osh.hir.HirUnit, id: osh.hir.ArithId) -> str {
+    match u.ariths[id.idx()] {
+        .Num(v) => "${v}",
+        .Var(name) => name.to_str_lossy(),
+        .Unary { op, operand } => {
+            let pfx = match op { .Plus => "+", .Minus => "-", .BitNot => "~", .LogNot => "!" }
+            "${pfx}${arith_expr_to_str(u, operand)}"
+        },
+        .Binary { op, lhs, rhs } => {
+            "${arith_expr_to_str(u, lhs)} ${arith_binop_str(op)} ${arith_expr_to_str(u, rhs)}"
+        },
+        .Ternary { cond, then_val, else_val } => {
+            "${arith_expr_to_str(u, cond)} ? ${arith_expr_to_str(u, then_val)} : ${arith_expr_to_str(u, else_val)}"
+        },
+        .Assign { name, op, rhs } => {
+            let op_s = match op { .Some(bop) => "${arith_binop_str(bop)}=", .None => "=" }
+            "${name.to_str_lossy()} ${op_s} ${arith_expr_to_str(u, rhs)}"
+        },
+        .PreInc { name, inc } => "${if inc { "++" } else { "--" }}${name.to_str_lossy()}",
+        .PostInc { name, inc } => "${name.to_str_lossy()}${if inc { "++" } else { "--" }}",
+        .Raw(raw) => raw.to_str_lossy(),
+    }
+}
+
+priv fn arith_error_token(u: osh.hir.HirUnit, id: osh.hir.ArithId) -> str {
+    match u.ariths[id.idx()] {
+        .Binary { op: .Div | .Mod, rhs, .. } => arith_expr_to_str(u, rhs),
+        .Binary { rhs, .. } => arith_expr_to_str(u, rhs),
+        .Raw(raw) => raw.to_str_lossy(),
+        other_id => {
+            let _ = other_id
+            arith_expr_to_str(u, id)
+        },
+    }
+}
+
+/// Formats an `(( expr ))` runtime arithmetic error in Bash 5.3 style.
+pub fn format_arith_cmd_error(
+    u: osh.hir.HirUnit,
+    expr: osh.hir.ArithId,
+    msg: str,
+    st: osh.state.ShellState,
+) -> str {
+    let es = arith_expr_to_str(u, expr)
+    let tok = arith_error_token(u, expr)
+    "${diag_line_prefix(st)}((: ${es} : ${msg} (error token is \"${tok} \")\n"
+}
+
+/// Parses and executes a `DEBUG` trap handler while offsetting top-level command
+/// line numbers to `saved_line` so `$LINENO` inside the trap string reports the
+/// trapped line while functions called from the trap report their own body lines.
+pub fn eval_debug_trap_script(
+    mut st: osh.state.ShellState,
+    src: [u8],
+    saved_line: u32,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let expanded = expand_aliases_in_source(src, st)
+    let unit = try {
+        osh.parse.parse_script(expanded.as_slice())?
+    } catch {
+        osh.parse.ParseError { diag } => {
+            osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
+            st.core.last_status = 2u8
+            return 2u8
+        },
+    }
+    if st.core.options.noexec {
+        return 0u8
+    }
+    let base_line = if saved_line > 0u32 { saved_line } else { 1u32 }
+    for i in 0..unit.stmts.len() {
+        if unit.stmts[i] is .Simple { assigns, words, redirs, line } {
+            let new_line = base_line + (if line > 0u32 { line - 1u32 } else { 0u32 })
+            unit.stmts[i] = .Simple { assigns: assigns.clone(), words: words.clone(), redirs: redirs.clone(), line: new_line }
+        }
+    }
+    let chunk = compile_hir(unit, unit.root)
+    match exec_bytecode(unit, chunk, mut st) {
+        .Some(.Exit(code)) => {
+            st.core.exit_requested = .Some(code)
+            st.core.last_status = code
+            code
+        },
+        .Some(.Return(code)) => {
+            st.core.last_status = code
+            code
+        },
+        _ => st.core.last_status,
+    }
+}
