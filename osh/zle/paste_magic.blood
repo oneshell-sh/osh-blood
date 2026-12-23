@@ -1,0 +1,206 @@
+namespace osh.zle
+
+/// Quote-escaping strategy applied by `bracketed-paste-magic` before inserting `$PASTED`.
+@derive(Copy, Eq, Show)
+pub enum PasteQuoteMode {
+    Raw
+    SingleQuote
+    Backslash
+}
+
+/// Pure non-FFI state for `$ZLE_LINE_ABORTED`, `send-break`, `beep`, and
+/// `bracketed-paste-magic` (`$PASTED`, quote transform, and atomic span tracking).
+pub struct ZlePasteMagicState {
+    pub line_aborted: osh.core.ByteStr
+    pub beep_count: u64
+    pub beep_pending: bool
+    pub pasted: osh.core.ByteStr
+    pub quote_mode: PasteQuoteMode
+    pub last_paste_start: u64
+    pub last_paste_end: u64
+    pub has_last_paste: bool
+    pub highlight_paste: bool
+}
+
+pub fn ZlePasteMagicState.new() -> ZlePasteMagicState {
+    ZlePasteMagicState {
+        line_aborted: osh.core.ByteStr.empty(),
+        beep_count: 0u64,
+        beep_pending: false,
+        pasted: osh.core.ByteStr.empty(),
+        quote_mode: .Raw,
+        last_paste_start: 0u64,
+        last_paste_end: 0u64,
+        has_last_paste: false,
+        highlight_paste: false,
+    }
+}
+
+/// Captures `$ZLE_LINE_ABORTED` from the aborted buffer text.
+pub fn ZlePasteMagicState.capture_aborted(mut s: ZlePasteMagicState, line: osh.core.ByteStr) {
+    s.line_aborted = line.clone()
+}
+
+/// Records a pure non-FFI terminal bell (`beep` widget).
+pub fn ZlePasteMagicState.trigger_beep(mut s: ZlePasteMagicState) {
+    s.beep_count += 1u64
+    s.beep_pending = true
+}
+
+/// Consumes a pending beep flag, returning `true` if a beep was requested.
+pub fn ZlePasteMagicState.take_beep_pending(mut s: ZlePasteMagicState) -> bool {
+    let p = s.beep_pending
+    s.beep_pending = false
+    p
+}
+
+/// Returns the optional ASCII BEL sequence (`\x07`) without any screen-clear escapes.
+pub fn beep_bell_byte() -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    out.push_byte(0x07u8)
+    out
+}
+
+priv fn is_shell_meta(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\'' || b == '"'
+        || b == '\\' || b == '$' || b == '`' || b == ';' || b == '&'
+        || b == '|' || b == '<' || b == '>' || b == '(' || b == ')'
+        || b == '*' || b == '?' || b == '[' || b == ']' || b == '#'
+        || b == '~'
+}
+
+/// Applies optional shell quote-escaping transform for `bracketed-paste-magic`.
+pub fn escape_pasted_bytes(raw: [u8], mode: PasteQuoteMode) -> osh.core.ByteStr {
+    match mode {
+        .Raw => osh.core.ByteStr.from_bytes(raw),
+        .SingleQuote => {
+            let out = osh.core.ByteStr.empty()
+            out.push_byte('\'')
+            for b in raw {
+                if b == '\'' {
+                    out.push_str("'\\''")
+                } else {
+                    out.push_byte(b)
+                }
+            }
+            out.push_byte('\'')
+            out
+        },
+        .Backslash => {
+            let out = osh.core.ByteStr.empty()
+            for b in raw {
+                if is_shell_meta(b) {
+                    out.push_byte('\\')
+                }
+                out.push_byte(b)
+            }
+            out
+        },
+    }
+}
+
+/// Pre-hook snapshot passed to a `bracketed-paste-magic` hook callback.
+pub struct PasteMagicHookSnap {
+    pub pasted: osh.core.ByteStr
+    pub transformed: osh.core.ByteStr
+    pub insert_pos: u64
+    pub pre_buffer: osh.core.ByteStr
+    pub pre_cursor: u64
+}
+
+/// Inserts `transformed` atomically as a single undo step and records the paste span.
+pub fn insert_paste_atomic(
+    mut e: ZleEditor,
+    raw: [u8],
+    transformed: [u8],
+) -> (u64, u64) {
+    e.paste_magic.pasted = osh.core.ByteStr.from_bytes(raw)
+    if transformed.len == 0u64 {
+        e.paste_magic.has_last_paste = false
+        e.paste_magic.last_paste_start = e.buf.cursor
+        e.paste_magic.last_paste_end = e.buf.cursor
+        return (e.buf.cursor, e.buf.cursor)
+    }
+    let saved_auto = e.undo_ring.auto_undo
+    if saved_auto && e.undo_ring.len() == 0u64 {
+        e.undo_ring.record(e.buf)
+    }
+    e.undo_ring.auto_undo = false
+    let start = e.buf.cursor
+    e.buf.insert_bytes(transformed)
+    let end = e.buf.cursor
+    e.undo_ring.auto_undo = saved_auto
+    if saved_auto {
+        e.undo_ring.record(e.buf)
+    }
+    e.paste_magic.last_paste_start = start
+    e.paste_magic.last_paste_end = end
+    e.paste_magic.has_last_paste = true
+    if e.paste_magic.highlight_paste {
+        e.hooks.set_region_highlight([format_paste_highlight_spec(start, end)])
+        e.set_highlight_spans(e.hooks.parsed_highlight_spans())
+    }
+    (start, end)
+}
+
+priv fn push_dec_u64_bs(mut out: osh.core.ByteStr, val: u64) {
+    if val == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let digits: Vec<u8> = []
+    let n = val
+    while n > 0u64 {
+        digits.push(((n % 10u64) + 48u64).to_u8())
+        n /= 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn format_paste_highlight_spec(start: u64, end: u64) -> osh.core.ByteStr {
+    let spec = osh.core.ByteStr.empty()
+    push_dec_u64_bs(mut spec, start)
+    spec.push_byte(' ')
+    push_dec_u64_bs(mut spec, end)
+    spec.push_str(" standout")
+    spec
+}
+
+/// Applies `Delete`, `Change`, or `Yank` over the active vi visual selection (`v`/`V`),
+/// recording the selected bytes into both `e.registers` (`"`, `0` or `1..9`, or named
+/// `a..z`/`A..Z`) and `e.kill_ring`.
+pub fn apply_visual_op_with_registers(mut e: ZleEditor, op: ViOperator) -> bool {
+    let (start, end) = vi_visual_bounds(e.buf.bytes, e.mark_byte, e.buf.cursor, e.region_active)
+    e.region_active = 0
+    e.kill_ring.reset_yank()
+    if end <= start {
+        if op == .Change { e.buf.vi_enter_insert() }
+        return false
+    }
+    let captured = osh.core.ByteStr.empty()
+    let i = start
+    while i < end {
+        captured.push_byte(e.buf.bytes[i])
+        i += 1u64
+    }
+    if op != .Yank && e.undo_ring.auto_undo && e.undo_ring.len() == 0u64 {
+        e.undo_ring.record(e.buf)
+    }
+    let res = apply_vi_operator(op, mut e.buf, start, end)
+    e.mark_byte = e.buf.cursor
+    if op == .Yank {
+        e.registers.record_yank(captured.as_slice())
+        e.kill_ring.push(captured.as_slice())
+    } else if res.mutated {
+        e.registers.record_delete(captured.as_slice())
+        e.kill_ring.push(captured.as_slice())
+    }
+    if res.mutated && e.undo_ring.auto_undo {
+        e.undo_ring.record(e.buf)
+    }
+    res.mutated
+}

@@ -14,11 +14,13 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -1595,6 +1597,98 @@ int32_t osh_sys_getgroups(
     *out_count = (uint64_t)got;
     if (heap_alloc) free(gids);
     return 0;
+}
+
+int32_t osh_sys_getpwuid_name(
+    uint32_t uid,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len == NULL) return EINVAL;
+    *out_len = 0;
+    size_t buf_cap = 1024;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        char *buf = (char *)malloc(buf_cap);
+        if (buf == NULL) return ENOMEM;
+        struct passwd pwd;
+        struct passwd *res = NULL;
+        int rc = getpwuid_r((uid_t)uid, &pwd, buf, buf_cap, &res);
+        if (rc == ERANGE) {
+            free(buf);
+            buf_cap *= 2;
+            continue;
+        }
+        if (rc != 0) {
+            free(buf);
+            return rc;
+        }
+        if (res == NULL || res->pw_name == NULL) {
+            free(buf);
+            return ENOENT;
+        }
+        size_t n = strlen(res->pw_name);
+        if (n > out_cap) {
+            free(buf);
+            return ERANGE;
+        }
+        if (n > 0) {
+            if (out_buf == NULL) {
+                free(buf);
+                return EINVAL;
+            }
+            memcpy(out_buf, res->pw_name, n);
+        }
+        *out_len = (uint64_t)n;
+        free(buf);
+        return 0;
+    }
+    return ERANGE;
+}
+
+int32_t osh_sys_getgrgid_name(
+    uint32_t gid,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len == NULL) return EINVAL;
+    *out_len = 0;
+    size_t buf_cap = 1024;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        char *buf = (char *)malloc(buf_cap);
+        if (buf == NULL) return ENOMEM;
+        struct group grp;
+        struct group *res = NULL;
+        int rc = getgrgid_r((gid_t)gid, &grp, buf, buf_cap, &res);
+        if (rc == ERANGE) {
+            free(buf);
+            buf_cap *= 2;
+            continue;
+        }
+        if (rc != 0) {
+            free(buf);
+            return rc;
+        }
+        if (res == NULL || res->gr_name == NULL) {
+            free(buf);
+            return ENOENT;
+        }
+        size_t n = strlen(res->gr_name);
+        if (n > out_cap) {
+            free(buf);
+            return ERANGE;
+        }
+        if (n > 0) {
+            if (out_buf == NULL) {
+                free(buf);
+                return EINVAL;
+            }
+            memcpy(out_buf, res->gr_name, n);
+        }
+        *out_len = (uint64_t)n;
+        free(buf);
+        return 0;
+    }
+    return ERANGE;
 }
 
 /* Resolves `path` via POSIX realpath(3) into `out_buf`.

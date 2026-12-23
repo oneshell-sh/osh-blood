@@ -1,0 +1,111 @@
+namespace osh.zle
+
+test "zle ZLE_LINE_ABORTED send-break beep and bracketed-paste-magic atomic transform" {
+    let ed = ZleEditor.new(ZleConfig.default_for("% "))
+    assert ed.zle_line_aborted().is_empty()
+    assert ed.paste_magic.beep_count == 0u64
+
+    // Ctrl-C captures $ZLE_LINE_ABORTED, rings beep, and clears buffer.
+    ed.buf.set_text_and_cursor(osh.core.ByteStr.from_str("rm -rf nope").as_slice(), 11u64)
+    assert ed.handle_key(.Ctrl('c'), 80u64) == .Some(.Interrupted)
+    assert ed.buf.is_empty()
+    assert ed.zle_line_aborted().eq_str("rm -rf nope")
+    assert ed.paste_magic.beep_count == 1u64
+    assert ed.paste_magic.take_beep_pending()
+    assert !ed.paste_magic.take_beep_pending()
+    assert beep_bell_byte().eq_str("\x07")
+
+    // Ctrl-G with no active region acts as send-break and captures $ZLE_LINE_ABORTED.
+    ed.buf.set_text_and_cursor(osh.core.ByteStr.from_str("echo abort").as_slice(), 4u64)
+    ed.set_prebuffer(osh.core.ByteStr.from_str("if true; then\n").as_slice())
+    assert parse_zle_widget(osh.core.ByteStr.from_str("send-break").as_slice()) == .SendBreak
+    assert parse_zle_widget(osh.core.ByteStr.from_str("beep").as_slice()) == .Beep
+    assert ed.handle_key(.Ctrl('g'), 80u64) == .Some(.Interrupted)
+    assert ed.buf.is_empty()
+    assert ed.prebuffer.is_empty()
+    assert ed.zle_line_aborted().eq_str("echo abort")
+    assert ed.paste_magic.beep_count == 2u64
+
+    // Explicit beep widget increments beep counter without emitting screen clear.
+    ed.bind_key(
+        osh.core.ByteStr.from_str("emacs").as_slice(),
+        osh.core.ByteStr.from_str("\\eb").as_slice(),
+        osh.core.ByteStr.from_str("beep").as_slice(),
+    )
+    assert ed.handle_key_effect(.Alt('b'), 80u64) == .Redisplay
+    assert ed.paste_magic.beep_count == 3u64
+
+    // bracketed-paste-magic SingleQuote transform records $PASTED and undoes atomically.
+    ed.buf.set_text_and_cursor(osh.core.ByteStr.from_str("echo ").as_slice(), 5u64)
+    ed.undo_ring = UndoRing.new()
+    ed.set_paste_quote_mode(.SingleQuote)
+    let (ps, pe) = ed.apply_bracketed_paste_magic(osh.core.ByteStr.from_str("a'b\nc").as_slice())
+    assert ps == 5u64
+    assert pe == 15u64
+    assert ed.pasted_text().eq_str("a'b\nc")
+    assert ed.buf.text_str().eq_str("echo 'a'\\''b\nc'")
+    assert ed.undo()
+    assert ed.buf.text_str().eq_str("echo ")
+    assert ed.redo()
+    assert ed.buf.text_str().eq_str("echo 'a'\\''b\nc'")
+
+    // Backslash quote transform escapes shell metacharacters.
+    let esc = escape_pasted_bytes(osh.core.ByteStr.from_str("hi $$x; y").as_slice(), .Backslash)
+    assert esc.eq_str("hi\\ \\$$x\\;\\ y")
+
+    // Hook begin/finish accept and abort stay strictly inline (zero \x1b[2J / \x1b[H).
+    ed.buf.set_text_and_cursor(osh.core.ByteStr.from_str("cmd ").as_slice(), 4u64)
+    ed.undo_ring = UndoRing.new()
+    ed.set_paste_quote_mode(.Raw)
+    let hsnap = ed.begin_paste_magic(osh.core.ByteStr.from_str("raw data").as_slice())
+    assert hsnap.pasted.eq_str("raw data")
+    assert !ed.finish_paste_magic(hsnap, osh.core.ByteStr.from_str("discard").as_slice(), false)
+    assert ed.buf.text_str().eq_str("cmd ")
+    assert ed.finish_paste_magic(hsnap, osh.core.ByteStr.from_str("hooked").as_slice(), true)
+    assert ed.buf.text_str().eq_str("cmd hooked")
+    let rd = ed.render_inline_snapshot(80u64)
+    assert !contains_clear_screen(rd.view_of())
+}
+
+test "zle visual char and line yank delete populate vi registers and kill ring" {
+    let ed = ZleEditor.new(ZleConfig.default_for("% "))
+    ed.buf.mode = .ViNormal
+
+    // Visual-char yank into named register `a` updates `a`, `0`, `"`, and KillRing.
+    ed.buf.set_text_and_cursor(osh.core.ByteStr.from_str("alpha beta gamma").as_slice(), 6u64)
+    vi_toggle_visual(mut ed, false)
+    ed.buf.cursor = 9u64
+    assert ed.registers.select('a')
+    assert !vi_visual_apply_op(mut ed, .Yank)
+    assert ed.buf.text_str().eq_str("alpha beta gamma")
+    assert ed.registers.get('a') == .Some(osh.core.ByteStr.from_str("beta"))
+    assert ed.registers.get('0') == .Some(osh.core.ByteStr.from_str("beta"))
+    assert ed.registers.get('"') == .Some(osh.core.ByteStr.from_str("beta"))
+    assert ed.kill_ring.top() == .Some(osh.core.ByteStr.from_str("beta"))
+
+    // Visual-line delete shifts into delete ring `1`, `"`, and KillRing.
+    ed.buf.set_text_and_cursor(osh.core.ByteStr.from_str("line1\nline2\nline3").as_slice(), 6u64)
+    vi_toggle_visual(mut ed, true)
+    assert ed.region_active == 2
+    assert ed.handle_key(.Char('d'), 80u64) == .None
+    assert ed.region_active == 0
+    assert ed.buf.text_str().eq_str("line1\nline3")
+    assert ed.registers.get('1') == .Some(osh.core.ByteStr.from_str("line2\n"))
+    assert ed.registers.get('"') == .Some(osh.core.ByteStr.from_str("line2\n"))
+    assert ed.kill_ring.top() == .Some(osh.core.ByteStr.from_str("line2\n"))
+
+    // Second visual-line delete shifts previous `1` -> `2` and puts new entry in `1`.
+    ed.buf.cursor = 0u64
+    vi_toggle_visual(mut ed, true)
+    assert vi_visual_apply_op(mut ed, .Delete)
+    assert ed.buf.text_str().eq_str("line3")
+    assert ed.registers.get('1') == .Some(osh.core.ByteStr.from_str("line1\n"))
+    assert ed.registers.get('2') == .Some(osh.core.ByteStr.from_str("line2\n"))
+
+    // Putting named register `a` inserts the earlier visual-char yank inline.
+    ed.buf.cursor = 5u64
+    assert ed.put_vi_register('a', true)
+    assert ed.buf.text_str().eq_str("line3beta")
+    let rd = ed.render_inline_snapshot(80u64)
+    assert !contains_clear_screen(rd.view_of())
+}
