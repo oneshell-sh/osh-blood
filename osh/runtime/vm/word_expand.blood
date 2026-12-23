@@ -1,0 +1,234 @@
+namespace osh.vm
+
+/// Expands and compiles a glob pattern word for `case` / `${v#pat}`, skipping
+/// `ExpSeg` and `qmask` allocations when the pattern is unquoted.
+pub fn compile_pattern_word(
+    u: osh.hir.HirUnit,
+    wid: osh.hir.WordId,
+    mut st: osh.state.ShellState,
+) -> Option<osh.pattern.GlobPattern> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    let w = u.words[wid.idx()]
+    let n = w.parts.len()
+    if n == 0 { return .Some(osh.pattern.compile_masked([], [])) }
+    if n == 1 { if w.parts[0] is .Literal(b) { return .Some(osh.pattern.compile_masked(b.as_slice(), [])) } }
+    let all_lit = true
+    for p in w.parts {
+        if !(p is .Literal(_)) { all_lit = false; break }
+    }
+    if all_lit {
+        let lit_out = osh.core.ByteStr.empty()
+        for p in w.parts { if p is .Literal(b) { lit_out.push_other(b) } }
+        return .Some(osh.pattern.compile_masked(lit_out.as_slice(), []))
+    }
+    let segs: Vec<ExpSeg> = []
+    if !expand_parts(u, w.parts, false, mut st, mut segs) { return .None }
+    let all_unquoted = true
+    let has_bs = false
+    for sg in segs {
+        if sg.field_break || sg.quoted { all_unquoted = false; break }
+        if sg.bytes.contains_byte('\\') { has_bs = true }
+    }
+    let out = osh.core.ByteStr.empty()
+    if all_unquoted && !has_bs {
+        for sg in segs { out.push_other(sg.bytes) }
+        return .Some(osh.pattern.compile_masked(out.as_slice(), []))
+    }
+    let qmask: Vec<bool> = []
+    let ifs = st.get_ifs()
+    let pending_esc = false
+    for sg in segs {
+        if sg.field_break {
+            if pending_esc { out.push_byte('\\'); qmask.push(true); pending_esc = false }
+            push_field_break_masked(mut out, mut qmask, sg.star_break, false, ifs)
+        } else if sg.quoted {
+            let bs = sg.bytes.as_slice()
+            for i in 0..bs.len {
+                out.push_byte(bs[i])
+                qmask.push(true)
+                pending_esc = false
+            }
+        } else {
+            let bs = sg.bytes.as_slice()
+            for i in 0..bs.len {
+                let b = bs[i]
+                if pending_esc {
+                    out.push_byte(b); qmask.push(true); pending_esc = false
+                } else if b == '\\' {
+                    pending_esc = true
+                } else {
+                    out.push_byte(b); qmask.push(false)
+                }
+            }
+        }
+    }
+    if pending_esc { out.push_byte('\\'); qmask.push(true) }
+    .Some(osh.pattern.compile_masked(out.as_slice(), qmask.view_of()))
+}
+
+/// Expands a word to a single scalar `ByteStr` with per-byte quote mask (for `case` / `${v#pat}`).
+pub fn expand_word_masked(
+    u: osh.hir.HirUnit,
+    wid: osh.hir.WordId,
+    mut st: osh.state.ShellState,
+) -> Option<(osh.core.ByteStr, Vec<bool>)> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    let w = u.words[wid.idx()]
+    let segs: Vec<ExpSeg> = []
+    if !expand_parts(u, w.parts, false, mut st, mut segs) { return .None }
+    let out = osh.core.ByteStr.empty()
+    let qmask: Vec<bool> = []
+    let ifs = st.get_ifs()
+    for sg in segs {
+        if sg.field_break {
+            push_field_break_masked(mut out, mut qmask, sg.star_break, false, ifs)
+        } else {
+            let bs = sg.bytes.as_slice()
+            for i in 0..bs.len {
+                out.push_byte(bs[i])
+                qmask.push(sg.quoted)
+            }
+        }
+    }
+    .Some((move out, move qmask))
+}
+
+/// Expands a word to zero or more fields (applies IFS splitting and pathname globbing).
+pub fn expand_word_to_fields(
+    u: osh.hir.HirUnit,
+    wid: osh.hir.WordId,
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    let w = u.words[wid.idx()]
+    if st.core.options.dialect is .Zsh {
+        if try_expand_zsh_rc_word(u, w.parts, mut st) is .Some(rc_fields) {
+            return .Some(move rc_fields)
+        }
+    }
+    if !(st.core.options.dialect is .Posix) && st.core.options.braceexpand {
+        if expand_unbraced_param_braces(u, w.parts, mut st) is .Some(res) {
+            return res
+        }
+    }
+    let segs: Vec<ExpSeg> = []
+    let had_quoted = parts_has_non_at_quote(u, w.parts)
+    let ok = if parts_has_ifs_assign(u, w.parts) {
+        expand_parts_ifs_snap(u, w.parts, mut st, mut segs)
+    } else {
+        expand_parts(u, w.parts, false, mut st, mut segs)
+    }
+    if !ok { return .None }
+    finalize_segs_to_fields_checked(segs, had_quoted, mut st)
+}
+
+pub fn finalize_segs_to_fields(
+    segs: Vec<ExpSeg>,
+    had_quoted: bool,
+    st: osh.state.ShellState,
+) -> Vec<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    let fields = split_fields(segs, had_quoted, st)
+    let is_zsh = st.core.options.dialect is .Zsh
+    let b_ccl = is_zsh && st.session.zsh.get_opt("braceccl")
+    if !(st.core.options.dialect is .Posix) && st.core.options.braceexpand {
+        let braced: Vec<MaskedField> = []
+        for f in fields {
+            if f.bytes.contains_byte('{') {
+                if expand_brace_masked_field(f.bytes.as_slice(), f.quoted.view_of(), is_zsh, b_ccl) is .Some(items) {
+                    for it in items { braced.push(it.clone()) }
+                    continue
+                }
+            }
+            braced.push(MaskedField { bytes: f.bytes.clone(), quoted: f.quoted.clone() })
+        }
+        fields = move braced
+    }
+    if st.core.options.noglob {
+        let out: Vec<osh.core.ByteStr> = []
+        for f in fields { out.push(f.bytes.clone()) }
+        return move out
+    }
+    let gi = st.core.scopes.get_str("GLOBIGNORE")
+    let gs = st.core.scopes.get_str("GLOBSORT")
+    let globbed: Vec<osh.core.ByteStr> = []
+    for f in fields {
+        let (expanded, _) = expand_field_or_zsh_eq(f.bytes.as_slice(), f.quoted.view_of(), st, gi.clone(), gs.clone())
+        for item in expanded { globbed.push(item.clone()) }
+    }
+    move globbed
+}
+
+pub fn finalize_segs_to_fields_checked(
+    segs: Vec<ExpSeg>,
+    had_quoted: bool,
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let fields = split_fields(segs, had_quoted, st)
+    let is_zsh = st.core.options.dialect is .Zsh
+    let b_ccl = is_zsh && st.session.zsh.get_opt("braceccl")
+    if !(st.core.options.dialect is .Posix) && st.core.options.braceexpand {
+        let braced: Vec<MaskedField> = []
+        for f in fields {
+            if f.bytes.contains_byte('{') {
+                if expand_brace_masked_field(f.bytes.as_slice(), f.quoted.view_of(), is_zsh, b_ccl) is .Some(items) {
+                    for it in items { braced.push(it.clone()) }
+                    continue
+                }
+            }
+            braced.push(MaskedField { bytes: f.bytes.clone(), quoted: f.quoted.clone() })
+        }
+        fields = move braced
+    }
+    if st.core.options.noglob {
+        let out: Vec<osh.core.ByteStr> = []
+        for f in fields { out.push(f.bytes.clone()) }
+        return .Some(move out)
+    }
+    let gi = st.core.scopes.get_str("GLOBIGNORE")
+    let gs = st.core.scopes.get_str("GLOBSORT")
+    let globbed: Vec<osh.core.ByteStr> = []
+    for f in fields {
+        let (expanded, failed) = expand_field_or_zsh_eq(f.bytes.as_slice(), f.quoted.view_of(), st, gi.clone(), gs.clone())
+        if failed { report_glob_fail(f.bytes, f.quoted.view_of(), mut st); return .None }
+        for item in expanded { globbed.push(item.clone()) }
+    }
+    .Some(move globbed)
+}
+
+pub struct MaskedField {
+    bytes: osh.core.ByteStr
+    quoted: Vec<bool>
+}
+
+/// Returns `true` if `p` is an unquoted Bash `${*:...}` or `${arr[*]:...}` slice expansion
+/// (where GNU Bash 5.3 strips raw `0x7f` `CTLNUL` bytes in scalar assignment context).
+pub fn is_bash_star_slice_param(u: osh.hir.HirUnit, p: osh.hir.WordPart, st: osh.state.ShellState) -> bool {
+    if !(st.core.options.dialect is .Bash) { return false }
+    match p {
+        .Param(pe) => {
+            if !(pe.op is .Substr) { return false }
+            if pe.name.eq_str("*") { return true }
+            match pe.subscript {
+                .Some(sw) => {
+                    let ps = u.words[sw.idx()].parts
+                    ps.len() == 1 && (match ps[0] { .Literal(b) => b.eq_str("*"), _ => false })
+                },
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Strips raw `0x7f` bytes from `segs[from..]` (matching Bash 5.3 `dollar-at-star9.sub`).
+pub fn strip_del_in_segs(mut segs: Vec<ExpSeg>, from: u64) {
+    let idx = from
+    while idx < segs.len() {
+        let bs = segs[idx].bytes.as_slice()
+        let has_del = false
+        for i in 0..bs.len { if bs[i] == 0x7fu8 { has_del = true; break } }
+        if has_del {
+            let clean = osh.core.ByteStr.with_capacity(bs.len)
+            for i in 0..bs.len { if bs[i] != 0x7fu8 { clean.push_byte(bs[i]) } }
+            segs[idx].bytes = move clean
+        }
+        idx += 1u64
+    }
+}

@@ -1,0 +1,101 @@
+namespace osh.zle
+
+priv fn vto_editor(text: str, cursor: u64) -> ZleEditor {
+    let ed = ZleEditor.new(ZleConfig.default_for("% "))
+    ed.buf.set_text_and_cursor(osh.core.ByteStr.from_str(text).as_slice(), cursor)
+    ed.buf.mode = .ViNormal
+    ed.undo_ring.record(ed.buf)
+    ed
+}
+
+test "zle vi text objects cover quotes words and nested paren bracket brace pairs" {
+    // Nested parentheses: innermost enclosing pair around cursor.
+    let nested = LineBuffer.from_str("fn(a (b c) d)").bytes
+    assert vi_resolve_text_object(nested, 7u64, true, '(') == .Some((6u64, 9u64))
+    assert vi_resolve_text_object(nested, 7u64, false, '(') == .Some((5u64, 10u64))
+    assert vi_resolve_text_object(nested, 3u64, true, '(') == .Some((3u64, 12u64))
+    assert vi_resolve_text_object(nested, 0u64, true, 'b') == .Some((3u64, 12u64))
+
+    // Square brackets and curly braces via editor `di[` / `da{` / `ci(`.
+    let ed_sq = vto_editor("arr[one two]", 5u64)
+    assert ed_sq.handle_key(.Char('d'), 80u64) == .None
+    assert ed_sq.handle_key(.Char('i'), 80u64) == .None
+    assert ed_sq.handle_key(.Char('['), 80u64) == .None
+    assert ed_sq.buf.text_str().eq_str("arr[]")
+    assert ed_sq.undo()
+    assert ed_sq.buf.text_str().eq_str("arr[one two]")
+
+    let ed_cb = vto_editor("f { echo hi }", 6u64)
+    assert ed_cb.handle_key(.Char('d'), 80u64) == .None
+    assert ed_cb.handle_key(.Char('a'), 80u64) == .None
+    assert ed_cb.handle_key(.Char('{'), 80u64) == .None
+    assert ed_cb.buf.text_str().eq_str("f ")
+
+    let ed_p = vto_editor("echo (abc)", 2u64)
+    assert ed_p.handle_key(.Char('c'), 80u64) == .None
+    assert ed_p.handle_key(.Char('i'), 80u64) == .None
+    assert ed_p.handle_key(.Char('('), 80u64) == .None
+    assert ed_p.buf.text_str().eq_str("echo ()")
+    assert ed_p.buf.mode == .ViInsert
+
+    // Words and quotes via unified resolver.
+    let wq = LineBuffer.from_str("say \"hi\" 'ok' word").bytes
+    assert vi_resolve_text_object(wq, 5u64, true, '"') == .Some((5u64, 7u64))
+    assert vi_resolve_text_object(wq, 5u64, false, '"') == .Some((4u64, 8u64))
+    assert vi_resolve_text_object(wq, 10u64, true, '\'') == .Some((10u64, 12u64))
+    assert vi_resolve_text_object(wq, 15u64, true, 'w') == .Some((14u64, 18u64))
+    assert vi_resolve_text_object(wq, 15u64, false, 'W') == .Some((13u64, 18u64))
+    assert vi_resolve_text_object(wq, 0u64, true, 'z') is .None
+}
+
+test "zle ViRegisters manages named append numeric ring clipboard KillRing sync and undo" {
+    let regs = ViRegisters.new()
+    assert !regs.select('!')
+    assert regs.select('a')
+    assert regs.set('a', osh.core.ByteStr.from_str("foo").as_slice())
+    assert regs.set('A', osh.core.ByteStr.from_str("_bar").as_slice())
+    assert regs.get('a') == .Some(osh.core.ByteStr.from_str("foo_bar"))
+    assert regs.get('"') == .Some(osh.core.ByteStr.from_str("foo_bar"))
+
+    // Clipboard register `+` and `*`.
+    assert regs.set('+', osh.core.ByteStr.from_str("clip").as_slice())
+    assert regs.set('*', osh.core.ByteStr.from_str("sel").as_slice())
+    assert regs.get('+') == .Some(osh.core.ByteStr.from_str("clip"))
+    assert regs.get('*') == .Some(osh.core.ByteStr.from_str("sel"))
+
+    // Numeric yank register `0` and rotating delete ring `1..9`.
+    regs.record_yank(osh.core.ByteStr.from_str("yanked").as_slice())
+    assert regs.get('0') == .Some(osh.core.ByteStr.from_str("yanked"))
+    regs.record_delete(osh.core.ByteStr.from_str("del1").as_slice())
+    regs.record_delete(osh.core.ByteStr.from_str("del2").as_slice())
+    assert regs.get('1') == .Some(osh.core.ByteStr.from_str("del2"))
+    assert regs.get('2') == .Some(osh.core.ByteStr.from_str("del1"))
+
+    // Sync bidirectionally with KillRing.
+    let kr = KillRing.new()
+    regs.sync_to_kill_ring(mut kr)
+    assert kr.top() == .Some(osh.core.ByteStr.from_str("del2"))
+    kr.push(osh.core.ByteStr.from_str("from_kr").as_slice())
+    regs.sync_from_kill_ring(kr)
+    assert regs.get('"') == .Some(osh.core.ByteStr.from_str("from_kr"))
+
+    // ZleEditor integration: yank into named register `x`, delete, put `x`, undo, inline redisplay.
+    let ed = vto_editor("run (payload)", 6u64)
+    assert ed.registers.select('x')
+    assert !ed.apply_vi_text_object(.Yank, true, '(')
+    assert ed.registers.get('x') == .Some(osh.core.ByteStr.from_str("payload"))
+    assert ed.registers.get('0') == .Some(osh.core.ByteStr.from_str("payload"))
+    assert ed.buf.text_str().eq_str("run (payload)")
+
+    ed.buf.set_text_and_cursor(osh.core.ByteStr.from_str("dst=").as_slice(), 3u64)
+    ed.undo_ring.reset()
+    ed.undo_ring.record(ed.buf)
+    assert ed.put_vi_register('x', true)
+    assert ed.buf.text_str().eq_str("dst=payload")
+    assert ed.undo()
+    assert ed.buf.text_str().eq_str("dst=")
+
+    assert ed.invoke_widget(osh.core.ByteStr.from_str("redisplay").as_slice()) == .Redisplay
+    let rd = ed.renderer.build_redisplay(ed.current_frame(80u64))
+    assert !contains_clear_screen(rd.view_of())
+}

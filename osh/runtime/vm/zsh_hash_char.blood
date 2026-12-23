@@ -1,0 +1,239 @@
+namespace osh.vm
+
+priv fn parse_zsh_hash_char_body(raw_body: [u8]) -> Option<(bool, bool, [u8])> {
+    let body = if raw_body.len >= 4u64 && raw_body[0] == '$' && raw_body[1] == '{' && raw_body[raw_body.len - 1u64] == '}' {
+        raw_body[2..raw_body.len - 1u64]
+    } else { raw_body }
+    if body.len < 4u64 || body[0] != '(' || body[1] != '#' { return .None }
+    let strict = false
+    let ci: u64 = 2u64
+    if ci < body.len && body[ci] == 'X' { strict = true; ci += 1u64 }
+    if ci >= body.len || body[ci] != ')' { return .None }
+    let rest = body[ci + 1u64..body.len]
+    if rest.len >= 2u64 && rest[0] == ':' && rest[1] == '-' {
+        return .Some((strict, true, rest[2..rest.len]))
+    }
+    if rest.len >= 1u64 && rest[0] == '-' {
+        return .Some((strict, true, rest[1..rest.len]))
+    }
+    if osh.core.is_valid_name(rest) {
+        return .Some((strict, false, rest))
+    }
+    .None
+}
+
+priv fn eval_zsh_hash_char_math(expr_raw: [u8]) -> (Option<i64>, Option<str>) {
+    let s = std.text.from_utf8_lossy(expr_raw)
+    let t = s.trim()
+    let bs = std.bytes.of_str(t).view_of()
+    if bs.len == 0u64 { return (.None, .Some("operand expected at end of string")) }
+    let last = bs[bs.len - 1u64]
+    if last == '+' || last == '-' || last == '*' || last == '/' || last == '%' || last == '&' || last == '|' || last == '^' {
+        return (.None, .Some("operand expected at end of string"))
+    }
+    if bs.len >= 3u64 && bs[0] == '0' && (bs[1] == 'x' || bs[1] == 'X') {
+        let val: i64 = 0i64
+        for i in 2..bs.len {
+            let b = bs[i]
+            let d: i64 = if b >= '0' && b <= '9' { (b - '0').to_i64() }
+                else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_i64() }
+                else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_i64() }
+                else { return (.None, .Some("illegal character: ${osh.core.ByteStr.from_bytes([b]).to_str_lossy()}")) }
+            val = (val << 4) | d
+        }
+        return (.Some(val), .None)
+    }
+    let neg = false
+    let start: u64 = 0u64
+    if bs[0] == '-' { neg = true; start = 1u64 }
+    else if bs[0] == '+' { start = 1u64 }
+    if start >= bs.len { return (.None, .Some("operand expected at end of string")) }
+    let val: i64 = 0i64
+    for i in start..bs.len {
+        let b = bs[i]
+        if b < '0' || b > '9' {
+            return (.None, .Some("illegal character: ${osh.core.ByteStr.from_bytes([b]).to_str_lossy()}"))
+        }
+        val = val * 10i64 + (b - '0').to_i64()
+    }
+    (.Some(if neg { -val } else { val }), .None)
+}
+
+priv fn push_zsh_hash_char_cp(cp: i64, strict: bool, st: osh.state.ShellState, mut out: Vec<osh.core.ByteStr>) -> Option<str> {
+    if cp < 0i64 || cp > 0x10ffffi64 {
+        return if strict { .Some("character not in range") } else { .None }
+    }
+    let utf8 = is_utf8_locale(st)
+    if cp >= 0x80i64 && !utf8 {
+        if strict { return .Some("character not in range") }
+        if cp <= 0xffi64 {
+            out.push(osh.core.ByteStr.from_bytes([cp.to_u8()]))
+        }
+        return .None
+    }
+    if cp <= 0x7fi64 {
+        out.push(osh.core.ByteStr.from_bytes([cp.to_u8()]))
+        return .None
+    }
+    let b = osh.core.ByteStr.empty()
+    utf8_push_cp(cp.to_u32(), mut b)
+    out.push(move b)
+    .None
+}
+
+/// Evaluates Zsh `${(#):-expr}`, `${(#X):-expr}`, `${(#)arr}`, `${(#X)arr}` expressions,
+/// reporting exact Zsh diagnostics when `(#X)` fails (`D04parameter #234..#242`).
+pub fn try_eval_zsh_hash_char_segs(
+    raw_body: [u8],
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> Option<bool> needs { osh.sys.FdIo } {
+    let (strict, is_lit, arg) = parse_zsh_hash_char_body(raw_body)?
+    let inputs: Vec<osh.core.ByteStr> = if is_lit {
+        [osh.core.ByteStr.from_bytes(arg)]
+    } else {
+        let nm = osh.core.ByteStr.from_bytes(arg)
+        if st.core.scopes.lookup_cell(nm) is .Some(c) && (c.attrs.indexed || c.attrs.assoc) {
+            st.core.scopes.array_values(nm)
+        } else {
+            match st.core.scopes.get_value(nm) { .Some(v) => [move v], .None => [] }
+        }
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    for inp in inputs {
+        let (cp_opt, err_opt) = eval_zsh_hash_char_math(inp.as_slice())
+        if cp_opt is .Some(cp) {
+            if push_zsh_hash_char_cp(cp, strict, st, mut out) is .Some(emsg) {
+                osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: ${emsg}\n")
+                st.core.last_status = 1u8
+                return .Some(false)
+            }
+        } else if err_opt is .Some(emsg) {
+            if strict {
+                osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: bad math expression: ${emsg}\n")
+                st.core.last_status = 1u8
+                return .Some(false)
+            }
+        }
+    }
+    for i in 0..out.len() {
+        if i > 0u64 { segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true, star_break: false }) }
+        segs.push(ExpSeg { bytes: out[i].clone(), quoted: in_dquote, split: false, field_break: false, star_break: false })
+    }
+    .Some(true)
+}
+
+/// Decodes ANSI-C `$'...'` or plain bytes inside a Zsh `${"$(cmd)"/pat/rep}` segment.
+pub fn decode_zsh_subst_arg(raw: [u8]) -> osh.core.ByteStr {
+    if raw.len >= 3u64 && raw[0] == '$' && raw[1] == '\'' && raw[raw.len - 1u64] == '\'' {
+        let inner = raw[2..raw.len - 1u64]
+        let out = osh.core.ByteStr.with_capacity(inner.len)
+        let i: u64 = 0u64
+        while i < inner.len {
+            if inner[i] == '\\' && i + 1u64 < inner.len {
+                let c = inner[i + 1u64]
+                if c == '0' {
+                    let v: u32 = 0u32
+                    let k = i + 1u64
+                    let cnt: u64 = 0u64
+                    while k < inner.len && cnt < 3u64 && inner[k] >= '0' && inner[k] <= '7' {
+                        v = v * 8u32 + (inner[k] - '0').to_u32()
+                        k += 1u64; cnt += 1u64
+                    }
+                    out.push_byte((v & 0xffu32).to_u8())
+                    i = k; continue
+                } else if c == 'n' { out.push_byte('\n'); i += 2u64; continue }
+                else if c == 't' { out.push_byte('\t'); i += 2u64; continue }
+                else if c == 'r' { out.push_byte('\r'); i += 2u64; continue }
+                else if c == '\\' || c == '\'' { out.push_byte(c); i += 2u64; continue }
+            }
+            out.push_byte(inner[i]); i += 1u64
+        }
+        return move out
+    }
+    osh.core.ByteStr.from_bytes(raw)
+}
+
+/// Trims shortest/longest prefix or suffix matching a Zsh `EXTENDED_GLOB` pattern (`D04parameter #221`).
+pub fn trim_zsh_extglob(
+    val: osh.core.ByteStr,
+    pb: [u8],
+    pq: [bool],
+    is_pfx: bool,
+    longest: bool,
+) -> osh.core.ByteStr {
+    let vs = val.as_slice()
+    let n = vs.len
+    if is_pfx {
+        if longest {
+            let i = n
+            loop {
+                let (m, _, _, _) = zsh_glob_match_ext_full(pb, pq, vs[0..i], true)
+                if m { return val.slice(i, n) }
+                if i == 0u64 { break }
+                i -= 1u64
+            }
+        } else {
+            let i: u64 = 0u64
+            while i <= n {
+                let (m, _, _, _) = zsh_glob_match_ext_full(pb, pq, vs[0..i], true)
+                if m { return val.slice(i, n) }
+                i += 1u64
+            }
+        }
+    } else if longest {
+        let i: u64 = 0u64
+        while i <= n {
+            let (m, _, _, _) = zsh_glob_match_ext_full(pb, pq, vs[i..n], true)
+            if m { return val.slice(0u64, i) }
+            i += 1u64
+        }
+    } else {
+        let i = n
+        loop {
+            let (m, _, _, _) = zsh_glob_match_ext_full(pb, pq, vs[i..n], true)
+            if m { return val.slice(0u64, i) }
+            if i == 0u64 { break }
+            i -= 1u64
+        }
+    }
+    val.clone()
+}
+
+/// Returns `true` if `s` looks like a Zsh `:hN` / `:tN` modifier passed as a substring offset.
+pub fn is_zsh_hist_mod_substr(s: [u8], _st: osh.state.ShellState) -> bool {
+    if s.len == 0u64 || (s[0] != 'h' && s[0] != 't') { return false }
+    let i: u64 = 1u64
+    while i < s.len && s[i] >= '0' && s[i] <= '9' { i += 1u64 }
+    if i < s.len { return s[i] == ':' }
+    true
+}
+
+/// Reports `<sh>: error in flags near position N in '${...}'` for invalid `(Z+...+)` options (`D04parameter #232`).
+pub fn try_report_zsh_flag_error(raw_body: [u8], mut st: osh.state.ShellState) -> bool needs { osh.sys.FdIo } {
+    let body = if raw_body.len >= 4u64 && raw_body[0] == '$' && raw_body[1] == '{' && raw_body[raw_body.len - 1u64] == '}' {
+        raw_body[2..raw_body.len - 1u64]
+    } else { raw_body }
+    if body.len < 4u64 || body[0] != '(' { return false }
+    let i: u64 = 1u64
+    while i < body.len && body[i] != ')' {
+        if body[i] == 'Z' && i + 2u64 < body.len {
+            let delim = body[i + 1u64]
+            let j = i + 2u64
+            while j < body.len && body[j] != delim {
+                let c = body[j]
+                if c != 'c' && c != 'C' && c != 'n' {
+                    let pos = j + 3u64
+                    osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: error in flags near position ${pos} in '$${${osh.core.ByteStr.from_bytes(body).to_str_lossy()}}'\n")
+                    st.core.last_status = 1u8
+                    return true
+                }
+                j += 1u64
+            }
+            if j < body.len { i = j + 1u64; continue }
+        }
+        i += 1u64
+    }
+    false
+}

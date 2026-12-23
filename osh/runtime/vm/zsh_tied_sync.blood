@@ -1,0 +1,253 @@
+namespace osh.vm
+
+/// Synchronizes Zsh tied scalar/array pairs (`path` <-> `PATH`, `fpath` <-> `FPATH`, `argv`,
+/// `options`, and custom `typeset -T` bindings in `st.session.zsh.tied_vars`).
+pub fn sync_zsh_tied_var(name: osh.core.ByteStr, mut st: osh.state.ShellState) {
+    if !(st.core.options.dialect is .Zsh) { return }
+    if name.eq_str("options") {
+        let len: i64 = 0i64
+        for k in st.core.scopes.array_keys(name) {
+            if (try { std.num.parse_i64(k.to_str_lossy())? }).ok() is .Some(kv) && kv + 1i64 > len { len = kv + 1i64 }
+        }
+        let pairs: Vec<(osh.core.ByteStr, bool)> = []
+        let all_valid = len >= 2i64 && (len % 2i64) == 0i64
+        let i: i64 = 0i64
+        while all_valid && i + 1i64 < len {
+            let ko = st.core.scopes.get_indexed_elem(name, i)
+            let vo = st.core.scopes.get_indexed_elem(name, i + 1i64)
+            if ko is .Some(ok) && vo is .Some(ov) && (ov.eq_str("on") || ov.eq_str("off")) {
+                pairs.push((osh.state.normalize_zsh_opt_name(ok.as_slice()), ov.eq_str("on")))
+            } else {
+                all_valid = false
+            }
+            i += 2i64
+        }
+        if all_valid {
+            for (norm, on) in pairs {
+                st.session.zsh.zsh_opts.insert(norm.clone(), on)
+            }
+        }
+        let _ = try { st.core.scopes.unset_var(name.clone())? } catch { _ => () }
+        return
+    }
+    if name.eq_str("argv") {
+        let items: Vec<osh.core.ByteStr> = []
+        let len: i64 = 0i64
+        for k in st.core.scopes.array_keys(name) {
+            if (try { std.num.parse_i64(k.to_str_lossy())? }).ok() is .Some(kv) && kv + 1i64 > len { len = kv + 1i64 }
+        }
+        for i in 0i64..len {
+            items.push(st.core.scopes.get_indexed_elem(name, i) ?? osh.core.ByteStr.empty())
+        }
+        st.core.scopes.set_pos_params(move items)
+        return
+    }
+    if name.eq_str("path") || name.eq_str("fpath") {
+        let target = if name.eq_str("path") { "PATH" } else { "FPATH" }
+        let out = osh.core.ByteStr.empty()
+        let first = true
+        for k in st.core.scopes.array_keys(name) {
+            if (try { std.num.parse_i64(k.to_str_lossy())? }).ok() is .Some(idx) {
+                if st.core.scopes.get_indexed_elem(name, idx) is .Some(v) {
+                    if !first { out.push_byte(':') }
+                    out.push_other(v)
+                    first = false
+                }
+            }
+        }
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str(target), move out, name.eq_str("path"))? } catch { _ => () }
+    } else if name.eq_str("PATH") || name.eq_str("FPATH") {
+        let target = if name.eq_str("PATH") { "path" } else { "fpath" }
+        let items: Vec<osh.core.ByteStr> = []
+        if st.core.scopes.get_str(name.to_str_lossy()) is .Some(val) {
+            let bs = val.as_slice()
+            let s: u64 = 0u64
+            for i in 0..=bs.len {
+                if i == bs.len || bs[i] == ':' {
+                    items.push(osh.core.ByteStr.from_bytes(bs[s..i]))
+                    s = i + 1u64
+                }
+            }
+        }
+        let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str(target), items, false, false)? } catch { _ => () }
+        return
+    }
+    if st.session.zsh.tied_vars.get_view(name) is .Some(arr_v) {
+        let arr_name = arr_v.to_owned()
+        let items: Vec<osh.core.ByteStr> = []
+        if st.core.scopes.get_str(name.to_str_lossy()) is .Some(val) {
+            let bs = val.as_slice()
+            let s: u64 = 0u64
+            for i in 0..=bs.len {
+                if i == bs.len || bs[i] == ':' {
+                    items.push(osh.core.ByteStr.from_bytes(bs[s..i]))
+                    s = i + 1u64
+                }
+            }
+        }
+        let _ = try { st.core.scopes.set_indexed_array(arr_name, items, false, false)? } catch { _ => () }
+        return
+    }
+    for sc in st.session.zsh.tied_vars.keys_view() {
+        if st.session.zsh.tied_vars.get_view(sc) is .Some(av) && osh.core.bytes_eq(av.as_slice(), name.as_slice()) {
+            let out = osh.core.ByteStr.empty()
+            let first = true
+            for k in st.core.scopes.array_keys(name) {
+                if (try { std.num.parse_i64(k.to_str_lossy())? }).ok() is .Some(idx) {
+                    if st.core.scopes.get_indexed_elem(name, idx) is .Some(v) {
+                        if !first { out.push_byte(':') }
+                        out.push_other(v)
+                        first = false
+                    }
+                }
+            }
+            let _ = try { st.core.scopes.set_var(sc.clone(), move out, false)? } catch { _ => () }
+            return
+        }
+    }
+}
+
+/// Substitutes dynamic float `SECONDS` references in Zsh arithmetic text using `ProcessOps`.
+pub fn subst_zsh_seconds_f64_io(raw: [u8], st: osh.state.ShellState) -> osh.core.ByteStr needs { osh.sys.ProcessOps } {
+    if !osh.parse.bytes_contains(raw, "SECONDS") { return osh.core.ByteStr.from_bytes(raw) }
+    let sec_nm = osh.core.ByteStr.from_str("SECONDS")
+    let has_float = match st.core.scopes.lookup_cell(sec_nm) {
+        .Some(c) => c.attrs.float_fmt > 0u8,
+        .None => false,
+    }
+    if !has_float { return osh.core.ByteStr.from_bytes(raw) }
+    let now = osh.sys.ProcessOps.clock_realtime_us()
+    let sec_d = if now.sec >= st.core.start_epoch_sec { now.sec - st.core.start_epoch_sec } else { 0i64 }
+    let f_el = sec_d.to_f64() + (if now.usec > 0i64 { (now.usec % 1000000i64).to_f64() * 0.000001 } else { 0.0 })
+    let f_str = format_zsh_f64_for_var(f_el, false)
+    let out = osh.core.ByteStr.with_capacity(raw.len + 16u64)
+    let i: u64 = 0u64
+    while i < raw.len {
+        if osh.core.is_name_start(raw[i]) {
+            let s = i
+            i += 1u64
+            while i < raw.len && osh.core.is_name_cont(raw[i]) { i += 1u64 }
+            let tok = raw[s..i]
+            let is_sec = osh.core.bytes_eq(tok, "SECONDS")
+            if is_sec {
+                let p = i
+                while p < raw.len && (raw[p] == ' ' || raw[p] == '\t') { p += 1u64 }
+                let is_lhs_assign = p < raw.len && raw[p] == '=' && !(p + 1u64 < raw.len && raw[p + 1u64] == '=')
+                if !is_lhs_assign {
+                    if !out.is_empty() && out.byte_at(out.len() - 1u64) == '$' {
+                        let trimmed = osh.core.ByteStr.from_bytes(out.as_slice()[0..out.len() - 1u64])
+                        out = move trimmed
+                    }
+                    out.push_other(f_str)
+                    continue
+                }
+            }
+            out.push_slice(tok)
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    move out
+}
+
+/// Evaluates Zsh arithmetic to `f64`, resolving dynamic float `SECONDS` via `ProcessOps`.
+pub fn eval_zsh_arith_f64_io(raw: [u8], mut st: osh.state.ShellState) -> f64 needs { osh.sys.ProcessOps } fails { ArithErr } {
+    let eff = subst_zsh_seconds_f64_io(raw, st)
+    eval_zsh_arith_f64(eff.as_slice(), mut st)?
+}
+
+priv fn push_zsh_arith_expr(u: osh.hir.HirUnit, id: osh.hir.ArithId, st: osh.state.ShellState, mut out: osh.core.ByteStr) -> bool {
+    match u.ariths[id.idx()] {
+        .Num(v) => { out.push_i64(v); true },
+        .Var(n) => {
+            if n.len() == 1u64 && n.byte_at(0) >= '1' && n.byte_at(0) <= '9' {
+                let idx = (n.byte_at(0) - '0').to_u64()
+                let params = st.core.scopes.current_pos_params()
+                if idx <= params.len() && params[idx - 1u64].contains_byte('.') {
+                    out.push_byte('(')
+                    out.push_other(params[idx - 1u64])
+                    out.push_byte(')')
+                    return true
+                }
+                out.push_byte('$')
+            }
+            out.push_other(n)
+            true
+        },
+        .Unary { op, operand } => {
+            let p = match op { .Plus => "+", .Minus => "-", .BitNot => "~", .LogNot => "!" }
+            out.push_str(p)
+            push_zsh_arith_expr(u, operand, st, mut out)
+        },
+        .Binary { op, lhs, rhs } => {
+            out.push_byte('(')
+            if !push_zsh_arith_expr(u, lhs, st, mut out) { return false }
+            let s = match op {
+                .Add => "+", .Sub => "-", .Mul => "*", .Div => "/", .Mod => "%",
+                .Pow => "**", .Shl => "<<", .Shr => ">>", .Lt => "<", .Le => "<=",
+                .Gt => ">", .Ge => ">=", .Eq => "==", .Ne => "!=", .BitAnd => "&",
+                .BitXor => "^", .BitOr => "|", .LogAnd => "&&", .LogOr => "||", .Comma => ",",
+            }
+            out.push_str(s)
+            if !push_zsh_arith_expr(u, rhs, st, mut out) { return false }
+            out.push_byte(')')
+            true
+        },
+        .Raw(r) => { out.push_other(r); true },
+        _ => false,
+    }
+}
+
+/// Evaluates any Zsh arithmetic HIR node (`.Raw`, `.Binary`, `.Unary`, `.Var`) to a float display
+/// string when it references floats, float `SECONDS`, positional floats, or `zsh/mathfunc` calls.
+pub fn eval_zsh_arith_display_expr_io(
+    u: osh.hir.HirUnit,
+    aid: osh.hir.ArithId,
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } fails { ArithErr } {
+    if !(st.core.options.dialect is .Zsh) { return .None }
+    if u.ariths[aid.idx()] is .Raw(raw_a) {
+        let eff = subst_zsh_seconds_f64_io(raw_a.as_slice(), st)
+        return eval_zsh_arith_display_io(eff.as_slice(), mut st)?
+    }
+    let buf = osh.core.ByteStr.empty()
+    if !push_zsh_arith_expr(u, aid, st, mut buf) { return .None }
+    if !zsh_arith_needs_f64_or_hash_st(buf.as_slice(), st) { return .None }
+    let eff = subst_zsh_seconds_f64_io(buf.as_slice(), st)
+    eval_zsh_arith_display_io(eff.as_slice(), mut st)?
+}
+
+/// Evaluates a Zsh numeric conditional (`-eq`/`-ne`/`-lt`/`-le`/`-gt`/`-ge`), using `f64`
+/// arithmetic when either operand contains a float literal or float variable (`V14system`).
+pub fn eval_zsh_cond_num_cmp(
+    op: str,
+    lv: [u8],
+    rv: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<bool> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    if zsh_arith_needs_f64_or_hash_st(lv, st) || zsh_arith_needs_f64_or_hash_st(rv, st) {
+        let l = (try { eval_zsh_arith_f64_io(lv, mut st)? }).ok() ?? return .Some(false)
+        let r = (try { eval_zsh_arith_f64_io(rv, mut st)? }).ok() ?? return .Some(false)
+        return match op {
+            "-eq" => .Some(l == r),
+            "-ne" => .Some(l != r),
+            "-lt" => .Some(l < r),
+            "-le" => .Some(l <= r),
+            "-gt" => .Some(l > r),
+            "-ge" => .Some(l >= r),
+            _ => .None,
+        }
+    }
+    let .Some(l) = eval_zsh_cond_int(lv, mut st) else { return .Some(false) }
+    let .Some(r) = eval_zsh_cond_int(rv, mut st) else { return .Some(false) }
+    match op {
+        "-eq" => .Some(l == r),
+        "-ne" => .Some(l != r),
+        "-lt" => .Some(l < r),
+        "-le" => .Some(l <= r),
+        "-gt" => .Some(l > r),
+        "-ge" => .Some(l >= r),
+        _ => .None,
+    }
+}

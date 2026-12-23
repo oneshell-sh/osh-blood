@@ -455,6 +455,57 @@ int32_t osh_sys_waitpid(int32_t pid, int32_t nohang, int32_t *out_pid, int32_t *
     return 0;
 }
 
+/* Flags for osh_sys_waitpid_ex: bit 0 = WNOHANG, bit 1 = WUNTRACED, bit 2 = WCONTINUED.
+ * out_kind: 0 = running, 1 = exited, 2 = signaled, 3 = stopped, 4 = unknown, 5 = continued. */
+int32_t osh_sys_waitpid_ex(
+    int32_t pid,
+    int32_t flags,
+    int32_t *out_pid,
+    int32_t *out_kind,
+    int32_t *out_val
+) {
+    if (out_pid == NULL || out_kind == NULL || out_val == NULL) return EINVAL;
+    *out_pid = 0;
+    *out_kind = 0;
+    *out_val = 0;
+    int status = 0;
+    int opts = 0;
+    if (flags & 1) opts |= WNOHANG;
+    if (flags & 2) opts |= WUNTRACED;
+#ifdef WCONTINUED
+    if (flags & 4) opts |= WCONTINUED;
+#endif
+    pid_t rc;
+    do {
+        rc = waitpid((pid_t)pid, &status, opts);
+    } while (rc < 0 && errno == EINTR && atomic_load_explicit(&g_pending_signals, memory_order_acquire) == 0);
+    if (rc < 0) return errno;
+    *out_pid = (int32_t)rc;
+    if (rc == 0) {
+        *out_kind = 0; /* running */
+        return 0;
+    }
+    if (WIFEXITED(status)) {
+        *out_kind = 1;
+        *out_val = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        *out_kind = 2;
+        *out_val = WTERMSIG(status);
+    } else if (WIFSTOPPED(status)) {
+        *out_kind = 3;
+        *out_val = WSTOPSIG(status);
+#ifdef WCONTINUED
+    } else if (WIFCONTINUED(status)) {
+        *out_kind = 5;
+        *out_val = 0;
+#endif
+    } else {
+        *out_kind = 4;
+        *out_val = status;
+    }
+    return 0;
+}
+
 int32_t osh_sys_kill(int32_t pid, int32_t sig) {
     return (kill((pid_t)pid, sig) < 0) ? errno : 0;
 }

@@ -1,0 +1,273 @@
+namespace osh.zle
+
+priv fn vt_fold_reg_name(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn vt_is_valid_reg(b: u8) -> bool {
+    b == '"'
+        || b == '+'
+        || b == '*'
+        || (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+}
+
+priv fn vt_copy_range(bytes: Vec<u8>, start: u64, end: u64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i = start
+    while i < end && i < bytes.len() {
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Finds the innermost enclosing balanced `(open_b, close_b)` pair containing `cur`,
+/// or the first balanced pair starting after `cur`.
+pub fn vi_text_obj_pair(
+    bytes: Vec<u8>,
+    cur: u64,
+    open_b: u8,
+    close_b: u8,
+    inner: bool,
+) -> Option<(u64, u64)> {
+    let len = bytes.len()
+    if len == 0u64 { return .None }
+    let c = if cur >= len { len - 1u64 } else { cur }
+    let stack: Vec<u64> = []
+    let best_enclosing: Option<(u64, u64)> = .None
+    let best_span: u64 = len + 1u64
+    let first_after: Option<(u64, u64)> = .None
+    let i = 0u64
+    while i < len {
+        let b = bytes[i]
+        if b == open_b {
+            stack.push(i)
+        } else if b == close_b && stack.len() > 0u64 {
+            let op = try { stack.pop()? } catch { _ => 0u64 }
+            if op <= c && c <= i {
+                let span = i - op
+                if span < best_span {
+                    best_span = span
+                    best_enclosing = .Some((op, i))
+                }
+            } else if op > c {
+                match first_after {
+                    .None => { first_after = .Some((op, i)) },
+                    .Some((prev_op, _)) => if op < prev_op {
+                        first_after = .Some((op, i))
+                    },
+                }
+            }
+        }
+        i += 1u64
+    }
+    let chosen: Option<(u64, u64)> = match best_enclosing {
+        .Some(p) => .Some(p),
+        .None => first_after,
+    }
+    match chosen {
+        .Some((op, cl)) => {
+            if inner { .Some((op + 1u64, cl)) } else { .Some((op, cl + 1u64)) }
+        },
+        .None => .None,
+    }
+}
+
+/// Resolves any supported vi text object (`w`, `W`, `"`, `'`, `(`, `[`, `{` and closing/alias forms).
+pub fn vi_resolve_text_object(
+    bytes: Vec<u8>,
+    cur: u64,
+    inner: bool,
+    obj_byte: u8,
+) -> Option<(u64, u64)> {
+    match obj_byte {
+        'w' => vi_text_obj_word(bytes, cur, inner, false),
+        'W' => vi_text_obj_word(bytes, cur, inner, true),
+        '"' => vi_text_obj_quote(bytes, cur, '"', inner),
+        '\'' => vi_text_obj_quote(bytes, cur, '\'', inner),
+        '(' | ')' | 'b' => vi_text_obj_pair(bytes, cur, '(', ')', inner),
+        '[' | ']' => vi_text_obj_pair(bytes, cur, '[', ']', inner),
+        '{' | '}' | 'B' => vi_text_obj_pair(bytes, cur, '{', '}', inner),
+        _ => .None,
+    }
+}
+
+/// Single named/numbered/clipboard vi register slot.
+pub struct ViRegSlot {
+    pub name: u8
+    pub value: osh.core.ByteStr
+}
+
+/// Pure non-FFI vi register bank (`"`, `a`..`z`/`A`..`Z` append, `0`..`9`, `+`, `*`)
+/// synced with `KillRing`.
+pub struct ViRegisters {
+    slots: Vec<ViRegSlot>
+    pub selected: Option<u8>
+}
+
+pub fn ViRegisters.new() -> ViRegisters {
+    ViRegisters {
+        slots: [],
+        selected: .None,
+    }
+}
+
+pub fn ViRegisters.select(mut r: ViRegisters, reg: u8) -> bool {
+    if !vt_is_valid_reg(reg) {
+        r.selected = .None
+        return false
+    }
+    r.selected = .Some(reg)
+    true
+}
+
+pub fn ViRegisters.clear_selected(mut r: ViRegisters) {
+    r.selected = .None
+}
+
+priv fn vr_upsert(mut r: ViRegisters, key: u8, val: osh.core.ByteStr) {
+    let i = 0u64
+    while i < r.slots.len() {
+        if r.slots[i].name == key {
+            r.slots[i] = ViRegSlot { name: key, value: val.clone() }
+            return
+        }
+        i += 1u64
+    }
+    r.slots.push(ViRegSlot { name: key, value: val.clone() })
+}
+
+/// Reads register `reg` (`A`..`Z` alias to `a`..`z`).
+pub fn ViRegisters.get(r: ViRegisters, reg: u8) -> Option<osh.core.ByteStr> {
+    if !vt_is_valid_reg(reg) { return .None }
+    let key = vt_fold_reg_name(reg)
+    for sl in r.slots {
+        if sl.name == key {
+            return .Some(sl.value.clone())
+        }
+    }
+    .None
+}
+
+/// Writes register `reg` (`A`..`Z` appends to `a`..`z`) and updates unnamed register `"`.
+pub fn ViRegisters.set(mut r: ViRegisters, reg: u8, data: [u8]) -> bool {
+    if !vt_is_valid_reg(reg) { return false }
+    let incoming = osh.core.ByteStr.from_bytes(data)
+    if reg >= 'A' && reg <= 'Z' {
+        let low = reg + 32u8
+        let combined = match r.get(low) {
+            .Some(prev) => prev,
+            .None => osh.core.ByteStr.empty(),
+        }
+        combined.push_other(incoming)
+        vr_upsert(mut r, low, combined.clone())
+        vr_upsert(mut r, '"', combined)
+        return true
+    }
+    vr_upsert(mut r, reg, incoming.clone())
+    if reg != '"' {
+        vr_upsert(mut r, '"', incoming)
+    }
+    true
+}
+
+/// Records a yank into `0`, `"`, and any explicitly selected register.
+pub fn ViRegisters.record_yank(mut r: ViRegisters, data: [u8]) {
+    if data.len == 0u64 { return }
+    let bs = osh.core.ByteStr.from_bytes(data)
+    vr_upsert(mut r, '0', bs.clone())
+    vr_upsert(mut r, '"', bs)
+    if r.selected is .Some(reg) {
+        if reg != '0' && reg != '"' {
+            let _ = r.set(reg, data)
+        }
+        r.selected = .None
+    }
+}
+
+/// Records a delete/change by shifting `1..8 -> 2..9`, writing `1` and `"`, and honoring `selected`.
+pub fn ViRegisters.record_delete(mut r: ViRegisters, data: [u8]) {
+    if data.len == 0u64 { return }
+    let digit: u8 = '9'
+    while digit > '1' {
+        let prev_d = digit - 1u8
+        if r.get(prev_d) is .Some(val) {
+            vr_upsert(mut r, digit, val)
+        }
+        digit -= 1u8
+    }
+    let bs = osh.core.ByteStr.from_bytes(data)
+    vr_upsert(mut r, '1', bs.clone())
+    vr_upsert(mut r, '"', bs)
+    if r.selected is .Some(reg) {
+        if reg != '1' && reg != '"' {
+            let _ = r.set(reg, data)
+        }
+        r.selected = .None
+    }
+}
+
+/// Mirrors the unnamed register `"` onto `kill_ring`.
+pub fn ViRegisters.sync_to_kill_ring(r: ViRegisters, mut kill_ring: KillRing) {
+    if r.get('"') is .Some(val) {
+        kill_ring.push(val.as_slice())
+    }
+}
+
+/// Mirrors the top entry of `kill_ring` into unnamed register `"`.
+pub fn ViRegisters.sync_from_kill_ring(mut r: ViRegisters, kill_ring: KillRing) {
+    if kill_ring.top() is .Some(val) {
+        vr_upsert(mut r, '"', val)
+    }
+}
+
+/// Applies `op` over a resolved vi text object and records the captured bytes in `r`.
+pub fn ViRegisters.apply_text_obj_op(
+    mut r: ViRegisters,
+    op: ViOperator,
+    mut buf: LineBuffer,
+    inner: bool,
+    obj_byte: u8,
+) -> ViKeyResult {
+    let range = match vi_resolve_text_object(buf.bytes, buf.cursor, inner, obj_byte) {
+        .Some(p) => p,
+        .None => {
+            r.selected = .None
+            return ViKeyResult { handled: true, mutated: false }
+        },
+    }
+    let captured = vt_copy_range(buf.bytes, range.0, range.1)
+    let res = apply_vi_operator(op, mut buf, range.0, range.1)
+    if captured.len() > 0u64 {
+        if op == .Yank { r.record_yank(captured.as_slice()) }
+        else { r.record_delete(captured.as_slice()) }
+    } else {
+        r.selected = .None
+    }
+    res
+}
+
+/// Inserts register `reg`'s contents after or before `buf.cursor`, landing on the last pasted char.
+pub fn ViRegisters.put_register(mut r: ViRegisters, mut buf: LineBuffer, reg: u8, after: bool) -> bool {
+    r.selected = .None
+    let text = match r.get(reg) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if text.len() == 0u64 { return false }
+    let insert_at: u64 = if after {
+        if buf.bytes.len() == 0u64 { 0u64 }
+        else if buf.cursor < buf.bytes.len() { next_char_boundary(buf.bytes, buf.cursor) }
+        else { buf.bytes.len() }
+    } else {
+        clamp_char_boundary(buf.bytes, buf.cursor)
+    }
+    buf.checkpoint()
+    buf.replace_range(insert_at, insert_at, text.as_slice())
+    if buf.cursor > insert_at {
+        buf.cursor = prev_char_boundary(buf.bytes, buf.cursor)
+    }
+    true
+}
