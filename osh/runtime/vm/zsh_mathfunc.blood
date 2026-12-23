@@ -8,7 +8,7 @@ const ZMF_LN10: f64 = 2.30258509299404568402
 /// Returns `true` if `name` is a built-in `zsh/mathfunc` function name.
 pub fn is_zsh_mathfunc_name(name: [u8]) -> bool {
     match std.text.from_utf8_lossy(name) {
-        "abs" | "fabs" | "int" | "float" | "ceil" | "floor" | "sqrt" |
+        "abs" | "fabs" | "int" | "float" | "ceil" | "floor" | "rint" | "sqrt" |
         "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" |
         "sinh" | "cosh" | "tanh" | "exp" | "log" | "log10" | "log2" |
         "fmod" | "hypot" | "copysign" | "rand48" | "signgam" |
@@ -26,6 +26,16 @@ priv fn zmf_floor(x: f64) -> f64 {
     let i = x.to_i64()
     let f = i.to_f64()
     if x < f { f - 1.0 } else { f }
+}
+
+priv fn zmf_rint(x: f64) -> f64 {
+    if zmf_is_nan(x) { return x }
+    let fl = zmf_floor(x)
+    let diff = x - fl
+    if diff > 0.5 { fl + 1.0 }
+    else if diff < 0.5 { fl }
+    else if (fl.to_i64() & 1i64) != 0i64 { fl + 1.0 }
+    else { fl }
 }
 
 priv fn zmf_ceil(x: f64) -> f64 {
@@ -257,6 +267,7 @@ pub fn eval_zsh_mathfunc(name: str, args: Vec<f64>, raw_args: [u8]) -> f64 fails
         "float" => { if n != 1u64 { fail ArithErr { msg: "wrong number of arguments: ${name}(${std.text.from_utf8_lossy(raw_args)})" } }; args[0] },
         "ceil" => { if n != 1u64 { fail ArithErr { msg: "wrong number of arguments: ${name}(${std.text.from_utf8_lossy(raw_args)})" } }; zmf_ceil(args[0]) },
         "floor" => { if n != 1u64 { fail ArithErr { msg: "wrong number of arguments: ${name}(${std.text.from_utf8_lossy(raw_args)})" } }; zmf_floor(args[0]) },
+        "rint" => { if n != 1u64 { fail ArithErr { msg: "wrong number of arguments: ${name}(${std.text.from_utf8_lossy(raw_args)})" } }; zmf_rint(args[0]) },
         "sqrt" => { if n != 1u64 { fail ArithErr { msg: "wrong number of arguments: ${name}(${std.text.from_utf8_lossy(raw_args)})" } }; zmf_sqrt(args[0]) },
         "sin" => { if n != 1u64 { fail ArithErr { msg: "wrong number of arguments: ${name}(${std.text.from_utf8_lossy(raw_args)})" } }; zmf_sin(args[0]) },
         "cos" => { if n != 1u64 { fail ArithErr { msg: "wrong number of arguments: ${name}(${std.text.from_utf8_lossy(raw_args)})" } }; zmf_cos(args[0]) },
@@ -288,4 +299,169 @@ pub fn eval_zsh_mathfunc(name: str, args: Vec<f64>, raw_args: [u8]) -> f64 fails
         "signgam" => 1.0,
         _ => fail ArithErr { msg: "unknown function: ${name}" },
     }
+}
+
+priv fn split_zsh_math_args(raw: [u8]) -> Vec<osh.core.ByteStr> {
+    let a: u64 = 0u64
+    let b = raw.len
+    while a < b && (raw[a] == ' ' || raw[a] == '\t' || raw[a] == '\n') { a += 1u64 }
+    while b > a && (raw[b - 1u64] == ' ' || raw[b - 1u64] == '\t' || raw[b - 1u64] == '\n') { b -= 1u64 }
+    if a == b { return [] }
+    let out: Vec<osh.core.ByteStr> = []
+    let start = a
+    let depth: i32 = 0
+    for i in a..b {
+        if raw[i] == '(' { depth += 1 }
+        else if raw[i] == ')' && depth > 0 { depth -= 1 }
+        else if raw[i] == ',' && depth == 0 {
+            out.push(osh.core.ByteStr.from_bytes(raw[start..i]))
+            start = i + 1u64
+        }
+    }
+    out.push(osh.core.ByteStr.from_bytes(raw[start..b]))
+    move out
+}
+
+/// Expands Zsh `functions -M`/`-Ms` user-defined math calls, `rand48`, and `EPOCHREALTIME`.
+pub fn expand_zsh_math_func_calls(
+    raw: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } fails { ArithErr } {
+    let has_mf = st.session.zsh.loaded_modules.contains(osh.core.ByteStr.from_str("zsh/mathfunc"))
+    let has_er = osh.parse.bytes_contains(raw, "EPOCHREALTIME")
+    if st.session.zsh.math_funcs.len() == 0u64 && !has_mf && !has_er { return .None }
+    let out = osh.core.ByteStr.empty()
+    let changed = false
+    let i: u64 = 0u64
+    while i < raw.len {
+        if osh.core.is_name_start(raw[i]) {
+            let ns = i
+            while i < raw.len && osh.core.is_name_cont(raw[i]) { i += 1u64 }
+            let nm = osh.core.ByteStr.from_bytes(raw[ns..i])
+            if nm.eq_str("EPOCHREALTIME") {
+                let now = osh.sys.ProcessOps.clock_realtime_us()
+                out.push_i64(now.sec)
+                out.push_byte('.')
+                let u = if now.usec < 0i64 { 0i64 } else { now.usec % 1000000i64 }
+                let pad: i64 = 100000i64
+                while pad > 1i64 && u < pad { out.push_byte('0'); pad /= 10i64 }
+                out.push_i64(u)
+                changed = true
+                continue
+            }
+            let p = i
+            while p < raw.len && (raw[p] == ' ' || raw[p] == '\t') { p += 1u64 }
+            if p < raw.len && raw[p] == '(' && has_mf && nm.eq_str("rand48") {
+                let q = p + 1u64
+                while q < raw.len && raw[q] != ')' { q += 1u64 }
+                if q >= raw.len { fail ArithErr { msg: "expected ')' in arithmetic expression" } }
+                let rv = eval_zsh_rand48(raw[p + 1u64..q], mut st)?
+                out.push_other(format_zsh_f64_for_var(rv, false))
+                i = q + 1u64
+                changed = true
+                continue
+            }
+            if p < raw.len && raw[p] == '(' {
+                if st.session.zsh.math_funcs.get_view(nm) is .Some(dv) {
+                    let def = dv.to_owned()
+                    let depth: i32 = 1
+                    let q = p + 1u64
+                    while q < raw.len && depth > 0 {
+                        if raw[q] == '(' { depth += 1 }
+                        else if raw[q] == ')' { depth -= 1 }
+                        q += 1u64
+                    }
+                    if depth != 0 { fail ArithErr { msg: "expected ')' in arithmetic expression" } }
+                    let inner = raw[p + 1u64..q - 1u64]
+                    let call_argv: Vec<osh.core.ByteStr> = [nm.clone()]
+                    let trimmed = osh.core.ByteStr.from_bytes(inner)
+                    let ts = std.text.from_utf8_lossy(trimmed.as_slice()).trim()
+                    let arg_count: i32 = 0
+                    if ts.len() > 0u64 {
+                        if def.string_arg && def.max_args == 1 {
+                            call_argv.push(osh.core.ByteStr.from_str(ts))
+                            arg_count = 1
+                        } else {
+                            let parts = split_zsh_math_args(inner)
+                            arg_count = parts.len().to_i32()
+                            for ap in parts {
+                                if def.string_arg {
+                                    call_argv.push(ap.clone())
+                                } else {
+                                    let tmp = osh.hir.HirUnit.new()
+                                    let tid = tmp.push_arith(.Raw(ap.clone()))
+                                    let av = eval_arith_io(tmp, tid, mut st)?
+                                    let ab = osh.core.ByteStr.empty()
+                                    ab.push_i64(av)
+                                    call_argv.push(move ab)
+                                }
+                            }
+                        }
+                    } else if def.string_arg && def.min_args == 1 && def.max_args == 1 {
+                        call_argv.push(osh.core.ByteStr.empty())
+                        arg_count = 1
+                    }
+                    if arg_count < def.min_args || (def.max_args >= 0 && arg_count > def.max_args) {
+                        fail ArithErr { msg: "wrong number of arguments: ${nm.to_str_lossy()}(${std.text.from_utf8_lossy(inner)})" }
+                    }
+                    let saved_val = st.session.zsh.last_math_val
+                    st.session.zsh.last_math_val = .None
+                    let alias_inserted = false
+                    if !osh.core.bytes_eq(nm.as_slice(), def.fn_name.as_slice()) {
+                        if st.core.functions.get_view(def.fn_name) is .Some(tfe) {
+                            let fcopy = tfe.to_owned()
+                            st.core.functions.insert(nm.clone(), move fcopy)
+                            alias_inserted = true
+                        }
+                    }
+                    let dummy = osh.hir.HirUnit.new()
+                    let _ = run_function_with_redirs(dummy, call_argv, [], [], mut st)
+                    if alias_inserted { let _ = st.core.functions.remove(nm) }
+                    let res = (st.session.zsh.last_math_val ?? 0.0).to_i64()
+                    st.session.zsh.last_math_val = saved_val
+                    out.push_i64(res)
+                    i = q
+                    changed = true
+                    continue
+                }
+            }
+            out.push_other(nm)
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    if changed { .Some(move out) } else { .None }
+}
+
+/// Evaluates a Zsh `$(( ... ))` expression returning a formatted float/`NaN` string when it
+/// contains floats or `zsh/mathfunc` calls (so `rand48()` and `sqrt(-1)` are not truncated to `i64`).
+pub fn eval_zsh_arith_display_io(
+    raw: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } fails { ArithErr } {
+    if !(st.core.options.dialect is .Zsh) { return .None }
+    if parse_zsh_arith_output_base(raw).is_some() { return .None }
+    if raw_has_byte(raw, '?')
+        || osh.parse.bytes_contains(raw, "++")
+        || osh.parse.bytes_contains(raw, "--")
+        || osh.parse.bytes_contains(raw, "+=")
+        || osh.parse.bytes_contains(raw, "-=")
+        || osh.parse.bytes_contains(raw, "*=")
+        || osh.parse.bytes_contains(raw, "/=")
+    {
+        return .None
+    }
+    if !zsh_arith_needs_f64_or_hash_st(raw, st) { return .None }
+    let base: osh.core.ByteStr = if raw_has_byte(raw, '$') || raw_has_byte(raw, '`') {
+        expand_arith_cmdsub(raw, mut st)
+    } else {
+        osh.core.ByteStr.from_bytes(raw)
+    }
+    let src: osh.core.ByteStr = match expand_zsh_math_func_calls(base.as_slice(), mut st)? {
+        .Some(e) => move e,
+        .None => move base,
+    }
+    let v = eval_zsh_arith_f64(src.as_slice(), mut st)?
+    .Some(format_zsh_f64_for_var(v, false))
 }

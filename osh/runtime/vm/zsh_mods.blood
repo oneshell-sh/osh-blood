@@ -42,7 +42,7 @@ pub fn apply_zsh_hist_mods_cwd(move in_val: osh.core.ByteStr, mods: [u8], cwd: [
         i += 1u64
         if i >= mods.len { break }
         let m = mods[i]
-        if m == 'A' || m == 'a' {
+        if m == 'A' || m == 'a' || m == 'P' {
             i += 1u64
             val = normalize_abs_path(val.as_slice(), cwd)
             continue
@@ -65,7 +65,7 @@ pub fn apply_zsh_hist_mods_cwd(move in_val: osh.core.ByteStr, mods: [u8], cwd: [
 }
 
 priv fn is_zsh_hist_mod_lead(b: u8) -> bool {
-    b == 'A' || b == 'a' || b == 'h' || b == 't' || b == 'r' || b == 'e' || b == 's' || b == 'g'
+    b == 'A' || b == 'a' || b == 'P' || b == 'h' || b == 't' || b == 'r' || b == 'e' || b == 's' || b == 'g'
 }
 
 /// Evaluates `${0:A:h}` / `${path_var:t:r}` style Zsh modifier expansions on a raw body.
@@ -129,11 +129,121 @@ priv fn is_simple_num_brace_range(bs: [u8], qs: [bool]) -> bool {
     dots >= 1u64 && dots <= 2u64
 }
 
+priv fn is_zsh_num_range_pair(s: [u8]) -> Option<(i64, i64, i64, u64, bool)> {
+    let i: u64 = 0u64
+    let d1s = i
+    if i < s.len && (s[i] == '-' || s[i] == '+') { i += 1u64 }
+    let d1n = i
+    while i < s.len && s[i] >= '0' && s[i] <= '9' { i += 1u64 }
+    if i == d1n || i + 1u64 >= s.len || s[i] != '.' || s[i + 1u64] != '.' { return .None }
+    let a_bs = osh.core.ByteStr.from_bytes(s[d1s..i])
+    let raw_w1 = i - d1s
+    let has_lead0 = (i - d1n) > 1u64 && s[d1n] == '0'
+    i += 2u64
+    let d2s = i
+    if i < s.len && (s[i] == '-' || s[i] == '+') { i += 1u64 }
+    let d2n = i
+    while i < s.len && s[i] >= '0' && s[i] <= '9' { i += 1u64 }
+    if i == d2n { return .None }
+    let b_bs = osh.core.ByteStr.from_bytes(s[d2s..i])
+    let raw_w2 = i - d2s
+    if (i - d2n) > 1u64 && s[d2n] == '0' { has_lead0 = true }
+    let step: i64 = 1i64
+    let raw_w3: u64 = 0u64
+    let has_step = false
+    if i < s.len {
+        if i + 1u64 >= s.len || s[i] != '.' || s[i + 1u64] != '.' { return .None }
+        i += 2u64
+        let d3s = i
+        if i < s.len && (s[i] == '-' || s[i] == '+') { i += 1u64 }
+        let d3n = i
+        while i < s.len && s[i] >= '0' && s[i] <= '9' { i += 1u64 }
+        if i != s.len || i == d3n { return .None }
+        raw_w3 = i - d3n
+        if raw_w3 > 1u64 && s[d3n] == '0' { has_lead0 = true }
+        let st_opt: Option<i64> = try { std.num.parse_i64(osh.core.ByteStr.from_bytes(s[d3s..i]).to_str_lossy())? }
+        step = st_opt?
+        if step == 0i64 { step = 1i64 }
+        has_step = true
+    }
+    let a_opt: Option<i64> = try { std.num.parse_i64(a_bs.to_str_lossy())? }
+    let b_opt: Option<i64> = try { std.num.parse_i64(b_bs.to_str_lossy())? }
+    let a = a_opt?
+    let b = b_opt?
+    if !has_step && !has_lead0 { return .None }
+    let max_w = if raw_w1 > raw_w2 { raw_w1 } else { raw_w2 }
+    if has_step && raw_w3 > max_w { max_w = raw_w3 }
+    .Some((a, b, step, max_w, has_lead0))
+}
+
+priv fn fmt_zsh_brace_int(v: i64, width: u64, do_pad: bool) -> osh.core.ByteStr {
+    let raw = osh.core.ByteStr.empty()
+    raw.push_i64(v)
+    if !do_pad || raw.len() >= width { return move raw }
+    let neg = v < 0i64
+    let digits = if neg { raw.slice(1u64, raw.len()) } else { move raw }
+    let out = osh.core.ByteStr.with_capacity(width)
+    if neg { out.push_byte('-') }
+    let total_d = if neg && width > 1u64 { width - 1u64 } else { width }
+    let pn = if total_d > digits.len() { total_d - digits.len() } else { 0u64 }
+    for _ in 0..pn { out.push_byte('0') }
+    out.push_other(digits)
+    move out
+}
+
+priv fn expand_zsh_num_brace_range(bs: [u8], qs: [bool]) -> Option<Vec<osh.core.ByteStr>> {
+    let open_opt: Option<u64> = .None
+    let close_opt: Option<u64> = .None
+    for i in 0..bs.len {
+        let is_q = i < qs.len && qs[i]
+        if !is_q && bs[i] == '{' { open_opt = .Some(i) }
+        else if !is_q && bs[i] == '}' && open_opt.is_some() { close_opt = .Some(i); break }
+    }
+    let oi = open_opt?
+    let ci = close_opt?
+    if ci <= oi + 3u64 { return .None }
+    let (a, b, step, pad_w, do_pad) = is_zsh_num_range_pair(bs[oi + 1u64..ci])?
+    let pfx = bs[0..oi]
+    let sfx = bs[ci + 1u64..bs.len]
+    let abs_step: i64 = if step < 0i64 { -step } else { step }
+    let vals: Vec<i64> = []
+    if a <= b {
+        if step > 0i64 {
+            let cur = a
+            while cur <= b { vals.push(cur); cur += abs_step }
+        } else {
+            let top = a + ((b - a) / abs_step) * abs_step
+            let cur = top
+            while cur >= a { vals.push(cur); cur -= abs_step }
+        }
+    } else {
+        if step > 0i64 {
+            let cur = a
+            while cur >= b { vals.push(cur); cur -= abs_step }
+        } else {
+            let bot = a - ((a - b) / abs_step) * abs_step
+            let cur = bot
+            while cur <= a { vals.push(cur); cur += abs_step }
+        }
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    for v in vals {
+        let item = osh.core.ByteStr.from_bytes(pfx)
+        item.push_other(fmt_zsh_brace_int(v, pad_w, do_pad))
+        item.push_slice(sfx)
+        out.push(move item)
+    }
+    .Some(move out)
+}
+
 /// Expands braces for a field, also allowing Zsh numeric ranges `{1..$#arr}` whose digits were
 /// marked quoted by `!globsubst`, and Zsh `BRACE_CCL` (`{abcd}`, `{$'\0'-$'\5'}`).
 pub fn expand_braces_field_zsh(bs: [u8], qs: [bool], is_zsh: bool, braceccl: bool) -> Option<Vec<osh.core.ByteStr>> {
-    if is_zsh && is_simple_num_brace_range(bs, qs) {
-        return osh.pattern.expand_braces_for_word(bs, [])
+    if is_zsh {
+        if expand_zsh_num_brace_range(bs, qs) is .Some(zr) { return .Some(move zr) }
+        if is_simple_num_brace_range(bs, qs) {
+            return osh.pattern.expand_braces_for_word(bs, [])
+        }
     }
     if osh.pattern.expand_braces_for_word(bs, qs) is .Some(res) {
         return .Some(move res)
@@ -144,11 +254,21 @@ pub fn expand_braces_field_zsh(bs: [u8], qs: [bool], is_zsh: bool, braceccl: boo
     .None
 }
 
-/// Expands Zsh `BRACE_CCL` character-list brace expression (`{abcd}` -> `a b c d`, `{$'\0'-$'\5'}`).
+/// Expands Zsh `BRACE_CCL` character-list brace expression (`X{za-q521}Y`, `{$'\0'-$'\5'}`).
 pub fn expand_zsh_brace_ccl(bs: [u8], qs: [bool]) -> Option<Vec<osh.core.ByteStr>> {
-    if bs.len < 3u64 || bs[0] != '{' || bs[bs.len - 1u64] != '}' { return .None }
-    if qs.len > 0u64 && (qs[0] || (bs.len - 1u64 < qs.len && qs[bs.len - 1u64])) { return .None }
-    let inner = bs[1..bs.len - 1u64]
+    let open_opt: Option<u64> = .None
+    let close_opt: Option<u64> = .None
+    for idx in 0..bs.len {
+        let is_q = idx < qs.len && qs[idx]
+        if !is_q && bs[idx] == '{' { open_opt = .Some(idx) }
+        else if !is_q && bs[idx] == '}' && open_opt.is_some() { close_opt = .Some(idx); break }
+    }
+    let oi = open_opt?
+    let ci = close_opt?
+    if ci <= oi + 1u64 { return .None }
+    let pfx = bs[0..oi]
+    let sfx = bs[ci + 1u64..bs.len]
+    let inner = bs[oi + 1u64..ci]
     let bytes: Vec<u8> = []
     let i: u64 = 0u64
     while i < inner.len {
@@ -185,8 +305,9 @@ pub fn expand_zsh_brace_ccl(bs: [u8], qs: [bool]) -> Option<Vec<osh.core.ByteStr
         if prev_set && b == prev_b { continue }
         prev_set = true
         prev_b = b
-        let s = osh.core.ByteStr.with_capacity(1u64)
+        let s = osh.core.ByteStr.from_bytes(pfx)
         s.push_byte(b)
+        s.push_slice(sfx)
         out.push(move s)
     }
     .Some(move out)

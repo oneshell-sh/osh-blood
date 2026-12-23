@@ -417,21 +417,56 @@ def time_startup_median(argv: list[str], env: dict[str, str], timeout: float, ro
     return samples[len(samples) // 2]
 
 
+def time_exec_median(argv: list[str], env: dict[str, str], timeout: float, rounds: int = 3) -> float:
+    samples = []
+    for _ in range(rounds):
+        t0 = time.monotonic()
+        try:
+            subprocess.run(
+                argv,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+            samples.append((time.monotonic() - t0) * 1000.0)
+        except (OSError, subprocess.TimeoutExpired):
+            return -1.0
+    if not samples:
+        return -1.0
+    samples.sort()
+    return samples[len(samples) // 2]
+
+
 def print_startup_compare(shell_path: str, home: str, timeout: float) -> None:
     zdir, zbin = make_zsh_symlink(shell_path)
+    rc_cmd = (
+        '[ -f "$HOME/.zshenv" ] && source "$HOME/.zshenv"; '
+        '[ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc"'
+    )
     try:
         osh_ms = time_startup_median([zbin, "-i", "-c", "exit"], make_env(zbin, home), timeout)
+        osh_rc_ms = time_exec_median([zbin, "-f", "-c", rc_cmd], make_env(zbin, home), timeout)
         if os.path.exists("/usr/bin/zsh"):
             zsh_ms = time_startup_median(
                 ["/usr/bin/zsh", "-i", "-c", "exit"], make_env("/usr/bin/zsh", home), timeout
             )
+            zsh_rc_ms = time_exec_median(
+                ["/usr/bin/zsh", "-f", "-c", rc_cmd], make_env("/usr/bin/zsh", home), timeout
+            )
         else:
             zsh_ms = -1.0
+            zsh_rc_ms = -1.0
     finally:
         shutil.rmtree(zdir, ignore_errors=True)
     osh_s = f"{osh_ms:.1f}ms" if osh_ms >= 0 else "n/a"
     zsh_s = f"{zsh_ms:.1f}ms" if zsh_ms >= 0 else "n/a"
+    osh_rc_s = f"{osh_rc_ms:.1f}ms" if osh_rc_ms >= 0 else "n/a"
+    zsh_rc_s = f"{zsh_rc_ms:.1f}ms" if zsh_rc_ms >= 0 else "n/a"
     print(f"startup_compare: osh={osh_s} zsh={zsh_s}")
+    print(f"startup_compare_rc: osh_rc={osh_rc_s} zsh_rc={zsh_rc_s}")
 
 
 def main() -> int:

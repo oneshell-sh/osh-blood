@@ -61,14 +61,19 @@ pub fn try_eval_zsh_cmd_subst_ext(
         }
     }
     let rest = raw_body[idx..raw_body.len]
-    // Case 0: `${(flags)"$(cmd)"}` (double-quoted command substitution inside flags)
+    // Case 0: `${(flags)"$(cmd)"}` or `${~$(cmd)}` or `${~"$(cmd)"}` (`D08cmdsubst #13`)
+    let has_tilde = rest.len > 0u64 && rest[0] == '~'
+    if has_tilde { rest = rest[1..rest.len] }
     let has_eq = rest.len > 0u64 && rest[0] == '='
     if has_eq { rest = rest[1..rest.len] }
-    if rest.len >= 5u64 && rest[0] == '"' && rest[rest.len - 1u64] == '"' && rest[1] == '$' && rest[2] == '(' && rest[rest.len - 2u64] == ')' {
-        let out = eval_cmd_subst(rest[3..rest.len - 2u64], mut st)
+    let is_dq_cs = rest.len >= 5u64 && rest[0] == '"' && rest[rest.len - 1u64] == '"' && rest[1] == '$' && rest[2] == '(' && rest[rest.len - 2u64] == ')'
+    let is_raw_cs = has_tilde && rest.len >= 3u64 && rest[0] == '$' && rest[1] == '(' && rest[rest.len - 1u64] == ')'
+    if is_dq_cs || is_raw_cs {
+        let cmd_slice = if is_dq_cs { rest[3..rest.len - 2u64] } else { rest[2..rest.len - 1u64] }
+        let out = eval_cmd_subst(cmd_slice, mut st)
         let vals = apply_zsh_param_flags_to_list([move out], flags, st)
         vals = zcf_split_if_eq(move vals, has_eq || flags.word_split, st)
-        zcf_push_vals_segs(vals, has_eq, flags.split_lines, in_dquote, mut segs)
+        zcf_push_vals_segs(vals, has_eq, flags.split_lines, if has_tilde { in_dquote } else { in_dquote }, mut segs)
         return true
     }
     // Case 1: `${(flags):-"$(cmd)"}` or `${(flags):-$(cmd)}` or `${(flags)=:-$(cmd)}`
@@ -271,4 +276,62 @@ pub fn eval_zsh_mode_glob_qual(pat_bytes: [u8], quoted: [bool]) -> Option<Vec<os
     let fs = st_opt ?? return .Some([])
     if (fs.mode & 0o002u32) != 0u32 { return .Some([osh.core.ByteStr.from_bytes(base)]) }
     .Some([])
+}
+
+priv fn parse_zsh_glob_slice_range(inner: [u8]) -> Option<(i64, i64)> {
+    if inner.len < 5u64 || inner[0] != '[' || inner[inner.len - 1u64] != ']' { return .None }
+    let body = inner[1..inner.len - 1u64]
+    let comma: Option<u64> = .None
+    for i in 0..body.len {
+        if body[i] == ',' { comma = .Some(i); break }
+    }
+    let ci = comma?
+    if ci == 0u64 || ci + 1u64 >= body.len { return .None }
+    let s1: Option<i64> = try { std.num.parse_i64(osh.core.ByteStr.from_bytes(body[0..ci]).to_str_lossy())? }
+    let s2: Option<i64> = try { std.num.parse_i64(osh.core.ByteStr.from_bytes(body[ci + 1u64..body.len]).to_str_lossy())? }
+    .Some((s1?, s2?))
+}
+
+/// Evaluates Zsh extended glob qualifiers: `(N-f:g+w:...)` (`compaudit`) and
+/// `([start,end])` glob array slicing (`D05array #18/#19/#20`).
+pub fn eval_zsh_ext_glob_qual(
+    pat_bytes: [u8],
+    quoted: [bool],
+    st: osh.state.ShellState,
+    globignore: Option<osh.core.ByteStr>,
+    globsort: Option<osh.core.ByteStr>,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FsOps } {
+    if eval_zsh_mode_glob_qual(pat_bytes, quoted) is .Some(mq) { return .Some(move mq) }
+    if pat_bytes.len < 7u64 || pat_bytes[pat_bytes.len - 1u64] != ')' { return .None }
+    let open_opt: Option<u64> = .None
+    let k = pat_bytes.len - 1u64
+    while k > 0u64 {
+        k -= 1u64
+        if pat_bytes[k] == '(' {
+            if k >= quoted.len || !quoted[k] { open_opt = .Some(k) }
+            break
+        }
+    }
+    let oi = open_opt?
+    let (s_idx, e_idx) = parse_zsh_glob_slice_range(pat_bytes[oi + 1u64..pat_bytes.len - 1u64])?
+    let base = pat_bytes[0..oi]
+    let bq: [bool] = if oi <= quoted.len { quoted[0..oi] } else { quoted }
+    let (ms, failed) = expand_zsh_pattern_glob(base, bq, st.core.shopt, globignore, globsort)
+    if failed { return .None }
+    ms.sort()
+    let n = ms.len().to_i64()
+    if n == 0i64 { return .Some([]) }
+    let lo: i64 = if s_idx > 0i64 { s_idx - 1i64 } else if s_idx < 0i64 { n + s_idx } else { 0i64 }
+    let hi: i64 = if e_idx > 0i64 { e_idx - 1i64 } else if e_idx < 0i64 { n + e_idx } else { -1i64 }
+    if lo < 0i64 { lo = 0i64 }
+    if hi >= n { hi = n - 1i64 }
+    let out: Vec<osh.core.ByteStr> = []
+    if lo <= hi {
+        let idx = lo
+        while idx <= hi {
+            out.push(ms[idx.to_u64()].clone())
+            idx += 1i64
+        }
+    }
+    .Some(move out)
 }
