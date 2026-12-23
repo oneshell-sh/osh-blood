@@ -1,0 +1,623 @@
+namespace osh.parse
+
+/// Parse error carrying source span and explanation.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub diag: osh.core.Diag
+}
+
+pub fn parse_err(span: osh.core.Span, move msg: str) -> ParseError {
+    ParseError { diag: osh.core.Diag.new(span, move msg) }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TokKind {
+    Word
+    IoNumber
+    Newline
+    Semi
+    Amp
+    Pipe
+    AndIf
+    OrIf
+    Dsemi
+    LParen
+    RParen
+    Less
+    Great
+    Tless
+    Dless
+    DlessDash
+    Dgreat
+    LessAnd
+    GreatAnd
+    LessGreat
+    Clobber
+    Eof
+}
+
+pub struct Token {
+    pub kind: TokKind
+    pub text: osh.core.ByteStr
+    pub span: osh.core.Span
+}
+
+pub struct PendingHereDoc {
+    pub delim: osh.core.ByteStr
+    pub strip_tabs: bool
+    pub expand: bool
+    pub slot: u64
+}
+
+/// Complete tokenized stream plus extracted heredoc bodies keyed by slot index.
+pub struct LexOutput {
+    pub tokens: Vec<Token>
+    pub heredocs: Vec<osh.core.ByteStr>
+    pub heredoc_expand: Vec<bool>
+}
+
+pub fn tokenize(src: [u8]) -> LexOutput fails { ParseError } {
+    let tokens: Vec<Token> = []
+    let heredocs: Vec<osh.core.ByteStr> = []
+    let heredoc_expand: Vec<bool> = []
+    let pending: Vec<PendingHereDoc> = []
+    let pos: u64 = 0
+    let line: u32 = 1
+    let col: u32 = 1
+    let n = src.len
+
+    while pos < n {
+        let c = src[pos]
+        // Line continuation outside quotes
+        if c == '\\' && n - pos >= 2 && src[pos + 1] == '\n' {
+            pos += 2
+            line += 1
+            col = 1
+            continue
+        }
+        // Horizontal whitespace
+        if c == ' ' || c == '\t' || c == '\r' {
+            pos += 1
+            col += 1
+            continue
+        }
+        // Comment
+        if c == '#' {
+            while pos < n && src[pos] != '\n' {
+                pos += 1
+                col += 1
+            }
+            continue
+        }
+        // Newline (also consumes queued heredoc bodies!)
+        if c == '\n' {
+            let next_pos = pos + 1
+            let sp = osh.core.Span.new(pos.to_u32(), next_pos.to_u32(), line, col)
+            tokens.push(Token { kind: .Newline, text: osh.core.ByteStr.from_str("\n"), span: sp })
+            pos = next_pos
+            line += 1
+            col = 1
+            if pending.len() > 0 {
+                let consumed = std.mem.take(mut pending)
+                for hd in consumed {
+                    let body = read_heredoc_body(src, mut pos, mut line, mut col, hd.delim.as_slice(), hd.strip_tabs)?
+                    heredocs[hd.slot] = move body
+                }
+            }
+            continue
+        }
+        // Operators (except `<(` and `>(` process substitutions)
+        let is_proc_subst = (c == '<' || c == '>') && n - pos >= 2 && src[pos + 1] == '('
+        if is_op_start(c) && !is_proc_subst {
+            let start = pos
+            let sline = line
+            let scol = col
+            let (kind, len) = lex_op(src, pos)
+            let rem = n - start
+            let step = if len <= rem { len } else { rem }
+            let end_pos = start + step
+            pos = end_pos
+            col += step.to_u32()
+            let sp = osh.core.Span.new(start.to_u32(), end_pos.to_u32(), sline, scol)
+            tokens.push(Token {
+                kind,
+                text: osh.core.ByteStr.from_bytes(src[start..end_pos]),
+                span: sp,
+            })
+            continue
+        }
+        // Word or IO_NUMBER
+        let start = pos
+        let sline = line
+        let scol = col
+        let buf = osh.core.ByteStr.empty()
+        let all_digits = true
+        while pos < n {
+            let cur = pos
+            let rem = n - cur
+            let ch = src[cur]
+            if ch == '\\' && rem >= 2 && src[cur + 1] == '\n' {
+                pos = cur + 2
+                line += 1
+                col = 1
+                all_digits = false
+                continue
+            }
+            if (ch == '<' || ch == '>') && rem >= 2 && src[cur + 1] == '(' {
+                all_digits = false
+                scan_proc_subst(src, mut pos, mut line, mut col, mut buf, 0)?
+                continue
+            }
+            if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || is_op_start(ch) {
+                break
+            }
+            if ch == '\'' {
+                all_digits = false
+                scan_single_quoted(src, mut pos, mut line, mut col, mut buf)?
+            } else if ch == '"' {
+                all_digits = false
+                scan_double_quoted(src, mut pos, mut line, mut col, mut buf, 0)?
+            } else if ch == '\\' && rem >= 2 {
+                all_digits = false
+                let esc = src[cur + 1]
+                buf.push_byte(ch)
+                buf.push_byte(esc)
+                pos = cur + 2
+                col += 2
+            } else if ch == '$' && rem >= 2 && src[cur + 1] == '\'' {
+                all_digits = false
+                scan_ansi_c_quoted(src, mut pos, mut line, mut col, mut buf)?
+            } else if ch == '$' && rem >= 2 && src[cur + 1] == '{' {
+                all_digits = false
+                scan_brace_param(src, mut pos, mut line, mut col, mut buf, 0, false)?
+            } else if ch == '$' && rem >= 2 && src[cur + 1] == '(' {
+                all_digits = false
+                if rem >= 3 && src[cur + 2] == '(' {
+                    scan_arith_subst(src, mut pos, mut line, mut col, mut buf, 0)?
+                } else {
+                    scan_cmd_subst(src, mut pos, mut line, mut col, mut buf, 0)?
+                }
+            } else if ch == '`' {
+                all_digits = false
+                scan_backtick(src, mut pos, mut line, mut col, mut buf)?
+            } else {
+                if ch < '0' || ch > '9' { all_digits = false }
+                buf.push_byte(ch)
+                pos = cur + 1
+                col += 1
+            }
+        }
+        let sp = osh.core.Span.new(start.to_u32(), pos.to_u32(), sline, scol)
+        let is_io_num = all_digits && pos < n && (src[pos] == '<' || src[pos] == '>')
+        let kind: TokKind = if is_io_num { .IoNumber } else { .Word }
+        // If previous token was `<<` or `<<-`, queue a heredoc body!
+        if tokens.len() > 0 && kind is .Word {
+            let prev_kind = tokens[tokens.len() - 1].kind
+            if prev_kind is .Dless || prev_kind is .DlessDash {
+                let (delim, was_quoted) = strip_heredoc_delim(buf.as_slice())
+                let slot = heredocs.len()
+                heredocs.push(osh.core.ByteStr.empty())
+                heredoc_expand.push(!was_quoted)
+                pending.push(PendingHereDoc {
+                    delim: move delim,
+                    strip_tabs: prev_kind is .DlessDash,
+                    expand: !was_quoted,
+                    slot,
+                })
+                // Store slot id as decimal text in token so parser finds the heredoc directly.
+                tokens.push(Token { kind: .Word, text: osh.core.ByteStr.from_str("$slot"), span: sp })
+                continue
+            }
+        }
+        tokens.push(Token { kind, text: move buf, span: sp })
+    }
+
+    if pending.len() > 0 {
+        let hd0 = pending[0].delim.to_str_lossy()
+        fail parse_err(osh.core.Span.new(pos.to_u32(), pos.to_u32(), line, col), "unterminated here-document delimited by '${hd0}'")
+    }
+
+    tokens.push(Token {
+        kind: .Eof,
+        text: osh.core.ByteStr.empty(),
+        span: osh.core.Span.new(pos.to_u32(), pos.to_u32(), line, col),
+    })
+    LexOutput { tokens: move tokens, heredocs: move heredocs, heredoc_expand: move heredoc_expand }
+}
+
+priv fn is_op_start(c: u8) -> bool {
+    c == '|' || c == '&' || c == ';' || c == '(' || c == ')' || c == '<' || c == '>'
+}
+
+priv fn lex_op(src: [u8], pos: u64) -> (TokKind, u64) requires pos < src.len {
+    let n = src.len
+    let rem = n - pos
+    let c = src[pos]
+    let next: u8 = if rem >= 2 { src[pos + 1] } else { 0u8 }
+    let next2: u8 = if rem >= 3 { src[pos + 2] } else { 0u8 }
+    if c == '&' {
+        if next == '&' { (.AndIf, 2) } else { (.Amp, 1) }
+    } else if c == '|' {
+        if next == '|' { (.OrIf, 2) } else { (.Pipe, 1) }
+    } else if c == ';' {
+        if next == ';' { (.Dsemi, 2) } else { (.Semi, 1) }
+    } else if c == '(' {
+        (.LParen, 1)
+    } else if c == ')' {
+        (.RParen, 1)
+    } else if c == '<' {
+        if next == '<' {
+            if next2 == '<' { (.Tless, 3) }
+            else if next2 == '-' { (.DlessDash, 3) }
+            else { (.Dless, 2) }
+        } else if next == '&' {
+            (.LessAnd, 2)
+        } else if next == '>' {
+            (.LessGreat, 2)
+        } else {
+            (.Less, 1)
+        }
+    } else if c == '>' {
+        if next == '>' {
+            (.Dgreat, 2)
+        } else if next == '&' {
+            (.GreatAnd, 2)
+        } else if next == '|' {
+            (.Clobber, 2)
+        } else {
+            (.Great, 1)
+        }
+    } else {
+        (.Eof, 1)
+    }
+}
+
+priv fn advance_byte(src: [u8], mut pos: u64, mut line: u32, mut col: u32, mut buf: osh.core.ByteStr) requires pos < src.len {
+    let ch = src[pos]
+    buf.push_byte(ch)
+    pos += 1
+    if ch == '\n' {
+        line += 1
+        col = 1
+    } else {
+        col += 1
+    }
+}
+
+priv fn scan_single_quoted(src: [u8], mut pos: u64, mut line: u32, mut col: u32, mut buf: osh.core.ByteStr) fails { ParseError } {
+    if pos >= src.len { return }
+    let sline = line
+    let scol = col
+    let start = pos
+    advance_byte(src, mut pos, mut line, mut col, mut buf)
+    while pos < src.len {
+        if src[pos] == '\'' {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            return
+        }
+        advance_byte(src, mut pos, mut line, mut col, mut buf)
+    }
+    fail parse_err(osh.core.Span.new(start.to_u32(), pos.to_u32(), sline, scol), "unterminated single quote")
+}
+
+priv fn scan_ansi_c_quoted(src: [u8], mut pos: u64, mut line: u32, mut col: u32, mut buf: osh.core.ByteStr) fails { ParseError } {
+    if pos >= src.len { return }
+    let sline = line
+    let scol = col
+    let start = pos
+    advance_byte(src, mut pos, mut line, mut col, mut buf) // '$'
+    if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) } // '\''
+    while pos < src.len {
+        let ch = src[pos]
+        if ch == '\'' {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            return
+        }
+        if ch == '\\' && src.len - pos >= 2 {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+        } else {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        }
+    }
+    fail parse_err(osh.core.Span.new(start.to_u32(), pos.to_u32(), sline, scol), "unterminated ansi-c quote")
+}
+
+priv fn scan_double_quoted(src: [u8], mut pos: u64, mut line: u32, mut col: u32, mut buf: osh.core.ByteStr, depth: u32) fails { ParseError } {
+    if pos >= src.len { return }
+    if depth > 64 { fail parse_err(osh.core.Span.new(pos.to_u32(), pos.to_u32(), line, col), "nesting depth exceeded") }
+    let sline = line
+    let scol = col
+    let start = pos
+    advance_byte(src, mut pos, mut line, mut col, mut buf)
+    while pos < src.len {
+        let ch = src[pos]
+        if ch == '"' {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            return
+        }
+        if ch == '\\' && src.len - pos >= 2 {
+            if src[pos + 1] == '\n' {
+                pos += 2
+                line += 1
+                col = 1
+            } else {
+                advance_byte(src, mut pos, mut line, mut col, mut buf)
+                if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+            }
+        } else if ch == '$' && src.len - pos >= 2 && src[pos + 1] == '{' {
+            scan_brace_param(src, mut pos, mut line, mut col, mut buf, depth + 1, true)?
+        } else if ch == '$' && src.len - pos >= 2 && src[pos + 1] == '(' {
+            if src.len - pos >= 3 && src[pos + 2] == '(' {
+                scan_arith_subst(src, mut pos, mut line, mut col, mut buf, depth + 1)?
+            } else {
+                scan_cmd_subst(src, mut pos, mut line, mut col, mut buf, depth + 1)?
+            }
+        } else if ch == '`' {
+            scan_backtick(src, mut pos, mut line, mut col, mut buf)?
+        } else {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        }
+    }
+    fail parse_err(osh.core.Span.new(start.to_u32(), pos.to_u32(), sline, scol), "unterminated double quote")
+}
+
+priv fn scan_brace_param(src: [u8], mut pos: u64, mut line: u32, mut col: u32, mut buf: osh.core.ByteStr, depth: u32, in_dquote: bool) fails { ParseError } {
+    if depth > 64 { fail parse_err(osh.core.Span.new(pos.to_u32(), pos.to_u32(), line, col), "nesting depth exceeded") }
+    let sline = line
+    let scol = col
+    let start = pos
+    if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+    if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+    while pos < src.len {
+        let ch = src[pos]
+        if ch == '}' {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            return
+        } else if ch == '$' && src.len - pos >= 2 && src[pos + 1] == '{' {
+            scan_brace_param(src, mut pos, mut line, mut col, mut buf, depth + 1, in_dquote)?
+        } else if ch == '\'' && !in_dquote {
+            scan_single_quoted(src, mut pos, mut line, mut col, mut buf)?
+        } else if ch == '"' {
+            scan_double_quoted(src, mut pos, mut line, mut col, mut buf, depth + 1)?
+        } else if ch == '\\' && src.len - pos >= 2 {
+            if src[pos + 1] == '\n' {
+                pos += 2
+                line += 1
+                col = 1
+            } else {
+                advance_byte(src, mut pos, mut line, mut col, mut buf)
+                if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+            }
+        } else if ch == '$' && src.len - pos >= 2 && src[pos + 1] == '(' {
+            if src.len - pos >= 3 && src[pos + 2] == '(' {
+                scan_arith_subst(src, mut pos, mut line, mut col, mut buf, depth + 1)?
+            } else {
+                scan_cmd_subst(src, mut pos, mut line, mut col, mut buf, depth + 1)?
+            }
+        } else if ch == '`' {
+            scan_backtick(src, mut pos, mut line, mut col, mut buf)?
+        } else {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        }
+    }
+    fail parse_err(osh.core.Span.new(start.to_u32(), pos.to_u32(), sline, scol), "unterminated parameter expansion")
+}
+
+priv fn scan_proc_subst(src: [u8], mut pos: u64, mut line: u32, mut col: u32, mut buf: osh.core.ByteStr, depth: u32) fails { ParseError } {
+    if depth > 64 { fail parse_err(osh.core.Span.new(pos.to_u32(), pos.to_u32(), line, col), "nesting depth exceeded") }
+    let sline = line
+    let scol = col
+    let start = pos
+    if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+    if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+    let paren_depth: u32 = 1
+    while pos < src.len {
+        let ch = src[pos]
+        if ch == ')' {
+            paren_depth -= 1
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            if paren_depth == 0 { return }
+        } else if ch == '(' {
+            paren_depth += 1
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        } else if ch == '\'' {
+            scan_single_quoted(src, mut pos, mut line, mut col, mut buf)?
+        } else if ch == '"' {
+            scan_double_quoted(src, mut pos, mut line, mut col, mut buf, depth + 1)?
+        } else if ch == '\\' && src.len - pos >= 2 {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+        } else if ch == '$' && src.len - pos >= 2 && src[pos + 1] == '{' {
+            scan_brace_param(src, mut pos, mut line, mut col, mut buf, depth + 1, false)?
+        } else if ch == '$' && src.len - pos >= 2 && src[pos + 1] == '\'' {
+            scan_ansi_c_quoted(src, mut pos, mut line, mut col, mut buf)?
+        } else if ch == '#' {
+            while pos < src.len && src[pos] != '\n' {
+                advance_byte(src, mut pos, mut line, mut col, mut buf)
+            }
+        } else if ch == '`' {
+            scan_backtick(src, mut pos, mut line, mut col, mut buf)?
+        } else {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        }
+    }
+    fail parse_err(osh.core.Span.new(start.to_u32(), pos.to_u32(), sline, scol), "unterminated process substitution")
+}
+
+priv fn scan_cmd_subst(src: [u8], mut pos: u64, mut line: u32, mut col: u32, mut buf: osh.core.ByteStr, depth: u32) fails { ParseError } {
+    if depth > 64 { fail parse_err(osh.core.Span.new(pos.to_u32(), pos.to_u32(), line, col), "nesting depth exceeded") }
+    let sline = line
+    let scol = col
+    let start = pos
+    if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+    if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+    let paren_depth: u32 = 1
+    while pos < src.len {
+        let ch = src[pos]
+        if ch == ')' {
+            paren_depth -= 1
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            if paren_depth == 0 { return }
+        } else if ch == '(' {
+            paren_depth += 1
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        } else if ch == '\'' {
+            scan_single_quoted(src, mut pos, mut line, mut col, mut buf)?
+        } else if ch == '"' {
+            scan_double_quoted(src, mut pos, mut line, mut col, mut buf, depth + 1)?
+        } else if ch == '\\' && src.len - pos >= 2 {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+        } else if ch == '#' {
+            while pos < src.len && src[pos] != '\n' {
+                advance_byte(src, mut pos, mut line, mut col, mut buf)
+            }
+        } else if ch == '`' {
+            scan_backtick(src, mut pos, mut line, mut col, mut buf)?
+        } else {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        }
+    }
+    fail parse_err(osh.core.Span.new(start.to_u32(), pos.to_u32(), sline, scol), "unterminated command substitution")
+}
+
+priv fn scan_arith_subst(src: [u8], mut pos: u64, mut line: u32, mut col: u32, mut buf: osh.core.ByteStr, depth: u32) fails { ParseError } {
+    if depth > 64 { fail parse_err(osh.core.Span.new(pos.to_u32(), pos.to_u32(), line, col), "nesting depth exceeded") }
+    let sline = line
+    let scol = col
+    let start = pos
+    if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+    if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+    if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+    let paren_depth: u32 = 2
+    while pos < src.len {
+        let ch = src[pos]
+        if ch == ')' && paren_depth == 2 && src.len - pos >= 2 && src[pos + 1] == ')' {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+            return
+        } else if ch == '(' {
+            paren_depth += 1
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        } else if ch == ')' && paren_depth > 2 {
+            paren_depth -= 1
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        } else if ch == '\'' {
+            scan_single_quoted(src, mut pos, mut line, mut col, mut buf)?
+        } else if ch == '"' {
+            scan_double_quoted(src, mut pos, mut line, mut col, mut buf, depth + 1)?
+        } else if ch == '\\' && src.len - pos >= 2 {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+        } else {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        }
+    }
+    fail parse_err(osh.core.Span.new(start.to_u32(), pos.to_u32(), sline, scol), "unterminated arithmetic expansion")
+}
+
+priv fn scan_backtick(src: [u8], mut pos: u64, mut line: u32, mut col: u32, mut buf: osh.core.ByteStr) fails { ParseError } {
+    if pos >= src.len { return }
+    let sline = line
+    let scol = col
+    let start = pos
+    advance_byte(src, mut pos, mut line, mut col, mut buf)
+    while pos < src.len {
+        let ch = src[pos]
+        if ch == '`' {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            return
+        }
+        if ch == '\\' && src.len - pos >= 2 {
+            if src[pos + 1] == '\n' {
+                pos += 2
+                line += 1
+                col = 1
+            } else {
+                advance_byte(src, mut pos, mut line, mut col, mut buf)
+                if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+            }
+        } else {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        }
+    }
+    fail parse_err(osh.core.Span.new(start.to_u32(), pos.to_u32(), sline, scol), "unterminated backtick command substitution")
+}
+
+priv fn strip_heredoc_delim(raw: [u8]) -> (osh.core.ByteStr, bool) {
+    let out = osh.core.ByteStr.empty()
+    let quoted = false
+    let i: u64 = 0
+    while i < raw.len {
+        let c = raw[i]
+        if c == '\'' {
+            quoted = true
+            i += 1
+            while i < raw.len && raw[i] != '\'' {
+                out.push_byte(raw[i])
+                i += 1
+            }
+            if i < raw.len { i += 1 }
+        } else if c == '"' {
+            quoted = true
+            i += 1
+            while i < raw.len && raw[i] != '"' {
+                if raw[i] == '\\' && i + 1 < raw.len {
+                    out.push_byte(raw[i + 1])
+                    i += 2
+                } else {
+                    out.push_byte(raw[i])
+                    i += 1
+                }
+            }
+            if i < raw.len { i += 1 }
+        } else if c == '\\' && i + 1 < raw.len {
+            quoted = true
+            out.push_byte(raw[i + 1])
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    (move out, quoted)
+}
+
+priv fn read_heredoc_body(
+    src: [u8],
+    mut pos: u64,
+    mut line: u32,
+    mut col: u32,
+    delim: [u8],
+    strip_tabs: bool,
+) -> osh.core.ByteStr fails { ParseError } {
+    let out = osh.core.ByteStr.empty()
+    let sline = line
+    while pos < src.len {
+        let lstart = pos
+        while pos < src.len && src[pos] != '\n' {
+            pos += 1
+        }
+        let lend = pos
+        let cmp_start = lstart
+        if strip_tabs {
+            while cmp_start < lend && src[cmp_start] == '\t' {
+                cmp_start += 1
+            }
+        }
+        let line_bytes = src[cmp_start..lend]
+        if pos < src.len && src[pos] == '\n' {
+            pos += 1
+            line += 1
+            col = 1
+        }
+        if osh.core.bytes_eq(line_bytes, delim) {
+            return move out
+        }
+        out.push_slice(line_bytes)
+        out.push_byte('\n')
+    }
+    let dtxt = std.text.from_utf8_lossy(delim)
+    fail parse_err(osh.core.Span.new(pos.to_u32(), pos.to_u32(), sline, 1), "unterminated here-document delimited by '${dtxt}'")
+}

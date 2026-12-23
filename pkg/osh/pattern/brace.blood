@@ -1,0 +1,367 @@
+namespace osh.pattern
+
+/// Maximum number of words emitted by a single brace expansion.
+pub const MAX_BRACE_ITEMS: u64 = 4096u64
+
+/// Expands Bash brace expressions (comma lists, nesting, empty alternatives,
+/// integer sequences with zero-padding/step/negatives, and ASCII character sequences).
+/// Quoted bytes (`quoted[i] == true`) suppress brace metacharacters.
+/// Single-element and unclosed braces stay literal. Output is capped at `MAX_BRACE_ITEMS`.
+pub fn expand_braces(raw: [u8], quoted: [bool]) -> Vec<osh.core.ByteStr> {
+    let q: Vec<bool> = Vec.with_capacity(raw.len)
+    let i: u64 = 0
+    while i < raw.len {
+        q.push(if i < quoted.len { quoted[i] } else { false })
+        i += 1
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    expand_into(raw, q.view_of(), 0u64, mut out)
+    out
+}
+
+priv fn expand_into(raw: [u8], quoted: [bool], search_from: u64, mut out: Vec<osh.core.ByteStr>) {
+    if out.len() >= MAX_BRACE_ITEMS {
+        return
+    }
+    match find_expandable_brace(raw, quoted, search_from) {
+        .None => {
+            out.push(osh.core.ByteStr.from_bytes(raw))
+        },
+        .Some(grp) => {
+            let prefix = raw[0..grp.open]
+            let prefix_q = quoted[0..grp.open]
+            let suffix = raw[grp.close + 1..raw.len]
+            let suffix_q = quoted[grp.close + 1..raw.len]
+
+            match grp.kind {
+                .Comma(splits) => {
+                    let s_idx: u64 = 0
+                    let alt_start = grp.open + 1
+                    while s_idx <= splits.len() {
+                        if out.len() >= MAX_BRACE_ITEMS { return }
+                        let alt_end = if s_idx < splits.len() { splits[s_idx] } else { grp.close }
+                        // Recursively expand each alternative, then splice with prefix & suffix.
+                        let alt_words: Vec<osh.core.ByteStr> = []
+                        expand_into(raw[alt_start..alt_end], quoted[alt_start..alt_end], 0u64, mut alt_words)
+                        let w_idx: u64 = 0
+                        while w_idx < alt_words.len() {
+                            if out.len() >= MAX_BRACE_ITEMS { return }
+                            splice_and_continue(prefix, prefix_q, alt_words[w_idx].as_slice(), suffix, suffix_q, mut out)
+                            w_idx += 1
+                        }
+                        alt_start = alt_end + 1
+                        s_idx += 1
+                    }
+                },
+                .Seq(items) => {
+                    let k: u64 = 0
+                    while k < items.len() {
+                        if out.len() >= MAX_BRACE_ITEMS { return }
+                        splice_and_continue(prefix, prefix_q, items[k].as_slice(), suffix, suffix_q, mut out)
+                        k += 1
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn splice_and_continue(
+    prefix: [u8],
+    prefix_q: [bool],
+    mid: [u8],
+    suffix: [u8],
+    suffix_q: [bool],
+    mut out: Vec<osh.core.ByteStr>,
+) {
+    let combined_len = prefix.len + mid.len + suffix.len
+    let next_search = prefix.len + mid.len
+    let bytes = std.bytes.Bytes.with_capacity(combined_len)
+    bytes.push_bytes(prefix)
+    bytes.push_bytes(mid)
+    bytes.push_bytes(suffix)
+
+    let next_q: Vec<bool> = Vec.with_capacity(combined_len)
+    let i: u64 = 0
+    while i < prefix_q.len {
+        next_q.push(prefix_q[i])
+        i += 1
+    }
+    let m: u64 = 0
+    while m < mid.len {
+        next_q.push(true)
+        m += 1
+    }
+    let j: u64 = 0
+    while j < suffix_q.len {
+        next_q.push(suffix_q[j])
+        j += 1
+    }
+    expand_into(bytes.view_of(), next_q.view_of(), next_search, mut out)
+}
+
+priv enum BraceKind {
+    Comma(Vec<u64>)
+    Seq(Vec<osh.core.ByteStr>)
+}
+
+priv struct BraceGroup {
+    priv open: u64
+    priv close: u64
+    priv kind: BraceKind
+}
+
+priv fn find_expandable_brace(raw: [u8], quoted: [bool], start: u64) -> Option<BraceGroup> {
+    let n = raw.len
+    let i = start
+    while i < n {
+        if !quoted[i] && raw[i] == '{' {
+            match scan_brace_group(raw, quoted, i) {
+                .Some(grp) => return .Some(move grp),
+                .None => (),
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn scan_brace_group(raw: [u8], quoted: [bool], open: u64) -> Option<BraceGroup> {
+    let n = raw.len
+    let depth: u64 = 0
+    let commas: Vec<u64> = []
+    let i = open + 1
+    while i < n {
+        if !quoted[i] {
+            let b = raw[i]
+            if b == '{' {
+                depth += 1
+            } else if b == '}' {
+                if depth == 0 {
+                    if commas.len() > 0 {
+                        return .Some(BraceGroup { open, close: i, kind: .Comma(move commas) })
+                    }
+                    match try_expand_seq(raw[open + 1..i], quoted[open + 1..i]) {
+                        .Some(items) => {
+                            return .Some(BraceGroup { open, close: i, kind: .Seq(move items) })
+                        },
+                        .None => return .None,
+                    }
+                }
+                depth -= 1
+            } else if b == ',' && depth == 0 {
+                commas.push(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn try_expand_seq(body: [u8], body_q: [bool]) -> Option<Vec<osh.core.ByteStr>> {
+    // Reject sequences containing quoted characters.
+    let qi: u64 = 0
+    while qi < body_q.len {
+        if body_q[qi] { return .None }
+        qi += 1
+    }
+    let parts = split_dotdot(body)
+    if parts.len() != 2 && parts.len() != 3 {
+        return .None
+    }
+    let (a0, b0) = parts[0]
+    let (a1, b1) = parts[1]
+    let s0 = body[a0..b0]
+    let s1 = body[a1..b1]
+    if s0.len == 0 || s1.len == 0 {
+        return .None
+    }
+    let step_opt: Option<i64> = if parts.len() == 3 {
+        let (a2, b2) = parts[2]
+        let s2 = body[a2..b2]
+        if s2.len == 0 { return .None }
+        match parse_int_token(s2) {
+            .Some((v, _)) => .Some(v),
+            .None => return .None,
+        }
+    } else {
+        .None
+    }
+    match (parse_int_token(s0), parse_int_token(s1)) {
+        (.Some((start, pad0)), .Some((end, pad1))) => {
+            let pad = if pad0 > pad1 { pad0 } else { pad1 }
+            return .Some(gen_int_seq(start, end, step_opt, pad))
+        },
+        _ => (),
+    }
+    match (parse_char_token(s0), parse_char_token(s1)) {
+        (.Some(c0), .Some(c1)) => {
+            return .Some(gen_char_seq(c0, c1, step_opt))
+        },
+        _ => (),
+    }
+    .None
+}
+
+priv fn split_dotdot(body: [u8]) -> Vec<(u64, u64)> {
+    let parts: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = body.len
+    while i < n {
+        if n - i >= 2 && body[i] == '.' && body[i + 1] == '.' {
+            parts.push((start, i))
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    parts.push((start, n))
+    parts
+}
+
+/// Parses an optional-sign decimal integer and returns `(value, zero_pad_width)`.
+/// `zero_pad_width` is non-zero only when the token has a leading zero before more digits.
+priv fn parse_int_token(tok: [u8]) -> Option<(i64, u64)> {
+    let n = tok.len
+    if n == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if tok[0] == '-' {
+        neg = true
+        i = 1
+    } else if tok[0] == '+' {
+        i = 1
+    }
+    if i >= n { return .None }
+    let digits_start = i
+    let has_leading_zero = (n - digits_start > 1) && tok[digits_start] == '0'
+    let val: i64 = 0
+    while i < n {
+        let b = tok[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_i64()
+        // Guard against overflow past i64 range.
+        if val > 922337203685477580i64 || (val == 922337203685477580i64 && (if neg { d > 8i64 } else { d > 7i64 })) {
+            return .None
+        }
+        val = val * 10i64 + d
+        i += 1
+    }
+    let signed = if neg { 0i64 - val } else { val }
+    let pad = if has_leading_zero { n } else { 0u64 }
+    .Some((signed, pad))
+}
+
+priv fn parse_char_token(tok: [u8]) -> Option<u8> {
+    if tok.len != 1 { return .None }
+    let c = tok[0]
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+        .Some(c)
+    } else {
+        .None
+    }
+}
+
+priv fn abs_step_u64(step_opt: Option<i64>) -> u64 {
+    match step_opt {
+        .None => 1u64,
+        .Some(s) => {
+            if s == 0i64 {
+                1u64
+            } else if s < 0i64 {
+                if s == std.i64.MIN {
+                    9223372036854775808u64
+                } else {
+                    (0i64 - s).to_u64()
+                }
+            } else {
+                s.to_u64()
+            }
+        },
+    }
+}
+
+priv fn gen_int_seq(start: i64, end: i64, step_opt: Option<i64>, pad: u64) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    let step = abs_step_u64(step_opt)
+    let ascending = start <= end
+    let cur = start
+    loop {
+        if out.len() >= MAX_BRACE_ITEMS { break }
+        out.push(format_int_padded(cur, pad))
+        if ascending {
+            if end == cur { break }
+            let rem = (end - cur).to_u64()
+            if step > rem { break }
+            cur = cur + step.to_i64()
+        } else {
+            if cur == end { break }
+            let rem = (cur - end).to_u64()
+            if step > rem { break }
+            cur = cur - step.to_i64()
+        }
+    }
+    out
+}
+
+priv fn format_int_padded(v: i64, pad: u64) -> osh.core.ByteStr {
+    let tmp = osh.core.ByteStr.empty()
+    if v < 0i64 {
+        tmp.push_byte('-')
+        let mag_s = osh.core.ByteStr.empty()
+        if v == std.i64.MIN {
+            mag_s.push_str("9223372036854775808")
+        } else {
+            mag_s.push_i64(0i64 - v)
+        }
+        let total = 1u64 + mag_s.len()
+        if pad > total {
+            let z: u64 = 0
+            while z < pad - total {
+                tmp.push_byte('0')
+                z += 1
+            }
+        }
+        tmp.push_other(mag_s)
+        return tmp
+    }
+    let mag_s = osh.core.ByteStr.empty()
+    mag_s.push_i64(v)
+    if pad > mag_s.len() {
+        let z: u64 = 0
+        while z < pad - mag_s.len() {
+            tmp.push_byte('0')
+            z += 1
+        }
+    }
+    tmp.push_other(mag_s)
+    tmp
+}
+
+priv fn gen_char_seq(start: u8, end: u8, step_opt: Option<i64>) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    let step = abs_step_u64(step_opt)
+    let ascending = start <= end
+    let cur = start.to_u64()
+    let target = end.to_u64()
+    loop {
+        if out.len() >= MAX_BRACE_ITEMS { break }
+        let b = osh.core.ByteStr.with_capacity(1u64)
+        b.push_byte(cur.to_u8())
+        out.push(move b)
+        if ascending {
+            if cur == target { break }
+            let rem = target - cur
+            if step > rem { break }
+            cur += step
+        } else {
+            if cur == target { break }
+            let rem = cur - target
+            if step > rem { break }
+            cur -= step
+        }
+    }
+    out
+}

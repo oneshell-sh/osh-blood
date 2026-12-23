@@ -1,0 +1,207 @@
+namespace osh.vm
+
+/// Saved state of a single redirected FD so builtins and compound commands
+/// roll back with exact `FD_CLOEXEC` preservation and zero post-save allocation.
+pub struct SavedFd {
+    pub target: i32
+    pub backup: Option<i32>
+    pub orig_cloexec: bool
+}
+
+/// Transactional redirection frame registered with `PrivateFdTable`.
+pub struct SavedFdFrame {
+    pub entries: Vec<SavedFd>
+}
+
+pub fn SavedFdFrame.new() -> SavedFdFrame {
+    SavedFdFrame { entries: [] }
+}
+
+priv fn save_target_fd(
+    mut frame: SavedFdFrame,
+    target: i32,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo } fails { osh.sys.SysError } {
+    st.core.private_fds.reserve_restore_target(target)
+    if osh.sys.FdIo.fd_valid(target) {
+        let orig_clo = osh.sys.FdIo.get_cloexec(target)?
+        let min_fd = st.core.private_fds.next_min_fd()
+        let bkp = osh.sys.FdIo.dup_above(target, min_fd, true)?
+        st.core.private_fds.register_private(bkp)
+        frame.entries.push(SavedFd { target, backup: .Some(bkp), orig_cloexec: orig_clo })
+    } else {
+        frame.entries.push(SavedFd { target, backup: .None, orig_cloexec: false })
+    }
+}
+
+/// Restores all saved FDs in LIFO order and releases reservations.
+pub fn SavedFdFrame.restore(
+    mut frame: SavedFdFrame,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo } {
+    let i = frame.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = frame.entries[i]
+        match e.backup {
+            .Some(bkp) => {
+                let _ = try { osh.sys.FdIo.dup2(bkp, e.target)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.set_cloexec(e.target, e.orig_cloexec)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(bkp)? } catch { _ => () }
+                st.core.private_fds.unregister_private(bkp)
+            },
+            .None => {
+                let _ = try { osh.sys.FdIo.close(e.target)? } catch { _ => () }
+            },
+        }
+        st.core.private_fds.release_restore_target(e.target)
+    }
+    frame.entries.clear()
+}
+
+pub fn apply_redirs(
+    u: osh.hir.HirUnit,
+    redir_ids: Vec<osh.hir.RedirId>,
+    mut st: osh.state.ShellState,
+    move save_into: Option<SavedFdFrame>,
+) -> (bool, Option<SavedFdFrame>) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let frame_opt = save_into
+    for rid in redir_ids {
+        let r = u.redirs[rid.idx()]
+        let target_fd = match r.fd {
+            .Some(f) => f,
+            .None => match r.op {
+                .Read | .ReadWrite | .DupIn | .HereDoc { .. } | .HereString => 0,
+                _ => 1,
+            },
+        }
+        if !st.core.private_fds.check_user_fd(target_fd) {
+            osh.sys.write_stderr("${target_fd}: Bad file descriptor\n")
+            return (false, frame_opt)
+        }
+        let expanded = match expand_word_scalar(u, r.target, mut st) {
+            .Some(v) => v,
+            .None => return (false, frame_opt),
+        }
+        // Save displaced FD before mutating if caller wants rollback
+        let taken = std.mem.replace(mut frame_opt, .None)
+        if taken is .Some(fr) {
+            let saved_ok = try {
+                save_target_fd(mut fr, target_fd, mut st)?
+                true
+            } catch {
+                osh.sys.SysError { kind, .. } => {
+                    osh.sys.write_stderr("redirect error: ${kind.message()}\n")
+                    false
+                },
+            }
+            if !saved_ok { return (false, .Some(fr)) }
+            frame_opt = .Some(move fr)
+        }
+        let ok = apply_one_redir(target_fd, r.op, expanded, st)
+        if !ok { return (false, frame_opt) }
+    }
+    (true, frame_opt)
+}
+
+priv fn apply_one_redir(
+    target_fd: i32,
+    op: osh.hir.RedirOp,
+    arg: osh.core.ByteStr,
+    st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo } {
+    match op {
+        .Read => open_and_dup(target_fd, arg, osh.sys.O_RDONLY),
+        .Write => {
+            if st.core.options.noclobber {
+                let flags = osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_EXCL
+                open_and_dup(target_fd, arg, flags)
+            } else {
+                open_and_dup(target_fd, arg, osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC)
+            }
+        },
+        .Clobber => open_and_dup(target_fd, arg, osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC),
+        .Append => open_and_dup(target_fd, arg, osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_APPEND),
+        .ReadWrite => open_and_dup(target_fd, arg, osh.sys.O_RDWR | osh.sys.O_CREAT),
+        .DupIn | .DupOut => {
+            if arg.eq_str("-") {
+                let _ = try { osh.sys.FdIo.close(target_fd)? } catch { _ => () }
+                return true
+            }
+            let parsed_fd: Option<i64> = try { std.num.parse_i64(arg.to_str_lossy().trim())? }
+            let src_fd = match parsed_fd {
+                .Some(n) => n.to_i32(),
+                .None => {
+                    osh.sys.write_stderr("${arg.to_str_lossy()}: ambiguous redirect\n")
+                    return false
+                },
+            }
+            if !st.core.private_fds.check_user_fd(src_fd) || !osh.sys.FdIo.fd_valid(src_fd) {
+                osh.sys.write_stderr("${src_fd}: Bad file descriptor\n")
+                return false
+            }
+            if src_fd != target_fd {
+                try {
+                    osh.sys.FdIo.dup2(src_fd, target_fd)?
+                } catch {
+                    osh.sys.SysError { kind, .. } => {
+                        osh.sys.write_stderr("${src_fd}: ${kind.message()}\n")
+                        return false
+                    },
+                }
+            }
+            let _ = try { osh.sys.FdIo.set_cloexec(target_fd, false)? } catch { _ => () }
+            true
+        },
+        .HereDoc { .. } => {
+            let p = try { osh.sys.FdIo.pipe(false)? } catch {
+                osh.sys.SysError { kind, .. } => {
+                    osh.sys.write_stderr("heredoc pipe: ${kind.message()}\n")
+                    return false
+                },
+            }
+            let _ = try { osh.sys.write_all(p.write_fd, arg.as_slice())? } catch { _ => () }
+            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+            let ok = try {
+                if p.read_fd != target_fd {
+                    osh.sys.FdIo.dup2(p.read_fd, target_fd)?
+                    osh.sys.FdIo.close(p.read_fd)?
+                }
+                true
+            } catch {
+                osh.sys.SysError { kind, .. } => {
+                    osh.sys.write_stderr("heredoc dup2: ${kind.message()}\n")
+                    false
+                },
+            }
+            ok
+        },
+        .HereString => apply_here_string(target_fd, arg),
+    }
+}
+
+priv fn open_and_dup(target_fd: i32, path: osh.core.ByteStr, flags: i32) -> bool needs { osh.sys.FdIo } {
+    let fd = try {
+        osh.sys.FdIo.open(path.as_slice(), flags, 0o666u32)?
+    } catch {
+        osh.sys.SysError { kind, .. } => {
+            osh.sys.write_stderr("${path.to_str_lossy()}: ${kind.message()}\n")
+            return false
+        },
+    }
+    if fd != target_fd {
+        let ok = try {
+            osh.sys.FdIo.dup2(fd, target_fd)?
+            osh.sys.FdIo.close(fd)?
+            true
+        } catch {
+            osh.sys.SysError { kind, .. } => {
+                let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+                osh.sys.write_stderr("${path.to_str_lossy()}: ${kind.message()}\n")
+                false
+            },
+        }
+        return ok
+    }
+    true
+}

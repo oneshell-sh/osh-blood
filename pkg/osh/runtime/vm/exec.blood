@@ -1,0 +1,651 @@
+namespace osh.vm
+
+/// Searches `PATH` (or POSIX default path if `use_default_path`) for an executable file.
+pub fn find_in_path(
+    cmd: [u8],
+    st: osh.state.ShellState,
+    use_default_path: bool,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    let cb = osh.core.ByteStr.from_bytes(cmd)
+    if cb.contains_byte('/') {
+        if osh.sys.FsOps.access(cmd, osh.sys.X_OK) {
+            return .Some(move cb)
+        }
+        return .None
+    }
+    let path_str = if use_default_path {
+        osh.core.ByteStr.from_str("/bin:/usr/bin")
+    } else {
+        st.core.scopes.get_str("PATH") ?? osh.core.ByteStr.from_str("/bin:/usr/bin")
+    }
+    let pb = path_str.as_slice()
+    let start: u64 = 0
+    for i in 0..=pb.len {
+        if i == pb.len || pb[i] == ':' {
+            let dir = if i == start {
+                osh.core.ByteStr.from_str(".")
+            } else {
+                osh.core.ByteStr.from_bytes(pb[start..i])
+            }
+            let cand = dir
+            if cand.len() > 0 && cand.byte_at(cand.len() - 1) != '/' {
+                cand.push_byte('/')
+            }
+            cand.push_slice(cmd)
+            if osh.sys.FsOps.access(cand.as_slice(), osh.sys.X_OK) {
+                return .Some(move cand)
+            }
+            start = i + 1
+        }
+    }
+    .None
+}
+
+priv fn close_private_fds(st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    for fd in st.core.private_fds.live_privates {
+        let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+    }
+}
+
+priv fn reset_signals_for_child() needs { osh.sys.SignalOps } {
+    osh.sys.SignalOps.clear_pending()
+}
+
+/// Replaces the current process with `argv[0]` via `execve`, returning exit code on failure.
+pub fn exec_external_here(
+    argv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+    use_default_path: bool,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if argv.len() == 0 { return 0u8 }
+    let prog = argv[0].as_slice()
+    let path = match find_in_path(prog, st, use_default_path) {
+        .Some(p) => p,
+        .None => {
+            osh.sys.write_stderr("${argv[0].to_str_lossy()}: command not found\n")
+            return 127u8
+        },
+    }
+    let envp = st.core.scopes.exported_env_pairs()
+    for kv in extra_env { envp.push(kv.clone()) }
+    close_private_fds(st)
+    reset_signals_for_child()
+    let err = osh.sys.ProcessOps.execve(path.as_slice(), argv, envp)
+    // Fallback for scripts lacking a shebang (`ENOEXEC`)
+    if err.kind is .ExecFormat {
+        let sh_argv: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("/bin/sh"), path.clone()]
+        for i in 1..argv.len() { sh_argv.push(argv[i].clone()) }
+        let _ = osh.sys.ProcessOps.execve("/bin/sh", sh_argv, st.core.scopes.exported_env_pairs())
+    }
+    osh.sys.write_stderr("${path.to_str_lossy()}: ${err.kind.message()}\n")
+    if err.kind is .NotFound { 127u8 } else { 126u8 }
+}
+
+/// Executes a simple command (`assigns`, `words`, `redirs`).
+pub fn exec_simple(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let .Simple { assigns, words, redirs, .. } = u.stmts[sid.idx()] else { return .None }
+    // Expand words first
+    let argv: Vec<osh.core.ByteStr> = []
+    for wid in words {
+        match expand_word_to_fields(u, wid, mut st) {
+            .Some(fields) => {
+                for f in fields { argv.push(f.clone()) }
+            },
+            .None => {
+                if st.core.exit_requested is .Some(ec) {
+                    return .Some(.Exit(ec))
+                }
+                return .None
+            },
+        }
+    }
+    // Assignment-only command updates current shell state
+    if argv.len() == 0 {
+        let frame_opt: Option<SavedFdFrame> = if redirs.len() > 0 { .Some(SavedFdFrame.new()) } else { .None }
+        let (rok, f2) = apply_redirs(u, redirs, mut st, frame_opt)
+        if !rok {
+            if f2 is .Some(fr) { fr.restore(mut st) }
+            st.core.last_status = 1u8
+            return .None
+        }
+        for a in assigns {
+            if !apply_bash_assign(u, a, mut st) {
+                if f2 is .Some(fr) { fr.restore(mut st) }
+                if st.core.exit_requested is .Some(ec) {
+                    return .Some(.Exit(ec))
+                }
+                return .None
+            }
+        }
+        if f2 is .Some(fr) { fr.restore(mut st) }
+        return .None
+    }
+    // Print xtrace if enabled
+    if st.core.options.xtrace {
+        let ps4 = st.core.scopes.get_str("PS4") ?? osh.core.ByteStr.from_str("+ ")
+        let trace = ps4
+        let first = true
+        for arg in argv {
+            if !first { trace.push_byte(' ') }
+            first = false
+            trace.push_other(osh.core.posix_quote_if_needed(arg.as_slice()))
+        }
+        trace.push_byte('\n')
+        let _ = try { osh.sys.write_all(2, trace.as_slice())? } catch { _ => () }
+    }
+    // Expand prefix assignments into temporary overlay pairs
+    let extra_env: Vec<osh.core.ByteStr> = []
+    for a in assigns {
+        match expand_assign_value(u, a.value, mut st) {
+            .Some(val) => {
+                let kv = a.name.clone()
+                kv.push_byte('=')
+                kv.push_other(val)
+                extra_env.push(move kv)
+            },
+            .None => {
+                if st.core.exit_requested is .Some(ec) {
+                    return .Some(.Exit(ec))
+                }
+                return .None
+            },
+        }
+    }
+    let cmd_name = argv[0].as_slice()
+    // 1. Check special builtins
+    if osh.builtins.lookup_builtin(cmd_name) is .Some(bk) {
+        if osh.builtins.is_special_builtin(bk) {
+            return run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false)
+        }
+    }
+    // 2. Check shell functions
+    if st.core.functions.contains(argv[0]) {
+        return run_function_with_redirs(u, argv, redirs, mut st)
+    }
+    // 3. Check regular builtins
+    if osh.builtins.lookup_builtin(cmd_name) is .Some(bk) {
+        return run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false)
+    }
+    // 4. External command
+    let pid = try { osh.sys.ProcessOps.fork()? } catch {
+        osh.sys.SysError { kind, .. } => {
+            osh.sys.write_stderr("fork: ${kind.message()}\n")
+            st.core.last_status = 1u8
+            return .None
+        },
+    }
+    if pid == 0 {
+        let (rok, _) = apply_redirs(u, redirs, mut st, .None)
+        if !rok { osh.sys.ProcessOps.exit_raw(1) }
+        let code = exec_external_here(argv, extra_env, st, false)
+        osh.sys.ProcessOps.exit_raw(code.to_i32())
+    }
+    let wres = try { osh.sys.ProcessOps.waitpid(pid, false)? } catch {
+        _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
+    }
+    st.core.last_status = wait_status_code(wres.status)
+    .None
+}
+
+priv fn wait_status_code(ws: osh.sys.WaitStatus) -> u8 {
+    match ws {
+        .Exited(c) => c,
+        .Signaled(sig) => (128 + sig).to_u8(),
+        _ => 1u8,
+    }
+}
+
+priv fn run_builtin_with_redirs(
+    u: osh.hir.HirUnit,
+    bk: osh.builtins.BuiltinKind,
+    argv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
+    redirs: Vec<osh.hir.RedirId>,
+    mut st: osh.state.ShellState,
+    use_default_path: bool,
+    under_command: bool,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let is_exec = bk is .Exec && argv.len() > 1
+    let frame_opt: Option<SavedFdFrame> = if redirs.len() > 0 && !is_exec {
+        .Some(SavedFdFrame.new())
+    } else {
+        .None
+    }
+    let (rok, f2) = apply_redirs(u, redirs, mut st, frame_opt)
+    if !rok {
+        if f2 is .Some(fr) { fr.restore(mut st) }
+        st.core.last_status = 1u8
+        return .None
+    }
+    let args: Vec<osh.core.ByteStr> = []
+    for i in 1..argv.len() { args.push(argv[i].clone()) }
+    // Apply prefix assignments for the builtin call (persist for special builtins, restore for regular ones).
+    let persist_env = osh.builtins.is_special_builtin(bk)
+    let saved_env: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> = []
+    for kv in extra_env {
+        if kv.find_byte('=', 0) is .Some(eq) {
+            let k = kv.slice(0, eq)
+            let v = kv.slice(eq + 1, kv.len())
+            if !persist_env {
+                let prev = st.core.scopes.get_value(k)
+                saved_env.push((k.clone(), move prev))
+            }
+            let _ = try { st.core.scopes.set_var(k, move v, persist_env || st.core.options.allexport)? } catch {
+                osh.state.VarError { name, msg } => {
+                    osh.sys.write_stderr("${name}: ${msg}\n")
+                },
+            }
+        }
+    }
+    let outcome = osh.builtins.run_builtin(bk, args, mut st)
+    if !persist_env {
+        let si = saved_env.len()
+        while si > 0 {
+            si -= 1
+            let k = saved_env[si].0.clone()
+            let prev_opt = saved_env[si].1.clone()
+            match prev_opt {
+                .Some(pv) => {
+                    let _ = try { st.core.scopes.set_var(k, move pv, st.core.options.allexport)? } catch { _ => () }
+                },
+                .None => {
+                    let _ = try { st.core.scopes.unset_var(k)? } catch { _ => () }
+                },
+            }
+        }
+    }
+    let cf: Option<osh.builtins.ControlFlow> = match outcome {
+        .Done(code) => {
+            st.core.last_status = code
+            if code != 0u8 && osh.builtins.is_special_builtin(bk) && !under_command && !st.core.options.interactive {
+                match bk {
+                    .Shift | .Set | .Unset | .Export | .Readonly | .Trap => {
+                        st.core.exit_requested = .Some(code)
+                        if f2 is .Some(fr) { fr.restore(mut st) }
+                        return .Some(.Exit(code))
+                    },
+                    _ => (),
+                }
+            }
+            .None
+        },
+        .Control(ctrl) => .Some(ctrl),
+        .NeedEval(src) => {
+            let unit = try {
+                osh.parse.parse_script(src.as_slice())?
+            } catch {
+                osh.parse.ParseError { diag } => {
+                    osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
+                    st.core.last_status = 2u8
+                    if f2 is .Some(fr) { fr.restore(mut st) }
+                    if !under_command && !st.core.options.interactive {
+                        st.core.exit_requested = .Some(2u8)
+                        return .Some(.Exit(2u8))
+                    }
+                    return .None
+                },
+            }
+            if !st.core.options.noexec {
+                let chunk = compile_hir(unit, unit.root)
+                match exec_bytecode(unit, chunk, mut st) {
+                    .Some(.Exit(code)) => {
+                        st.core.exit_requested = .Some(code)
+                        st.core.last_status = code
+                    },
+                    .Some(.Return(code)) => {
+                        st.core.last_status = code
+                    },
+                    .Some(other) => {
+                        if f2 is .Some(fr) { fr.restore(mut st) }
+                        return .Some(other)
+                    },
+                    .None => (),
+                }
+            } else {
+                st.core.last_status = 0u8
+            }
+            .None
+        },
+        .NeedSource { path, args: sargs } => {
+            let resolved: Option<osh.core.ByteStr> = if path.contains_byte('/') {
+                .Some(path.clone())
+            } else {
+                find_in_path(path.as_slice(), st, false)
+            }
+            match resolved {
+                .Some(rp) => {
+                    let fd = try { osh.sys.FdIo.open(rp.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
+                        osh.sys.SysError { kind, .. } => {
+                            osh.sys.write_stderr(".: ${path.to_str_lossy()}: ${kind.message()}\n")
+                            st.core.last_status = 1u8
+                            if f2 is .Some(fr) { fr.restore(mut st) }
+                            return .None
+                        },
+                    }
+                    let content = try { osh.sys.read_all(fd)? } catch { _ => osh.core.ByteStr.empty() }
+                    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+                    let saved_params: Vec<osh.core.ByteStr> = []
+                    if sargs.len() > 0 {
+                        let cur = st.core.scopes.current_pos_params()
+                        for i in 0..cur.len() { saved_params.push(cur[i].clone()) }
+                        st.core.scopes.set_pos_params(sargs)
+                    }
+                    let rc = eval_script(mut st, content.as_slice())
+                    if saved_params.len() > 0 {
+                        st.core.scopes.set_pos_params(move saved_params)
+                    }
+                    st.core.last_status = rc
+                },
+                .None => {
+                    osh.sys.write_stderr(".: ${path.to_str_lossy()}: not found\n")
+                    st.core.last_status = 1u8
+                },
+            }
+            .None
+        },
+        .NeedExec { argv: eargv } => {
+            let code = exec_external_here(eargv, extra_env, st, false)
+            .Some(.Exit(code))
+        },
+        .NeedCommand { use_default_path: udp, mode, argv: cargv } => {
+            match mode {
+                .ShortPrint => {
+                    let found_any = false
+                    for cname in cargv {
+                        if osh.builtins.lookup_builtin(cname.as_slice()).is_some() || st.core.functions.contains(cname) {
+                            let line = cname.clone()
+                            line.push_byte('\n')
+                            let _ = try { osh.sys.write_all(1, line.as_slice())? } catch { _ => () }
+                            found_any = true
+                        } else if find_in_path(cname.as_slice(), st, udp) is .Some(p) {
+                            p.push_byte('\n')
+                            let _ = try { osh.sys.write_all(1, p.as_slice())? } catch { _ => () }
+                            found_any = true
+                        }
+                    }
+                    st.core.last_status = if found_any { 0u8 } else { 127u8 }
+                },
+                .LongPrint => {
+                    let found_any = false
+                    for cname in cargv {
+                        if osh.builtins.lookup_builtin(cname.as_slice()).is_some() {
+                            osh.sys.write_stdout("${cname.to_str_lossy()} is a shell builtin\n")
+                            found_any = true
+                        } else if st.core.functions.contains(cname) {
+                            osh.sys.write_stdout("${cname.to_str_lossy()} is a shell function\n")
+                            found_any = true
+                        } else if find_in_path(cname.as_slice(), st, udp) is .Some(p) {
+                            osh.sys.write_stdout("${cname.to_str_lossy()} is ${p.to_str_lossy()}\n")
+                            found_any = true
+                        } else {
+                            osh.sys.write_stdout("${cname.to_str_lossy()}: not found\n")
+                        }
+                    }
+                    st.core.last_status = if found_any { 0u8 } else { 127u8 }
+                },
+                .Run => {
+                    if cargv.len() > 0 {
+                        if osh.builtins.lookup_builtin(cargv[0].as_slice()) is .Some(b2) {
+                            if f2 is .Some(fr) { fr.restore(mut st) }
+                            return run_builtin_with_redirs(u, b2, cargv, extra_env, [], mut st, udp, true)
+                        }
+                        let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
+                        if pid == 0 {
+                            let code = exec_external_here(cargv, extra_env, st, udp || use_default_path)
+                            osh.sys.ProcessOps.exit_raw(code.to_i32())
+                        }
+                        if pid > 0 {
+                            let wres = try { osh.sys.ProcessOps.waitpid(pid, false)? } catch {
+                                _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
+                            }
+                            st.core.last_status = wait_status_code(wres.status)
+                        } else {
+                            st.core.last_status = 1u8
+                        }
+                    }
+                },
+            }
+            .None
+        },
+        .NeedType { argv: targv } => {
+            let found_all = true
+            for cname in targv {
+                if osh.builtins.lookup_builtin(cname.as_slice()).is_some() {
+                    osh.sys.write_stdout("${cname.to_str_lossy()} is a shell builtin\n")
+                } else if st.core.functions.contains(cname) {
+                    osh.sys.write_stdout("${cname.to_str_lossy()} is a shell function\n")
+                } else if find_in_path(cname.as_slice(), st, false) is .Some(p) {
+                    osh.sys.write_stdout("${cname.to_str_lossy()} is ${p.to_str_lossy()}\n")
+                } else {
+                    osh.sys.write_stdout("${cname.to_str_lossy()}: not found\n")
+                    found_all = false
+                }
+            }
+            st.core.last_status = if found_all { 0u8 } else { 1u8 }
+            .None
+        },
+        .NeedArith(exprs) => {
+            st.core.last_status = exec_let_builtin(exprs, mut st)
+            .None
+        },
+    }
+    if f2 is .Some(fr) { fr.restore(mut st) }
+    cf
+}
+
+priv fn run_function_with_redirs(
+    u: osh.hir.HirUnit,
+    argv: Vec<osh.core.ByteStr>,
+    redirs: Vec<osh.hir.RedirId>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let entry_unit: osh.hir.HirUnit = match st.core.functions.get_view(argv[0]) {
+        .Some(fe) => fe.unit.clone(),
+        .None => return .None,
+    }
+    let entry_body: osh.hir.StmtId = match st.core.functions.get_view(argv[0]) {
+        .Some(fe) => fe.body,
+        .None => return .None,
+    }
+    let frame_opt: Option<SavedFdFrame> = if redirs.len() > 0 { .Some(SavedFdFrame.new()) } else { .None }
+    let (rok, f2) = apply_redirs(u, redirs, mut st, frame_opt)
+    if !rok {
+        if f2 is .Some(fr) { fr.restore(mut st) }
+        st.core.last_status = 1u8
+        return .None
+    }
+    let fargs: Vec<osh.core.ByteStr> = []
+    for i in 1..argv.len() { fargs.push(argv[i].clone()) }
+    st.core.scopes.push_frame(fargs)
+    st.core.func_depth += 1
+    let chunk = compile_hir(entry_unit, entry_body)
+    let cf = exec_bytecode(entry_unit, chunk, mut st)
+    st.core.func_depth -= 1
+    st.core.scopes.pop_frame()
+    if f2 is .Some(fr) { fr.restore(mut st) }
+    match cf {
+        .Some(.Return(code)) => {
+            st.core.last_status = code
+            .None
+        },
+        other => other,
+    }
+}
+
+/// Runs a multi-stage pipeline with proper pipe FD closure and optional negation / pipefail.
+pub fn exec_pipeline(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let .Pipeline { stages, negated } = u.stmts[sid.idx()] else { return }
+    let n = stages.len()
+    if n == 0 { return }
+    if n == 1 {
+        if negated {
+            let old = st.core.suppress_errexit
+            st.core.suppress_errexit = true
+            let chunk = compile_hir(u, stages[0])
+            let _ = exec_bytecode(u, chunk, mut st)
+            st.core.suppress_errexit = old
+            st.core.last_status = if st.core.last_status == 0u8 { 1u8 } else { 0u8 }
+        }
+        return
+    }
+    let pids: Vec<i32> = []
+    let prev_read: Option<i32> = .None
+    for i in 0..n {
+        let is_last = i + 1 == n
+        let next_pipe: Option<osh.sys.PipeFds> = if !is_last {
+            try { .Some(osh.sys.FdIo.pipe(false)?) } catch { _ => .None }
+        } else {
+            .None
+        }
+        let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
+        if pid == 0 {
+            if prev_read is .Some(pr) {
+                let _ = try { osh.sys.FdIo.dup2(pr, 0)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+            }
+            if next_pipe is .Some(np) {
+                let _ = try { osh.sys.FdIo.close(np.read_fd)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.dup2(np.write_fd, 1)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
+            }
+            st.core.subshell_depth += 1
+            let chunk = compile_hir(u, stages[i])
+            let cf = exec_bytecode(u, chunk, mut st)
+            let code = match cf {
+                .Some(.Exit(c)) => c,
+                .Some(.Return(c)) => c,
+                _ => st.core.last_status,
+            }
+            osh.sys.ProcessOps.exit_raw(code.to_i32())
+        }
+        if prev_read is .Some(pr) {
+            let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+        }
+        prev_read = match next_pipe {
+            .Some(np) => {
+                let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
+                .Some(np.read_fd)
+            },
+            .None => .None,
+        }
+        if pid > 0 { pids.push(pid) }
+    }
+    let last_code: u8 = 0u8
+    let any_fail: u8 = 0u8
+    let pstat: Vec<osh.core.ByteStr> = []
+    for p in pids {
+        let wres = try { osh.sys.ProcessOps.waitpid(p, false)? } catch {
+            _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
+        }
+        let c = wait_status_code(wres.status)
+        if c != 0u8 { any_fail = c }
+        last_code = c
+        let cb = osh.core.ByteStr.empty()
+        cb.push_u64(c.to_u64())
+        pstat.push(move cb)
+    }
+    let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("PIPESTATUS"), pstat, false, false)? } catch { _ => () }
+    let raw = if st.core.options.pipefail && any_fail != 0u8 { any_fail } else { last_code }
+    st.core.last_status = if negated {
+        if raw == 0u8 { 1u8 } else { 0u8 }
+    } else {
+        raw
+    }
+}
+
+pub fn exec_subshell(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let .Subshell { body, redirs } = u.stmts[sid.idx()] else { return }
+    let pid = try { osh.sys.ProcessOps.fork()? } catch {
+        _ => { st.core.last_status = 1u8; return },
+    }
+    if pid == 0 {
+        let (rok, _) = apply_redirs(u, redirs, mut st, .None)
+        if !rok { osh.sys.ProcessOps.exit_raw(1) }
+        st.core.subshell_depth += 1
+        let chunk = compile_hir(u, body)
+        let cf = exec_bytecode(u, chunk, mut st)
+        let code = match cf {
+            .Some(.Exit(c)) => c,
+            .Some(.Return(c)) => c,
+            _ => st.core.last_status,
+        }
+        osh.sys.ProcessOps.exit_raw(code.to_i32())
+    }
+    let wres = try { osh.sys.ProcessOps.waitpid(pid, false)? } catch {
+        _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
+    }
+    st.core.last_status = wait_status_code(wres.status)
+}
+
+pub fn exec_background(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let pid = try { osh.sys.ProcessOps.fork()? } catch {
+        _ => { st.core.last_status = 1u8; return },
+    }
+    if pid == 0 {
+        if !st.core.options.interactive {
+            let _ = open_and_dup(0, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_RDONLY)
+        }
+        st.core.subshell_depth += 1
+        let chunk = compile_hir(u, sid)
+        let cf = exec_bytecode(u, chunk, mut st)
+        let code = match cf {
+            .Some(.Exit(c)) => c,
+            _ => st.core.last_status,
+        }
+        osh.sys.ProcessOps.exit_raw(code.to_i32())
+    }
+    st.core.last_bg_pid = pid
+    st.session.bg_pids.push(pid)
+    st.core.last_status = 0u8
+}
+
+pub fn dispatch_pending_traps(mut st: osh.state.ShellState) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let mask = osh.sys.SignalOps.take_pending()
+    if mask == 0 { return }
+    let saved_status = st.core.last_status
+    for sig in 1..=63 {
+        let bit = 1u64 << (sig - 1)
+        if (mask & bit) != 0 {
+            let act_opt: Option<osh.core.ByteStr> = match st.core.traps.get_view(sig.to_i32()) {
+                .Some(a) if !a.is_empty() => .Some(osh.core.ByteStr.from_bytes(a.as_slice())),
+                _ => .None,
+            }
+            if act_opt is .Some(action) {
+                let _ = eval_script(mut st, action.as_slice())
+            }
+        }
+    }
+    st.core.last_status = saved_status
+}
+
+pub fn run_exit_trap(mut st: osh.state.ShellState, exit_code: u8) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let action_opt: Option<osh.core.ByteStr> = match st.core.traps.remove(0) {
+        .Some(a) if !a.is_empty() => .Some(move a),
+        _ => .None,
+    }
+    match action_opt {
+        .Some(action) => {
+            st.core.last_status = exit_code
+            let _ = eval_script(mut st, action.as_slice())
+            exit_code
+        },
+        .None => exit_code,
+    }
+}

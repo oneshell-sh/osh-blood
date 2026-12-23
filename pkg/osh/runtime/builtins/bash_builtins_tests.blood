@@ -1,0 +1,168 @@
+namespace osh.builtins
+
+priv fn mk_state(cwd: str) -> osh.state.ShellState {
+    osh.state.ShellState.new(
+        .Bash,
+        osh.core.ByteStr.from_str("osh"),
+        1234,
+        osh.core.ByteStr.from_str(cwd),
+    )
+}
+
+priv fn bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+/// In-memory single-stream `FdIo` mock that yields fixed input bytes for `read`.
+layer MockReadFdIo: osh.sys.FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { 3 }
+    fn close(_fd: i32) fails { osh.sys.SysError } {}
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0 }
+    fn write(_fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } { buf.len }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 3 }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 3, write_fd: 4 } }
+    fn isatty(fd: i32) -> bool { fd == 9 }
+}
+
+test "lookup_builtin recognizes bash builtins" {
+    assert lookup_builtin("declare") is .Some(.Declare)
+    assert lookup_builtin("typeset") is .Some(.Declare)
+    assert lookup_builtin("shopt") is .Some(.Shopt)
+    assert lookup_builtin("let") is .Some(.Let)
+    assert lookup_builtin("pushd") is .Some(.Pushd)
+    assert lookup_builtin("popd") is .Some(.Popd)
+    assert lookup_builtin("dirs") is .Some(.Dirs)
+    assert !is_special_builtin(.Declare)
+    assert !is_special_builtin(.Shopt)
+    assert !is_special_builtin(.Let)
+}
+
+test "read handles flags -r -d -n -t and default REPLY without hanging" {
+    provide { MockReadFdIo } {
+        let st = mk_state("/")
+        // Immediate EOF sets REPLY to empty and returns 1 without hanging.
+        assert builtin_read([], mut st) == 1u8
+        assert st.core.scopes.get_str("REPLY") is .Some(r) && r.eq_str("")
+        // -r and custom -d delimiter (including empty NUL delimiter).
+        assert builtin_read([bs("-rd"), bs("")], mut st) == 1u8
+        assert builtin_read([bs("-d"), bs("|"), bs("x")], mut st) == 1u8
+        // -n 0 succeeds on valid fd, fails on negative count.
+        assert builtin_read([bs("-n"), bs("0")], mut st) == 0u8
+        assert builtin_read([bs("-n"), bs("-1")], mut st) == 1u8
+        // -t 0 returns 1 immediately; -t -3 errors; invalid timeout errors.
+        assert builtin_read([bs("-t"), bs("0")], mut st) == 1u8
+        assert builtin_read([bs("-t"), bs("-3")], mut st) == 1u8
+        assert builtin_read([bs("-t"), bs("abc")], mut st) == 1u8
+        // Invalid fd fails cleanly.
+        assert builtin_read([bs("-u"), bs("99")], mut st) == 1u8
+        // -u 3 valid mock fd reaches EOF cleanly.
+        assert builtin_read([bs("-u"), bs("3"), bs("v")], mut st) == 1u8
+    }
+}
+
+layer TtyFdIo: osh.sys.FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { 3 }
+    fn close(_fd: i32) fails { osh.sys.SysError } {}
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0 }
+    fn write(_fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } { buf.len }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 2 }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 3, write_fd: 4 } }
+    fn isatty(_fd: i32) -> bool { true }
+}
+
+test "read -t returns 142 immediately on tty without blocking" {
+    provide { TtyFdIo } {
+        let st = mk_state("/")
+        assert builtin_read([bs("-t"), bs("1"), bs("a")], mut st) == 142u8
+    }
+}
+
+test "printf -v stores formatted output into variable" {
+    provide { osh.sys.FdIo.Null } {
+        let st = mk_state("/")
+        assert builtin_printf_state([bs("-v"), bs("out"), bs("hi %s=%d"), bs("k"), bs("42")], mut st) == 0u8
+        assert st.core.scopes.get_str("out") is .Some(v) && v.eq_str("hi k=42")
+        assert builtin_printf_state([bs("-vmsg"), bs("%q"), bs("a b")], mut st) == 0u8
+        assert st.core.scopes.get_str("msg") is .Some(v2) && v2.eq_str("a\\ b")
+        assert builtin_printf_state([bs("-v")], mut st) == 2u8
+        assert builtin_printf_state([bs("-v"), bs("1bad"), bs("x")], mut st) == 1u8
+    }
+}
+
+test "shopt sets unsets queries and bridges -o options" {
+    provide { osh.sys.FdIo.Null } {
+        let st = mk_state("/")
+        assert builtin_shopt([bs("-q"), bs("nullglob")], mut st) == 1u8
+        assert builtin_shopt([bs("-s"), bs("nullglob"), bs("globstar")], mut st) == 0u8
+        assert st.core.shopt.nullglob
+        assert st.core.shopt.globstar
+        assert builtin_shopt([bs("-q"), bs("nullglob")], mut st) == 0u8
+        assert builtin_shopt([bs("-u"), bs("nullglob")], mut st) == 0u8
+        assert !st.core.shopt.nullglob
+        assert builtin_shopt([bs("-o"), bs("-s"), bs("pipefail")], mut st) == 0u8
+        assert st.core.options.pipefail
+        assert builtin_shopt([bs("-qo"), bs("pipefail")], mut st) == 0u8
+        assert builtin_shopt([bs("-o"), bs("-u"), bs("pipefail")], mut st) == 0u8
+        assert !st.core.options.pipefail
+        assert builtin_shopt([bs("-s"), bs("no_such_opt")], mut st) == 1u8
+        assert builtin_shopt([bs("-s"), bs("-u"), bs("nullglob")], mut st) == 1u8
+        assert builtin_shopt([bs("-p")], mut st) == 0u8
+    }
+}
+
+test "declare handles -i -r -x -l -u -p and + clearing" {
+    provide { osh.sys.FdIo.Null } {
+        let st = mk_state("/")
+        assert builtin_declare([bs("-l"), bs("lo=AbCdE")], mut st) == 0u8
+        assert st.core.scopes.get_str("lo") is .Some(v) && v.eq_str("abcde")
+        assert builtin_declare([bs("-u"), bs("up=AbCdE")], mut st) == 0u8
+        assert st.core.scopes.get_str("up") is .Some(v) && v.eq_str("ABCDE")
+        assert builtin_declare([bs("-i"), bs("num=10")], mut st) == 0u8
+        assert builtin_declare([bs("num+=5")], mut st) == 0u8
+        assert st.core.scopes.get_str("num") is .Some(v) && v.eq_str("15")
+        assert builtin_declare([bs("-x"), bs("ex=val")], mut st) == 0u8
+        assert st.core.scopes.lookup_cell(bs("ex")) is .Some(c) && c.attrs.exported
+        assert builtin_declare([bs("+x"), bs("ex")], mut st) == 0u8
+        assert st.core.scopes.lookup_cell(bs("ex")) is .Some(c) && !c.attrs.exported
+        assert builtin_declare([bs("-r"), bs("ro=locked")], mut st) == 0u8
+        assert builtin_declare([bs("ro=nope")], mut st) == 1u8
+        assert st.core.scopes.get_str("ro") is .Some(v) && v.eq_str("locked")
+        assert builtin_declare([bs("-p"), bs("ro")], mut st) == 0u8
+        assert builtin_declare([bs("-p"), bs("missing_var")], mut st) == 1u8
+    }
+}
+
+test "let returns NeedArith outcome and Done(1) when empty" {
+    assert builtin_let([]) is .Done(1u8)
+    assert builtin_let([bs("x=1+2")]) is .NeedArith(_)
+}
+
+test "pushd popd dirs manage dirstack and cwd" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null } {
+        let st = mk_state("/start")
+        assert builtin_popd([], mut st) == 1u8
+        assert builtin_pushd([bs("/alpha")], mut st) == 0u8
+        assert st.session.logical_cwd.eq_str("/alpha")
+        assert st.core.dirstack.len() == 1
+        assert st.core.scopes.get_str("OLDPWD") is .Some(o) && o.eq_str("/start")
+        assert st.core.scopes.get_str("PWD") is .Some(p) && p.eq_str("/alpha")
+        assert builtin_pushd([bs("sub")], mut st) == 0u8
+        assert st.session.logical_cwd.eq_str("/alpha/sub")
+        assert st.core.dirstack.len() == 2
+        assert builtin_pushd([], mut st) == 0u8
+        assert st.session.logical_cwd.eq_str("/alpha")
+        assert builtin_dirs([bs("-v")], mut st) == 0u8
+        assert builtin_popd([], mut st) == 0u8
+        assert st.session.logical_cwd.eq_str("/alpha/sub")
+        assert builtin_dirs([bs("-c")], mut st) == 0u8
+        assert st.core.dirstack.len() == 0
+    }
+}

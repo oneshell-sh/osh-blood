@@ -1,0 +1,362 @@
+namespace osh.parse
+
+priv fn get_param(u: osh.hir.HirUnit, word_idx: u64) -> osh.hir.ParamExpand fails { ParseError } {
+    let wid: osh.hir.WordId = match u.stmts[u.root.idx()] {
+        .Simple { words, .. } => words[word_idx],
+        _ => fail parse_err(osh.core.Span.new(0u32, 0u32, 1u32, 1u32), "expected Simple stmt"),
+    }
+    match u.words[wid.idx()].parts[0] {
+        .Param(pe) => osh.hir.ParamExpand {
+            name: pe.name.clone(),
+            op: pe.op,
+            arg: pe.arg,
+            subscript: pe.subscript,
+            extra_arg: pe.extra_arg,
+        },
+        _ => fail parse_err(osh.core.Span.new(0u32, 0u32, 1u32, 1u32), "expected Param word part"),
+    }
+}
+
+priv fn word_lit(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    for p in u.words[wid.idx()].parts {
+        match p {
+            .Literal(b) => out.push_other(b),
+            .Quoted(b) => out.push_other(b),
+            _ => (),
+        }
+    }
+    out
+}
+
+test "parse here-string redirect" {
+    let u = parse_script("cat <<< 'hello world'")?
+    osh.hir.verify_unit(u)?
+    assert u.redirs.len() == 1
+    assert u.redirs[0].op is .HereString
+    assert word_lit(u, u.redirs[0].target).eq_str("hello world")
+
+    let u2 = parse_script("cat <<<\"$$x\"")?
+    osh.hir.verify_unit(u2)?
+    assert u2.redirs.len() == 1
+    assert u2.redirs[0].op is .HereString
+}
+
+test "parse process substitution read write nested and mid-word" {
+    let u = parse_script("diff <(echo $(echo a)) >(cat) --in=<(ls -la)")?
+    osh.hir.verify_unit(u)?
+    match u.stmts[u.root.idx()] {
+        .Simple { words, .. } => {
+            assert words.len() == 4
+            match u.words[words[1].idx()].parts[0] {
+                .ProcSubst { is_write, cmd } => {
+                    assert !is_write
+                    assert cmd.eq_str("echo $(echo a)")
+                },
+                _ => assert false,
+            }
+            match u.words[words[2].idx()].parts[0] {
+                .ProcSubst { is_write, cmd } => {
+                    assert is_write
+                    assert cmd.eq_str("cat")
+                },
+                _ => assert false,
+            }
+            let p3 = u.words[words[3].idx()].parts
+            assert p3.len() == 2
+            assert p3[1] is .ProcSubst { is_write: false, .. }
+        },
+        _ => assert false,
+    }
+
+    let ok = try { let _ = parse_script("cat <(echo oops")?; true } catch { ParseError { .. } => false }
+    assert !ok
+}
+
+test "parse conditional command operators and precedence" {
+    let u = parse_script("[[ ! ( -f a && -d b ) || -z \"$$x\" ]] >out")?
+    osh.hir.verify_unit(u)?
+    match u.stmts[u.root.idx()] {
+        .CondCmd { expr, redirs } => {
+            assert redirs.len() == 1
+            match u.conds[expr.idx()] {
+                .Or { lhs, rhs } => {
+                    match u.conds[lhs.idx()] {
+                        .Not(inner) => assert u.conds[inner.idx()] is .And { .. },
+                        _ => assert false,
+                    }
+                    match u.conds[rhs.idx()] {
+                        .Unary { op, .. } => assert op.eq_str("-z"),
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let u2 = parse_script("[[ -n a && -e b && -r c && -w d && -x e && -s f && -L g && -h h && -v i && -p j && -c k && -b l && -S m && -t 0 ]]")?
+    osh.hir.verify_unit(u2)?
+    assert u2.stmts[u2.root.idx()] is .CondCmd { .. }
+
+    let u3 = parse_script("[[ a = b && c == d && e != f && g =~ ^(x|y)$$ && h < i && j > k ]]")?
+    osh.hir.verify_unit(u3)?
+    assert u3.stmts[u3.root.idx()] is .CondCmd { .. }
+
+    let u4 = parse_script("[[ 1 -eq 1 && 2 -ne 3 && 1 -lt 2 && 2 -le 2 && 3 -gt 2 && 3 -ge 3 && a -nt b && c -ot d && e -ef f ]]")?
+    osh.hir.verify_unit(u4)?
+    assert u4.stmts[u4.root.idx()] is .CondCmd { .. }
+
+    let u5 = parse_script("[[ -z ]]")?
+    osh.hir.verify_unit(u5)?
+    match u5.stmts[u5.root.idx()] {
+        .CondCmd { expr, .. } => assert u5.conds[expr.idx()] is .Word(_),
+        _ => assert false,
+    }
+
+    let bad = try { let _ = parse_script("[[ -z x")?; true } catch { ParseError { .. } => false }
+    assert !bad
+}
+
+test "parse arith cmd and preserve nested subshells" {
+    let u = parse_script("(( x = (1 + 2) * 3 )) >log")?
+    osh.hir.verify_unit(u)?
+    match u.stmts[u.root.idx()] {
+        .ArithCmd { expr, redirs } => {
+            assert redirs.len() == 1
+            assert u.ariths[expr.idx()] is .Assign { .. }
+        },
+        _ => assert false,
+    }
+
+    let u_empty = parse_script("(( ))")?
+    osh.hir.verify_unit(u_empty)?
+    assert u_empty.stmts[u_empty.root.idx()] is .ArithCmd { .. }
+
+    let u_sub1 = parse_script("( ( echo hi ) )")?
+    osh.hir.verify_unit(u_sub1)?
+    match u_sub1.stmts[u_sub1.root.idx()] {
+        .Subshell { body, .. } => assert u_sub1.stmts[body.idx()] is .Subshell { .. },
+        _ => assert false,
+    }
+
+    let u_sub2 = parse_script("((echo a); (echo b))")?
+    osh.hir.verify_unit(u_sub2)?
+    assert u_sub2.stmts[u_sub2.root.idx()] is .Subshell { .. }
+}
+
+test "parse arithmetic for loop" {
+    let u = parse_script("for ((i = 0; i < 10; i++)); do echo \"$$i\"; done")?
+    osh.hir.verify_unit(u)?
+    match u.stmts[u.root.idx()] {
+        .ArithFor { init, cond, step, .. } => {
+            assert init is .Some(_)
+            assert cond is .Some(_)
+            assert step is .Some(_)
+        },
+        _ => assert false,
+    }
+
+    let u2 = parse_script("for (( ; ; )); do\n    break\ndone >out")?
+    osh.hir.verify_unit(u2)?
+    match u2.stmts[u2.root.idx()] {
+        .ArithFor { init, cond, step, redirs, .. } => {
+            assert init is .None
+            assert cond is .None
+            assert step is .None
+            assert redirs.len() == 1
+        },
+        _ => assert false,
+    }
+}
+
+test "parse function keyword forms" {
+    let u1 = parse_script("function greet { echo hi; }")?
+    osh.hir.verify_unit(u1)?
+    match u1.stmts[u1.root.idx()] {
+        .FuncDef { name, body } => {
+            assert name.eq_str("greet")
+            assert u1.stmts[body.idx()] is .BraceGroup { .. }
+        },
+        _ => assert false,
+    }
+
+    let u2 = parse_script("function greet2() { echo hi; }")?
+    osh.hir.verify_unit(u2)?
+    match u2.stmts[u2.root.idx()] {
+        .FuncDef { name, .. } => assert name.eq_str("greet2"),
+        _ => assert false,
+    }
+}
+
+test "parse bash assignments append subscript and multiline arrays" {
+    let script = """
+a+=foo
+b[0]=bar
+c[idx]+=baz
+d=(one two)
+e+=(
+    three
+    four # comment
+)
+f=()
+"""
+    let u = parse_script(script)?
+    osh.hir.verify_unit(u)?
+    match u.stmts[u.root.idx()] {
+        .List { items } => {
+            assert items.len() == 6
+            match u.stmts[items[0].stmt.idx()] {
+                .Simple { assigns, .. } => {
+                    assert assigns[0].name.eq_str("a")
+                    assert assigns[0].is_append
+                    assert assigns[0].subscript is .None
+                    assert assigns[0].array_items is .None
+                },
+                _ => assert false,
+            }
+            match u.stmts[items[1].stmt.idx()] {
+                .Simple { assigns, .. } => {
+                    assert assigns[0].name.eq_str("b")
+                    assert !assigns[0].is_append
+                    assert assigns[0].subscript is .Some(_)
+                    assert word_lit(u, assigns[0].subscript ?? osh.hir.WordId.new(0)).eq_str("0")
+                },
+                _ => assert false,
+            }
+            match u.stmts[items[2].stmt.idx()] {
+                .Simple { assigns, .. } => {
+                    assert assigns[0].name.eq_str("c")
+                    assert assigns[0].is_append
+                    assert assigns[0].subscript is .Some(_)
+                },
+                _ => assert false,
+            }
+            match u.stmts[items[3].stmt.idx()] {
+                .Simple { assigns, .. } => {
+                    assert assigns[0].name.eq_str("d")
+                    assert !assigns[0].is_append
+                    match assigns[0].array_items {
+                        .Some(xs) => assert xs.len() == 2,
+                        .None => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+            match u.stmts[items[4].stmt.idx()] {
+                .Simple { assigns, .. } => {
+                    assert assigns[0].name.eq_str("e")
+                    assert assigns[0].is_append
+                    match assigns[0].array_items {
+                        .Some(xs) => assert xs.len() == 2,
+                        .None => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+            match u.stmts[items[5].stmt.idx()] {
+                .Simple { assigns, .. } => {
+                    assert assigns[0].name.eq_str("f")
+                    match assigns[0].array_items {
+                        .Some(xs) => assert xs.len() == 0,
+                        .None => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let bad = try { let _ = parse_script("a=(1 2")?; true } catch { ParseError { .. } => false }
+    assert !bad
+}
+
+test "parse bash array subscript length keys and indirect param expansions" {
+    let u = parse_script(r"echo ${a[idx]} ${a[@]} ${a[*]} ${#a[@]} ${#a[*]} ${!a[@]} ${!a[*]} ${!ref} ${##}")?
+    osh.hir.verify_unit(u)?
+
+    let p1 = get_param(u, 1)?
+    assert p1.name.eq_str("a") && p1.op is .Plain && p1.subscript is .Some(_)
+    assert word_lit(u, p1.subscript ?? osh.hir.WordId.new(0)).eq_str("idx")
+
+    let p2 = get_param(u, 2)?
+    assert p2.name.eq_str("a") && p2.op is .Plain && p2.subscript is .Some(_)
+    assert word_lit(u, p2.subscript ?? osh.hir.WordId.new(0)).eq_str("@")
+
+    let p3 = get_param(u, 3)?
+    assert p3.name.eq_str("a") && p3.op is .Plain && p3.subscript is .Some(_)
+    assert word_lit(u, p3.subscript ?? osh.hir.WordId.new(0)).eq_str("*")
+
+    let p4 = get_param(u, 4)?
+    assert p4.name.eq_str("a") && p4.op is .Length && p4.subscript is .Some(_)
+    assert word_lit(u, p4.subscript ?? osh.hir.WordId.new(0)).eq_str("@")
+
+    let p5 = get_param(u, 5)?
+    assert p5.name.eq_str("a") && p5.op is .Length && p5.subscript is .Some(_)
+    assert word_lit(u, p5.subscript ?? osh.hir.WordId.new(0)).eq_str("*")
+
+    let p6 = get_param(u, 6)?
+    assert p6.name.eq_str("a") && p6.op is .ArrayKeys && p6.subscript is .Some(_)
+    assert word_lit(u, p6.subscript ?? osh.hir.WordId.new(0)).eq_str("@")
+
+    let p7 = get_param(u, 7)?
+    assert p7.name.eq_str("a") && p7.op is .ArrayKeys && p7.subscript is .Some(_)
+    assert word_lit(u, p7.subscript ?? osh.hir.WordId.new(0)).eq_str("*")
+
+    let p8 = get_param(u, 8)?
+    assert p8.name.eq_str("ref") && p8.op is .Indirect && p8.subscript is .None
+
+    let p9 = get_param(u, 9)?
+    assert p9.name.eq_str("#") && p9.op is .Length && p9.subscript is .None
+}
+
+test "parse bash replace casemod and substr param expansions" {
+    let u = parse_script(r"echo ${v/p/r} ${v//p/r} ${v/#p/r} ${v/%p/r} ${v/p} ${v^p} ${v^^p} ${v,p} ${v,,p} ${v:2} ${v:1:3} ${v:-def}")?
+    osh.hir.verify_unit(u)?
+
+    let p1 = get_param(u, 1)?
+    assert p1.op is .Replace { all: false, anchor: 0u8 }
+    assert word_lit(u, p1.arg ?? osh.hir.WordId.new(0)).eq_str("p")
+    assert word_lit(u, p1.extra_arg ?? osh.hir.WordId.new(0)).eq_str("r")
+
+    let p2 = get_param(u, 2)?
+    assert p2.op is .Replace { all: true, anchor: 0u8 }
+
+    let p3 = get_param(u, 3)?
+    assert p3.op is .Replace { all: false, anchor: 1u8 }
+
+    let p4 = get_param(u, 4)?
+    assert p4.op is .Replace { all: false, anchor: 2u8 }
+
+    let p5 = get_param(u, 5)?
+    assert p5.op is .Replace { all: false, anchor: 0u8 }
+    assert p5.arg is .Some(_) && p5.extra_arg is .None
+
+    let p6 = get_param(u, 6)?
+    assert p6.op is .CaseMod { upper: true, all: false }
+    assert word_lit(u, p6.arg ?? osh.hir.WordId.new(0)).eq_str("p")
+
+    let p7 = get_param(u, 7)?
+    assert p7.op is .CaseMod { upper: true, all: true }
+
+    let p8 = get_param(u, 8)?
+    assert p8.op is .CaseMod { upper: false, all: false }
+
+    let p9 = get_param(u, 9)?
+    assert p9.op is .CaseMod { upper: false, all: true }
+
+    let p10 = get_param(u, 10)?
+    assert p10.op is .Substr && p10.extra_arg is .None
+    assert word_lit(u, p10.arg ?? osh.hir.WordId.new(0)).eq_str("2")
+
+    let p11 = get_param(u, 11)?
+    assert p11.op is .Substr
+    assert word_lit(u, p11.arg ?? osh.hir.WordId.new(0)).eq_str("1")
+    assert word_lit(u, p11.extra_arg ?? osh.hir.WordId.new(0)).eq_str("3")
+
+    let p12 = get_param(u, 12)?
+    assert p12.op is .UseDefault { colon: true }
+    assert word_lit(u, p12.arg ?? osh.hir.WordId.new(0)).eq_str("def")
+}

@@ -1,0 +1,497 @@
+namespace osh.pattern
+
+/// Step limit protecting `extglob_match` against pathological nesting.
+priv const MAX_EXTGLOB_STEPS: u64 = 2000000u64
+
+@derive(Copy, Eq, Show)
+priv enum ExtOp {
+    ZeroOrOne
+    ZeroOrMore
+    OneOrMore
+    ExactlyOne
+    Negate
+}
+
+priv enum ExtTok {
+    Lit(u8)
+    AnyOne
+    AnyStar
+    Class { negated: bool, atoms: Vec<ClassAtom> }
+    Group { op: ExtOp, alts: Vec<Vec<ExtTok>> }
+}
+
+/// Matches `text` against a Bash pattern supporting extended glob operators
+/// `?(p|q)`, `*(p|q)`, `+(p|q)`, `@(p|q)`, `!(p|q)` (including nesting) alongside
+/// `*`, `?`, `[...]`. When `nocase` is true, ASCII matching is case-insensitive.
+pub fn extglob_match(pat: [u8], quoted: [bool], text: [u8], nocase: bool) -> bool {
+    let (toks, _) = parse_ext_seq(pat, quoted, 0u64, false)
+    let steps: u64 = 0u64
+    let ends = eval_seq(toks.view_of(), 0u64, 0u64, text, nocase, mut steps)
+    ends[text.len]
+}
+
+/// Bash parameter pattern replacement:
+/// - `anchor == 0, all == false`: `${v/pat/rep}` (first leftmost match)
+/// - `anchor == 0, all == true`:  `${v//pat/rep}` (all non-overlapping leftmost matches)
+/// - `anchor == 1`:               `${v/#pat/rep}` (anchored prefix, longest)
+/// - `anchor == 2`:               `${v/%pat/rep}` (anchored suffix, longest)
+pub fn pattern_replace(pat: GlobPattern, text: [u8], repl: [u8], all: bool, anchor: u8) -> osh.core.ByteStr {
+    let n = text.len
+    if anchor == 1u8 {
+        match strip_prefix_longest(pat, text) {
+            .Some(end) => {
+                let out = osh.core.ByteStr.with_capacity(repl.len + (n - end))
+                out.push_slice(repl)
+                out.push_slice(text[end..n])
+                return out
+            },
+            .None => return osh.core.ByteStr.from_bytes(text),
+        }
+    }
+    if anchor == 2u8 {
+        match strip_suffix_longest(pat, text) {
+            .Some(start) => {
+                let out = osh.core.ByteStr.with_capacity(start + repl.len)
+                out.push_slice(text[0..start])
+                out.push_slice(repl)
+                return out
+            },
+            .None => return osh.core.ByteStr.from_bytes(text),
+        }
+    }
+    // Unanchored replacement (`/` or `//`): leftmost start, longest match at that start.
+    let out = osh.core.ByteStr.with_capacity(n + repl.len)
+    let pos: u64 = 0
+    let matched_any = false
+    while pos <= n {
+        match find_longest_from(pat, text, pos) {
+            .Some((s, e)) => {
+                matched_any = true
+                out.push_slice(text[pos..s])
+                out.push_slice(repl)
+                if !all {
+                    out.push_slice(text[e..n])
+                    return out
+                }
+                if e == s {
+                    // Empty match: advance by one byte so `//` terminates.
+                    if s < n {
+                        out.push_byte(text[s])
+                        pos = s + 1
+                    } else {
+                        return out
+                    }
+                } else {
+                    pos = e
+                    if pos == n {
+                        return out
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+    if !matched_any {
+        return osh.core.ByteStr.from_bytes(text)
+    }
+    if pos < n {
+        out.push_slice(text[pos..n])
+    }
+    out
+}
+
+priv fn find_longest_from(pat: GlobPattern, text: [u8], from: u64) -> Option<(u64, u64)> {
+    let n = text.len
+    let s = from
+    while s <= n {
+        let e = n
+        loop {
+            if glob_match(pat, text[s..e]) {
+                return .Some((s, e))
+            }
+            if e == s { break }
+            e -= 1
+        }
+        s += 1
+    }
+    .None
+}
+
+priv fn ext_op_from_byte(b: u8) -> Option<ExtOp> {
+    if b == '?' {
+        .Some(.ZeroOrOne)
+    } else if b == '*' {
+        .Some(.ZeroOrMore)
+    } else if b == '+' {
+        .Some(.OneOrMore)
+    } else if b == '@' {
+        .Some(.ExactlyOne)
+    } else if b == '!' {
+        .Some(.Negate)
+    } else {
+        .None
+    }
+}
+
+priv fn is_quoted_at(quoted: [bool], i: u64) -> bool {
+    i < quoted.len && quoted[i]
+}
+
+/// Parses a sequence of extglob tokens starting at `start`.
+/// When `in_group` is true, stops at an unquoted `|` or `)` (leaving it to the caller).
+priv fn parse_ext_seq(pat: [u8], quoted: [bool], start: u64, in_group: bool) -> (Vec<ExtTok>, u64) {
+    let toks: Vec<ExtTok> = []
+    let n = pat.len
+    let i = start
+    while i < n {
+        let b = pat[i]
+        let q = is_quoted_at(quoted, i)
+        if q {
+            toks.push(.Lit(b))
+            i += 1
+            continue
+        }
+        if in_group && (b == '|' || b == ')') {
+            return (move toks, i)
+        }
+        // Check for unquoted extglob opener `?(`, `*(`, `+(`, `@(`, `!(`,
+        if n - i >= 2 && pat[i + 1] == '(' && !is_quoted_at(quoted, i + 1) {
+            match ext_op_from_byte(b) {
+                .Some(op) => {
+                    match parse_ext_group(pat, quoted, i + 2) {
+                        .Some((alts, next_i)) => {
+                            toks.push(.Group { op, alts: move alts })
+                            i = next_i
+                            continue
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        if b == '*' {
+            if toks.len() == 0 || !(toks[toks.len() - 1] is .AnyStar) {
+                toks.push(.AnyStar)
+            }
+            i += 1
+        } else if b == '?' {
+            toks.push(.AnyOne)
+            i += 1
+        } else if b == '[' {
+            match parse_bracket(pat, quoted, i) {
+                .Some((.Class { negated, atoms }, next_i)) => {
+                    toks.push(.Class { negated, atoms: move atoms })
+                    i = next_i
+                },
+                _ => {
+                    toks.push(.Lit('['))
+                    i += 1
+                },
+            }
+        } else {
+            toks.push(.Lit(b))
+            i += 1
+        }
+    }
+    (move toks, i)
+}
+
+/// Parses `alt1|alt2|...)` starting just after `(`. Returns `.None` if unclosed.
+priv fn parse_ext_group(pat: [u8], quoted: [bool], start: u64) -> Option<(Vec<Vec<ExtTok>>, u64)> {
+    let alts: Vec<Vec<ExtTok>> = []
+    let i = start
+    let n = pat.len
+    loop {
+        let (alt, next_i) = parse_ext_seq(pat, quoted, i, true)
+        alts.push(move alt)
+        if next_i >= n {
+            return .None
+        }
+        let sep = pat[next_i]
+        if sep == '|' {
+            i = next_i + 1
+        } else if sep == ')' {
+            return .Some((move alts, next_i + 1))
+        } else {
+            return .None
+        }
+    }
+}
+
+priv fn ascii_eq_ci(a: u8, b: u8, nocase: bool) -> bool {
+    if a == b { return true }
+    if !nocase { return false }
+    let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+    let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+    la == lb
+}
+
+priv fn swap_ascii_case(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32u8
+    } else if c >= 'a' && c <= 'z' {
+        c - 32u8
+    } else {
+        c
+    }
+}
+
+priv fn class_matches_ci(negated: bool, atoms: [ClassAtom], c: u8, nocase: bool) -> bool {
+    let hit = false
+    for a in atoms {
+        if atom_matches(a, c) || (nocase && atom_matches(a, swap_ascii_case(c))) {
+            hit = true
+            break
+        }
+    }
+    if negated { !hit } else { hit }
+}
+
+/// Evaluates `toks[pi..]` starting at text index `ti`, returning a boolean slice
+/// of length `text.len + 1` where entry `k` is true iff `text[ti..k]` matches.
+priv fn eval_seq(
+    toks: [ExtTok],
+    pi: u64,
+    ti: u64,
+    text: [u8],
+    nocase: bool,
+    mut steps: u64,
+) -> Vec<bool> {
+    let n = text.len
+    let res: Vec<bool> = Vec.with_capacity(n + 1)
+    let z: u64 = 0
+    while z <= n {
+        res.push(false)
+        z += 1
+    }
+    if steps >= MAX_EXTGLOB_STEPS {
+        return res
+    }
+    steps += 1
+    if pi >= toks.len {
+        res[ti] = true
+        return res
+    }
+    let cur: Vec<bool> = Vec.with_capacity(n + 1)
+    let next: Vec<bool> = Vec.with_capacity(n + 1)
+    let k: u64 = 0
+    while k <= n {
+        cur.push(k == ti)
+        next.push(false)
+        k += 1
+    }
+    let idx = pi
+    while idx < toks.len {
+        let j: u64 = 0
+        while j <= n {
+            next[j] = false
+            j += 1
+        }
+        let any_active = false
+        let pos: u64 = 0
+        while pos <= n {
+            if cur[pos] {
+                any_active = true
+                steps += 1
+                if steps >= MAX_EXTGLOB_STEPS {
+                    return res
+                }
+                step_tok(toks[idx], pos, text, nocase, mut next, mut steps)
+            }
+            pos += 1
+        }
+        if !any_active {
+            return res
+        }
+        let copy_i: u64 = 0
+        while copy_i <= n {
+            cur[copy_i] = next[copy_i]
+            copy_i += 1
+        }
+        idx += 1
+    }
+    cur
+}
+
+priv fn step_tok(
+    tok: ExtTok,
+    pos: u64,
+    text: [u8],
+    nocase: bool,
+    mut out: Vec<bool>,
+    mut steps: u64,
+) {
+    let n = text.len
+    match tok {
+        .Lit(b) => {
+            if pos < n && ascii_eq_ci(b, text[pos], nocase) {
+                out[pos + 1] = true
+            }
+        },
+        .AnyOne => {
+            if pos < n {
+                out[pos + 1] = true
+            }
+        },
+        .AnyStar => {
+            let k = pos
+            while k <= n {
+                out[k] = true
+                k += 1
+            }
+        },
+        .Class { negated, atoms } => {
+            if pos < n && class_matches_ci(negated, atoms.view_of(), text[pos], nocase) {
+                out[pos + 1] = true
+            }
+        },
+        .Group { op, alts } => {
+            step_group(op, alts.view_of(), pos, text, nocase, mut out, mut steps)
+        },
+    }
+}
+
+priv fn eval_alts(
+    alts: [Vec<ExtTok>],
+    pos: u64,
+    text: [u8],
+    nocase: bool,
+    mut steps: u64,
+) -> Vec<bool> {
+    let n = text.len
+    let union: Vec<bool> = Vec.with_capacity(n + 1)
+    let i: u64 = 0
+    while i <= n {
+        union.push(false)
+        i += 1
+    }
+    let a: u64 = 0
+    while a < alts.len {
+        let ends = eval_seq(alts[a].view_of(), 0u64, pos, text, nocase, mut steps)
+        let k = pos
+        while k <= n {
+            if ends[k] { union[k] = true }
+            k += 1
+        }
+        a += 1
+    }
+    union
+}
+
+priv fn step_group(
+    op: ExtOp,
+    alts: [Vec<ExtTok>],
+    pos: u64,
+    text: [u8],
+    nocase: bool,
+    mut out: Vec<bool>,
+    mut steps: u64,
+) {
+    let n = text.len
+    match op {
+        .ExactlyOne => {
+            let ends = eval_alts(alts, pos, text, nocase, mut steps)
+            let k = pos
+            while k <= n {
+                if ends[k] { out[k] = true }
+                k += 1
+            }
+        },
+        .ZeroOrOne => {
+            out[pos] = true
+            let ends = eval_alts(alts, pos, text, nocase, mut steps)
+            let k = pos
+            while k <= n {
+                if ends[k] { out[k] = true }
+                k += 1
+            }
+        },
+        .Negate => {
+            let excluded = eval_alts(alts, pos, text, nocase, mut steps)
+            let k = pos
+            while k <= n {
+                if !excluded[k] { out[k] = true }
+                k += 1
+            }
+        },
+        .ZeroOrMore => {
+            let visited = eval_closure(alts, pos, text, nocase, true, mut steps)
+            let k = pos
+            while k <= n {
+                if visited[k] { out[k] = true }
+                k += 1
+            }
+        },
+        .OneOrMore => {
+            let visited = eval_closure(alts, pos, text, nocase, false, mut steps)
+            let k = pos
+            while k <= n {
+                if visited[k] { out[k] = true }
+                k += 1
+            }
+        },
+    }
+}
+
+/// Computes the transitive closure of matching one or more (or zero or more) repetitions
+/// of `alts` starting at `start`, visiting each text offset at most once.
+priv fn eval_closure(
+    alts: [Vec<ExtTok>],
+    start: u64,
+    text: [u8],
+    nocase: bool,
+    include_zero: bool,
+    mut steps: u64,
+) -> Vec<bool> {
+    let n = text.len
+    let visited: Vec<bool> = Vec.with_capacity(n + 1)
+    let queued: Vec<bool> = Vec.with_capacity(n + 1)
+    let i: u64 = 0
+    while i <= n {
+        visited.push(false)
+        queued.push(false)
+        i += 1
+    }
+    let queue: Vec<u64> = []
+    if include_zero {
+        visited[start] = true
+        queued[start] = true
+        queue.push(start)
+    } else {
+        let first = eval_alts(alts, start, text, nocase, mut steps)
+        let k = start
+        while k <= n {
+            if first[k] {
+                visited[k] = true
+                if !queued[k] {
+                    queued[k] = true
+                    queue.push(k)
+                }
+            }
+            k += 1
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let p = queue[head]
+        head += 1
+        steps += 1
+        if steps >= MAX_EXTGLOB_STEPS {
+            return visited
+        }
+        let next = eval_alts(alts, p, text, nocase, mut steps)
+        let k = p
+        while k <= n {
+            if next[k] && !visited[k] {
+                visited[k] = true
+                if !queued[k] {
+                    queued[k] = true
+                    queue.push(k)
+                }
+            }
+            k += 1
+        }
+    }
+    visited
+}

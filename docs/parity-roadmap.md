@@ -48,11 +48,11 @@ Closing a 21x scope gap requires 7 sequenced, verifiable waves. Each wave ends w
 - **Gate**: 1,454 / 1,454 Zsh 5.9.3 `.ztst` executed; 59 / 65 upstream `Test/ztst.zsh` passing.
 
 ## Wave 6: Interactive Editor, Job Control & Formal Conformance
-- New `pkg/osh-zle` (raw mode, fd watch fairness, completion UI, syntax highlighting, history sync).
+- New `pkg/osh/zle` (raw mode, fd watch fairness, completion UI, syntax highlighting, history sync).
 - Full foreground/background job control and PTY test matrix.
 - All 7 TLA+ state machines conformed via `verify.Spec.conform` (`HistFileSync`, `FgJobControl`, `OsrDeoptBridge`, `ZleFdWatchFairness`, `PipeAboveStdio`, `FdTableLifecycle`, `JitCodeArenaLifecycle`).
 
 ## Wave 7: ARM64 Tier-2 JIT & String/Glob/Array Lowering
-- Pure-Blood ARM64 encoder/codegen (`pkg/osh-jit/arm64.blood`).
+- Pure-Blood ARM64 encoder/codegen (`pkg/osh/jit/arm64.blood`).
 - Lower `${#}`, `${%}`, `case` glob (`B5`), and array indexing into native Tier-2 OSR loops.
 - **Gate**: Full release benchmark parity or lead across `B1`–`B6` vs Rust `osh` (`err = 0`).

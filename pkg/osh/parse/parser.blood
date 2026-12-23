@@ -1,0 +1,442 @@
+namespace osh.parse
+
+/// Parses a POSIX `sh` script into a verified `HirUnit`.
+pub fn parse_script(src: [u8]) -> osh.hir.HirUnit fails { ParseError } {
+    let lex = tokenize(src)?
+    let u = osh.hir.HirUnit.new()
+    let p = Parser {
+        src,
+        tokens: lex.tokens,
+        heredocs: lex.heredocs,
+        heredoc_expand: lex.heredoc_expand,
+        pos: 0,
+    }
+    let root = parse_list_until(mut p, mut u, .None, 0)?
+    if peek_kind(p) is .Eof {
+        u.root = root
+        return move u
+    }
+    let tok = peek_tok(p)
+    fail parse_err(tok.span, "unexpected token '${tok.text.to_str_lossy()}'")
+}
+
+priv struct Parser {
+    src: [u8]
+    tokens: Vec<Token>
+    heredocs: Vec<osh.core.ByteStr>
+    heredoc_expand: Vec<bool>
+    pos: u64
+}
+
+priv fn peek_tok(p: Parser) -> view Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        p.tokens[p.tokens.len() - 1]
+    }
+}
+
+priv fn peek_kind(p: Parser) -> TokKind {
+    peek_tok(p).kind
+}
+
+priv fn peek_word_eq(p: Parser, kw: str) -> bool {
+    let t = peek_tok(p)
+    t.kind is .Word && t.text.eq_str(kw)
+}
+
+priv fn advance(mut p: Parser) -> Token {
+    let idx = p.pos
+    if p.pos + 1 < p.tokens.len() { p.pos += 1 }
+    let t = p.tokens[idx]
+    Token { kind: t.kind, text: t.text.clone(), span: t.span }
+}
+
+priv fn skip_newlines(mut p: Parser) {
+    while peek_kind(p) is .Newline {
+        let _ = advance(mut p)
+    }
+}
+
+priv fn is_stop_word(p: Parser, stop: Option<str>) -> bool {
+    let k = peek_kind(p)
+    if k is .Eof || k is .RParen || k is .Dsemi { return true }
+    if k is .Word {
+        let t = peek_tok(p)
+        if stop is .Some(s) && t.text.eq_str(s) { return true }
+        if t.text.eq_str("then") || t.text.eq_str("else") || t.text.eq_str("elif") ||
+           t.text.eq_str("fi") || t.text.eq_str("do") || t.text.eq_str("done") ||
+           t.text.eq_str("esac") || t.text.eq_str("}") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_list_until(
+    mut p: Parser,
+    mut u: osh.hir.HirUnit,
+    stop: Option<str>,
+    depth: u32,
+) -> osh.hir.StmtId fails { ParseError } {
+    if depth > 128 { fail parse_err(peek_tok(p).span, "parser nesting depth exceeded") }
+    let items: Vec<osh.hir.ListItem> = []
+    loop {
+        skip_newlines(mut p)
+        if is_stop_word(p, stop) { break }
+        let stmt = parse_and_or(mut p, mut u, depth)?
+        let bg = false
+        let k = peek_kind(p)
+        if k is .Amp {
+            bg = true
+            let _ = advance(mut p)
+        } else if k is .Semi || k is .Newline {
+            let _ = advance(mut p)
+        }
+        items.push(osh.hir.ListItem { stmt, background: bg })
+        if !(k is .Amp || k is .Semi || k is .Newline) {
+            break
+        }
+    }
+    if items.len() == 0 {
+        return u.push_stmt(.Empty)
+    }
+    if items.len() == 1 && !items[0].background {
+        return items[0].stmt
+    }
+    u.push_stmt(.List { items: move items })
+}
+
+priv fn parse_and_or(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let lhs = parse_pipeline(mut p, mut u, depth)?
+    loop {
+        let k = peek_kind(p)
+        if k is .AndIf {
+            let _ = advance(mut p)
+            skip_newlines(mut p)
+            let rhs = parse_pipeline(mut p, mut u, depth)?
+            lhs = u.push_stmt(.AndOr { lhs, rhs, is_and: true })
+        } else if k is .OrIf {
+            let _ = advance(mut p)
+            skip_newlines(mut p)
+            let rhs = parse_pipeline(mut p, mut u, depth)?
+            lhs = u.push_stmt(.AndOr { lhs, rhs, is_and: false })
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn parse_pipeline(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let negated = false
+    if peek_word_eq(p, "!") {
+        negated = true
+        let _ = advance(mut p)
+    }
+    let first = parse_command(mut p, mut u, depth)?
+    if !(peek_kind(p) is .Pipe) {
+        if negated {
+            return u.push_stmt(.Pipeline { stages: [first], negated: true })
+        }
+        return first
+    }
+    let stages: Vec<osh.hir.StmtId> = [first]
+    while peek_kind(p) is .Pipe {
+        let _ = advance(mut p)
+        skip_newlines(mut p)
+        stages.push(parse_command(mut p, mut u, depth)?)
+    }
+    u.push_stmt(.Pipeline { stages: move stages, negated })
+}
+
+priv fn parse_command(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let k = peek_kind(p)
+    if k is .LParen {
+        if try_parse_arith_cmd(mut p, mut u, depth + 1)? is .Some(sid) {
+            return sid
+        }
+        return parse_subshell(mut p, mut u, depth + 1)?
+    }
+    if peek_word_eq(p, "[[") {
+        return parse_cond_cmd(mut p, mut u, depth + 1)?
+    }
+    if peek_word_eq(p, "function") {
+        return parse_func_keyword(mut p, mut u, depth + 1)?
+    }
+    if peek_word_eq(p, "{") {
+        return parse_brace_group(mut p, mut u, depth + 1)?
+    }
+    if peek_word_eq(p, "if") {
+        return parse_if(mut p, mut u, depth + 1)?
+    }
+    if peek_word_eq(p, "while") {
+        return parse_while(mut p, mut u, false, depth + 1)?
+    }
+    if peek_word_eq(p, "until") {
+        return parse_while(mut p, mut u, true, depth + 1)?
+    }
+    if peek_word_eq(p, "for") {
+        return parse_for(mut p, mut u, depth + 1)?
+    }
+    if peek_word_eq(p, "case") {
+        return parse_case(mut p, mut u, depth + 1)?
+    }
+    // Check function definition: `NAME ( ) compound_command`
+    if k is .Word && p.pos + 2 < p.tokens.len() &&
+       p.tokens[p.pos + 1].kind is .LParen && p.tokens[p.pos + 2].kind is .RParen &&
+       osh.core.is_valid_name(p.tokens[p.pos].text.as_slice()) {
+        let name_tok = advance(mut p)
+        let _ = advance(mut p) // (
+        let _ = advance(mut p) // )
+        skip_newlines(mut p)
+        let body = parse_command(mut p, mut u, depth + 1)?
+        return u.push_stmt(.FuncDef { name: move name_tok.text, body })
+    }
+    parse_simple(mut p, mut u, depth)?
+}
+
+priv fn parse_subshell(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let lp = advance(mut p)
+    let body = parse_list_until(mut p, mut u, .None, depth)?
+    if !(peek_kind(p) is .RParen) {
+        fail parse_err(lp.span, "expected ')' to close subshell")
+    }
+    let _ = advance(mut p)
+    let redirs = parse_trailing_redirs(mut p, mut u, depth)?
+    u.push_stmt(.Subshell { body, redirs: move redirs })
+}
+
+priv fn parse_brace_group(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let lb = advance(mut p)
+    let body = parse_list_until(mut p, mut u, .Some("}"), depth)?
+    if !peek_word_eq(p, "}") {
+        fail parse_err(lb.span, "expected '}' to close brace group")
+    }
+    let _ = advance(mut p)
+    let redirs = parse_trailing_redirs(mut p, mut u, depth)?
+    u.push_stmt(.BraceGroup { body, redirs: move redirs })
+}
+
+priv fn parse_if(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let if_tok = advance(mut p)
+    let branches: Vec<osh.hir.IfBranch> = []
+    let else_body: Option<osh.hir.StmtId> = .None
+    loop {
+        let cond = parse_list_until(mut p, mut u, .Some("then"), depth)?
+        if !peek_word_eq(p, "then") {
+            fail parse_err(peek_tok(p).span, "expected 'then' in if statement")
+        }
+        let _ = advance(mut p)
+        let body = parse_list_until(mut p, mut u, .Some("fi"), depth)?
+        branches.push(osh.hir.IfBranch { cond, body })
+        if peek_word_eq(p, "elif") {
+            let _ = advance(mut p)
+            continue
+        }
+        if peek_word_eq(p, "else") {
+            let _ = advance(mut p)
+            else_body = .Some(parse_list_until(mut p, mut u, .Some("fi"), depth)?)
+        }
+        break
+    }
+    if !peek_word_eq(p, "fi") {
+        fail parse_err(if_tok.span, "expected 'fi' to close if statement")
+    }
+    let _ = advance(mut p)
+    let redirs = parse_trailing_redirs(mut p, mut u, depth)?
+    u.push_stmt(.If { branches: move branches, else_body, redirs: move redirs })
+}
+
+priv fn parse_while(mut p: Parser, mut u: osh.hir.HirUnit, is_until: bool, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let kw = advance(mut p)
+    let cond = parse_list_until(mut p, mut u, .Some("do"), depth)?
+    if !peek_word_eq(p, "do") {
+        fail parse_err(peek_tok(p).span, "expected 'do' in loop")
+    }
+    let _ = advance(mut p)
+    let body = parse_list_until(mut p, mut u, .Some("done"), depth)?
+    if !peek_word_eq(p, "done") {
+        fail parse_err(kw.span, "expected 'done' to close loop")
+    }
+    let _ = advance(mut p)
+    let redirs = parse_trailing_redirs(mut p, mut u, depth)?
+    u.push_stmt(.While { cond, body, is_until, redirs: move redirs })
+}
+
+priv fn parse_for(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let kw = advance(mut p)
+    if is_adjacent_double_lparen(p) {
+        return parse_arith_for(mut p, mut u, kw, depth)?
+    }
+    if !(peek_kind(p) is .Word) {
+        fail parse_err(peek_tok(p).span, "expected loop variable name after 'for'")
+    }
+    let var_tok = advance(mut p)
+    if !osh.core.is_valid_name(var_tok.text.as_slice()) {
+        fail parse_err(var_tok.span, "invalid loop variable name")
+    }
+    skip_newlines(mut p)
+    let words: Option<Vec<osh.hir.WordId>> = .None
+    if peek_word_eq(p, "in") {
+        let _ = advance(mut p)
+        let ws: Vec<osh.hir.WordId> = []
+        while peek_kind(p) is .Word {
+            let wt = advance(mut p)
+            ws.push(parse_word(mut u, wt.text.as_slice(), wt.span, depth)?)
+        }
+        words = .Some(move ws)
+    }
+    if peek_kind(p) is .Semi {
+        let _ = advance(mut p)
+    }
+    skip_newlines(mut p)
+    if !peek_word_eq(p, "do") {
+        fail parse_err(peek_tok(p).span, "expected 'do' in for loop")
+    }
+    let _ = advance(mut p)
+    let body = parse_list_until(mut p, mut u, .Some("done"), depth)?
+    if !peek_word_eq(p, "done") {
+        fail parse_err(kw.span, "expected 'done' to close for loop")
+    }
+    let _ = advance(mut p)
+    let redirs = parse_trailing_redirs(mut p, mut u, depth)?
+    u.push_stmt(.For { var: move var_tok.text, words, body, redirs: move redirs })
+}
+
+priv fn parse_case(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let kw = advance(mut p)
+    if !(peek_kind(p) is .Word) {
+        fail parse_err(peek_tok(p).span, "expected subject word after 'case'")
+    }
+    let subj_tok = advance(mut p)
+    let subject = parse_word(mut u, subj_tok.text.as_slice(), subj_tok.span, depth)?
+    skip_newlines(mut p)
+    if !peek_word_eq(p, "in") {
+        fail parse_err(peek_tok(p).span, "expected 'in' in case statement")
+    }
+    let _ = advance(mut p)
+    let arms: Vec<osh.hir.CaseArmId> = []
+    loop {
+        skip_newlines(mut p)
+        if peek_word_eq(p, "esac") {
+            let _ = advance(mut p)
+            break
+        }
+        if peek_kind(p) is .Eof {
+            fail parse_err(kw.span, "expected 'esac' to close case statement")
+        }
+        if peek_kind(p) is .LParen {
+            let _ = advance(mut p)
+        }
+        let pats: Vec<osh.hir.WordId> = []
+        loop {
+            if !(peek_kind(p) is .Word) {
+                fail parse_err(peek_tok(p).span, "expected pattern in case arm")
+            }
+            let pt = advance(mut p)
+            pats.push(parse_word(mut u, pt.text.as_slice(), pt.span, depth)?)
+            if peek_kind(p) is .Pipe {
+                let _ = advance(mut p)
+                continue
+            }
+            break
+        }
+        if !(peek_kind(p) is .RParen) {
+            fail parse_err(peek_tok(p).span, "expected ')' after case pattern")
+        }
+        let _ = advance(mut p)
+        let body = parse_list_until(mut p, mut u, .Some("esac"), depth)?
+        arms.push(u.push_case_arm(osh.hir.CaseArm { patterns: move pats, body }))
+        if peek_kind(p) is .Dsemi {
+            let _ = advance(mut p)
+        }
+    }
+    let redirs = parse_trailing_redirs(mut p, mut u, depth)?
+    u.push_stmt(.Case { subject, arms: move arms, redirs: move redirs })
+}
+
+priv fn parse_simple(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let assigns: Vec<osh.hir.Assign> = []
+    let words: Vec<osh.hir.WordId> = []
+    let redirs: Vec<osh.hir.RedirId> = []
+    let line = peek_tok(p).span.line
+
+    loop {
+        let k = peek_kind(p)
+        if k is .IoNumber || is_redir_op(k) {
+            redirs.push(parse_redir(mut p, mut u, depth)?)
+            continue
+        }
+        if k is .Word {
+            let wt = advance(mut p)
+            if words.len() == 0 {
+                if try_parse_bash_assign(mut p, mut u, Token { kind: wt.kind, text: wt.text.clone(), span: wt.span }, depth)? is .Some(assign) {
+                    assigns.push(move assign)
+                    continue
+                }
+            }
+            words.push(parse_word(mut u, wt.text.as_slice(), wt.span, depth)?)
+            continue
+        }
+        break
+    }
+
+    if assigns.len() == 0 && words.len() == 0 && redirs.len() == 0 {
+        let t = peek_tok(p)
+        fail parse_err(t.span, "unexpected token '${t.text.to_str_lossy()}'")
+    }
+    u.push_stmt(.Simple { assigns: move assigns, words: move words, redirs: move redirs, line })
+}
+
+priv fn is_redir_op(k: TokKind) -> bool {
+    k is .Less || k is .Great || k is .Clobber || k is .Dgreat ||
+    k is .LessGreat || k is .LessAnd || k is .GreatAnd ||
+    k is .Tless || k is .Dless || k is .DlessDash
+}
+
+priv fn parse_trailing_redirs(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> Vec<osh.hir.RedirId> fails { ParseError } {
+    let redirs: Vec<osh.hir.RedirId> = []
+    while peek_kind(p) is .IoNumber || is_redir_op(peek_kind(p)) {
+        redirs.push(parse_redir(mut p, mut u, depth)?)
+    }
+    redirs
+}
+
+priv fn parse_redir(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.RedirId fails { ParseError } {
+    let fd: Option<i32> = .None
+    if peek_kind(p) is .IoNumber {
+        let nt = advance(mut p)
+        let n = std.num.parse_i64(nt.text.to_str_lossy()) ?? 0
+        fd = .Some(n.to_i32())
+    }
+    let op_tok = advance(mut p)
+    let op: osh.hir.RedirOp = match op_tok.kind {
+        .Less => .Read,
+        .Great => .Write,
+        .Clobber => .Clobber,
+        .Dgreat => .Append,
+        .LessGreat => .ReadWrite,
+        .LessAnd => .DupIn,
+        .GreatAnd => .DupOut,
+        .Tless => .HereString,
+        .Dless | .DlessDash => {
+            if !(peek_kind(p) is .Word) {
+                fail parse_err(op_tok.span, "expected here-document slot")
+            }
+            let slot_tok = advance(mut p)
+            let slot = std.num.parse_u64(slot_tok.text.to_str_lossy()) ?? 0
+            let body = p.heredocs[slot].as_slice()
+            let expand = p.heredoc_expand[slot]
+            let wid = parse_heredoc_word(mut u, body, expand, op_tok.span)?
+            return u.push_redir(osh.hir.Redir { fd, op: .HereDoc { expand }, target: wid })
+        },
+        _ => fail parse_err(op_tok.span, "expected redirection operator"),
+    }
+    if !(peek_kind(p) is .Word) {
+        fail parse_err(peek_tok(p).span, "expected redirection target")
+    }
+    let tgt = advance(mut p)
+    let wid = parse_word(mut u, tgt.text.as_slice(), tgt.span, depth)?
+    u.push_redir(osh.hir.Redir { fd, op, target: wid })
+}

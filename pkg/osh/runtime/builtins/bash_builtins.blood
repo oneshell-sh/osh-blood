@@ -1,0 +1,634 @@
+namespace osh.builtins
+
+priv fn transform_case(val: osh.core.ByteStr, lower: bool, upper: bool) -> osh.core.ByteStr {
+    if !lower && !upper { return val.clone() }
+    let src = val.as_slice()
+    let out = osh.core.ByteStr.with_capacity(src.len)
+    for i in 0..src.len {
+        let b = src[i]
+        if lower && b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else if upper && b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+priv fn format_declare_flags(a: osh.state.VarAttrs) -> str {
+    let flags = ""
+    if a.indexed { flags.push("a") }
+    if a.assoc { flags.push("A") }
+    if a.integer { flags.push("i") }
+    if a.nameref { flags.push("n") }
+    if a.lower { flags.push("l") }
+    if a.readonly { flags.push("r") }
+    if a.upper { flags.push("u") }
+    if a.exported { flags.push("x") }
+    if flags.len() == 0 { "--" } else { "-${flags}" }
+}
+
+priv fn append_declare_line(mut out: osh.core.ByteStr, name: osh.core.ByteStr, val: osh.core.ByteStr, attrs: osh.state.VarAttrs) {
+    out.push_str("declare ")
+    out.push_str(format_declare_flags(attrs))
+    out.push_byte(' ')
+    out.push_other(name)
+    if attrs.is_set {
+        out.push_byte('=')
+        out.push_other(osh.core.posix_quote(val.as_slice()))
+    }
+    out.push_byte('\n')
+}
+
+priv fn eval_int_str(s: [u8]) -> i64 {
+    let txt = std.text.from_utf8_lossy(s).trim()
+    std.num.parse_i64(txt) ?? 0
+}
+
+priv fn int_to_bytestr(v: i64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    out.push_i64(v)
+    move out
+}
+
+/// Bitmask indices for `declare` / `typeset` attribute changes.
+struct AttrDelta {
+    set_exported: bool = false
+    clr_exported: bool = false
+    set_readonly: bool = false
+    clr_readonly: bool = false
+    set_integer: bool = false
+    clr_integer: bool = false
+    set_lower: bool = false
+    clr_lower: bool = false
+    set_upper: bool = false
+    clr_upper: bool = false
+    set_nameref: bool = false
+    clr_nameref: bool = false
+    set_indexed: bool = false
+    clr_indexed: bool = false
+    set_assoc: bool = false
+    clr_assoc: bool = false
+}
+
+priv fn apply_attr_delta(old: osh.state.VarAttrs, d: AttrDelta, is_set: bool) -> osh.state.VarAttrs {
+    let exported = if d.set_exported { true } else if d.clr_exported { false } else { old.exported }
+    let readonly = if d.set_readonly { true } else if d.clr_readonly { false } else { old.readonly }
+    let integer = if d.set_integer { true } else if d.clr_integer { false } else { old.integer }
+    let lower = if d.set_lower { true } else if d.clr_lower { false } else { old.lower }
+    let upper = if d.set_upper { true } else if d.clr_upper { false } else { old.upper }
+    let nameref = if d.set_nameref { true } else if d.clr_nameref { false } else { old.nameref }
+    let indexed = if d.set_indexed { true } else if d.clr_indexed { false } else { old.indexed }
+    let assoc = if d.set_assoc { true } else if d.clr_assoc { false } else { old.assoc }
+    osh.state.VarAttrs {
+        exported,
+        readonly,
+        is_set,
+        integer,
+        lower,
+        upper,
+        nameref,
+        indexed,
+        assoc,
+    }
+}
+
+pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let delta = AttrDelta {}
+    let global_scope = false
+    let print_mode = false
+    let idx: u64 = 0
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1; break }
+        if s.len < 2 || (s[0] != '-' && s[0] != '+') { break }
+        let enable = s[0] == '-'
+        for j in 1..s.len {
+            let ch = s[j]
+            match ch {
+                'a' => {
+                    if enable { delta.set_indexed = true; delta.clr_indexed = false }
+                    else { delta.clr_indexed = true; delta.set_indexed = false }
+                },
+                'A' => {
+                    if enable { delta.set_assoc = true; delta.clr_assoc = false }
+                    else { delta.clr_assoc = true; delta.set_assoc = false }
+                },
+                'i' => {
+                    if enable { delta.set_integer = true; delta.clr_integer = false }
+                    else { delta.clr_integer = true; delta.set_integer = false }
+                },
+                'r' => {
+                    if enable { delta.set_readonly = true; delta.clr_readonly = false }
+                    else {
+                        osh.sys.write_stderr("declare: +r: invalid option\n")
+                        return 2u8
+                    }
+                },
+                'x' => {
+                    if enable { delta.set_exported = true; delta.clr_exported = false }
+                    else { delta.clr_exported = true; delta.set_exported = false }
+                },
+                'l' => {
+                    if enable {
+                        delta.set_lower = true; delta.clr_lower = false
+                        delta.set_upper = false; delta.clr_upper = true
+                    } else {
+                        delta.clr_lower = true; delta.set_lower = false
+                    }
+                },
+                'u' => {
+                    if enable {
+                        delta.set_upper = true; delta.clr_upper = false
+                        delta.set_lower = false; delta.clr_lower = true
+                    } else {
+                        delta.clr_upper = true; delta.set_upper = false
+                    }
+                },
+                'n' => {
+                    if enable { delta.set_nameref = true; delta.clr_nameref = false }
+                    else { delta.clr_nameref = true; delta.set_nameref = false }
+                },
+                'g' => {
+                    if enable { global_scope = true } else { global_scope = false }
+                },
+                'p' => {
+                    if enable { print_mode = true }
+                },
+                _ => {
+                    let ch_bs = osh.core.ByteStr.empty()
+                    ch_bs.push_byte(ch)
+                    osh.sys.write_stderr("declare: -${ch_bs.to_str_lossy()}: invalid option\n")
+                    return 2u8
+                },
+            }
+        }
+        idx += 1
+    }
+
+    if args.len() == 0 || (print_mode && idx >= args.len()) {
+        let seen: Set<osh.core.ByteStr> = Set.new()
+        let names: Vec<osh.core.ByteStr> = []
+        let fi = st.core.scopes.frames.len()
+        while fi > 0 {
+            fi -= 1
+            let ks = st.core.scopes.frames[fi].vars.keys_view()
+            for k in ks {
+                if seen.insert(k.clone()) { names.push(k.clone()) }
+            }
+        }
+        names.sort()
+        let out = osh.core.ByteStr.empty()
+        for name in names {
+            if st.core.scopes.lookup_cell(name) is .Some(cell) {
+                append_declare_line(mut out, name, cell.value.clone(), cell.attrs)
+            }
+        }
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        return 0u8
+    }
+
+    if print_mode {
+        let out = osh.core.ByteStr.empty()
+        let rc: u8 = 0u8
+        while idx < args.len() {
+            let name = args[idx]
+            match st.core.scopes.lookup_cell(name) {
+                .Some(cell) => {
+                    append_declare_line(mut out, name.clone(), cell.value.clone(), cell.attrs)
+                },
+                .None => {
+                    osh.sys.write_stderr("declare: ${name.to_str_lossy()}: not found\n")
+                    rc = 1u8
+                },
+            }
+            idx += 1
+        }
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        return rc
+    }
+
+    let target_idx: u64 = if global_scope || st.core.scopes.frames.len() <= 1 {
+        0
+    } else {
+        st.core.scopes.frames.len() - 1
+    }
+
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let arg = args[idx]
+        let a = arg.as_slice()
+        let has_assign = false
+        let is_append = false
+        let name = arg.clone()
+        let rhs = osh.core.ByteStr.empty()
+
+        if arg.find_byte('=', 0) is .Some(eq) {
+            has_assign = true
+            if eq > 0 && a[eq - 1] == '+' {
+                is_append = true
+                name = osh.core.ByteStr.from_bytes(a[0..eq - 1])
+            } else {
+                name = osh.core.ByteStr.from_bytes(a[0..eq])
+            }
+            rhs = osh.core.ByteStr.from_bytes(a[eq + 1..a.len])
+        }
+
+        if !osh.core.is_valid_name(name.as_slice()) {
+            osh.sys.write_stderr("declare: `${name.to_str_lossy()}': not a valid identifier\n")
+            rc = 1u8
+            idx += 1
+            continue
+        }
+
+        let has_existing = false
+        let old_attrs = osh.state.VarAttrs { is_set: false }
+        let old_val = osh.core.ByteStr.empty()
+        let old_idx: Map<u64, osh.core.ByteStr> = Map.new()
+        let old_assoc: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+        if st.core.scopes.frames[target_idx].vars.get_view(name) is .Some(cell) {
+            has_existing = true
+            old_attrs = cell.attrs
+            old_val = cell.value.clone()
+            old_idx = osh.state.clone_indexed_map(cell.indexed_elems)
+            old_assoc = osh.state.clone_assoc_map(cell.assoc_elems)
+        }
+
+        if old_attrs.readonly && has_assign {
+            osh.sys.write_stderr("declare: ${name.to_str_lossy()}: readonly variable\n")
+            rc = 1u8
+            idx += 1
+            continue
+        }
+
+        let new_is_set = if has_assign { true } else if has_existing { old_attrs.is_set } else { false }
+        let new_attrs = apply_attr_delta(old_attrs, delta, new_is_set)
+        if has_assign && st.core.options.allexport {
+            new_attrs.exported = true
+        }
+
+        let new_val = if has_assign {
+            if is_append {
+                if new_attrs.integer {
+                    let sum = eval_int_str(old_val.as_slice()) + eval_int_str(rhs.as_slice())
+                    int_to_bytestr(sum)
+                } else {
+                    old_val.push_other(rhs)
+                    transform_case(old_val, new_attrs.lower, new_attrs.upper)
+                }
+            } else {
+                if new_attrs.integer {
+                    int_to_bytestr(eval_int_str(rhs.as_slice()))
+                } else {
+                    transform_case(rhs, new_attrs.lower, new_attrs.upper)
+                }
+            }
+        } else if new_is_set {
+            transform_case(old_val, new_attrs.lower, new_attrs.upper)
+        } else {
+            osh.core.ByteStr.empty()
+        }
+
+        st.core.scopes.frames[target_idx].vars.insert(
+            name.clone(),
+            osh.state.VarCell {
+                value: move new_val,
+                attrs: new_attrs,
+                indexed_elems: move old_idx,
+                assoc_elems: move old_assoc,
+            },
+        )
+        idx += 1
+    }
+    rc
+}
+
+priv fn get_shopt(o: osh.state.ShoptOptions, name: str) -> Option<bool> {
+    match name {
+        "dotglob" => .Some(o.dotglob),
+        "expand_aliases" => .Some(o.expand_aliases),
+        "extglob" => .Some(o.extglob),
+        "globstar" => .Some(o.globstar),
+        "inherit_errexit" => .Some(o.inherit_errexit),
+        "lastpipe" => .Some(o.lastpipe),
+        "nocaseglob" => .Some(o.nocaseglob),
+        "nocasematch" => .Some(o.nocasematch),
+        "nullglob" => .Some(o.nullglob),
+        _ => .None,
+    }
+}
+
+priv fn set_shopt(mut o: osh.state.ShoptOptions, name: str, val: bool) -> bool {
+    match name {
+        "dotglob" => o.dotglob = val,
+        "expand_aliases" => o.expand_aliases = val,
+        "extglob" => o.extglob = val,
+        "globstar" => o.globstar = val,
+        "inherit_errexit" => o.inherit_errexit = val,
+        "lastpipe" => o.lastpipe = val,
+        "nocaseglob" => o.nocaseglob = val,
+        "nocasematch" => o.nocasematch = val,
+        "nullglob" => o.nullglob = val,
+        _ => return false,
+    }
+    true
+}
+
+priv fn get_set_o_option(o: osh.core.ShellOptions, name: str) -> Option<bool> {
+    match name {
+        "allexport" => .Some(o.allexport),
+        "errexit" => .Some(o.errexit),
+        "hashall" => .Some(o.hashall),
+        "ignoreeof" => .Some(o.ignoreeof),
+        "monitor" => .Some(o.monitor),
+        "noclobber" => .Some(o.noclobber),
+        "noexec" => .Some(o.noexec),
+        "noglob" => .Some(o.noglob),
+        "notify" => .Some(o.notify),
+        "nounset" => .Some(o.nounset),
+        "pipefail" => .Some(o.pipefail),
+        "verbose" => .Some(o.verbose),
+        "xtrace" => .Some(o.xtrace),
+        _ => .None,
+    }
+}
+
+priv fn format_shopt_line(name: str, val: bool, print_reusable: bool, opt_o: bool) -> str {
+    if print_reusable {
+        if opt_o {
+            "set ${if val { "-o" } else { "+o" }} ${name}\n"
+        } else {
+            "shopt ${if val { "-s" } else { "-u" }} ${name}\n"
+        }
+    } else {
+        "${name}\t\t${if val { "on" } else { "off" }}\n"
+    }
+}
+
+pub fn builtin_shopt(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let set_mode = false
+    let unset_mode = false
+    let quiet = false
+    let print_reusable = false
+    let opt_o = false
+    let idx: u64 = 0
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1; break }
+        if s.len < 2 || s[0] != '-' { break }
+        for j in 1..s.len {
+            match s[j] {
+                's' => set_mode = true,
+                'u' => unset_mode = true,
+                'q' => quiet = true,
+                'p' => print_reusable = true,
+                'o' => opt_o = true,
+                _ => {
+                    let ch_bs = osh.core.ByteStr.empty()
+                    ch_bs.push_byte(s[j])
+                    osh.sys.write_stderr("shopt: -${ch_bs.to_str_lossy()}: invalid option\n")
+                    return 2u8
+                },
+            }
+        }
+        idx += 1
+    }
+
+    if set_mode && unset_mode {
+        osh.sys.write_stderr("shopt: cannot set and unset shell options simultaneously\n")
+        return 1u8
+    }
+
+    if idx >= args.len() {
+        if quiet { return 0u8 }
+        let names: Vec<str> = if opt_o {
+            [
+                "allexport", "errexit", "hashall", "ignoreeof", "monitor",
+                "noclobber", "noexec", "noglob", "notify", "nounset",
+                "pipefail", "verbose", "xtrace",
+            ]
+        } else {
+            [
+                "dotglob", "expand_aliases", "extglob", "globstar",
+                "inherit_errexit", "lastpipe", "nocaseglob", "nocasematch",
+                "nullglob",
+            ]
+        }
+        let out = ""
+        for name in names {
+            let val_opt = if opt_o { get_set_o_option(st.core.options, name) } else { get_shopt(st.core.shopt, name) }
+            if val_opt is .Some(v) {
+                if set_mode && !v { continue }
+                if unset_mode && v { continue }
+                out.push(format_shopt_line(name, v, print_reusable, opt_o))
+            }
+        }
+        osh.sys.write_stdout(out)
+        return 0u8
+    }
+
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let name = args[idx].to_str_lossy()
+        if set_mode || unset_mode {
+            let enable = set_mode
+            let ok = if opt_o {
+                st.core.options.set_named_option(name, enable)
+            } else {
+                set_shopt(mut st.core.shopt, name, enable)
+            }
+            if !ok {
+                osh.sys.write_stderr("shopt: ${name}: invalid shell option name\n")
+                rc = 1u8
+            }
+        } else {
+            let val_opt = if opt_o { get_set_o_option(st.core.options, name) } else { get_shopt(st.core.shopt, name) }
+            match val_opt {
+                .Some(v) => {
+                    if !quiet {
+                        osh.sys.write_stdout(format_shopt_line(name, v, print_reusable, opt_o))
+                    }
+                    if !v { rc = 1u8 }
+                },
+                .None => {
+                    osh.sys.write_stderr("shopt: ${name}: invalid shell option name\n")
+                    rc = 1u8
+                },
+            }
+        }
+        idx += 1
+    }
+    rc
+}
+
+pub fn builtin_let(args: Vec<osh.core.ByteStr>) -> BuiltinOutcome {
+    if args.len() == 0 {
+        return .Done(1u8)
+    }
+    .NeedArith(args.clone())
+}
+
+priv fn format_dirstack(
+    cwd: osh.core.ByteStr,
+    stack: Vec<osh.core.ByteStr>,
+    one_per_line: bool,
+    numbered: bool,
+) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    if numbered {
+        out.push_str(" 0  ")
+        out.push_other(cwd)
+        out.push_byte('\n')
+        let pos: u64 = 1
+        let i = stack.len()
+        while i > 0 {
+            i -= 1
+            out.push_str(" ${pos}  ")
+            out.push_other(stack[i])
+            out.push_byte('\n')
+            pos += 1
+        }
+        return move out
+    }
+    let sep: u8 = if one_per_line { '\n' } else { ' ' }
+    out.push_other(cwd)
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(sep)
+        out.push_other(stack[i])
+    }
+    out.push_byte('\n')
+    move out
+}
+
+pub fn builtin_dirs(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let clear = false
+    let one_per_line = false
+    let numbered = false
+    for a in args {
+        if a.eq_str("--") { break }
+        let s = a.as_slice()
+        if s.len < 2 || s[0] != '-' { break }
+        for j in 1..s.len {
+            match s[j] {
+                'c' => clear = true,
+                'p' => one_per_line = true,
+                'v' => numbered = true,
+                'l' => (),
+                _ => {
+                    let ch_bs = osh.core.ByteStr.empty()
+                    ch_bs.push_byte(s[j])
+                    osh.sys.write_stderr("dirs: -${ch_bs.to_str_lossy()}: invalid option\n")
+                    return 2u8
+                },
+            }
+        }
+    }
+    if clear {
+        st.core.dirstack = []
+        return 0u8
+    }
+    let out = format_dirstack(st.session.logical_cwd, st.core.dirstack, one_per_line, numbered)
+    let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    0u8
+}
+
+pub fn builtin_pushd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let no_cd = false
+    let idx: u64 = 0
+    while idx < args.len() {
+        if args[idx].eq_str("-n") { no_cd = true; idx += 1 }
+        else if args[idx].eq_str("--") { idx += 1; break }
+        else { break }
+    }
+    let old_pwd = st.session.logical_cwd.clone()
+    if idx >= args.len() {
+        if st.core.dirstack.len() == 0 {
+            osh.sys.write_stderr("pushd: no other directory\n")
+            return 1u8
+        }
+        let top = try { st.core.dirstack.pop()? } catch { _ => return 1u8 }
+        if !no_cd {
+            try {
+                osh.sys.FsOps.chdir(top.as_slice())?
+            } catch {
+                osh.sys.SysError { kind, .. } => {
+                    osh.sys.write_stderr("pushd: ${top.to_str_lossy()}: ${kind.message()}\n")
+                    st.core.dirstack.push(move top)
+                    return 1u8
+                },
+            }
+            st.core.dirstack.push(old_pwd.clone())
+            st.session.logical_cwd = top.clone()
+            let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("OLDPWD"), move old_pwd, st.core.options.allexport)? } catch { _ => () }
+            let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("PWD"), move top, st.core.options.allexport)? } catch { _ => () }
+        } else {
+            st.core.dirstack.push(move top)
+        }
+    } else {
+        let target = args[idx]
+        let combined = if target.len() > 0 && target.byte_at(0) == '/' {
+            target.clone()
+        } else {
+            let j = old_pwd.clone()
+            if j.len() == 0 || j.byte_at(j.len() - 1) != '/' { j.push_byte('/') }
+            j.push_other(target)
+            move j
+        }
+        let logical_target = normalize_logical_path(combined.as_slice())
+        if no_cd {
+            st.core.dirstack.push(move logical_target)
+        } else {
+            try {
+                osh.sys.FsOps.chdir(logical_target.as_slice())?
+            } catch {
+                osh.sys.SysError { kind, .. } => {
+                    osh.sys.write_stderr("pushd: ${target.to_str_lossy()}: ${kind.message()}\n")
+                    return 1u8
+                },
+            }
+            st.core.dirstack.push(old_pwd.clone())
+            st.session.logical_cwd = logical_target.clone()
+            let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("OLDPWD"), move old_pwd, st.core.options.allexport)? } catch { _ => () }
+            let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("PWD"), move logical_target, st.core.options.allexport)? } catch { _ => () }
+        }
+    }
+    let out = format_dirstack(st.session.logical_cwd, st.core.dirstack, false, false)
+    let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    0u8
+}
+
+pub fn builtin_popd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let no_cd = false
+    for a in args {
+        if a.eq_str("-n") { no_cd = true }
+        else if a.eq_str("--") { break }
+        else { break }
+    }
+    if st.core.dirstack.len() == 0 {
+        osh.sys.write_stderr("popd: directory stack empty\n")
+        return 1u8
+    }
+    let next = try { st.core.dirstack.pop()? } catch { _ => return 1u8 }
+    if !no_cd {
+        let old_pwd = st.session.logical_cwd.clone()
+        try {
+            osh.sys.FsOps.chdir(next.as_slice())?
+        } catch {
+            osh.sys.SysError { kind, .. } => {
+                osh.sys.write_stderr("popd: ${next.to_str_lossy()}: ${kind.message()}\n")
+                st.core.dirstack.push(move next)
+                return 1u8
+            },
+        }
+        st.session.logical_cwd = next.clone()
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("OLDPWD"), move old_pwd, st.core.options.allexport)? } catch { _ => () }
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("PWD"), move next, st.core.options.allexport)? } catch { _ => () }
+    }
+    let out = format_dirstack(st.session.logical_cwd, st.core.dirstack, false, false)
+    let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    0u8
+}

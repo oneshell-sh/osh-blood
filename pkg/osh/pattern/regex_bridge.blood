@@ -1,0 +1,250 @@
+namespace osh.pattern
+
+/// Error raised when a POSIX ERE pattern fails to compile.
+@derive(Eq, Show)
+pub struct RegexErr {
+    pub msg: str
+}
+
+/// Matches `text` against POSIX ERE `pattern` using Blood's pure `regex` engine.
+/// Returns capture groups `[group0, group1, ...]` (`BASH_REMATCH`) on match,
+/// `.None` when the pattern does not match, or fails with `RegexErr` on invalid syntax.
+///
+/// Unmatched optional capture groups produce empty `ByteStr` entries.
+/// When `nocase` is true, ASCII case folding is applied to both pattern and text
+/// while slicing capture results from the original `text` bytes to preserve casing.
+pub fn regex_match_ere(pattern: [u8], text: [u8], nocase: bool) -> Option<Vec<osh.core.ByteStr>> fails { RegexErr } {
+    let pat_bytes: std.bytes.Bytes = if nocase {
+        fold_ere_ascii(pattern)
+    } else {
+        bytes_from_slice(pattern)
+    }
+    let hay_bytes: std.bytes.Bytes = if nocase {
+        fold_text_ascii(text)
+    } else {
+        bytes_from_slice(text)
+    }
+    let pat_str = std.text.from_utf8_lossy(pat_bytes.view_of())
+    let hay_str = std.text.from_utf8_lossy(hay_bytes.view_of())
+
+    let opts = regex.CompileOptions {
+        unicode: false,
+        budget: .Runtime,
+        longest: true,
+        dialect: .PosixEre,
+    }
+    let matcher: regex.Matcher = try {
+        regex.Matcher.compile(pat_str, opts)?
+    } catch {
+        regex.Refused { why, .. } => fail RegexErr { msg: why },
+    }
+    match matcher.captures(hay_str) {
+        .None => .None,
+        .Some(caps) => {
+            let out: Vec<osh.core.ByteStr> = []
+            let count = caps.len()
+            let i: u64 = 0
+            while i < count {
+                match caps.get(i) {
+                    .Some(sp) => {
+                        if sp.lo <= sp.hi && sp.hi <= text.len {
+                            out.push(osh.core.ByteStr.from_bytes(text[sp.lo..sp.hi]))
+                        } else {
+                            out.push(osh.core.ByteStr.empty())
+                        }
+                    },
+                    .None => out.push(osh.core.ByteStr.empty()),
+                }
+                i += 1
+            }
+            .Some(move out)
+        },
+    }
+}
+
+priv fn bytes_from_slice(xs: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(xs.len)
+    b.push_bytes(xs)
+    b
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn fold_text_ascii(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len)
+    let i: u64 = 0
+    while i < text.len {
+        out.push_byte(ascii_lower_byte(text[i]))
+        i += 1
+    }
+    out
+}
+
+/// Folds ASCII uppercase literals, ranges, and `[:upper:]` inside a POSIX ERE pattern
+/// so matching against ASCII-lowercased text behaves case-insensitively without inline `(?i)`.
+priv fn fold_ere_ascii(pat: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(pat.len)
+    let n = pat.len
+    let i: u64 = 0
+    while i < n {
+        let b = pat[i]
+        if b == '\\' && i + 1 < n {
+            out.push_byte('\\')
+            out.push_byte(ascii_lower_byte(pat[i + 1]))
+            i += 2
+        } else if b == '[' {
+            i = fold_ere_bracket(pat, i, mut out)
+        } else {
+            out.push_byte(ascii_lower_byte(b))
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn fold_ere_bracket(pat: [u8], start: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = pat.len
+    let i = start + 1
+    let negated = false
+    if i < n && pat[i] == '^' {
+        negated = true
+        i += 1
+    }
+    let body = std.bytes.Bytes.new()
+    let has_rbracket = false
+    let has_dash = false
+    let first = true
+    let closed = false
+    while i < n {
+        let b = pat[i]
+        if !first && b == ']' {
+            closed = true
+            i += 1
+            break
+        }
+        first = false
+        // Handle POSIX classes [:...:], collating symbols [. ... .], equiv [= ... =]
+        if b == '[' && n - i >= 2 && (pat[i + 1] == ':' || pat[i + 1] == '.' || pat[i + 1] == '=') {
+            let delim = pat[i + 1]
+            match parse_delimited(pat, i, delim) {
+                .Some((inner, next_i)) => {
+                    if delim == ':' && bytes_match_str(inner, "upper") {
+                        body.push_str("[:lower:]")
+                    } else {
+                        body.push_byte('[')
+                        body.push_byte(delim)
+                        body.push_bytes(inner)
+                        body.push_byte(delim)
+                        body.push_byte(']')
+                    }
+                    i = next_i
+                    continue
+                },
+                .None => (),
+            }
+        }
+        // Range lo-hi inside POSIX ERE bracket (backslash is literal in POSIX brackets)
+        if n - i >= 3 && pat[i + 1] == '-' && pat[i + 2] != ']' {
+            let lo = b
+            let hi = pat[i + 2]
+            emit_folded_range(lo, hi, mut body, mut has_rbracket, mut has_dash)
+            i += 3
+            continue
+        }
+        if b == ']' {
+            has_rbracket = true
+        } else if b == '-' {
+            has_dash = true
+        } else {
+            body.push_byte(ascii_lower_byte(b))
+        }
+        i += 1
+    }
+    if !closed {
+        // Unclosed bracket: emit verbatim so `Matcher.compile` reports the real `Refused`.
+        out.push_bytes(pat[start..n])
+        return n
+    }
+    out.push_byte('[')
+    if negated { out.push_byte('^') }
+    if has_rbracket { out.push_byte(']') }
+    out.push_bytes(body.view_of())
+    if has_dash { out.push_byte('-') }
+    out.push_byte(']')
+    i
+}
+
+priv fn emit_folded_range(lo: u8, hi: u8, mut body: std.bytes.Bytes, mut has_rbracket: bool, mut has_dash: bool) {
+    if lo > hi {
+        // Preserve inverted range so `Matcher.compile` raises its own error.
+        body.push_byte(lo)
+        body.push_byte('-')
+        body.push_byte(hi)
+        return
+    }
+    if hi < 'A' || lo > 'Z' {
+        emit_raw_range(lo, hi, mut body, mut has_rbracket, mut has_dash)
+        return
+    }
+    if lo >= 'A' && hi <= 'Z' {
+        body.push_byte(lo + 32u8)
+        body.push_byte('-')
+        body.push_byte(hi + 32u8)
+        return
+    }
+    // Cross-case range: split into (< 'A'), lowercased ('A'..'Z'), and (> 'Z').
+    if lo < 'A' {
+        emit_raw_range(lo, 64u8, mut body, mut has_rbracket, mut has_dash)
+    }
+    let u_lo = if lo > 'A' { lo } else { 'A' }
+    let u_hi = if hi < 'Z' { hi } else { 'Z' }
+    emit_raw_range(u_lo + 32u8, u_hi + 32u8, mut body, mut has_rbracket, mut has_dash)
+    if hi > 'Z' {
+        emit_raw_range(91u8, hi, mut body, mut has_rbracket, mut has_dash)
+    }
+}
+
+priv fn emit_raw_range(lo: u8, hi: u8, mut body: std.bytes.Bytes, mut has_rbracket: bool, mut has_dash: bool) {
+    if lo <= ']' && hi >= ']' {
+        has_rbracket = true
+        if lo < ']' {
+            emit_raw_range_no_rbracket(lo, 92u8, mut body, mut has_dash)
+        }
+        if hi > ']' {
+            emit_raw_range_no_rbracket(94u8, hi, mut body, mut has_dash)
+        }
+        return
+    }
+    emit_raw_range_no_rbracket(lo, hi, mut body, mut has_dash)
+}
+
+priv fn emit_raw_range_no_rbracket(lo: u8, hi: u8, mut body: std.bytes.Bytes, mut has_dash: bool) {
+    if lo == hi {
+        if lo == '-' {
+            has_dash = true
+        } else {
+            body.push_byte(lo)
+        }
+        return
+    }
+    if lo == '-' {
+        has_dash = true
+        emit_raw_range_no_rbracket(lo + 1u8, hi, mut body, mut has_dash)
+        return
+    }
+    if hi == '-' {
+        emit_raw_range_no_rbracket(lo, hi - 1u8, mut body, mut has_dash)
+        has_dash = true
+        return
+    }
+    body.push_byte(lo)
+    body.push_byte('-')
+    body.push_byte(hi)
+}
+
+priv fn bytes_match_str(xs: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    osh.core.bytes_eq(xs, sb)
+}

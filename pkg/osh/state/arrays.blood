@@ -1,0 +1,598 @@
+namespace osh.state
+
+/// Clones an indexed array element map.
+pub fn clone_indexed_map(src: Map<u64, osh.core.ByteStr>) -> Map<u64, osh.core.ByteStr> {
+    let dst: Map<u64, osh.core.ByteStr> = Map.new()
+    for k in src.keys_view() {
+        if src.get_view(k) is .Some(v) {
+            dst.insert(k, v.to_owned())
+        }
+    }
+    dst
+}
+
+/// Clones an associative array element map.
+pub fn clone_assoc_map(src: Map<osh.core.ByteStr, osh.core.ByteStr>) -> Map<osh.core.ByteStr, osh.core.ByteStr> {
+    let dst: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+    for k in src.keys_view() {
+        if src.get_view(k) is .Some(v) {
+            dst.insert(k.clone(), v.to_owned())
+        }
+    }
+    dst
+}
+
+/// Applies ASCII case transform (`-l` / `-u`) to a variable value if enabled.
+pub fn apply_case_transform(move val: osh.core.ByteStr, attrs: VarAttrs) -> osh.core.ByteStr {
+    if !attrs.lower && !attrs.upper {
+        return val
+    }
+    let src = val.as_slice()
+    let out = osh.core.ByteStr.with_capacity(src.len)
+    if attrs.lower {
+        for i in 0..src.len {
+            let b = src[i]
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+        }
+    } else {
+        for i in 0..src.len {
+            let b = src[i]
+            out.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+        }
+    }
+    out
+}
+
+priv fn max_indexed_key(elems: Map<u64, osh.core.ByteStr>) -> Option<u64> {
+    let found = false
+    let max_k: u64 = 0u64
+    for k in elems.keys_view() {
+        if !found || k > max_k {
+            max_k = k
+            found = true
+        }
+    }
+    if found { .Some(max_k) } else { .None }
+}
+
+priv fn resolve_indexed_key(
+    elems: Map<u64, osh.core.ByteStr>,
+    scalar_set: bool,
+    idx: i64,
+) -> Option<u64> {
+    if idx >= 0i64 {
+        return .Some(idx.to_u64())
+    }
+    match max_indexed_key(elems) {
+        .Some(max_k) => {
+            let resolved = max_k.to_i64() + 1i64 + idx
+            if resolved < 0i64 { .None } else { .Some(resolved.to_u64()) }
+        },
+        .None => if scalar_set && idx == -1i64 { .Some(0u64) } else { .None },
+    }
+}
+
+priv fn parse_subscript_i64(key: osh.core.ByteStr) -> Option<i64> {
+    try { std.num.parse_i64(key.to_str_lossy().trim())? }
+}
+
+priv fn indexed_mirror_zero(elems: Map<u64, osh.core.ByteStr>) -> osh.core.ByteStr {
+    match elems.get_view(0u64) {
+        .Some(v) => v.to_owned(),
+        .None => osh.core.ByteStr.empty(),
+    }
+}
+
+priv fn assoc_mirror_zero(elems: Map<osh.core.ByteStr, osh.core.ByteStr>) -> osh.core.ByteStr {
+    match elems.get_view(osh.core.ByteStr.from_str("0")) {
+        .Some(v) => v.to_owned(),
+        .None => osh.core.ByteStr.empty(),
+    }
+}
+
+priv fn concat_bs(a: osh.core.ByteStr, b: osh.core.ByteStr) -> osh.core.ByteStr {
+    let buf = osh.core.ByteStr.with_capacity(a.len() + b.len())
+    buf.push_other(a)
+    buf.push_other(b)
+    buf
+}
+
+priv fn attrs_for_kind(base: VarAttrs, indexed: bool, assoc: bool) -> VarAttrs {
+    VarAttrs {
+        exported: base.exported,
+        readonly: base.readonly,
+        is_set: true,
+        integer: base.integer,
+        lower: base.lower,
+        upper: base.upper,
+        nameref: false,
+        indexed,
+        assoc,
+    }
+}
+
+priv fn find_frame_index(st: ScopeStack, name: osh.core.ByteStr) -> Option<u64> {
+    let i = st.frames.len()
+    while i > 0 {
+        i -= 1
+        if st.frames[i].vars.contains(name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn merge_declared_attrs(old: VarAttrs, req: VarAttrs) -> VarAttrs {
+    let new_lower = if req.lower && !req.upper { true } else if req.upper && !req.lower { false } else { old.lower || req.lower }
+    let new_upper = if req.upper && !req.lower { true } else if req.lower && !req.upper { false } else { old.upper || req.upper }
+    let new_assoc = if req.assoc { true } else if req.indexed { false } else { old.assoc }
+    let new_indexed = if req.indexed { true } else if req.assoc { false } else { old.indexed }
+    VarAttrs {
+        exported: old.exported || req.exported,
+        readonly: old.readonly || req.readonly,
+        is_set: old.is_set,
+        integer: old.integer || req.integer,
+        lower: new_lower,
+        upper: new_upper,
+        nameref: old.nameref || req.nameref,
+        indexed: new_indexed,
+        assoc: new_assoc,
+    }
+}
+
+/// Follows a Bash `-n` nameref chain up to 16 hops with cycle protection.
+pub fn ScopeStack.resolve_nameref(st: ScopeStack, name: osh.core.ByteStr) -> osh.core.ByteStr {
+    let cur = name.clone()
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let hops: u64 = 0u64
+    while hops < 16u64 {
+        if !seen.insert(cur.clone()) {
+            return cur
+        }
+        match st.lookup_cell_raw(cur) {
+            .Some(cell) if cell.attrs.nameref && cell.attrs.is_set && !cell.value.is_empty() => {
+                let target = cell.value.clone()
+                if !osh.core.is_valid_name(target.as_slice()) {
+                    return cur
+                }
+                cur = move target
+                hops += 1u64
+            },
+            _ => return cur,
+        }
+    }
+    cur
+}
+
+/// Assigns or appends an indexed array (`name=(...)` or `name+=(...)`).
+pub fn ScopeStack.set_indexed_array(
+    mut st: ScopeStack,
+    name: osh.core.ByteStr,
+    items: Vec<osh.core.ByteStr>,
+    append: bool,
+    local_only: bool,
+) fails { VarError } {
+    let target = if local_only { name.clone() } else { st.resolve_nameref(name) }
+    let frame_idx: u64 = if local_only {
+        let top = st.frames.len() - 1
+        if st.frames[top].vars.get_view(target) is .Some(c) && c.attrs.readonly {
+            fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+        }
+        top
+    } else {
+        if st.is_readonly_raw(target) {
+            fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+        }
+        find_frame_index(st, target) ?? 0u64
+    }
+
+    let base_attrs = VarAttrs {}
+    let elems: Map<u64, osh.core.ByteStr> = Map.new()
+    let next_idx: u64 = 0u64
+    if st.frames[frame_idx].vars.get_view(target) is .Some(old) {
+        base_attrs = old.attrs
+        if append {
+            if old.attrs.indexed {
+                elems = clone_indexed_map(old.indexed_elems)
+                next_idx = match max_indexed_key(elems) {
+                    .Some(mk) => mk + 1u64,
+                    .None => 0u64,
+                }
+            } else if old.attrs.is_set && !old.attrs.assoc {
+                elems.insert(0u64, old.value.clone())
+                next_idx = 1u64
+            }
+        }
+    }
+    let new_attrs = attrs_for_kind(base_attrs, true, false)
+    for item in items {
+        elems.insert(next_idx, apply_case_transform(item.clone(), new_attrs))
+        next_idx += 1u64
+    }
+    let zero = indexed_mirror_zero(elems)
+    st.frames[frame_idx].vars.insert(target.clone(), VarCell {
+        value: move zero,
+        attrs: new_attrs,
+        indexed_elems: move elems,
+        assoc_elems: Map.new(),
+    })
+}
+
+/// Sets or appends a single element of an indexed array (supports negative Bash indices).
+pub fn ScopeStack.set_indexed_elem(
+    mut st: ScopeStack,
+    name: osh.core.ByteStr,
+    idx: i64,
+    move val: osh.core.ByteStr,
+    append: bool,
+) fails { VarError } {
+    let target = st.resolve_nameref(name)
+    if st.is_readonly_raw(target) {
+        fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+    }
+    let frame_idx = find_frame_index(st, target) ?? 0u64
+    let elems: Map<u64, osh.core.ByteStr> = Map.new()
+    let base_attrs = VarAttrs {}
+    let was_scalar_set = false
+    if st.frames[frame_idx].vars.get_view(target) is .Some(old) {
+        base_attrs = old.attrs
+        if old.attrs.indexed {
+            elems = clone_indexed_map(old.indexed_elems)
+        } else if old.attrs.is_set && !old.attrs.assoc {
+            was_scalar_set = true
+            elems.insert(0u64, old.value.clone())
+        }
+    }
+    let key = match resolve_indexed_key(elems, was_scalar_set, idx) {
+        .Some(k) => k,
+        .None => fail VarError { name: target.to_str_lossy(), msg: "bad array subscript" },
+    }
+    let new_attrs = attrs_for_kind(base_attrs, true, false)
+    let xformed = apply_case_transform(move val, new_attrs)
+    let stored = if append {
+        match elems.get_view(key) {
+            .Some(prev) => concat_bs(prev.to_owned(), xformed),
+            .None => xformed,
+        }
+    } else {
+        xformed
+    }
+    elems.insert(key, move stored)
+    let zero = indexed_mirror_zero(elems)
+    st.frames[frame_idx].vars.insert(target.clone(), VarCell {
+        value: move zero,
+        attrs: new_attrs,
+        indexed_elems: move elems,
+        assoc_elems: Map.new(),
+    })
+}
+
+/// Reads an indexed array element (supports negative Bash indices).
+pub fn ScopeStack.get_indexed_elem(
+    st: ScopeStack,
+    name: osh.core.ByteStr,
+    idx: i64,
+) -> Option<osh.core.ByteStr> {
+    let target = st.resolve_nameref(name)
+    match st.lookup_cell_raw(target) {
+        .Some(cell) => {
+            if !cell.attrs.is_set { return .None }
+            if cell.attrs.indexed {
+                match resolve_indexed_key(cell.indexed_elems, false, idx) {
+                    .Some(k) => match cell.indexed_elems.get_view(k) {
+                        .Some(v) => .Some(v.to_owned()),
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+            } else if cell.attrs.assoc {
+                let kstr = osh.core.ByteStr.empty()
+                kstr.push_i64(idx)
+                match cell.assoc_elems.get_view(kstr) {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => .None,
+                }
+            } else {
+                if idx == 0i64 || idx == -1i64 { .Some(cell.value.clone()) } else { .None }
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Sets or appends an associative array element.
+pub fn ScopeStack.set_assoc_elem(
+    mut st: ScopeStack,
+    name: osh.core.ByteStr,
+    key: osh.core.ByteStr,
+    move val: osh.core.ByteStr,
+    append: bool,
+) fails { VarError } {
+    let target = st.resolve_nameref(name)
+    if st.is_readonly_raw(target) {
+        fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+    }
+    let frame_idx = find_frame_index(st, target) ?? 0u64
+    let elems: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+    let base_attrs = VarAttrs {}
+    if st.frames[frame_idx].vars.get_view(target) is .Some(old) {
+        base_attrs = old.attrs
+        if old.attrs.assoc {
+            elems = clone_assoc_map(old.assoc_elems)
+        }
+    }
+    let new_attrs = attrs_for_kind(base_attrs, false, true)
+    let xformed = apply_case_transform(move val, new_attrs)
+    let stored = if append {
+        match elems.get_view(key) {
+            .Some(prev) => concat_bs(prev.to_owned(), xformed),
+            .None => xformed,
+        }
+    } else {
+        xformed
+    }
+    elems.insert(key.clone(), move stored)
+    let zero = assoc_mirror_zero(elems)
+    st.frames[frame_idx].vars.insert(target.clone(), VarCell {
+        value: move zero,
+        attrs: new_attrs,
+        indexed_elems: Map.new(),
+        assoc_elems: move elems,
+    })
+}
+
+/// Reads an associative array element (or delegates for indexed/scalar vars).
+pub fn ScopeStack.get_assoc_elem(
+    st: ScopeStack,
+    name: osh.core.ByteStr,
+    key: osh.core.ByteStr,
+) -> Option<osh.core.ByteStr> {
+    let target = st.resolve_nameref(name)
+    match st.lookup_cell_raw(target) {
+        .Some(cell) => {
+            if !cell.attrs.is_set { return .None }
+            if cell.attrs.assoc {
+                match cell.assoc_elems.get_view(key) {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => .None,
+                }
+            } else if cell.attrs.indexed {
+                match parse_subscript_i64(key) {
+                    .Some(idx) => st.get_indexed_elem(target, idx),
+                    .None => .None,
+                }
+            } else {
+                match parse_subscript_i64(key) {
+                    .Some(idx) if idx == 0i64 || idx == -1i64 => .Some(cell.value.clone()),
+                    _ => .None,
+                }
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Returns all values of an array (numeric key order for indexed, sorted key order for assoc).
+pub fn ScopeStack.array_values(st: ScopeStack, name: osh.core.ByteStr) -> Vec<osh.core.ByteStr> {
+    let target = st.resolve_nameref(name)
+    let out: Vec<osh.core.ByteStr> = []
+    match st.lookup_cell_raw(target) {
+        .Some(cell) if cell.attrs.is_set => {
+            if cell.attrs.indexed {
+                let keys: Vec<u64> = []
+                for k in cell.indexed_elems.keys_view() { keys.push(k) }
+                keys.sort()
+                for k in keys {
+                    if cell.indexed_elems.get_view(k) is .Some(v) {
+                        out.push(v.to_owned())
+                    }
+                }
+            } else if cell.attrs.assoc {
+                let keys: Vec<osh.core.ByteStr> = []
+                for k in cell.assoc_elems.keys_view() { keys.push(k.clone()) }
+                keys.sort()
+                for k in keys {
+                    if cell.assoc_elems.get_view(k) is .Some(v) {
+                        out.push(v.to_owned())
+                    }
+                }
+            } else {
+                out.push(cell.value.clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Returns all keys of an array (decimal sorted keys for indexed, sorted keys for assoc).
+pub fn ScopeStack.array_keys(st: ScopeStack, name: osh.core.ByteStr) -> Vec<osh.core.ByteStr> {
+    let target = st.resolve_nameref(name)
+    let out: Vec<osh.core.ByteStr> = []
+    match st.lookup_cell_raw(target) {
+        .Some(cell) if cell.attrs.is_set => {
+            if cell.attrs.indexed {
+                let keys: Vec<u64> = []
+                for k in cell.indexed_elems.keys_view() { keys.push(k) }
+                keys.sort()
+                for k in keys {
+                    let s = osh.core.ByteStr.empty()
+                    s.push_u64(k)
+                    out.push(move s)
+                }
+            } else if cell.attrs.assoc {
+                for k in cell.assoc_elems.keys_view() { out.push(k.clone()) }
+                out.sort()
+            } else {
+                out.push(osh.core.ByteStr.from_str("0"))
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Returns the number of elements in an array (`1` for a set scalar, `0` for unset).
+pub fn ScopeStack.array_len(st: ScopeStack, name: osh.core.ByteStr) -> u64 {
+    let target = st.resolve_nameref(name)
+    match st.lookup_cell_raw(target) {
+        .Some(cell) if cell.attrs.is_set => {
+            if cell.attrs.indexed { cell.indexed_elems.len() }
+            else if cell.attrs.assoc { cell.assoc_elems.len() }
+            else { 1u64 }
+        },
+        _ => 0u64,
+    }
+}
+
+/// Removes a single element from an indexed or associative array (or unsets a scalar at `[0]`).
+pub fn ScopeStack.unset_elem(
+    mut st: ScopeStack,
+    name: osh.core.ByteStr,
+    key: osh.core.ByteStr,
+) fails { VarError } {
+    let target = st.resolve_nameref(name)
+    if st.is_readonly_raw(target) {
+        fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+    }
+    let frame_idx = match find_frame_index(st, target) {
+        .Some(fi) => fi,
+        .None => return,
+    }
+    match st.frames[frame_idx].vars.get_view(target) {
+        .Some(old) if old.attrs.assoc => {
+            let elems = clone_assoc_map(old.assoc_elems)
+            let _ = elems.remove(key)
+            let zero = assoc_mirror_zero(elems)
+            st.frames[frame_idx].vars.insert(target.clone(), VarCell {
+                value: move zero,
+                attrs: old.attrs,
+                indexed_elems: Map.new(),
+                assoc_elems: move elems,
+            })
+        },
+        .Some(old) if old.attrs.indexed => {
+            let idx = match parse_subscript_i64(key) {
+                .Some(n) => n,
+                .None => fail VarError { name: target.to_str_lossy(), msg: "bad array subscript" },
+            }
+            let resolved = match resolve_indexed_key(old.indexed_elems, false, idx) {
+                .Some(k) => k,
+                .None => fail VarError { name: target.to_str_lossy(), msg: "bad array subscript" },
+            }
+            let elems = clone_indexed_map(old.indexed_elems)
+            let _ = elems.remove(resolved)
+            let zero = indexed_mirror_zero(elems)
+            st.frames[frame_idx].vars.insert(target.clone(), VarCell {
+                value: move zero,
+                attrs: old.attrs,
+                indexed_elems: move elems,
+                assoc_elems: Map.new(),
+            })
+        },
+        .Some(_) => {
+            match parse_subscript_i64(key) {
+                .Some(idx) if idx == 0i64 || idx == -1i64 => {
+                    let _ = st.frames[frame_idx].vars.remove(target)
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Declares or updates variable attributes (`declare`/`typeset`/`local`) without following namerefs.
+pub fn ScopeStack.declare_var(
+    mut st: ScopeStack,
+    name: osh.core.ByteStr,
+    attrs: VarAttrs,
+    local_scope: bool,
+    global_flag: bool,
+) {
+    let frame_idx: u64 = if local_scope && !global_flag {
+        st.frames.len() - 1
+    } else if global_flag {
+        0u64
+    } else {
+        find_frame_index(st, name) ?? 0u64
+    }
+    match st.frames[frame_idx].vars.get_view(name) {
+        .Some(old) => {
+            let new_attrs = merge_declared_attrs(old.attrs, attrs)
+            let new_val = if old.attrs.is_set { apply_case_transform(old.value.clone(), new_attrs) } else { old.value.clone() }
+            let new_idx: Map<u64, osh.core.ByteStr> = Map.new()
+            if new_attrs.indexed {
+                for k in old.indexed_elems.keys_view() {
+                    if old.indexed_elems.get_view(k) is .Some(v) {
+                        new_idx.insert(k, apply_case_transform(v.to_owned(), new_attrs))
+                    }
+                }
+            }
+            let new_asc: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+            if new_attrs.assoc {
+                for k in old.assoc_elems.keys_view() {
+                    if old.assoc_elems.get_view(k) is .Some(v) {
+                        new_asc.insert(k.clone(), apply_case_transform(v.to_owned(), new_attrs))
+                    }
+                }
+            }
+            st.frames[frame_idx].vars.insert(name.clone(), VarCell {
+                value: move new_val,
+                attrs: new_attrs,
+                indexed_elems: move new_idx,
+                assoc_elems: move new_asc,
+            })
+        },
+        .None => {
+            let init_attrs = merge_declared_attrs(VarAttrs { is_set: false }, attrs)
+            st.frames[frame_idx].vars.insert(name.clone(), VarCell.empty(init_attrs))
+        },
+    }
+}
+
+/// Appends a scalar suffix (`name+=suffix`), delegating to element `0` for arrays.
+pub fn ScopeStack.append_scalar(
+    mut st: ScopeStack,
+    name: osh.core.ByteStr,
+    move suffix: osh.core.ByteStr,
+    allexport: bool,
+) fails { VarError } {
+    let target = st.resolve_nameref(name)
+    if st.is_readonly_raw(target) {
+        fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+    }
+    let frame_idx = match find_frame_index(st, target) {
+        .Some(fi) => fi,
+        .None => {
+            st.frames[0].vars.insert(target.clone(), VarCell.scalar(move suffix, VarAttrs { exported: allexport, readonly: false, is_set: true }))
+            return
+        },
+    }
+    if st.frames[frame_idx].vars.get_view(target) is .Some(old) {
+        if old.attrs.indexed {
+            st.set_indexed_elem(target, 0i64, move suffix, true)?
+            if allexport { st.set_attr(target, true, false) }
+            return
+        }
+        if old.attrs.assoc {
+            st.set_assoc_elem(target, osh.core.ByteStr.from_str("0"), move suffix, true)?
+            if allexport { st.set_attr(target, true, false) }
+            return
+        }
+        let new_attrs = VarAttrs {
+            exported: old.attrs.exported || allexport,
+            readonly: old.attrs.readonly,
+            is_set: true,
+            integer: old.attrs.integer,
+            lower: old.attrs.lower,
+            upper: old.attrs.upper,
+            nameref: old.attrs.nameref,
+            indexed: false,
+            assoc: false,
+        }
+        let xformed = apply_case_transform(move suffix, new_attrs)
+        let buf = if old.attrs.is_set { concat_bs(old.value.clone(), xformed) } else { xformed }
+        st.frames[frame_idx].vars.insert(target.clone(), VarCell.scalar(move buf, new_attrs))
+    }
+}
