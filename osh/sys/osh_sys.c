@@ -1609,3 +1609,38 @@ int32_t osh_sys_sock_port(int32_t fd, uint32_t *out_port) {
     }
     return EAFNOSUPPORT;
 }
+
+int32_t osh_sys_chown(const uint8_t *path, uint64_t len, uint32_t uid, uint32_t gid) {
+    char *cpath = dup_cstr(path, len);
+    if (cpath == NULL) return EINVAL;
+    uid_t u = (uid == UINT32_MAX) ? (uid_t)-1 : (uid_t)uid;
+    gid_t g = (gid == UINT32_MAX) ? (gid_t)-1 : (gid_t)gid;
+    int rc = chown(cpath, u, g);
+    int err = (rc < 0) ? errno : 0;
+    free(cpath);
+    return err;
+}
+
+int32_t osh_sys_lchown(const uint8_t *path, uint64_t len, uint32_t uid, uint32_t gid) {
+    char *cpath = dup_cstr(path, len);
+    if (cpath == NULL) return EINVAL;
+    uid_t u = (uid == UINT32_MAX) ? (uid_t)-1 : (uid_t)uid;
+    gid_t g = (gid == UINT32_MAX) ? (gid_t)-1 : (gid_t)gid;
+    int rc = lchown(cpath, u, g);
+    int err = (rc < 0) ? errno : 0;
+    free(cpath);
+    return err;
+}
+
+int32_t osh_sys_mkfifo(const uint8_t *path, uint64_t len, uint32_t mode) {
+    char *cpath = dup_cstr(path, len);
+    if (cpath == NULL) return len > 0 ? EINVAL : ENOENT;
+    int rc = mkfifo(cpath, (mode_t)mode);
+    int err = (rc < 0) ? errno : 0;
+    free(cpath);
+    return err;
+}
+
+void osh_sys_sync(void) {
+    sync();
+}

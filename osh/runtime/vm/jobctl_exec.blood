@@ -204,3 +204,143 @@ pub fn run_exit_trap(mut st: osh.state.ShellState, exit_code: u8) -> u8 needs { 
         },
     }
 }
+
+/// Saved function-scoped Zsh trap state for `localtraps` (`EXIT` + signal traps + `TRAP*` fns).
+pub struct ZshSavedExitTrap {
+    pub active: bool
+    pub trap0: Option<osh.core.ByteStr>
+    pub trap_fn: Option<osh.state.FuncEntry>
+    pub saved_traps: Vec<(i32, osh.core.ByteStr)>
+    pub saved_trap_fns: Vec<(osh.core.ByteStr, osh.state.FuncEntry)>
+}
+
+priv fn is_zsh_trap_fn_name(name: osh.core.ByteStr) -> bool {
+    let s = name.as_slice()
+    s.len > 4u64 && s[0] == 'T' && s[1] == 'R' && s[2] == 'A' && s[3] == 'P' && !name.eq_str("TRAPEXIT")
+}
+
+/// Snapshots traps and hides outer `EXIT`/`TRAPEXIT` on Zsh function entry under `localtraps`.
+pub fn zsh_push_func_exit_trap(mut st: osh.state.ShellState) -> ZshSavedExitTrap {
+    if !(st.core.options.dialect is .Zsh) || !st.session.zsh.get_opt("localtraps") {
+        return ZshSavedExitTrap { active: false, trap0: .None, trap_fn: .None, saved_traps: [], saved_trap_fns: [] }
+    }
+    let t0 = st.core.traps.remove(0)
+    let tf = st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT"))
+    let saved_traps: Vec<(i32, osh.core.ByteStr)> = []
+    for sig in st.core.traps.keys() {
+        if sig != 0 {
+            if st.core.traps.get_view(sig) is .Some(act) {
+                saved_traps.push((sig, act.to_owned()))
+            }
+        }
+    }
+    let saved_trap_fns: Vec<(osh.core.ByteStr, osh.state.FuncEntry)> = []
+    for fk in st.core.functions.keys() {
+        if is_zsh_trap_fn_name(fk) {
+            if st.core.functions.get_view(fk) is .Some(fe) {
+                saved_trap_fns.push((fk.clone(), fe.to_owned()))
+            }
+        }
+    }
+    ZshSavedExitTrap { active: true, trap0: move t0, trap_fn: move tf, saved_traps: move saved_traps, saved_trap_fns: move saved_trap_fns }
+}
+
+/// Runs any function-local `EXIT`/`TRAPEXIT` and restores all outer traps under `localtraps`.
+pub fn zsh_pop_func_exit_trap(
+    mut st: osh.state.ShellState,
+    move saved: ZshSavedExitTrap,
+    status: u8,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if !saved.active { return }
+    let local_t0: Option<osh.core.ByteStr> = match st.core.traps.remove(0) {
+        .Some(a) if !a.is_empty() => .Some(move a),
+        _ => .None,
+    }
+    let local_tf = st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT"))
+    let saved_status = st.core.last_status
+    st.core.last_status = status
+    if local_t0 is .Some(action) {
+        let _ = eval_script(mut st, action.as_slice())
+    } else if local_tf is .Some(fe) {
+        let k = osh.core.ByteStr.from_str("TRAPEXIT")
+        st.core.functions.insert(k.clone(), move fe)
+        let dummy = osh.hir.HirUnit.new()
+        let _ = run_function_with_redirs(dummy, [k.clone()], [], [], mut st)
+        let _ = st.core.functions.remove(k)
+    }
+    st.core.last_status = saved_status
+    let cur_sigs: Vec<i32> = st.core.traps.keys()
+    for sig in cur_sigs { let _ = st.core.traps.remove(sig) }
+    if saved.trap0 is .Some(prev0) { st.core.traps.insert(0, move prev0) }
+    for pair in saved.saved_traps { st.core.traps.insert(pair.0, pair.1.clone()) }
+    let cur_fns: Vec<osh.core.ByteStr> = st.core.functions.keys()
+    for fk in cur_fns {
+        if fk.eq_str("TRAPEXIT") || is_zsh_trap_fn_name(fk) {
+            let _ = st.core.functions.remove(fk)
+        }
+    }
+    if saved.trap_fn is .Some(prev_fn) { st.core.functions.insert(osh.core.ByteStr.from_str("TRAPEXIT"), move prev_fn) }
+    for fpair in saved.saved_trap_fns { st.core.functions.insert(fpair.0.clone(), fpair.1.clone()) }
+}
+
+/// Handles Zsh positional parameter assignment `N=<value>` (`0=...` sets `$0`, `1..N=...` sets `$N`).
+pub fn try_zsh_pos_assign(argv: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> bool {
+    if !(st.core.options.dialect is .Zsh) || argv.len() != 1u64 { return false }
+    let a = argv[0]
+    let s = a.as_slice()
+    let eq: u64 = 0u64
+    while eq < s.len && s[eq] >= '0' && s[eq] <= '9' { eq += 1u64 }
+    if eq == 0u64 || eq >= s.len || s[eq] != '=' { return false }
+    let idx: u64 = 0u64
+    for i in 0u64..eq {
+        idx = idx * 10u64 + (s[i] - '0').to_u64()
+        if idx > 100000u64 { return false }
+    }
+    let val = a.slice(eq + 1u64, a.len())
+    if idx == 0u64 {
+        st.core.arg0 = move val
+    } else {
+        let params: Vec<osh.core.ByteStr> = []
+        let cur = st.core.scopes.current_pos_params()
+        for i in 0u64..cur.len() { params.push(cur[i].clone()) }
+        while params.len() < idx { params.push(osh.core.ByteStr.empty()) }
+        params[idx - 1u64] = move val
+        st.core.scopes.set_pos_params(move params)
+    }
+    st.core.last_status = 0u8
+    true
+}
+
+/// Executes Zsh `type -w [--] name...` printing `<name>: alias|reserved|function|builtin|command|none`.
+pub fn exec_zsh_type_w(
+    targv: Vec<osh.core.ByteStr>,
+    start_idx: u64,
+    st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let idx = start_idx
+    if idx < targv.len() && targv[idx].eq_str("--") { idx += 1u64 }
+    if idx >= targv.len() { return 0u8 }
+    let alias_on = st.session.zsh.get_opt("aliases")
+    let all_ok = true
+    while idx < targv.len() {
+        let nm = targv[idx]
+        let ns = nm.to_str_lossy()
+        let kind: str = if alias_on && st.core.aliases.get_view(nm).is_some() {
+            "alias"
+        } else if is_shell_keyword(ns) {
+            "reserved"
+        } else if st.core.functions.contains(nm) {
+            "function"
+        } else if lookup_enabled_builtin(nm.as_slice(), st).is_some() {
+            "builtin"
+        } else if find_in_path(nm.as_slice(), st, false).is_some() {
+            "command"
+        } else {
+            all_ok = false
+            "none"
+        }
+        osh.sys.write_stdout("${ns}: ${kind}\n")
+        idx += 1u64
+    }
+    if all_ok { 0u8 } else { 1u8 }
+}
