@@ -128,6 +128,7 @@ pub struct ZleEditor {
     pub registers: ViRegisters
     pub compstate: CompState
     pub prebuffer: osh.core.ByteStr
+    pub runtime: ZleRuntimeState
 }
 
 /// Registered non-stdin descriptor watched alongside `in_fd` via `FdWatchOps.poll_multi`.
@@ -194,6 +195,7 @@ pub fn ZleEditor.new(config: ZleConfig) -> ZleEditor {
         registers: ViRegisters.new(),
         compstate: CompState.default(),
         prebuffer: osh.core.ByteStr.empty(),
+        runtime: ZleRuntimeState.new(),
     }
 }
 
@@ -311,10 +313,7 @@ priv fn active_highlight_spans(e: ZleEditor) -> Vec<HlSpan> {
 }
 
 priv fn redisplay_editor(mut e: ZleEditor, cols: u64) needs { osh.sys.FdIo } {
-    let frame = e.current_frame(cols)
-    let spans = active_highlight_spans(e)
-    let ghost = active_ghost_text(e)
-    let bytes = e.renderer.build_redisplay_full(frame, spans, ghost.as_slice())
+    let bytes = e.render_inline_snapshot(cols)
     write_all_fd(e.config.out_fd, bytes.view_of())
 }
 
@@ -329,11 +328,17 @@ pub fn ZleEditor.current_frame(e: ZleEditor, term_cols: u64) -> RenderFrame {
     } else {
         e.config.prompt.clone()
     }
+    let menu_rows = e.menu.render_rows(cols)
+    if !e.runtime.status_msg.is_empty() {
+        for srow in e.runtime.status_rows() {
+            menu_rows.push(srow.clone())
+        }
+    }
     RenderFrame {
         prompt,
         line: e.buf.text_str(),
         cursor_byte: e.buf.cursor,
-        menu_rows: e.menu.render_rows(cols),
+        menu_rows,
         term_cols: cols,
         always_last_prompt: e.config.always_last_prompt,
     }
@@ -464,20 +469,8 @@ pub fn ZleEditor.read_line_watched(
 
     let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
     loop {
-        let step = e.poll_watched_step(mut watches, timeout_ms, 2u32)
-        if !step.stdin_ready {
-            if step.evicted_fds.len() > 0u64 {
-                cols = active_term_cols(e)
-                redisplay_editor(mut e, cols)
-            }
-        } else {
-            let n = try {
-                osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))?
-            } catch {
-                err => return .IoError(err)
-            }
-            if n == 0u64 { return drain_eof(mut e, cols) }
-            e.decoder.feed(read_buf.view_of()[0..n])
+        if e.runtime.has_unread() {
+            let _ = e.drain_unread_keys()
             cols = active_term_cols(e)
             while e.decoder.next_key() is .Some(k) {
                 if e.handle_key(k, cols) is .Some(outcome) {
@@ -488,6 +481,32 @@ pub fn ZleEditor.read_line_watched(
                 }
             }
             redisplay_editor(mut e, cols)
+        } else {
+            let step = e.poll_watched_step(mut watches, timeout_ms, 2u32)
+            if !step.stdin_ready {
+                if step.evicted_fds.len() > 0u64 {
+                    cols = active_term_cols(e)
+                    redisplay_editor(mut e, cols)
+                }
+            } else {
+                let n = try {
+                    osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))?
+                } catch {
+                    err => return .IoError(err)
+                }
+                if n == 0u64 { return drain_eof(mut e, cols) }
+                e.decoder.feed(read_buf.view_of()[0..n])
+                cols = active_term_cols(e)
+                while e.decoder.next_key() is .Some(k) {
+                    if e.handle_key(k, cols) is .Some(outcome) {
+                        if outcome is .Submit(line) { e.history.push(line.clone()) }
+                        let nl = e.renderer.finish_line()
+                        write_all_fd(e.config.out_fd, nl.view_of())
+                        return outcome
+                    }
+                }
+                redisplay_editor(mut e, cols)
+            }
         }
     }
 }
@@ -510,14 +529,19 @@ pub fn ZleEditor.read_line_interactive(
 
     let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
     loop {
-        let n = try {
-            osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))?
-        } catch {
-            err => return .IoError(err)
+        if e.runtime.has_unread() {
+            let _ = e.drain_unread_keys()
+            cols = active_term_cols(e)
+        } else {
+            let n = try {
+                osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))?
+            } catch {
+                err => return .IoError(err)
+            }
+            if n == 0u64 { return drain_eof(mut e, cols) }
+            e.decoder.feed(read_buf.view_of()[0..n])
+            cols = active_term_cols(e)
         }
-        if n == 0u64 { return drain_eof(mut e, cols) }
-        e.decoder.feed(read_buf.view_of()[0..n])
-        cols = active_term_cols(e)
         while e.decoder.next_key() is .Some(k) {
             if k == .Tab && !e.menu.is_active() && !e.search.active {
                 let _ = e.trigger_live_completion(path_env, builtins)
@@ -553,14 +577,19 @@ pub fn ZleEditor.read_line(mut e: ZleEditor) -> EditOutcome needs { osh.sys.FdIo
 
     let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
     loop {
-        let n = try {
-            osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))?
-        } catch {
-            err => return .IoError(err)
+        if e.runtime.has_unread() {
+            let _ = e.drain_unread_keys()
+            cols = active_term_cols(e)
+        } else {
+            let n = try {
+                osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))?
+            } catch {
+                err => return .IoError(err)
+            }
+            if n == 0u64 { return drain_eof(mut e, cols) }
+            e.decoder.feed(read_buf.view_of()[0..n])
+            cols = active_term_cols(e)
         }
-        if n == 0u64 { return drain_eof(mut e, cols) }
-        e.decoder.feed(read_buf.view_of()[0..n])
-        cols = active_term_cols(e)
         while e.decoder.next_key() is .Some(k) {
             if e.handle_key(k, cols) is .Some(outcome) {
                 if outcome is .Submit(line) { e.history.push(line.clone()) }

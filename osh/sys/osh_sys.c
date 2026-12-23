@@ -238,6 +238,23 @@ int32_t osh_sys_set_cloexec(int32_t fd, int32_t cloexec) {
     return 0;
 }
 
+int32_t osh_sys_fd_get_nonblock(int32_t fd, int32_t *out_nonblock) {
+    if (out_nonblock == NULL) return EINVAL;
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0) return errno;
+    *out_nonblock = (fl & O_NONBLOCK) ? 1 : 0;
+    return 0;
+}
+
+int32_t osh_sys_fd_set_nonblock(int32_t fd, int32_t nonblock, int32_t *out_prev) {
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0) return errno;
+    if (out_prev != NULL) *out_prev = (fl & O_NONBLOCK) ? 1 : 0;
+    int want = nonblock ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK);
+    if (want != fl && fcntl(fd, F_SETFL, want) < 0) return errno;
+    return 0;
+}
+
 int32_t osh_sys_fd_valid(int32_t fd) {
     return (fd >= 0 && fcntl(fd, F_GETFD) >= 0) ? 1 : 0;
 }
