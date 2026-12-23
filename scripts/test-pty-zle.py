@@ -167,7 +167,26 @@ def run_pty_zle_check(shell_path: str, mode: str, expect_ghost: bool = False) ->
             if expect_ghost and b"ghost_demo" not in out5b:
                 return False, f"Right arrow did not accept ghost suggestion: got {out5b!r}"
 
-            # 6. Clean exit
+            # 6. Live PTY KillRing: Ctrl-A, Ctrl-K, Ctrl-Y, execute.
+            os.write(master, b"echo kill_yank_ok\x01\x0b\x19\r")
+            out6 = wait_for_bytes(master, b"kill_yank_ok\r\n", timeout=2.0)
+            transcript.extend(out6)
+            if b"kill_yank_ok" not in out6:
+                return False, f"live Ctrl-K/Ctrl-Y kill ring failed: got {out6!r}"
+
+            # 7. Live PTY bracketed-paste: embedded newline must NOT submit early.
+            os.write(master, b"\x1b[200~echo bp_one\n#bp_two\x1b[201~")
+            out7a = read_until_quiet(master, timeout=0.5, quiet=0.15)
+            transcript.extend(out7a)
+            if b"echo bp_one\r\n#bp_two" not in out7a or b"\r\nbp_one\r\n" in out7a:
+                return False, f"bracketed paste did not stay verbatim without executing: got {out7a!r}"
+            os.write(master, b"\x15echo bp_safe_ok\r")
+            out7b = wait_for_bytes(master, b"bp_safe_ok\r\n", timeout=2.0)
+            transcript.extend(out7b)
+            if b"bp_safe_ok" not in out7b:
+                return False, f"shell did not recover after bracketed paste: got {out7b!r}"
+
+            # 8. Clean exit
             os.write(master, b"exit\r")
             out4 = read_until_quiet(master, timeout=1.0, quiet=0.2)
             transcript.extend(out4)
@@ -181,7 +200,7 @@ def run_pty_zle_check(shell_path: str, mode: str, expect_ghost: bool = False) ->
             raw = bytes(transcript)
             if b"\x1b[2J" in raw or b"\x1b[H" in raw:
                 return False, "inline redisplay emitted forbidden clear-screen ESC[2J/ESC[H"
-            return True, "ok (prompt, arrows, ctrl-a/e/u/l, backspace, live tab menu nav+accept, inline no-clear)"
+            return True, "ok (prompt, arrows, ctrl-a/e/u/l/k/y, backspace, bracketed-paste, live tab menu nav+accept, inline no-clear)"
         finally:
             try:
                 os.close(master)

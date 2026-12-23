@@ -142,7 +142,103 @@ pub fn rewrite_zsh_arith_diag(msg: str) -> Option<str> {
     if osh.parse.bytes_contains(ms, "character missing after ##") {
         return .Some("bad math expression: character missing after ##")
     }
+    if osh.parse.bytes_contains(ms, "attempted assignment to non-variable") {
+        return .Some("bad math expression: lvalue required")
+    }
+    if osh.parse.bytes_contains(ms, "arithmetic syntax error: operand expected (error token is \"") {
+        let pfx: [u8] = "arithmetic syntax error: operand expected (error token is \""
+        let idx: u64 = 0u64
+        while idx + pfx.len <= ms.len {
+            if osh.core.bytes_eq(ms[idx..idx + pfx.len], pfx) {
+                let ts = idx + pfx.len
+                let te = ts
+                while te < ms.len && ms[te] != '"' { te += 1u64 }
+                return .Some("bad math expression: operand expected at `${std.text.from_utf8_lossy(ms[ts..te])} '")
+            }
+            idx += 1u64
+        }
+    }
+    if osh.parse.bytes_contains(ms, "arithmetic syntax error: operand expected") {
+        return .Some("bad math expression: operand expected at end of string")
+    }
+    if osh.parse.bytes_contains(ms, "value too great for base (error token is \"0") {
+        let pfx2: [u8] = "value too great for base (error token is \"0"
+        let idx: u64 = 0u64
+        while idx + pfx2.len <= ms.len {
+            if osh.core.bytes_eq(ms[idx..idx + pfx2.len], pfx2) {
+                let ts = idx + pfx2.len
+                let te = ts
+                while te < ms.len && ms[te] != '"' { te += 1u64 }
+                return .Some("bad math expression: operator expected at `${std.text.from_utf8_lossy(ms[ts..te])} '")
+            }
+            idx += 1u64
+        }
+    }
     .None
+}
+
+/// Handles Zsh scalar subscript/slice assignment (`s[i]+=val`, `s[i,j]+=val`, `s[i,j]=val`).
+pub fn try_apply_zsh_scalar_sub_assign(
+    name: osh.core.ByteStr,
+    sub: osh.core.ByteStr,
+    val: osh.core.ByteStr,
+    is_append: bool,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo } {
+    let cur = match st.core.scopes.get_value(name) {
+        .Some(v) => v,
+        .None => osh.core.ByteStr.empty(),
+    }
+    let cs = cur.as_slice()
+    let clen = cs.len.to_i64()
+    let ss = sub.as_slice()
+    let comma: i64 = -1i64
+    for k in 0u64..ss.len { if ss[k] == ',' { comma = k.to_i64(); break } }
+    let i_raw: i64 = 0i64
+    let j_raw: i64 = 0i64
+    if comma >= 0i64 {
+        let cu = comma.to_u64()
+        i_raw = eval_array_index_checked(ss[0u64..cu], mut st) ?? return false
+        j_raw = eval_array_index_checked(ss[cu + 1u64..ss.len], mut st) ?? return false
+    } else {
+        i_raw = eval_array_index_checked(ss, mut st) ?? return false
+        j_raw = i_raw
+    }
+    let i1 = if i_raw < 0i64 { clen + 1i64 + i_raw } else { i_raw }
+    let j1 = if j_raw < 0i64 { clen + 1i64 + j_raw } else { j_raw }
+    let s0 = if i1 <= 1i64 { 0u64 } else if i1 - 1i64 > clen { cs.len } else { (i1 - 1i64).to_u64() }
+    let e0 = if j1 <= 0i64 { 0u64 } else if j1 > clen { cs.len } else { j1.to_u64() }
+    let out = osh.core.ByteStr.with_capacity(cs.len + val.len())
+    if is_append {
+        out.push_slice(cs[0u64..e0])
+        out.push_other(val)
+        out.push_slice(cs[e0..cs.len])
+    } else {
+        let r0 = if s0 > e0 { e0 } else { s0 }
+        out.push_slice(cs[0u64..r0])
+        out.push_other(val)
+        out.push_slice(cs[e0..cs.len])
+    }
+    let _ = try { st.core.scopes.set_var(name.clone(), move out, st.core.options.allexport)? } catch {
+        osh.state.VarError { name: en, msg } => {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${en}: ${msg}\n")
+            st.core.last_status = 1u8
+            return false
+        },
+    }
+    true
+}
+
+/// Rejects assigning a compound array value to a scalar `private` variable (`V10private #6`).
+pub fn check_zsh_private_array_assign(name: osh.core.ByteStr, mut st: osh.state.ShellState) -> bool needs { osh.sys.FdIo } {
+    if !(st.core.options.dialect is .Zsh) || !st.session.zsh.private_vars.contains(name) { return true }
+    let fidx = st.core.scopes.frames.len() - 1u64
+    if st.core.scopes.frames[fidx].vars.get_view(name) is .Some(c) && !c.attrs.indexed && !c.attrs.assoc {
+        osh.sys.write_stderr("${diag_line_prefix(st)}${name.to_str_lossy()}: attempt to assign array value to non-array\n")
+        st.core.last_status = 1u8
+        return false
+    }
+    true
 }
 
 /// Handles Zsh `float_var += expr` (when `cell.attrs.float_fmt > 0`).
