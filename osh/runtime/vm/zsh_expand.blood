@@ -222,13 +222,17 @@ pub fn apply_zsh_param_flags_to_list(
         }
         vals = move sp
     }
+    let did_join = false
     if flags.split_sep is .Some(sep) {
         if flags.split_nul && vals.len() == 1u64 && vals[0].is_empty() { return [] }
         let sep_eff = if flags.prompt_expand && sep.contains_byte('$') { zsh_expand_vars_simple(sep.as_slice(), st) } else { sep.clone() }
-        if vals.len() > 1u64 {
+        if !flags.keep_array && vals.len() > 1u64 {
             let joined = osh.core.ByteStr.empty(); let ifs = st.get_ifs()
             for k in 0..vals.len() {
-                if k > 0u64 && !ifs.is_empty() { push_ifs_first_char(mut joined, ifs, is_utf8_locale(st)) }
+                if k > 0u64 {
+                    if flags.join_sep is .Some(jsep) { joined.push_other(jsep); did_join = true }
+                    else if !ifs.is_empty() { push_ifs_first_char(mut joined, ifs, is_utf8_locale(st)) }
+                }
                 joined.push_other(vals[k])
             }
             vals = [move joined]
@@ -258,7 +262,7 @@ pub fn apply_zsh_param_flags_to_list(
     else if flags.sort_asc || flags.sort_desc { sort_zsh_vals(mut vals, flags.sort_desc, flags.sort_nocase) }
     vals = apply_zsh_gvq_flags(move vals, flags)
     if flags.escape_glob { let bv: Vec<osh.core.ByteStr> = []; for v in vals { bv.push(zsh_escape_glob_b(v.as_slice())) }; vals = move bv }
-    if flags.join_sep is .Some(sep) {
+    if !did_join && flags.join_sep is .Some(sep) {
         let joined = osh.core.ByteStr.empty()
         for i in 0..vals.len() {
             if i > 0u64 { joined.push_other(sep) }
@@ -280,6 +284,19 @@ pub fn eval_zsh_param_flags(
     } else { in_name.clone() }
     if flags.type_info {
         return [zsh_param_type_str(st, name)]
+    }
+    if name.eq_str("@") || name.eq_str("*") {
+        let pp: Vec<osh.core.ByteStr> = []; let pv = st.core.scopes.current_pos_params()
+        for k in 0..pv.len() { pp.push(pv[k].clone()) }
+        return apply_zsh_param_flags_to_list(move pp, flags, st)
+    }
+    if flags.indirect && name.contains_byte('[') {
+        if split_zsh_name_sub(name.as_slice()) is .Some((tn, .Some(ts))) {
+            let hit: Option<osh.core.ByteStr> = if st.core.scopes.lookup_cell(tn) is .Some(c) && c.attrs.assoc { st.core.scopes.get_assoc_elem(tn, ts) }
+                else { match zsh_parse_sub_idx(ts.as_slice(), st) { .Some(ix) => zsh_or_bash_indexed_elem(st, tn, ix), .None => .None } }
+            let rv: Vec<osh.core.ByteStr> = match hit { .Some(h) => [move h], .None => [] }
+            return apply_zsh_param_flags_to_list(move rv, flags, st)
+        }
     }
     let (is_indexed, is_assoc) = match st.core.scopes.lookup_cell(name) {
         .Some(c) => (c.attrs.indexed, c.attrs.assoc),
@@ -547,57 +564,6 @@ pub fn expand_zsh_dyn_assoc_sub(
     apply_param_op_with_val(u, pe, elem, in_dquote, mut st, mut segs)
 }
 
-/// Evaluates Zsh `${+name}` / `${+arr[sub]}` (returns `true` if set / element exists).
-pub fn zsh_param_is_set(
-    mut st: osh.state.ShellState,
-    name: osh.core.ByteStr,
-    sub_opt: Option<osh.core.ByteStr>,
-) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
-    if sub_opt is .Some(sub) {
-        if zsh_dyn_assoc_active(st, name) && st.core.scopes.lookup_cell(name).is_none() {
-            return zsh_lookup_dyn_assoc(st, name, sub).is_some()
-        }
-        if st.core.scopes.lookup_cell(name) is .Some(c) {
-            if c.attrs.assoc {
-                return st.core.scopes.get_assoc_elem(name, sub).is_some()
-            }
-            if c.attrs.indexed {
-                if zsh_parse_sub_flag(sub.as_slice()).is_some() {
-                    return zsh_lookup_sub_flag_elem(st, name, sub.as_slice()).is_some()
-                }
-                let parsed: Option<i64> = try { std.num.parse_i64(sub.to_str_lossy())? }
-                let idx = parsed ?? return false
-                return zsh_or_bash_indexed_elem(st, name, idx).is_some()
-            }
-        }
-        if zsh_is_argv_alias(st, name) {
-            if zsh_parse_sub_flag(sub.as_slice()).is_some() { return zsh_lookup_sub_flag_elem(st, name, sub.as_slice()).is_some() }
-            let parsed: Option<i64> = try { std.num.parse_i64(sub.to_str_lossy())? }
-            return zsh_argv_elem(st, parsed ?? return false).is_some()
-        }
-        if name.eq_str("path") || name.eq_str("fpath") {
-            if zsh_bare_array_values(st, name) is .Some(vs) {
-                let parsed: Option<i64> = try { std.num.parse_i64(sub.to_str_lossy())? }
-                let idx = parsed ?? return false
-                if idx == 0i64 { return !zsh_is_one_indexed(st) && vs.len() > 0u64 }
-                let adj = if zsh_is_one_indexed(st) && idx > 0i64 { idx - 1i64 } else if idx < 0i64 { vs.len().to_i64() + idx } else { idx }
-                return adj >= 0i64 && adj.to_u64() < vs.len()
-            }
-        }
-        return false
-    }
-    if zsh_dyn_assoc_active(st, name) { return true }
-    if st.core.scopes.lookup_cell(name) is .Some(c) {
-        if c.attrs.indexed || c.attrs.assoc || c.attrs.is_set { return true }
-    }
-    if (name.eq_str("path") && st.core.scopes.get_str("PATH").is_some())
-        || (name.eq_str("fpath") && (st.session.zsh.fpath.len() > 0u64 || st.core.scopes.get_str("FPATH").is_some()))
-    {
-        return true
-    }
-    lookup_param(mut st, name).is_some()
-}
-
 /// Evaluates raw Zsh parameter expansion bodies (`+name`, `+arr[sub]`, `(flags)name`,
 /// `(@)arr:#pat`, `arr:|excl`, `#${...}`, nested `${...}`) against `st`.
 pub fn eval_zsh_raw_param(
@@ -652,12 +618,14 @@ pub fn eval_zsh_raw_param(
     }
     if rest.len >= 2u64 && rest[0] == ':' && rest[1] == '-' {
         let dv = zsh_strip_outer_quotes(rest[2..rest.len])
-        if dv.contains_byte('$') || dv.contains_byte('`') { return .None }
+        if dv.contains_byte('`') { return .None }
+        if dv.contains_byte('$') { dv = zsh_expand_vars_simple(dv.as_slice(), st) }
         return .Some(apply_zsh_param_flags_to_list([move dv], flags, st))
     }
     if rest.len >= 1u64 && rest[0] == '-' {
         let dv = zsh_strip_outer_quotes(rest[1..rest.len])
-        if dv.contains_byte('$') || dv.contains_byte('`') { return .None }
+        if dv.contains_byte('`') { return .None }
+        if dv.contains_byte('$') { dv = zsh_expand_vars_simple(dv.as_slice(), st) }
         return .Some(apply_zsh_param_flags_to_list([move dv], flags, st))
     }
     while rest.len > 0u64 && (rest[0] == '=' || rest[0] == '^' || rest[0] == '~') {
@@ -673,6 +641,14 @@ pub fn eval_zsh_raw_param(
         return .Some(move sv)
     }
     if try_eval_zsh_flag_trim(flags, rest, st) is .Some(tv) { return .Some(move tv) }
+    if flags.indirect && rest.len >= 4u64 && rest[0] == '$' && rest[1] == '{' && rest[rest.len - 1u64] == '}' {
+        let iv = eval_zsh_raw_param(rest[2..rest.len - 1u64], mut st)?
+        if iv.len() == 1u64 {
+            let f2 = flags; f2.indirect = false
+            return .Some(eval_zsh_param_flags(f2, iv[0].clone(), st))
+        }
+        return .Some([])
+    }
     // Nested `${${...}}` (including trailing modifiers `${${0:A}:h}`):
     if eval_zsh_nested_with_mods(rest, flags, mut st) is .Some(nv) { return .Some(move nv) }
     if eval_zsh_pos_param_raw(flags, rest, mut st) is .Some(pv) { return .Some(move pv) }

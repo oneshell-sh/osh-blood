@@ -1060,6 +1060,17 @@ int32_t osh_sys_clock_realtime_ns(int64_t *out_sec, int64_t *out_nsec) {
     return 0;
 }
 
+int32_t osh_sys_clock_monotonic_ns(int64_t *out_sec, int64_t *out_nsec) {
+    if (out_sec == NULL || out_nsec == NULL) return EINVAL;
+    *out_sec = 0;
+    *out_nsec = 0;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) return errno;
+    *out_sec = (int64_t)ts.tv_sec;
+    *out_nsec = (int64_t)ts.tv_nsec;
+    return 0;
+}
+
 uint32_t osh_sys_getgid(void) {
     return (uint32_t)getgid();
 }
