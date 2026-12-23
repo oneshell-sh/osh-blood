@@ -1691,6 +1691,69 @@ int32_t osh_sys_getgrgid_name(
     return ERANGE;
 }
 
+int32_t osh_sys_getpwnam_home(
+    const uint8_t *name, uint64_t name_len,
+    uint32_t *out_uid, uint32_t *out_gid,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_uid == NULL || out_gid == NULL || out_len == NULL) return EINVAL;
+    *out_uid = 0;
+    *out_gid = 0;
+    *out_len = 0;
+    if (name == NULL || name_len == 0) return EINVAL;
+    char *cname = dup_cstr(name, name_len);
+    if (cname == NULL) return EINVAL;
+    size_t buf_cap = 1024;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        char *buf = (char *)malloc(buf_cap);
+        if (buf == NULL) {
+            free(cname);
+            return ENOMEM;
+        }
+        struct passwd pwd;
+        struct passwd *res = NULL;
+        int rc = getpwnam_r(cname, &pwd, buf, buf_cap, &res);
+        if (rc == ERANGE) {
+            free(buf);
+            buf_cap *= 2;
+            continue;
+        }
+        if (rc != 0) {
+            free(buf);
+            free(cname);
+            return rc;
+        }
+        if (res == NULL || res->pw_dir == NULL) {
+            free(buf);
+            free(cname);
+            return ENOENT;
+        }
+        size_t n = strlen(res->pw_dir);
+        if (n > out_cap) {
+            free(buf);
+            free(cname);
+            return ERANGE;
+        }
+        if (n > 0) {
+            if (out_buf == NULL) {
+                free(buf);
+                free(cname);
+                return EINVAL;
+            }
+            memcpy(out_buf, res->pw_dir, n);
+        }
+        *out_uid = (uint32_t)res->pw_uid;
+        *out_gid = (uint32_t)res->pw_gid;
+        *out_len = (uint64_t)n;
+        free(buf);
+        free(cname);
+        return 0;
+    }
+    free(cname);
+    return ERANGE;
+}
+
 /* Resolves `path` via POSIX realpath(3) into `out_buf`.
  * If `out_cap < needed`, writes `*out_needed` and returns ERANGE. */
 int32_t osh_sys_realpath(

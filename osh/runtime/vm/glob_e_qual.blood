@@ -1,0 +1,140 @@
+namespace osh.vm
+
+/// Parsed Zsh `(<flags>e<delim><code><delim><mods>)` glob qualifier expression.
+pub struct ZshEGlobQual {
+    pub base: osh.core.ByteStr
+    pub files_only: bool
+    pub dirs_only: bool
+    pub nullglob: bool
+    pub code: osh.core.ByteStr
+    pub mods: osh.core.ByteStr
+}
+
+/// Parses a trailing unquoted Zsh `e` glob qualifier (`(.e^reply=( ... )^:t)`,
+/// `(e:reply=( ... )::t)`). Returns `.None` if `pat` does not end with one.
+pub fn parse_zsh_e_glob_qual(pat: [u8], q: [bool]) -> Option<ZshEGlobQual> {
+    if pat.len < 6u64 || pat[pat.len - 1u64] != ')' { return .None }
+    let oi: Option<u64> = .None
+    let i = pat.len - 1u64
+    let pd: u64 = 1u64
+    while i > 0u64 {
+        i -= 1u64
+        if i < q.len && q[i] { continue }
+        if pat[i] == ')' { pd += 1u64 }
+        else if pat[i] == '(' {
+            pd -= 1u64
+            if pd == 0u64 { oi = .Some(i); break }
+        }
+    }
+    let open = oi?
+    if open == 0u64 { return .None }
+    let inner = pat[open + 1u64..pat.len - 1u64]
+    let files_only = false
+    let dirs_only = false
+    let nullglob = false
+    let k: u64 = 0u64
+    while k < inner.len && inner[k] != 'e' {
+        let ch = inner[k]
+        if ch == '.' { files_only = true }
+        else if ch == '/' { dirs_only = true }
+        else if ch == 'N' { nullglob = true }
+        else { return .None }
+        k += 1u64
+    }
+    if k + 3u64 >= inner.len || inner[k] != 'e' { return .None }
+    let open_d = inner[k + 1u64]
+    let close_d = zsh_pair_delim_close(open_d)
+    let cs = k + 2u64
+    let j = cs
+    if open_d != close_d {
+        let dd: u64 = 1u64
+        while j < inner.len && dd > 0u64 {
+            if inner[j] == open_d { dd += 1u64 }
+            else if inner[j] == close_d { dd -= 1u64; if dd == 0u64 { break } }
+            j += 1u64
+        }
+    } else {
+        while j < inner.len && inner[j] != close_d { j += 1u64 }
+    }
+    if j >= inner.len { return .None }
+    let code = osh.core.ByteStr.from_bytes(inner[cs..j])
+    let mods = if j + 1u64 < inner.len && inner[j + 1u64] == ':' {
+        osh.core.ByteStr.from_bytes(inner[j + 1u64..inner.len])
+    } else if j + 1u64 == inner.len {
+        osh.core.ByteStr.empty()
+    } else {
+        return .None
+    }
+    .Some(ZshEGlobQual {
+        base: osh.core.ByteStr.from_bytes(pat[0..open]),
+        files_only,
+        dirs_only,
+        nullglob,
+        code: move code,
+        mods: move mods,
+    })
+}
+
+/// Evaluates a Zsh word containing an `e` glob qualifier (`D02glob #7/#8`),
+/// running `code` with `REPLY` set per matched entry and collecting `reply`.
+pub fn try_eval_zsh_e_glob_qual(
+    pat: [u8],
+    q: [bool],
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) || !st.session.zsh.get_opt("bareglobqual") { return .None }
+    let eq = parse_zsh_e_glob_qual(pat, q)?
+    let bq: [bool] = if eq.base.len() <= q.len { q[0..eq.base.len()] } else { q }
+    let gi = st.core.scopes.get_str("GLOBIGNORE")
+    let gs = st.core.scopes.get_str("GLOBSORT")
+    let (ms, failed) = expand_zsh_glob_field(eq.base.as_slice(), bq, st, gi, gs)
+    if failed { return .Some([]) }
+    let out: Vec<osh.core.ByteStr> = []
+    let saved_reply = st.core.scopes.get_str("REPLY")
+    let saved_rep_arr = st.core.scopes.array_values(osh.core.ByteStr.from_str("reply"))
+    let had_rep_arr = st.core.scopes.lookup_cell(osh.core.ByteStr.from_str("reply")).is_some()
+    for m in ms {
+        if eq.files_only || eq.dirs_only {
+            let st_opt: Option<osh.sys.FileStat> = try { .Some(osh.sys.FsOps.lstat(m.as_slice())?) } catch { _ => .None }
+            let ok = match st_opt {
+                .Some(fs) => (eq.files_only && fs.is_file()) || (eq.dirs_only && fs.is_dir()),
+                .None => false,
+            }
+            if !ok { continue }
+        }
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("REPLY"), m.clone(), false)? } catch { _ => () }
+        let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("reply"))? } catch { _ => () }
+        let rc = eval_script(mut st, eq.code.as_slice())
+        let has_rep = st.core.scopes.lookup_cell(osh.core.ByteStr.from_str("reply")).is_some()
+        if has_rep {
+            let rvals = st.core.scopes.array_values(osh.core.ByteStr.from_str("reply"))
+            if rvals.len() > 0u64 {
+                for rv in rvals {
+                    let item = if eq.mods.is_empty() { rv.clone() } else { apply_zsh_hist_mods_cwd(rv.clone(), eq.mods.as_slice(), st.session.logical_cwd.as_slice()) }
+                    out.push(move item)
+                }
+            } else if st.core.scopes.get_str("reply") is .Some(let_v) {
+                if !let_v.is_empty() {
+                    let item = if eq.mods.is_empty() { move let_v } else { apply_zsh_hist_mods_cwd(move let_v, eq.mods.as_slice(), st.session.logical_cwd.as_slice()) }
+                    out.push(move item)
+                }
+            }
+        } else if rc == 0u8 {
+            let item = if eq.mods.is_empty() { m.clone() } else { apply_zsh_hist_mods_cwd(m.clone(), eq.mods.as_slice(), st.session.logical_cwd.as_slice()) }
+            out.push(move item)
+        }
+    }
+    match saved_reply {
+        .Some(sr) => { let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("REPLY"), move sr, false)? } catch { _ => () } },
+        .None => { let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("REPLY"))? } catch { _ => () } },
+    }
+    if had_rep_arr {
+        let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("reply"), saved_rep_arr, false, false)? } catch { _ => () }
+    } else {
+        let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("reply"))? } catch { _ => () }
+    }
+    if out.len() == 0u64 && !eq.nullglob {
+        return .Some([osh.core.ByteStr.from_bytes(pat)])
+    }
+    .Some(move out)
+}
