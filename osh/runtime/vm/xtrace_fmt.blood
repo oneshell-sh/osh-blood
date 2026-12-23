@@ -241,3 +241,145 @@ pub fn push_elapsed_2dp(mut out: osh.core.ByteStr, us: i64, prec: i32) {
         out.push_i64(ms)
     }
 }
+
+priv fn trim_trailing_ws_str(s: str) -> str {
+    let bs = osh.core.ByteStr.from_str(s)
+    let sl = bs.as_slice()
+    let end = sl.len
+    while end > 0u64 && (sl[end - 1u64] == ' ' || sl[end - 1u64] == '\t' || sl[end - 1u64] == '\n') {
+        end -= 1u64
+    }
+    std.text.from_utf8_lossy(sl[0u64..end])
+}
+
+/// Formats an arithmetic `for (( init; cond; step ))` runtime error matching Bash 5.3
+/// spacing and error tokens (`arith-for.tests:133-139`).
+pub fn format_arith_for_err(
+    u: osh.hir.HirUnit,
+    expr: osh.hir.ArithId,
+    raw_expr: osh.core.ByteStr,
+    msg: str,
+    st: osh.state.ShellState,
+) -> str {
+    if st.core.options.posix || (st.core.options.dialect is .Zsh) {
+        return format_arith_cmd_err_checked(u, expr, msg, st)
+    }
+    let clean = strip_arith_line_prefix(msg)
+    let es = if !raw_expr.is_empty() { raw_expr.to_str_lossy() } else { format_arith_node_text(u, expr) }
+    let cb = osh.core.ByteStr.from_str(clean)
+    let cs = cb.as_slice()
+    if osh.parse.bytes_contains(cs, "(error token is \"") {
+        let marker: [u8] = "(error token is \""
+        let idx: u64 = 0u64
+        while idx + marker.len <= cs.len {
+            if osh.core.bytes_eq(cs[idx..idx + marker.len], marker) {
+                let ts = idx + marker.len
+                let te = ts
+                while te < cs.len && cs[te] != '"' { te += 1u64 }
+                let head = std.text.from_utf8_lossy(cs[0u64..ts])
+                let tok = std.text.from_utf8_lossy(cs[ts..te])
+                let es_b = osh.core.ByteStr.from_str(es)
+                let tok_b = osh.core.ByteStr.from_str(tok)
+                let tok_trim = trim_trailing_ws_str(tok)
+                let es_trim = trim_trailing_ws_str(es)
+                let tok_out = if es_b.len() > 0u64 && es_b.byte_at(es_b.len() - 1u64) == '=' && (tok_trim == es_trim || tok_trim == "=") {
+                    "="
+                } else if es_b.len() > 0u64 && es_b.byte_at(es_b.len() - 1u64) == ' ' && tok_b.len() > 0u64 && tok_b.byte_at(tok_b.len() - 1u64) != ' ' {
+                    "${tok} "
+                } else {
+                    tok
+                }
+                return "${diag_line_prefix(st)}((: ${es}: ${head}${tok_out}\")\n"
+            }
+            idx += 1u64
+        }
+        return "${diag_line_prefix(st)}((: ${es}: ${clean}\n"
+    }
+    let tok = match u.ariths[expr.idx()] {
+        .Raw(r) => {
+            let rt = trim_trailing_ws_str(r.to_str_lossy())
+            let rb = osh.core.ByteStr.from_str(rt)
+            if rb.len() > 0u64 && rb.byte_at(rb.len() - 1u64) == '=' { "=" } else { rt }
+        },
+        _ => arith_div_zero_token(u, expr),
+    }
+    "${diag_line_prefix(st)}((: ${es}: ${clean} (error token is \"${tok}\")\n"
+}
+
+priv fn arith_div_zero_token(u: osh.hir.HirUnit, id: osh.hir.ArithId) -> str {
+    match u.ariths[id.idx()] {
+        .Binary { op: .Div | .Mod, rhs, .. } => format_arith_node_text(u, rhs),
+        .Binary { rhs, .. } => arith_div_zero_token(u, rhs),
+        .Assign { rhs, .. } => arith_div_zero_token(u, rhs),
+        _ => format_arith_node_text(u, id),
+    }
+}
+
+/// If `path` starts with a slashless shebang (`#!sh` or `#!echo foo`) within POSIX length limits,
+/// resolves the interpreter in `PATH` (honoring `envp`'s `PATH=` override) and invokes `execve`.
+pub fn try_exec_slashless_shebang(
+    path: osh.core.ByteStr,
+    exec_argv: Vec<osh.core.ByteStr>,
+    envp: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps } {
+    let fd = match try { osh.sys.FdIo.open(path.as_slice(), 0, 0u32)? } {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    let buf: Vec<u8> = []
+    for _ in 0u64..256u64 { buf.push(0u8) }
+    let n = (try { osh.sys.FdIo.read(fd, mut buf)? }).ok() ?? 0u64
+    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+    if n < 3u64 || buf[0] != '#' || buf[1] != '!' { return }
+    let line_end = n
+    for k in 2u64..n {
+        if buf[k] == '\n' { line_end = k; break }
+    }
+    if line_end >= 127u64 { return }
+    let i: u64 = 2u64
+    while i < line_end && (buf[i] == ' ' || buf[i] == '\t') { i += 1u64 }
+    let is = i
+    while i < line_end && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' { i += 1u64 }
+    if i == is { return }
+    let interp = osh.core.ByteStr.from_bytes(buf[is..i])
+    if interp.contains_byte('/') { return }
+    while i < line_end && (buf[i] == ' ' || buf[i] == '\t') { i += 1u64 }
+    let ae = line_end
+    while ae > i && (buf[ae - 1u64] == ' ' || buf[ae - 1u64] == '\t' || buf[ae - 1u64] == '\r') { ae -= 1u64 }
+    let opt_arg: Option<osh.core.ByteStr> = if ae > i { .Some(osh.core.ByteStr.from_bytes(buf[i..ae])) } else { .None }
+    let resolved: Option<osh.core.ByteStr> = .None
+    for ev in envp {
+        let es = ev.as_slice()
+        if es.len >= 5u64 && osh.core.bytes_eq(es[0u64..5u64], "PATH=") {
+            resolved = find_in_search_path(interp.as_slice(), es[5u64..es.len])
+            break
+        }
+    }
+    if resolved is .None { resolved = resolve_exec_path(interp, st, false) }
+    let .Some(interp_path) = resolved else { return }
+    let argv: Vec<osh.core.ByteStr> = [interp_path.clone()]
+    if opt_arg is .Some(oa) { argv.push(move oa) }
+    argv.push(path.clone())
+    for j in 1u64..exec_argv.len() { argv.push(exec_argv[j].clone()) }
+    let _ = execve_with_sig_restore(interp_path.as_slice(), argv, envp, st)
+}
+
+/// Resolves `name` using a temp-env `PATH=` entry in `extra_env` when present,
+/// falling back to `resolve_exec_path(name, st, use_default_path)`.
+pub fn resolve_exec_path_env(
+    name: osh.core.ByteStr,
+    extra_env: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+    use_default_path: bool,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    if !use_default_path && !name.contains_byte('/') {
+        for ev in extra_env {
+            let es = ev.as_slice()
+            if es.len >= 5u64 && osh.core.bytes_eq(es[0u64..5u64], "PATH=") {
+                return find_in_search_path(name.as_slice(), es[5u64..es.len])
+            }
+        }
+    }
+    resolve_exec_path(name, st, use_default_path)
+}

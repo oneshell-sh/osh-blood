@@ -254,17 +254,27 @@ pub fn apply_zsh_ht_mod(bs: [u8], m: u8, n: u64) -> osh.core.ByteStr {
 }
 
 /// Parses Zsh subscript search flags `(r)pat`, `(R)pat`, `(i)pat`, `(I)pat` with optional
-/// start-offset modifier `b<delim><N><delim>` (e.g. `(ib.4.)spong`).
-/// Returns `(flag_byte, start_1based, pattern_bytes)`.
-pub fn parse_zsh_sub_flag_ex(sub: [u8]) -> Option<(u8, u64, [u8])> {
+/// `e` (exact literal match) and `b<delim><N><delim>` (start offset) modifiers.
+/// Returns `(flag_byte, start_1based, exact, pattern_bytes)`.
+pub fn parse_zsh_sub_flag_full(sub: [u8]) -> Option<(u8, u64, bool, [u8])> {
     if sub.len < 3u64 || sub[0] != '(' { return .None }
-    let f = sub[1]
-    if f != 'r' && f != 'R' && f != 'i' && f != 'I' { return .None }
-    if sub[2] == ')' { return .Some((f, 1u64, sub[3..sub.len])) }
-    let i: u64 = 2u64
+    let i: u64 = 1u64
+    let flag: u8 = 0u8
     let start_1: u64 = 1u64
+    let exact = false
     while i < sub.len && sub[i] != ')' {
-        if sub[i] == 'b' && i + 2u64 < sub.len {
+        let ch = sub[i]
+        if ch == 'r' || ch == 'R' || ch == 'i' || ch == 'I' {
+            flag = ch
+            i += 1u64
+            continue
+        }
+        if ch == 'e' {
+            exact = true
+            i += 1u64
+            continue
+        }
+        if ch == 'b' && i + 2u64 < sub.len {
             let delim = sub[i + 1u64]
             let j = i + 2u64
             let n: u64 = 0u64
@@ -283,8 +293,16 @@ pub fn parse_zsh_sub_flag_ex(sub: [u8]) -> Option<(u8, u64, [u8])> {
         }
         return .None
     }
-    if i >= sub.len || sub[i] != ')' { return .None }
-    .Some((f, start_1, sub[i + 1u64..sub.len]))
+    if flag == 0u8 || i >= sub.len || sub[i] != ')' { return .None }
+    .Some((flag, start_1, exact, sub[i + 1u64..sub.len]))
+}
+
+/// Parses Zsh subscript search flags `(r)pat`, `(R)pat`, `(i)pat`, `(I)pat` with optional
+/// start-offset modifier `b<delim><N><delim>` (e.g. `(ib.4.)spong`).
+/// Returns `(flag_byte, start_1based, pattern_bytes)`.
+pub fn parse_zsh_sub_flag_ex(sub: [u8]) -> Option<(u8, u64, [u8])> {
+    let (f, s1, _, pat) = parse_zsh_sub_flag_full(sub)?
+    .Some((f, s1, pat))
 }
 
 pub fn slice_zsh_str_sub(s: [u8], sub: [u8]) -> Option<osh.core.ByteStr> {
@@ -423,29 +441,62 @@ pub fn zsh_pair_delim_close(open: u8) -> u8 {
     match open { '<' => '>', '[' => ']', '{' => '}', '(' => ')', _ => open }
 }
 
-/// Evaluates Zsh subscript search flags `(r)/(R)/(i)/(I)` on an associative array (`V04features`).
-pub fn zsh_lookup_assoc_flag_elem(
+/// Evaluates Zsh subscript search flags `(r)/(R)/(i)/(I)` on an associative array,
+/// returning zero, one, or two entries (`[key, val]` when both `want_k && want_v`).
+pub fn zsh_lookup_assoc_flag_pair(
     st: osh.state.ShellState,
     name: osh.core.ByteStr,
     sub: [u8],
-) -> Option<osh.core.ByteStr> {
-    let (flag, _, pat_bytes) = parse_zsh_sub_flag_ex(sub)?
+    want_k: bool,
+    want_v: bool,
+) -> Option<Vec<osh.core.ByteStr>> {
+    let (flag, _, exact, pat_bytes) = parse_zsh_sub_flag_full(sub)?
     let keys = st.core.scopes.array_keys(name)
     let pat = osh.pattern.compile_masked(pat_bytes, [])
+    let use_ext = !exact && has_zsh_extglob_syntax(pat_bytes, [])
     let rev = flag == 'R' || flag == 'I'
-    let want_key = flag == 'i' || flag == 'I'
+    let is_idx = flag == 'i' || flag == 'I'
     let n = keys.len()
     let i: u64 = 0u64
     while i < n {
         let pos = if rev { n - 1u64 - i } else { i }
         if st.core.scopes.get_assoc_elem(name, keys[pos]) is .Some(v) {
-            if osh.pattern.glob_match(pat, v.as_slice()) {
-                return .Some(if want_key { keys[pos].clone() } else { move v })
+            let matched = if exact {
+                osh.core.bytes_eq(v.as_slice(), pat_bytes)
+            } else if use_ext {
+                let (m, _, _, _) = zsh_glob_match_ext_full(pat_bytes, [], v.as_slice(), true)
+                m
+            } else {
+                osh.pattern.glob_match(pat, v.as_slice())
+            }
+            if matched {
+                if is_idx { return .Some([keys[pos].clone()]) }
+                if want_k && want_v { return .Some([keys[pos].clone(), move v]) }
+                if want_k { return .Some([keys[pos].clone()]) }
+                return .Some([move v])
             }
         }
         i += 1u64
     }
     .None
+}
+
+pub fn zsh_lookup_assoc_flag_kv(
+    st: osh.state.ShellState,
+    name: osh.core.ByteStr,
+    sub: [u8],
+    want_assoc_key: bool,
+) -> Option<osh.core.ByteStr> {
+    let pair = zsh_lookup_assoc_flag_pair(st, name, sub, want_assoc_key, !want_assoc_key)?
+    if pair.len() > 0u64 { .Some(pair[0].clone()) } else { .None }
+}
+
+pub fn zsh_lookup_assoc_flag_elem(
+    st: osh.state.ShellState,
+    name: osh.core.ByteStr,
+    sub: [u8],
+) -> Option<osh.core.ByteStr> {
+    zsh_lookup_assoc_flag_kv(st, name, sub, false)
 }
 
 /// Expands unbraced Zsh indexed array slices `$foo[1,4]` / `$foo[2,-1]` (`D05array`).

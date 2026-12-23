@@ -2128,3 +2128,9 @@ int32_t osh_sys_iswclass(uint32_t codepoint, uint32_t class_id) {
         default: return 0;
     }
 }
+
+int32_t osh_sys_wcwidth(uint32_t codepoint) {
+    if (codepoint > 0x10FFFFu) return -1;
+    ensure_ctype_locale();
+    return (int32_t)wcwidth((wchar_t)codepoint);
+}

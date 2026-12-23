@@ -237,3 +237,127 @@ pub fn try_report_zsh_flag_error(raw_body: [u8], mut st: osh.state.ShellState) -
     }
     false
 }
+
+/// Quotes `s` using Zsh `${(q+)...}` semantics (single-quoted minimal with `\'` or `''` under `RC_QUOTES`).
+pub fn zsh_quote_qplus(s: [u8], rcquotes: bool) -> osh.core.ByteStr {
+    let has_ctl = false
+    for i in 0..s.len { if s[i] < 32u8 || s[i] == 127u8 { has_ctl = true; break } }
+    if has_ctl { return zsh_quote_variant(s, 4u8) }
+    if !rcquotes {
+        if s.len == 0u64 { return osh.core.ByteStr.from_str("''") }
+        let need = false
+        for i in 0..s.len {
+            let b = s[i]
+            if b <= 0x20u8 || b == 0x7fu8 || b == '\'' || b == '"' || b == '\\' || b == '$'
+                || b == '`' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{'
+                || b == '}' || b == '<' || b == '>' || b == '|' || b == '&' || b == ';'
+                || b == '*' || b == '?' || b == '#' || b == '~' || b == '=' || b == '!'
+            { need = true; break }
+        }
+        if !need { return osh.core.ByteStr.from_bytes(s) }
+        let out = osh.core.ByteStr.with_capacity(s.len + 6u64)
+        out.push_byte('\'')
+        let i: u64 = 0u64
+        while i < s.len {
+            if s[i] == '\'' {
+                if i + 1u64 == s.len { out.push_str("'\\'"); return move out }
+                out.push_str("'\\''")
+            } else {
+                out.push_byte(s[i])
+            }
+            i += 1u64
+        }
+        out.push_byte('\'')
+        return move out
+    }
+    if s.len == 0u64 { return osh.core.ByteStr.from_str("''") }
+    let need = false
+    for i in 0..s.len {
+        let b = s[i]
+        if b <= 0x20u8 || b == 0x7fu8 || b == '\'' || b == '"' || b == '\\' || b == '$'
+            || b == '`' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{'
+            || b == '}' || b == '<' || b == '>' || b == '|' || b == '&' || b == ';'
+            || b == '*' || b == '?' || b == '#' || b == '~' || b == '=' || b == '!'
+        { need = true; break }
+    }
+    if !need { return osh.core.ByteStr.from_bytes(s) }
+    let out = osh.core.ByteStr.with_capacity(s.len + 4u64)
+    out.push_byte('\'')
+    for i in 0..s.len {
+        if s[i] == '\'' { out.push_str("''") } else { out.push_byte(s[i]) }
+    }
+    out.push_byte('\'')
+    move out
+}
+
+priv fn get_zip_vals(name: osh.core.ByteStr, st: osh.state.ShellState) -> (bool, Vec<osh.core.ByteStr>) {
+    if st.core.scopes.lookup_cell(name) is .Some(c) {
+        if c.attrs.indexed || c.attrs.assoc {
+            return (true, st.core.scopes.array_values(name))
+        }
+        if c.attrs.is_set {
+            let v = st.core.scopes.get_value(name) ?? osh.core.ByteStr.empty()
+            return (true, [move v])
+        }
+    }
+    if zsh_bare_array_values(st, name) is .Some(vs) { return (true, move vs) }
+    (false, [])
+}
+
+/// Evaluates Zsh array zipping `${foo:^bar}` and `${foo:^^bar}` (`D04parameter #146..#150`).
+pub fn try_eval_zsh_array_zip(
+    lhs_name: osh.core.ByteStr,
+    off_raw: [u8],
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> Option<bool> needs { osh.sys.FdIo } {
+    if off_raw.len < 2u64 || off_raw[0] != '^' { return .None }
+    let is_long = off_raw[1] == '^'
+    let rhs_b = off_raw[if is_long { 2u64 } else { 1u64 }..off_raw.len]
+    if !osh.core.is_valid_name(rhs_b) {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: not an identifier: ${osh.core.ByteStr.from_bytes(rhs_b).to_str_lossy()}\n")
+        st.core.last_status = 1u8
+        return .Some(false)
+    }
+    let rhs_name = osh.core.ByteStr.from_bytes(rhs_b)
+    let (lhs_set, lhs_vals) = get_zip_vals(lhs_name, st)
+    let (rhs_set, rhs_vals) = get_zip_vals(rhs_name, st)
+    if st.core.options.nounset {
+        if !lhs_set {
+            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: ${lhs_name.to_str_lossy()}: parameter not set\n")
+            st.core.last_status = 1u8
+            return .Some(false)
+        }
+        if !rhs_set {
+            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: ${rhs_name.to_str_lossy()}: parameter not set\n")
+            st.core.last_status = 1u8
+            return .Some(false)
+        }
+    }
+    let nl = lhs_vals.len()
+    let nr = rhs_vals.len()
+    let out: Vec<osh.core.ByteStr> = []
+    if is_long {
+        if nl == 0u64 && nr == 0u64 { return .Some(true) }
+        if nl == 0u64 {
+            for v in rhs_vals { out.push(v.clone()) }
+        } else if nr == 0u64 {
+            for v in lhs_vals { out.push(v.clone()) }
+        } else {
+            let nmax = if nl > nr { nl } else { nr }
+            for k in 0..nmax {
+                out.push(lhs_vals[k % nl].clone())
+                out.push(rhs_vals[k % nr].clone())
+            }
+        }
+    } else {
+        let nmin = if nl < nr { nl } else { nr }
+        for k in 0..nmin {
+            out.push(lhs_vals[k].clone())
+            out.push(rhs_vals[k].clone())
+        }
+    }
+    push_array_values(out, false, in_dquote, st, mut segs)
+    .Some(true)
+}

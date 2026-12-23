@@ -1,0 +1,106 @@
+namespace osh.zle
+
+priv fn hl_bytes_contains(hay: [u8], needle: str) -> bool {
+    let n = osh.core.ByteStr.from_str(needle).as_slice()
+    if n.len == 0u64 || n.len > hay.len { return false }
+    let i = 0u64
+    while i + n.len <= hay.len {
+        let ok = true
+        let j = 0u64
+        while j < n.len && ok {
+            if hay[i + j] != n[j] { ok = false }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "zle region_highlight parser merges layers coalesces spans and emits minimal delta SGR" {
+    let specs: Vec<osh.core.ByteStr> = [
+        osh.core.ByteStr.from_str("0 4 fg=green,bold memo=cmd"),
+        osh.core.ByteStr.from_str("4 8 fg=green,bold"),
+        osh.core.ByteStr.from_str("2 6 fg=red,bg=blue,underline"),
+        osh.core.ByteStr.from_str("8 12 fg=#ff8040,standout"),
+        osh.core.ByteStr.from_str("12 15 fg=208"),
+        osh.core.ByteStr.from_str("5 5 fg=yellow"), // empty span dropped
+        osh.core.ByteStr.from_str("bad spec"),
+    ]
+    let base = parse_region_highlight_spans(specs)
+    assert base.len() == 5u64
+    assert base[0u64].style.bold
+    assert base[2u64].style.underline
+    assert base[3u64].style.standout
+    assert base[3u64].style.fg == .Some(.Rgb(255u8, 128u8, 64u8))
+    assert base[4u64].style.fg == .Some(.Palette256(208u8))
+
+    // Coalesce adjacent equal spans [0,4) + [4,8) -> [0,8).
+    let adj: Vec<HlSpan> = [base[0u64], base[1u64]]
+    let coalesced = merge_highlight_layers(adj, [], 10u64)
+    assert coalesced.len() == 1u64
+    assert coalesced[0u64].start == 0u64
+    assert coalesced[0u64].end == 8u64
+
+    // Overlay fg=red,underline merges over bold+fg=green keeping bold!
+    let ov: Vec<HlSpan> = [base[2u64]]
+    let merged = merge_highlight_layers(adj, ov, 8u64)
+    assert merged.len() == 3u64
+    assert merged[1u64].start == 2u64
+    assert merged[1u64].end == 6u64
+    assert merged[1u64].style.bold
+    assert merged[1u64].style.underline
+    assert merged[1u64].style.fg == .Some(.Named(1u8))
+
+    // Delta SGR from `bold,fg=green` to `bold,fg=red,bg=blue,underline` must NOT emit `\x1b[0m`.
+    let delta = std.bytes.Bytes.with_capacity(32u64)
+    HlStyle.to_delta_sgr(merged[0u64].style, merged[1u64].style, mut delta)
+    assert !hl_bytes_contains(delta.view_of(), "\x1b[0m")
+    assert hl_bytes_contains(delta.view_of(), "4;")
+    assert hl_bytes_contains(delta.view_of(), "31")
+    assert hl_bytes_contains(delta.view_of(), "44")
+
+    // Dropping `bold` emits a reset `\x1b[0m` followed by new style.
+    let drop_b = std.bytes.Bytes.with_capacity(32u64)
+    HlStyle.to_delta_sgr(merged[0u64].style, base[4u64].style, mut drop_b)
+    assert hl_bytes_contains(drop_b.view_of(), "\x1b[0m")
+    assert hl_bytes_contains(drop_b.view_of(), "38;5;208")
+}
+
+test "zle compose_editor_highlights merges region isearch overlays inline without clear-screen" {
+    let ed = ZleEditor.new(ZleConfig.default_for("% "))
+    ed.buf.set_text_and_cursor(osh.core.ByteStr.from_str("echo hello world").as_slice(), 10u64)
+    ed.hooks.set_region_highlight([
+        osh.core.ByteStr.from_str("0 4 fg=green,bold"),
+    ])
+    ed.set_ghost_text(osh.core.ByteStr.from_str(" --extra").as_slice())
+
+    // Active Emacs region [5, 10) merges standout overlay cleanly.
+    ed.mark_byte = 5u64
+    ed.region_active = 1
+    let spans = compose_editor_highlights(ed)
+    assert spans.len() == 2u64
+    assert spans[0u64].start == 0u64
+    assert spans[0u64].end == 4u64
+    assert spans[1u64].start == 5u64
+    assert spans[1u64].end == 10u64
+    assert spans[1u64].style.standout
+
+    // Active isearch highlights matching query and suppresses ghost text.
+    ed.region_active = 0
+    ed.search.start_dir(ed.buf, .Backward)
+    ed.search.query = osh.core.ByteStr.from_str("hello")
+    let is_spans = compose_editor_highlights(ed)
+    assert is_spans.len() == 2u64
+    assert is_spans[1u64].start == 5u64
+    assert is_spans[1u64].end == 10u64
+    assert is_spans[1u64].style.underline
+    assert is_spans[1u64].style.standout
+
+    // Inline full redisplay NEVER emits ESC[2J or ESC[H.
+    let frame = ed.current_frame(80u64)
+    let rendered = ed.renderer.build_redisplay_full(frame, is_spans, osh.core.ByteStr.empty().as_slice())
+    assert !contains_clear_screen(rendered.view_of())
+    assert hl_bytes_contains(rendered.view_of(), "\x1b[1;32m")
+    assert hl_bytes_contains(rendered.view_of(), "\x1b[4;7m")
+}

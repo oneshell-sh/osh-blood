@@ -126,6 +126,57 @@ pub fn HlStyle.write_sgr(s: HlStyle, mut out: std.bytes.Bytes) {
     out.push_byte('m')
 }
 
+priv fn sgr_can_extend(prev: HlStyle, next: HlStyle) -> bool {
+    if prev.bold && !next.bold { return false }
+    if prev.dim && !next.dim { return false }
+    if prev.italic && !next.italic { return false }
+    if prev.underline && !next.underline { return false }
+    if prev.standout && !next.standout { return false }
+    if prev.fg is .Some(_) && next.fg is .None { return false }
+    if prev.bg is .Some(_) && next.bg is .None { return false }
+    true
+}
+
+/// Emits minimal ANSI SGR codes to transition from `prev` to `next`.
+/// Avoids emitting `\x1b[0m` when `next` only adds attributes or overrides `fg`/`bg`.
+pub fn HlStyle.to_delta_sgr(prev: HlStyle, next: HlStyle, mut out: std.bytes.Bytes) {
+    if prev == next { return }
+    if next.is_plain() {
+        out.push_byte(0x1Bu8)
+        out.push_byte('[')
+        out.push_byte('0')
+        out.push_byte('m')
+        return
+    }
+    if prev.is_plain() {
+        next.write_sgr(mut out)
+        return
+    }
+    if !sgr_can_extend(prev, next) {
+        out.push_byte(0x1Bu8)
+        out.push_byte('[')
+        out.push_byte('0')
+        out.push_byte('m')
+        next.write_sgr(mut out)
+        return
+    }
+    out.push_byte(0x1Bu8)
+    out.push_byte('[')
+    let first = true
+    if next.bold && !prev.bold { push_sgr_sep(mut out, mut first); out.push_byte('1') }
+    if next.dim && !prev.dim { push_sgr_sep(mut out, mut first); out.push_byte('2') }
+    if next.italic && !prev.italic { push_sgr_sep(mut out, mut first); out.push_byte('3') }
+    if next.underline && !prev.underline { push_sgr_sep(mut out, mut first); out.push_byte('4') }
+    if next.standout && !prev.standout { push_sgr_sep(mut out, mut first); out.push_byte('7') }
+    if next.fg != prev.fg {
+        if next.fg is .Some(fg) { push_color_sgr(mut out, mut first, fg, true) }
+    }
+    if next.bg != prev.bg {
+        if next.bg is .Some(bg) { push_color_sgr(mut out, mut first, bg, false) }
+    }
+    out.push_byte('m')
+}
+
 /// Byte-indexed highlight span inside the line buffer (`[start, end)`).
 @derive(Copy, Eq, Show)
 pub struct HlSpan {
@@ -299,14 +350,149 @@ pub fn basic_shell_highlight(line: [u8]) -> Vec<HlSpan> {
     spans
 }
 
-/// Renders `line` with ANSI SGR sequences applied from `spans` (byte-indexed).
+priv fn insert_sorted_unique_u64(mut pts: Vec<u64>, val: u64) {
+    let i = 0u64
+    while i < pts.len() && pts[i] < val {
+        i += 1u64
+    }
+    if i < pts.len() && pts[i] == val {
+        return
+    }
+    pts.push(val)
+    let j = pts.len() - 1u64
+    while j > i {
+        pts[j] = pts[j - 1u64]
+        j -= 1u64
+    }
+    pts[i] = val
+}
+
+/// Flattens `base` and `overlay` spans into sorted, non-overlapping, adjacent-coalesced spans
+/// clamped to `[0, buf_len]`. Overlay attributes override base attributes on overlap.
+pub fn merge_highlight_layers(base: Vec<HlSpan>, overlay: Vec<HlSpan>, buf_len: u64) -> Vec<HlSpan> {
+    if buf_len == 0u64 || (base.len() == 0u64 && overlay.len() == 0u64) {
+        return []
+    }
+    let pts: Vec<u64> = []
+    for sp in base {
+        let s = if sp.start > buf_len { buf_len } else { sp.start }
+        let e = if sp.end > buf_len { buf_len } else { sp.end }
+        if e > s && !sp.style.is_plain() {
+            insert_sorted_unique_u64(mut pts, s)
+            insert_sorted_unique_u64(mut pts, e)
+        }
+    }
+    for sp in overlay {
+        let s = if sp.start > buf_len { buf_len } else { sp.start }
+        let e = if sp.end > buf_len { buf_len } else { sp.end }
+        if e > s && !sp.style.is_plain() {
+            insert_sorted_unique_u64(mut pts, s)
+            insert_sorted_unique_u64(mut pts, e)
+        }
+    }
+    if pts.len() < 2u64 { return [] }
+    let out: Vec<HlSpan> = []
+    let k = 0u64
+    while k + 1u64 < pts.len() {
+        let seg_s = pts[k]
+        let seg_e = pts[k + 1u64]
+        let st = HlStyle.plain()
+        for sp in base {
+            if seg_s >= sp.start && seg_s < sp.end {
+                st.merge(sp.style)
+            }
+        }
+        for sp in overlay {
+            if seg_s >= sp.start && seg_s < sp.end {
+                st.merge(sp.style)
+            }
+        }
+        if !st.is_plain() {
+            let n = out.len()
+            if n > 0u64 && out[n - 1u64].end == seg_s && out[n - 1u64].style == st {
+                out[n - 1u64] = HlSpan { start: out[n - 1u64].start, end: seg_e, style: st }
+            } else {
+                out.push(HlSpan { start: seg_s, end: seg_e, style: st })
+            }
+        }
+        k += 1u64
+    }
+    out
+}
+
+priv fn find_first_subslice(hay: Vec<u8>, needle: [u8]) -> Option<u64> {
+    if needle.len == 0u64 || needle.len > hay.len() { return .None }
+    let i = 0u64
+    while i + needle.len <= hay.len() {
+        let ok = true
+        let j = 0u64
+        while j < needle.len && ok {
+            if hay[i + j] != needle[j] { ok = false }
+            j += 1u64
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Builds the active region/visual-mode overlay span (`standout`), if active.
+pub fn region_overlay_span(e: ZleEditor) -> Option<HlSpan> {
+    if e.region_active == 0 { return .None }
+    let (s, en) = if e.buf.mode == .ViNormal {
+        vi_visual_bounds(e.buf.bytes, e.mark_byte, e.buf.cursor, e.region_active)
+    } else {
+        region_bounds(e.mark_byte, e.buf.cursor, e.buf.bytes.len())
+    }
+    if en <= s { return .None }
+    let st = HlStyle.plain()
+    st.standout = true
+    .Some(HlSpan { start: s, end: en, style: st })
+}
+
+/// Builds the active `isearch` match overlay span (`underline` + `standout`), if matching.
+pub fn isearch_overlay_span(e: ZleEditor) -> Option<HlSpan> {
+    if !e.search.active || e.search.query.is_empty() { return .None }
+    let q = e.search.query.as_slice()
+    if find_first_subslice(e.buf.bytes, q) is .Some(pos) {
+        let st = HlStyle.plain()
+        st.underline = true
+        st.standout = true
+        return .Some(HlSpan { start: pos, end: pos + q.len, style: st })
+    }
+    .None
+}
+
+/// Composes base syntax/`$region_highlight` spans with region and `isearch` overlays.
+pub fn compose_editor_highlights(e: ZleEditor) -> Vec<HlSpan> {
+    let base: Vec<HlSpan> = if e.highlight_spans.len() > 0u64 {
+        let copy: Vec<HlSpan> = []
+        for sp in e.highlight_spans { copy.push(sp) }
+        copy
+    } else if e.hooks.region_highlight_specs.len() > 0u64 {
+        e.hooks.parsed_highlight_spans()
+    } else if e.auto_highlight {
+        basic_shell_highlight(e.buf.text_str().as_slice())
+    } else {
+        []
+    }
+    let overlays: Vec<HlSpan> = []
+    if region_overlay_span(e) is .Some(rsp) {
+        overlays.push(rsp)
+    }
+    if isearch_overlay_span(e) is .Some(isp) {
+        overlays.push(isp)
+    }
+    merge_highlight_layers(base, overlays, e.buf.bytes.len())
+}
+
+/// Renders `line` with minimal ANSI SGR transitions applied from `spans` (byte-indexed).
 pub fn apply_highlight_spans(line: [u8], spans: Vec<HlSpan>, mut out: std.bytes.Bytes) {
     if spans.len() == 0u64 {
         for byte in line { out.push_byte(byte) }
         return
     }
     let i = 0u64
-    let active_plain = true
     let prev_style = HlStyle.plain()
     while i < line.len {
         let cur = HlStyle.plain()
@@ -316,24 +502,13 @@ pub fn apply_highlight_spans(line: [u8], spans: Vec<HlSpan>, mut out: std.bytes.
             }
         }
         if cur != prev_style {
-            if !active_plain {
-                out.push_byte(0x1Bu8)
-                out.push_byte('[')
-                out.push_byte('0')
-                out.push_byte('m')
-            }
-            if !cur.is_plain() {
-                cur.write_sgr(mut out)
-                active_plain = false
-            } else {
-                active_plain = true
-            }
+            HlStyle.to_delta_sgr(prev_style, cur, mut out)
             prev_style = cur
         }
         out.push_byte(line[i])
         i += 1u64
     }
-    if !active_plain {
+    if !prev_style.is_plain() {
         out.push_byte(0x1Bu8)
         out.push_byte('[')
         out.push_byte('0')

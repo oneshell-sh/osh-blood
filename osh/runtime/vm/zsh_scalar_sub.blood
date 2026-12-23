@@ -1,0 +1,139 @@
+namespace osh.vm
+
+priv fn zss_match_at(text: [u8], pos: u64, pat: [u8], exact: bool) -> Option<u64> {
+    if exact {
+        if pos + pat.len <= text.len && osh.core.bytes_eq(text[pos..pos + pat.len], pat) {
+            return .Some(pos + pat.len)
+        }
+        return .None
+    }
+    let pm = osh.pattern.compile_masked(pat, [])
+    // Prefer shortest non-empty or exact slice match starting at `pos` (matches Zsh scalar `(r)`/`(i)`).
+    if pat.len == 0u64 { return .Some(pos) }
+    let end = pos
+    while end <= text.len {
+        if osh.pattern.glob_match(pm, text[pos..end]) { return .Some(end) }
+        end += 1u64
+    }
+    .None
+}
+
+priv fn zss_find_scalar(text: [u8], flag: u8, start_1: u64, exact: bool, pat: [u8]) -> Option<(u64, u64)> {
+    let n = text.len
+    if n == 0u64 { return .None }
+    let rev = flag == 'R' || flag == 'I'
+    let s0 = if start_1 > 0u64 { start_1 - 1u64 } else { 0u64 }
+    if rev {
+        let hi = if start_1 > 1u64 && start_1 - 1u64 < n { start_1 - 1u64 } else { n }
+        let p = hi
+        while p > 0u64 {
+            p -= 1u64
+            if zss_match_at(text, p, pat, exact) is .Some(end) {
+                return .Some((p, end))
+            }
+        }
+        return .None
+    }
+    let p = s0
+    while p < n {
+        if zss_match_at(text, p, pat, exact) is .Some(end) {
+            return .Some((p, end))
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn zss_eval_pws(text: [u8], sub: [u8]) -> Option<osh.core.ByteStr> {
+    if sub.len < 6u64 || sub[0] != '(' { return .None }
+    let i: u64 = 1u64
+    let has_s = false
+    let has_p = false
+    let sep = osh.core.ByteStr.empty()
+    while i < sub.len && sub[i] != ')' {
+        if sub[i] == 'p' { has_p = true; i += 1u64; continue }
+        if sub[i] == 'w' { i += 1u64; continue }
+        if sub[i] == 's' && i + 2u64 < sub.len {
+            let delim = sub[i + 1u64]
+            i += 2u64
+            let ss = i
+            while i < sub.len && sub[i] != delim { i += 1u64 }
+            if i >= sub.len { return .None }
+            let raw_sep = sub[ss..i]
+            sep = if raw_sep.len == 1u64 && raw_sep[0] == 0u8 {
+                osh.core.ByteStr.from_bytes([0u8])
+            } else if has_p {
+                if osh.core.bytes_eq(raw_sep, std.bytes.of_str("\\0").view_of()) {
+                    osh.core.ByteStr.from_bytes([0u8])
+                } else {
+                    zsh_decode_p_escapes(raw_sep)
+                }
+            } else { osh.core.ByteStr.from_bytes(raw_sep) }
+            has_s = true
+            i += 1u64
+            continue
+        }
+        return .None
+    }
+    if !has_s || i >= sub.len || sub[i] != ')' { return .None }
+    let idx_s = std.text.from_utf8_lossy(sub[i + 1u64..sub.len]).trim()
+    let p: Option<i64> = try { std.num.parse_i64(idx_s)? }
+    let idx = p?
+    let sb = sep.as_slice()
+    if sb.len == 0u64 { return .None }
+    let parts: Vec<osh.core.ByteStr> = []
+    let start: u64 = 0u64
+    let k: u64 = 0u64
+    while k + sb.len <= text.len {
+        if osh.core.bytes_eq(text[k..k + sb.len], sb) {
+            parts.push(osh.core.ByteStr.from_bytes(text[start..k]))
+            k += sb.len
+            start = k
+        } else {
+            k += 1u64
+        }
+    }
+    parts.push(osh.core.ByteStr.from_bytes(text[start..text.len]))
+    let n = parts.len().to_i64()
+    let k1 = if idx < 0i64 { n + 1i64 + idx } else { idx }
+    if k1 < 1i64 || k1 > n { return .Some(osh.core.ByteStr.empty()) }
+    .Some(parts[(k1 - 1i64).to_u64()].clone())
+}
+
+/// Evaluates Zsh scalar subscript flags: `(i)`, `(I)`, `(r)`, `(R)`, `(ei)`, `(eI)`,
+/// `(er)`, `(eR)`, `(ib.N.)`, `(r)p1,(R)p2`, and `(pws:\0:)N`
+/// (`D04parameter #121`, `D06subscript #35/#37/#38`).
+pub fn zsh_scalar_sub_flag_eval(text: [u8], sub: [u8]) -> Option<osh.core.ByteStr> {
+    if sub.len < 3u64 || sub[0] != '(' { return .None }
+    if zss_eval_pws(text, sub) is .Some(pv) { return .Some(move pv) }
+    // Check comma range `(r)p1,(R)p2` / `(er)p1,(eR)p2`.
+    let comma: Option<u64> = .None
+    for i in 0..sub.len { if sub[i] == ',' { comma = .Some(i); break } }
+    if comma is .Some(ci) && ci + 3u64 < sub.len && sub[ci + 1u64] == '(' {
+        let (f1, s1, e1, p1) = parse_zsh_sub_flag_full(sub[0..ci])?
+        let (f2, s2, e2, p2) = parse_zsh_sub_flag_full(sub[ci + 1u64..sub.len])?
+        let h1 = zss_find_scalar(text, f1, s1, e1, p1)
+        let h2 = zss_find_scalar(text, f2, s2, e2, p2)
+        return match (h1, h2) {
+            (.Some((lo, _)), .Some((_, hi_end))) => {
+                if hi_end >= lo { .Some(osh.core.ByteStr.from_bytes(text[lo..hi_end])) }
+                else { .Some(osh.core.ByteStr.empty()) }
+            },
+            _ => .Some(osh.core.ByteStr.empty()),
+        }
+    }
+    let (flag, start_1, exact, pat) = parse_zsh_sub_flag_full(sub)?
+    let hit = zss_find_scalar(text, flag, start_1, exact, pat)
+    if flag == 'i' || flag == 'I' {
+        let bs = osh.core.ByteStr.empty()
+        match hit {
+            .Some((pos, _)) => bs.push_u64(pos + 1u64),
+            .None => bs.push_u64(if flag == 'i' { text.len + 1u64 } else { 0u64 }),
+        }
+        return .Some(move bs)
+    }
+    match hit {
+        .Some((pos, _)) => .Some(osh.core.ByteStr.from_bytes(text[pos..pos + 1u64])),
+        .None => .Some(osh.core.ByteStr.empty()),
+    }
+}
