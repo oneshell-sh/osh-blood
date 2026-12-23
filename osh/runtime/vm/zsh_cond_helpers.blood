@@ -1,0 +1,172 @@
+namespace osh.vm
+
+/// Executes `src` and returns any explicit `ControlFlow` (`Return`/`Exit`) from top-level statements.
+pub fn eval_script_cf(
+    mut st: osh.state.ShellState,
+    src: [u8],
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let expanded = expand_aliases_in_source(src, st)
+    let unit = try {
+        osh.parse.parse_script_for_dialect(expanded.as_slice(), st.core.options.dialect)?
+    } catch {
+        osh.parse.ParseError { diag, .. } => {
+            osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
+            st.core.last_status = 2u8
+            return .None
+        },
+    }
+    if st.core.options.noexec {
+        st.core.last_status = 0u8
+        return .None
+    }
+    let chunk = compile_hir(unit, unit.root)
+    exec_bytecode(unit, chunk, mut st)
+}
+
+/// Scans raw Zsh arithmetic text for an explicit `N#...` literal with base `> 36`.
+pub fn find_zsh_invalid_base(raw: [u8]) -> Option<i64> {
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        if b >= '0' && b <= '9' && (i == 0u64 || (!osh.core.is_name_cont(raw[i - 1u64]) && raw[i - 1u64] != '#')) {
+            let base: i64 = 0i64
+            let j = i
+            while j < raw.len && raw[j] >= '0' && raw[j] <= '9' {
+                if base <= 1000000i64 { base = base * 10i64 + (raw[j] - '0').to_i64() }
+                j += 1u64
+            }
+            if j < raw.len && raw[j] == '#' && base > 36i64 {
+                return .Some(base)
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Sets the `integer` attribute on an existing variable cell (`C01arith #21`).
+pub fn set_cell_integer_attr(name: osh.core.ByteStr, mut st: osh.state.ShellState) {
+    let target = st.core.scopes.resolve_nameref(name)
+    let fi = st.core.scopes.frames.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        if st.core.scopes.frames[fi].vars.index_of_opt(target) is .Some(slot) {
+            st.core.scopes.frames[fi].vars.with_value_mut(slot) { mut cell => cell.attrs.integer = true }
+            return
+        }
+    }
+}
+
+/// Returns `true` when `name` is a known Zsh option name for `[[ -o name ]]`.
+pub fn is_known_zsh_cond_opt(name: str, st: osh.state.ShellState) -> bool {
+    let raw: [u8] = name
+    let norm = osh.core.ByteStr.with_capacity(raw.len)
+    for b in raw {
+        if b == '_' { continue }
+        norm.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    let clean = norm.to_str_lossy()
+    let known = match clean {
+        "allexport" | "errexit" | "hashall" | "ignoreeof" | "physical" | "functrace"
+        | "errtrace" | "keyword" | "monitor" | "noclobber" | "noexec" | "noglob"
+        | "nounset" | "notify" | "pipefail" | "posix" | "privileged" | "verbose"
+        | "xtrace" | "braceexpand" | "emacs" | "vi" | "history" | "histexpand"
+        | "posixbuiltins" | "extendedglob" | "bareglobqual" | "globdots" | "globassign"
+        | "ksharrays" | "kshzerosubscript" | "shwordsplit" | "banghist" | "cshnullglob"
+        | "nullglob" | "nomatch" | "alwayslastprompt" | "cbases" | "octalzeroes"
+        | "ignorebraces" | "multibyte" | "equals" | "functionargzero" | "aliases"
+        | "localoptions" | "localtraps" | "rcquotes" | "magicequalsubst" | "rematchpcre"
+        | "zle" | "interactive" | "login" | "shinstdin" | "multios" | "promptsubst"
+        | "promptpercent" | "promptcr" | "promptsp" | "clobber" | "badpattern"
+        | "shortloops" | "cprecedences" | "warncreateglobal" | "warnnestedvar" | "exec"
+        | "rcs" | "globalrcs" => true,
+        _ => false,
+    }
+    if known { return true }
+    if st.session.zsh.zsh_opts.contains(norm) { return true }
+    let ns = norm.as_slice()
+    if ns.len > 2u64 && ns[0] == 'n' && ns[1] == 'o' {
+        let stripped = osh.core.ByteStr.from_bytes(ns[2..ns.len])
+        if st.session.zsh.zsh_opts.contains(stripped) { return true }
+    }
+    false
+}
+
+/// Emits Bash `name[@]: bad array subscript` error for indexed array writes (`assoc13.sub:35`).
+pub fn check_bash_indexed_at_write(name: osh.core.ByteStr, sub: osh.core.ByteStr, mut st: osh.state.ShellState) -> bool needs { osh.sys.FdIo } {
+    if !(st.core.options.dialect is .Zsh) && (sub.eq_str("@") || sub.eq_str("*")) {
+        osh.sys.write_stderr("${diag_line_prefix(st)}${name.to_str_lossy()}[${sub.to_str_lossy()}]: bad array subscript\n")
+        st.core.last_status = 1u8
+        return false
+    }
+    true
+}
+
+/// Returns `true` for Zsh dynamic associative parameters backed by runtime tables.
+pub fn is_zsh_dynamic_assoc(name: osh.core.ByteStr) -> bool {
+    name.eq_str("aliases") || name.eq_str("galiases") || name.eq_str("saliases")
+        || name.eq_str("dis_aliases") || name.eq_str("functions") || name.eq_str("dis_functions")
+        || name.eq_str("options") || name.eq_str("commands") || name.eq_str("parameters")
+        || name.eq_str("widgets") || name.eq_str("nameddirs") || name.eq_str("reswords")
+        || name.eq_str("builtins") || name.eq_str("userdirs") || name.eq_str("modules")
+        || name.eq_str("history") || name.eq_str("historywords") || name.eq_str("jobstates")
+        || name.eq_str("jobtexts") || name.eq_str("jobdirs") || name.eq_str("signals")
+}
+
+/// Rejects writing element `[0]` in Zsh when neither `kshzerosubscript` nor `ksharrays` is set.
+pub fn check_zsh_zero_sub_write(name: osh.core.ByteStr, iv: i64, is_append: bool, mut st: osh.state.ShellState) -> bool needs { osh.sys.FdIo } {
+    if !(st.core.options.dialect is .Zsh) || is_append || iv != 0i64 { return true }
+    if is_zsh_dynamic_assoc(name) { return true }
+    if st.session.zsh.get_opt("kshzerosubscript") || st.session.zsh.get_opt("ksharrays") { return true }
+    osh.sys.write_stderr("${diag_line_prefix(st)}${name.to_str_lossy()}: assignment to invalid subscript range\n")
+    st.core.last_status = 1u8
+    false
+}
+
+/// Resolves an executable relative to physical `$PWD` when `PATH` is unset in non-POSIX Bash.
+pub fn resolve_type_unset_path(cmd: [u8]) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    if cmd.len == 0u64 { return .None }
+    let cwd = try { osh.sys.FsOps.getcwd()? } catch { _ => return .None }
+    let cand = cwd
+    if cand.len() > 0u64 && cand.byte_at(cand.len() - 1u64) != '/' {
+        cand.push_byte('/')
+    }
+    cand.push_slice(cmd)
+    if osh.sys.FsOps.access(cand.as_slice(), osh.sys.X_OK) {
+        .Some(move cand)
+    } else {
+        .None
+    }
+}
+
+priv fn last_stmt_line_inner(u: osh.hir.HirUnit, sid: osh.hir.StmtId) -> u32 {
+    match u.stmts[sid.idx()] {
+        .Simple { line, .. } => line,
+        .ArithCmd { line, .. } => line,
+        .List { items } if items.len() > 0 => last_stmt_line_inner(u, items[items.len() - 1u64].stmt),
+        .AndOr { rhs, .. } => last_stmt_line_inner(u, rhs),
+        .Pipeline { stages, .. } if stages.len() > 0 => last_stmt_line_inner(u, stages[stages.len() - 1u64]),
+        .BraceGroup { body, .. } => last_stmt_line_inner(u, body),
+        .Subshell { body, .. } => last_stmt_line_inner(u, body),
+        .While { body, .. } => last_stmt_line_inner(u, body),
+        .For { body, .. } => last_stmt_line_inner(u, body),
+        .Case { arms, .. } if arms.len() > 0 => last_stmt_line_inner(u, u.case_arms[arms[arms.len() - 1u64].idx()].body),
+        _ => 0u32,
+    }
+}
+
+/// Returns the diagnostic line number for a compound-statement redirection failure.
+/// Inside subshells, Bash 5.3 reports the line following a `while`/`for ... done` compound command.
+pub fn redir_compound_err_line(
+    u: osh.hir.HirUnit,
+    stmt: osh.hir.StmtId,
+    st: osh.state.ShellState,
+) -> u32 {
+    if st.core.subshell_depth > 0u32 && (u.stmts[stmt.idx()] is .While | .For) {
+        let last = last_stmt_line_inner(u, stmt)
+        if last > 0u32 { return last + 1u32 }
+    }
+    first_stmt_line_pub(u, stmt)
+}

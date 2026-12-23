@@ -1930,6 +1930,19 @@ int32_t osh_sys_strftime(
     return 0;
 }
 
+int32_t osh_sys_gethostname(uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (!out_buf || !out_len || out_cap == 0) return EINVAL;
+    *out_len = 0;
+    char tmp[256];
+    if (gethostname(tmp, sizeof(tmp)) != 0) return errno ? errno : EIO;
+    tmp[sizeof(tmp) - 1] = '\0';
+    size_t n = strlen(tmp);
+    if (n > out_cap) return ERANGE;
+    if (n > 0) memcpy(out_buf, tmp, n);
+    *out_len = (uint64_t)n;
+    return 0;
+}
+
 int32_t osh_sys_iswclass(uint32_t codepoint, uint32_t class_id) {
     if (codepoint > 0x10FFFFu) return 0;
     ensure_ctype_locale();
