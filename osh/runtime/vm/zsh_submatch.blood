@@ -1,0 +1,331 @@
+namespace osh.vm
+
+/// Parsed Zsh substring/match-bound flags (`(S)`, `(M)`, `(R)`, `(B)`, `(E)`, `(N)`, `(I:expr:)`).
+pub struct ZshSubmatchFlags {
+    pub has_s: bool = false
+    pub has_m: bool = false
+    pub has_r: bool = false
+    pub has_b: bool = false
+    pub has_e: bool = false
+    pub has_n: bool = false
+    pub has_i: bool = false
+    pub match_nth: u64 = 1u64
+    pub flags_end: u64 = 0u64
+}
+
+priv fn zsm_eval_simple_int(expr: [u8]) -> Option<u64> {
+    let total: i64 = 0i64
+    let sign: i64 = 1i64
+    let i: u64 = 0u64
+    let saw_num = false
+    while i < expr.len {
+        while i < expr.len && (expr[i] == ' ' || expr[i] == '\t') { i += 1u64 }
+        if i >= expr.len { break }
+        if expr[i] == '+' { sign = 1i64; i += 1u64; continue }
+        if expr[i] == '-' { sign = -1i64; i += 1u64; continue }
+        if expr[i] >= '0' && expr[i] <= '9' {
+            let v: i64 = 0i64
+            while i < expr.len && expr[i] >= '0' && expr[i] <= '9' {
+                v = v * 10i64 + (expr[i] - '0').to_i64()
+                i += 1u64
+            }
+            total += sign * v
+            sign = 1i64
+            saw_num = true
+            continue
+        }
+        return .None
+    }
+    if !saw_num || total < 1i64 { return .None }
+    .Some(total.to_u64())
+}
+
+/// Parses a Zsh parameter flag prefix containing any of `(S)/(B)/(E)/(N)/(R)/(I:expr:)`.
+/// Returns `.None` if no submatch-specific flag is present so existing paths stay untouched.
+pub fn parse_zsh_submatch_flags(body: [u8]) -> Option<ZshSubmatchFlags> {
+    if body.len < 4u64 || body[0] != '(' { return .None }
+    let f = ZshSubmatchFlags {}
+    let i: u64 = 1u64
+    while i < body.len {
+        let b = body[i]
+        if b == ')' {
+            f.flags_end = i + 1u64
+            if !(f.has_s || f.has_b || f.has_e || f.has_n || f.has_r || f.has_i) {
+                return .None
+            }
+            return .Some(f)
+        }
+        i += 1u64
+        match b {
+            'S' => f.has_s = true,
+            'M' => f.has_m = true,
+            'R' => f.has_r = true,
+            'B' => f.has_b = true,
+            'E' => f.has_e = true,
+            'N' => f.has_n = true,
+            'I' => {
+                if i >= body.len { return .None }
+                let delim = zsh_pair_delim_close(body[i])
+                i += 1u64
+                let es = i
+                while i < body.len && body[i] != delim { i += 1u64 }
+                if i >= body.len { return .None }
+                f.match_nth = zsm_eval_simple_int(body[es..i])?
+                f.has_i = true
+                i += 1u64
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn zsm_find_nth_match(
+    text: [u8],
+    pat: [u8],
+    op: u8,
+    longest: bool,
+    nth: u64,
+    extglob: bool,
+) -> Option<(u64, u64)> {
+    let target = if nth == 0u64 { 1u64 } else { nth }
+    let seen: u64 = 0u64
+    if op == '#' {
+        let s: u64 = 0u64
+        while s <= text.len {
+            let hit: Option<u64> = .None
+            if longest {
+                let e = text.len
+                while true {
+                    let (ok, _, _, _) = zsh_glob_match_ext_full(pat, [], text[s..e], extglob)
+                    if ok { hit = .Some(e); break }
+                    if e == s { break }
+                    e -= 1u64
+                }
+            } else {
+                let e = s
+                while e <= text.len {
+                    let (ok, _, _, _) = zsh_glob_match_ext_full(pat, [], text[s..e], extglob)
+                    if ok { hit = .Some(e); break }
+                    e += 1u64
+                }
+            }
+            if hit is .Some(end_i) {
+                seen += 1u64
+                if seen == target { return .Some((s, end_i)) }
+                s = if end_i > s { end_i } else { s + 1u64 }
+                continue
+            }
+            if s == text.len { break }
+            s += 1u64
+        }
+        return .None
+    }
+    // `op == '%'`: scan start position right-to-left.
+    let s = text.len
+    while true {
+        let hit: Option<u64> = .None
+        if longest {
+            let e = text.len
+            while true {
+                let (ok, _, _, _) = zsh_glob_match_ext_full(pat, [], text[s..e], extglob)
+                if ok { hit = .Some(e); break }
+                if e == s { break }
+                e -= 1u64
+            }
+        } else {
+            let e = s
+            while e <= text.len {
+                let (ok, _, _, _) = zsh_glob_match_ext_full(pat, [], text[s..e], extglob)
+                if ok { hit = .Some(e); break }
+                e += 1u64
+            }
+        }
+        if hit is .Some(end_i) {
+            seen += 1u64
+            if seen == target { return .Some((s, end_i)) }
+        }
+        if s == 0u64 { break }
+        s -= 1u64
+    }
+    .None
+}
+
+priv fn zsm_remove_all(text: [u8], pat: [u8], rep: [u8], extglob: bool) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(text.len)
+    let i: u64 = 0u64
+    while i < text.len {
+        let hit: Option<u64> = .None
+        let e = text.len
+        while e > i {
+            let (ok, _, _, _) = zsh_glob_match_ext_full(pat, [], text[i..e], extglob)
+            if ok { hit = .Some(e); break }
+            e -= 1u64
+        }
+        if hit is .Some(end_i) {
+            out.push_slice(rep)
+            i = end_i
+        } else {
+            out.push_byte(text[i])
+            i += 1u64
+        }
+    }
+    move out
+}
+
+priv fn zsm_format_bounds(f: ZshSubmatchFlags, s: u64, e: u64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let wrote = false
+    if f.has_b {
+        out.push_u64(s + 1u64)
+        wrote = true
+    }
+    if f.has_e {
+        if wrote { out.push_byte(' ') }
+        out.push_u64(e + 1u64)
+        wrote = true
+    }
+    if f.has_n {
+        if wrote { out.push_byte(' ') }
+        out.push_u64(e - s)
+    }
+    move out
+}
+
+priv fn zsm_split_op(rest: [u8]) -> Option<([u8], u8, bool, [u8], [u8])> {
+    let i: u64 = 0u64
+    while i < rest.len && osh.core.is_name_cont(rest[i]) { i += 1u64 }
+    if i == 0u64 || i >= rest.len { return .None }
+    let name = rest[0..i]
+    let op = rest[i]
+    if op == '#' || op == '%' {
+        let longest = i + 1u64 < rest.len && rest[i + 1u64] == op
+        let ps = if longest { i + 2u64 } else { i + 1u64 }
+        return .Some((name, op, longest, rest[ps..rest.len], []))
+    }
+    if op == '/' {
+        let all = i + 1u64 < rest.len && rest[i + 1u64] == '/'
+        let ps = if all { i + 2u64 } else { i + 1u64 }
+        let sl: Option<u64> = .None
+        for k in ps..rest.len { if rest[k] == '/' { sl = .Some(k); break } }
+        return match sl {
+            .Some(sp) => .Some((name, '/', all, rest[ps..sp], rest[sp + 1u64..rest.len])),
+            .None => .Some((name, '/', all, rest[ps..rest.len], [])),
+        }
+    }
+    .None
+}
+
+/// Evaluates Zsh `(S)`/`(M)`/`(R)`/`(B)`/`(E)`/`(N)`/`(I:expr:)` substring operations
+/// on `#`/`##`/`%`/`%%`/`/`/`//` (`D04parameter #74..#80`).
+pub fn try_eval_zsh_submatch(
+    raw_body: [u8],
+    st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> {
+    let f = parse_zsh_submatch_flags(raw_body)?
+    let rest = raw_body[f.flags_end..raw_body.len]
+    let (name_b, op, mod_flag, pat, rep) = zsm_split_op(rest)?
+    let nm = osh.core.ByteStr.from_bytes(name_b)
+    let val = st.core.scopes.get_value(nm) ?? osh.core.ByteStr.empty()
+    let extglob = st.session.zsh.get_opt("extendedglob")
+    if op == '/' {
+        if !f.has_r { return .None }
+        let text = val.as_slice()
+        if mod_flag {
+            return .Some([zsm_remove_all(text, pat, rep, extglob)])
+        }
+        return match zsm_find_nth_match(text, pat, '#', true, f.match_nth, extglob) {
+            .Some((s, e)) => {
+                let out = osh.core.ByteStr.from_bytes(text[0..s])
+                out.push_slice(rep)
+                out.push_slice(text[e..text.len])
+                .Some([move out])
+            },
+            .None => .Some([move val]),
+        }
+    }
+    let text = val.as_slice()
+    let hit = zsm_find_nth_match(text, pat, op, mod_flag, f.match_nth, extglob)
+    let want_bounds = f.has_b || f.has_e || f.has_n
+    match hit {
+        .Some((s, e)) => {
+            if want_bounds { return .Some([zsm_format_bounds(f, s, e)]) }
+            if f.has_m { return .Some([osh.core.ByteStr.from_bytes(text[s..e])]) }
+            let out = osh.core.ByteStr.from_bytes(text[0..s])
+            out.push_slice(text[e..text.len])
+            .Some([move out])
+        },
+        .None => {
+            if want_bounds { return .Some([osh.core.ByteStr.empty()]) }
+            if f.has_m { return .Some([osh.core.ByteStr.empty()]) }
+            .Some([move val])
+        },
+    }
+}
+
+/// Reports `<sh>:<line>: unterminated \`=(...)'` (`rc=1`) for `${:-=(...` (`D03procsubst #9`).
+pub fn try_report_zsh_unterm_eq_ps(raw_body: [u8], mut st: osh.state.ShellState) -> bool needs { osh.sys.FdIo } {
+    if !osh.parse.has_unterminated_zsh_eq_procsubst(raw_body) { return false }
+    osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:${st.core.cur_line}: unterminated `=(...)'\n")
+    st.core.last_status = 1u8
+    true
+}
+
+/// Parses a Zsh array subscript expression (integer literal, bare var name `i`, `$i`, or `a+b`/`a-b`).
+pub fn zsh_parse_sub_idx(sub: [u8], st: osh.state.ShellState) -> Option<i64> {
+    let s = osh.core.ByteStr.from_bytes(sub).to_str_lossy().trim()
+    let p: Option<i64> = try { std.num.parse_i64(s)? }
+    if p is .Some(n) { return .Some(n) }
+    let exp = zsh_expand_vars_simple(sub, st)
+    let es = exp.as_slice()
+    let p2: Option<i64> = try { std.num.parse_i64(exp.to_str_lossy().trim())? }
+    if p2 is .Some(n2) { return .Some(n2) }
+    let total: i64 = 0i64
+    let sign: i64 = 1i64
+    let saw = false
+    let i: u64 = 0u64
+    while i < es.len {
+        while i < es.len && (es[i] == ' ' || es[i] == '\t') { i += 1u64 }
+        if i >= es.len { break }
+        if es[i] == '+' { sign = 1i64; i += 1u64; continue }
+        if es[i] == '-' { sign = -1i64; i += 1u64; continue }
+        if es[i] >= '0' && es[i] <= '9' {
+            let v: i64 = 0i64
+            while i < es.len && es[i] >= '0' && es[i] <= '9' {
+                v = v * 10i64 + (es[i] - '0').to_i64(); i += 1u64
+            }
+            total += sign * v; sign = 1i64; saw = true; continue
+        }
+        if osh.core.is_name_start(es[i]) {
+            let ns = i; i += 1u64
+            while i < es.len && osh.core.is_name_cont(es[i]) { i += 1u64 }
+            let vs = st.core.scopes.get_value(osh.core.ByteStr.from_bytes(es[ns..i])) ?? osh.core.ByteStr.from_str("0")
+            let vp: Option<i64> = try { std.num.parse_i64(vs.to_str_lossy().trim())? }
+            total += sign * (vp ?? 0i64); sign = 1i64; saw = true; continue
+        }
+        return .None
+    }
+    if saw { .Some(total) } else { .None }
+}
+
+/// Formats entries of a Zsh dynamic associative map respecting `(k)` and `(v)` flags (`${(kv)options}`).
+pub fn zsh_dyn_assoc_entries(
+    m: Map<osh.core.ByteStr, osh.core.ByteStr>,
+    flags: ZshParamFlags,
+) -> Vec<osh.core.ByteStr> {
+    let ks: Vec<osh.core.ByteStr> = []
+    for k in m.keys_view() { ks.push(k.clone()) }
+    ks.sort()
+    if flags.keys && flags.vals {
+        let out: Vec<osh.core.ByteStr> = []
+        for k in ks {
+            out.push(k.clone())
+            out.push(match m.get_view(k) { .Some(v) => v.to_owned(), .None => osh.core.ByteStr.empty() })
+        }
+        return move out
+    }
+    if flags.keys { return move ks }
+    let vs: Vec<osh.core.ByteStr> = []
+    for k in ks { if m.get_view(k) is .Some(v) { vs.push(v.to_owned()) } }
+    move vs
+}

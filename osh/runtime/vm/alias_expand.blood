@@ -17,10 +17,22 @@ priv struct CmdSubCtx {
     stop_on_zero: bool
     pdepth: u32
     hit_close: bool
+    defer_cmdsub: bool
+    after_lparen: bool
+    expect_func_brace: bool
+    func_brace_depth: u32
 }
 
 priv fn new_top_ctx() -> CmdSubCtx {
-    CmdSubCtx { stop_on_zero: false, pdepth: 0u32, hit_close: false }
+    CmdSubCtx {
+        stop_on_zero: false,
+        pdepth: 0u32,
+        hit_close: false,
+        defer_cmdsub: false,
+        after_lparen: false,
+        expect_func_brace: false,
+        func_brace_depth: 0u32,
+    }
 }
 
 priv fn top_case_state(cs: Vec<CaseState>) -> Option<CaseState> {
@@ -49,6 +61,10 @@ priv fn is_word_break(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
         || b == ';' || b == '&' || b == '|'
         || b == '(' || b == ')' || b == '<' || b == '>'
+}
+
+priv fn is_alias_word_break(b: u8, icb: bool) -> bool {
+    is_word_break(b) || (icb && b == '}')
 }
 
 priv fn is_reserved_cmd_prefix(w: [u8]) -> bool {
@@ -122,13 +138,14 @@ priv fn copy_double_quoted_raw(src: [u8], start: u64, mut out: osh.core.ByteStr)
 priv fn copy_double_quoted(
     src: [u8], start: u64, st: osh.state.ShellState, mut active: Set<osh.core.ByteStr>,
     mut pending: Vec<HeredocSpec>, mut out: osh.core.ByteStr, depth: u32, cmdsub_depth: u32,
+    defer_cmdsub: bool,
 ) -> u64 {
     let n = src.len; let i = start; out.push_byte('"'); i += 1
     while i < n {
         let b = src[i]
         if b == '\\' && i + 1 < n { out.push_byte(b); out.push_byte(src[i + 1]); i += 2 }
         else if b == '$' && i + 2 < n && src[i + 1] == '(' && src[i + 2] == '(' { i = copy_arith_subst(src, i, mut out) }
-        else if b == '$' && i + 1 < n && src[i + 1] == '(' { i = expand_cmdsub_at(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth) }
+        else if b == '$' && i + 1 < n && src[i + 1] == '(' { i = expand_cmdsub_at(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, defer_cmdsub) }
         else { out.push_byte(b); i += 1; if b == '"' { break } }
     }
     i
@@ -137,9 +154,18 @@ priv fn copy_double_quoted(
 priv fn expand_cmdsub_at(
     src: [u8], start: u64, st: osh.state.ShellState, mut active: Set<osh.core.ByteStr>,
     mut pending: Vec<HeredocSpec>, mut out: osh.core.ByteStr, depth: u32, cmdsub_depth: u32,
+    defer_cmdsub: bool,
 ) -> u64 {
     out.push_byte('$'); out.push_byte('(')
-    let sub_ctx = CmdSubCtx { stop_on_zero: true, pdepth: 1u32, hit_close: false }
+    let sub_ctx = CmdSubCtx {
+        stop_on_zero: true,
+        pdepth: 1u32,
+        hit_close: false,
+        defer_cmdsub,
+        after_lparen: false,
+        expect_func_brace: false,
+        func_brace_depth: 0u32,
+    }
     let sub_case: Vec<CaseState> = []
     let (_, consumed) = scan_expand(src[start + 2..src.len], st, mut active, mut pending, mut sub_case, mut sub_ctx, mut out, true, depth, cmdsub_depth + 1u32)
     start + 2 + consumed
@@ -163,15 +189,17 @@ priv fn copy_arith_subst(src: [u8], start: u64, mut out: osh.core.ByteStr) -> u6
 priv fn copy_word_verbatim(
     src: [u8], start: u64, st: osh.state.ShellState, mut active: Set<osh.core.ByteStr>,
     mut pending: Vec<HeredocSpec>, mut out: osh.core.ByteStr, depth: u32, cmdsub_depth: u32,
+    defer_cmdsub: bool,
 ) -> u64 {
+    let icb = (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("ignoreclosebraces")
     let n = src.len; let i = start
-    while i < n && !is_word_break(src[i]) {
+    while i < n && !is_alias_word_break(src[i], icb) {
         let b = src[i]
         if b == '\'' { i = copy_single_quoted(src, i, mut out) }
         else if b == '$' && i + 1 < n && src[i + 1] == '\'' { i = copy_ansi_c_quoted(src, i, mut out) }
         else if b == '$' && i + 2 < n && src[i + 1] == '(' && src[i + 2] == '(' { i = copy_arith_subst(src, i, mut out) }
-        else if b == '$' && i + 1 < n && src[i + 1] == '(' { i = expand_cmdsub_at(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth) }
-        else if b == '"' { i = copy_double_quoted(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth) }
+        else if b == '$' && i + 1 < n && src[i + 1] == '(' { i = expand_cmdsub_at(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, defer_cmdsub) }
+        else if b == '"' { i = copy_double_quoted(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, defer_cmdsub) }
         else if b == '\\' && i + 1 < n { out.push_byte(b); out.push_byte(src[i + 1]); i += 2 }
         else { out.push_byte(b); i += 1 }
     }
@@ -396,6 +424,14 @@ priv fn scan_expand(
                         }
                     }
                     cmd_pos = b != ')'
+                    if b == '(' { cmd_ctx.after_lparen = true }
+                    else if b == ')' && cmd_ctx.after_lparen {
+                        cmd_ctx.expect_func_brace = true
+                        cmd_ctx.after_lparen = false
+                    } else {
+                        cmd_ctx.after_lparen = false
+                        cmd_ctx.expect_func_brace = false
+                    }
                 },
             }
             continue
@@ -413,7 +449,7 @@ priv fn scan_expand(
                         out.push_byte(src[i])
                         i += 1
                     }
-                    i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth)
+                    i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, cmd_ctx.defer_cmdsub || cmd_ctx.func_brace_depth > 0u32)
                 } else {
                     let strip_tabs = false
                     if i < n && src[i] == '-' {
@@ -433,40 +469,49 @@ priv fn scan_expand(
                 out.push_byte(src[i])
                 i += 1
             }
-            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth)
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, cmd_ctx.defer_cmdsub || cmd_ctx.func_brace_depth > 0u32)
+            continue
+        }
+        let icb = (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("ignoreclosebraces")
+        let in_fn = cmd_ctx.defer_cmdsub || cmd_ctx.func_brace_depth > 0u32
+        if icb && b == '}' {
+            out.push_byte('}')
+            i += 1
+            if cmd_ctx.func_brace_depth > 0u32 { cmd_ctx.func_brace_depth -= 1u32 }
+            cmd_pos = true
             continue
         }
         // Scan a word starting at `i`
         if b == '\'' {
             i = copy_single_quoted(src, i, mut out)
-            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth)
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
             note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
         }
         if b == '$' && i + 1 < n && src[i + 1] == '\'' {
             i = copy_ansi_c_quoted(src, i, mut out)
-            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth)
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
             note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
         }
         if b == '$' && i + 2 < n && src[i + 1] == '(' && src[i + 2] == '(' {
             i = copy_arith_subst(src, i, mut out)
-            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth)
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
             note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
         }
         if b == '$' && i + 1 < n && src[i + 1] == '(' {
-            i = expand_cmdsub_at(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth)
+            i = expand_cmdsub_at(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
             note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
         }
         if b == '"' {
-            i = copy_double_quoted(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth)
-            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth)
+            i = copy_double_quoted(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
             note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
@@ -478,7 +523,7 @@ priv fn scan_expand(
                 i += 2
                 continue
             }
-            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth)
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
             note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
@@ -486,7 +531,7 @@ priv fn scan_expand(
         // Check if this is a bare unquoted word eligible for alias lookup.
         let wstart = i
         let has_special = false
-        while i < n && !is_word_break(src[i]) {
+        while i < n && !is_alias_word_break(src[i], icb) {
             let c = src[i]
             if c == '\'' || c == '"' || c == '\\' || c == '$' || c == '`' {
                 has_special = true
@@ -496,7 +541,7 @@ priv fn scan_expand(
         }
         if has_special {
             out.push_slice(src[wstart..i])
-            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth)
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
             note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
@@ -545,7 +590,7 @@ priv fn scan_expand(
                 continue
             }
             let key = osh.core.ByteStr.from_bytes(wslice)
-            let is_zsh_cmdsub_defer = (st.core.options.dialect is .Zsh) && cmdsub_depth > 0u32 && !st.core.options.interactive && !st.core.shopt.expand_aliases
+            let is_zsh_cmdsub_defer = (st.core.options.dialect is .Zsh) && in_fn && cmdsub_depth > 0u32 && !st.core.options.interactive && !st.core.shopt.expand_aliases
             let is_posix_kw = (st.core.options.posix || ((st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("posixaliases"))) && is_shell_keyword(std.text.from_utf8_lossy(wslice))
             let repl_opt: Option<osh.core.ByteStr> = if !is_zsh_cmdsub_defer && !is_posix_kw && depth < 64u32 && !active.contains(key) {
                 match st.core.aliases.get_view(key) {
@@ -582,6 +627,16 @@ priv fn scan_expand(
                 out.push_byte('\\')
             }
             out.push_slice(wslice)
+            if osh.core.bytes_eq(wslice, "{") {
+                if cmd_ctx.expect_func_brace {
+                    cmd_ctx.func_brace_depth = 1u32
+                    cmd_ctx.expect_func_brace = false
+                } else if cmd_ctx.func_brace_depth > 0u32 {
+                    cmd_ctx.func_brace_depth += 1u32
+                }
+            } else if osh.core.bytes_eq(wslice, "}") && cmd_ctx.func_brace_depth > 0u32 {
+                cmd_ctx.func_brace_depth -= 1u32
+            }
             if osh.core.bytes_eq(wslice, "case") {
                 case_stack.push(.ExpectWord)
                 cmd_pos = false
@@ -590,6 +645,10 @@ priv fn scan_expand(
             }
         } else {
             out.push_slice(wslice)
+            if osh.core.bytes_eq(wslice, "{") && cmd_ctx.expect_func_brace {
+                cmd_ctx.func_brace_depth = 1u32
+                cmd_ctx.expect_func_brace = false
+            }
         }
     }
     (cmd_pos, i)

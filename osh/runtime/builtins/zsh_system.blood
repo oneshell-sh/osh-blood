@@ -1,0 +1,268 @@
+namespace osh.builtins
+
+priv struct ZsysFlockOpts {
+    timeout_ns: i64
+    interval_ns: i64
+    fd_var: Option<osh.core.ByteStr>
+    unlock_fd: Option<i32>
+    read_lock: bool
+    exec_fd: bool
+    path: Option<osh.core.ByteStr>
+}
+
+priv fn zsys_err_pfx(st: osh.state.ShellState) -> str {
+    let who = if st.core.func_stack.len() > 0u64 {
+        let top = st.core.func_stack[st.core.func_stack.len() - 1u64]
+        if top.is_empty() || top.eq_str("(anon)") || top.starts_with_bytes("__anon") || top.starts_with_bytes("__osh_anon") {
+            let a0 = st.core.arg0.as_slice()
+            let bstart: u64 = 0u64
+            let bi: u64 = 0u64
+            while bi < a0.len { if a0[bi] == '/' { bstart = bi + 1u64 }; bi += 1u64 }
+            std.text.from_utf8_lossy(a0[bstart..a0.len])
+        } else {
+            top.to_str_lossy()
+        }
+    } else {
+        let a0 = st.core.arg0.as_slice()
+        let bstart: u64 = 0u64
+        let bi: u64 = 0u64
+        while bi < a0.len { if a0[bi] == '/' { bstart = bi + 1u64 }; bi += 1u64 }
+        std.text.from_utf8_lossy(a0[bstart..a0.len])
+    }
+    let rel = if !st.core.options.interactive && st.core.cur_line > 0u32 {
+        let r = if st.core.func_start_line > 0u32 && st.core.cur_line > st.core.func_start_line {
+            st.core.cur_line - st.core.func_start_line
+        } else {
+            st.core.cur_line
+        }
+        ":${r}"
+    } else { "" }
+    "${who}:zsystem${rel}: "
+}
+
+/// Parses a Zsh `zsystem flock` timeout/interval in seconds into nanoseconds.
+/// Rejects negative, `>= 1073741824` (2^30), `0` (when `!allow_zero`), and non-numeric values.
+pub fn parse_zsys_duration_ns(raw: [u8], allow_zero: bool) -> Option<i64> {
+    if raw.len == 0u64 { return .None }
+    let i: u64 = 0u64
+    if raw[0] == '-' { return .None }
+    if raw[0] == '+' { i = 1u64; if i >= raw.len { return .None } }
+    let int_part: u64 = 0u64
+    let frac_ns: u64 = 0u64
+    let frac_scale: u64 = 100000000u64
+    let seen_digit = false
+    let seen_dot = false
+    while i < raw.len {
+        let b = raw[i]
+        if b == '.' {
+            if seen_dot { return .None }
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            seen_digit = true
+            let d = (b - '0').to_u64()
+            if !seen_dot {
+                if int_part >= 1073741824u64 { return .None }
+                int_part = int_part * 10u64 + d
+                if int_part >= 1073741824u64 { return .None }
+            } else if frac_scale > 0u64 {
+                frac_ns += d * frac_scale
+                frac_scale /= 10u64
+            }
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    if !seen_digit { return .None }
+    let total = int_part * 1000000000u64 + frac_ns
+    if !allow_zero && total == 0u64 { return .None }
+    .Some(total.to_i64())
+}
+
+priv fn zsys_take_opt_arg(args: Vec<osh.core.ByteStr>, mut idx: u64, j: u64, s: [u8]) -> Option<osh.core.ByteStr> {
+    if j + 1u64 < s.len {
+        .Some(osh.core.ByteStr.from_bytes(s[j + 1u64..s.len]))
+    } else if idx + 1u64 < args.len() {
+        idx += 1u64
+        .Some(args[idx].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_zsys_flock_args(
+    args: Vec<osh.core.ByteStr>,
+    start_idx: u64,
+    st: osh.state.ShellState,
+) -> Result<ZsysFlockOpts, u8> needs { osh.sys.FdIo } {
+    let opts = ZsysFlockOpts {
+        timeout_ns: -1i64,
+        interval_ns: 0i64,
+        fd_var: .None,
+        unlock_fd: .None,
+        read_lock: false,
+        exec_fd: false,
+        path: .None,
+    }
+    let idx = start_idx
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            let ch = s[j]
+            if ch == 't' {
+                match zsys_take_opt_arg(args, mut idx, j, s) {
+                    .Some(tv) => match parse_zsys_duration_ns(tv.as_slice(), true) {
+                        .Some(ns) => opts.timeout_ns = ns,
+                        .None => {
+                            osh.sys.write_stderr("${zsys_err_pfx(st)}flock: invalid timeout value: '${tv.to_str_lossy()}'\n")
+                            return .Err(1u8)
+                        },
+                    },
+                    .None => {
+                        osh.sys.write_stderr("${zsys_err_pfx(st)}flock: argument expected: -t\n")
+                        return .Err(1u8)
+                    },
+                }
+                break
+            } else if ch == 'i' {
+                match zsys_take_opt_arg(args, mut idx, j, s) {
+                    .Some(iv) => match parse_zsys_duration_ns(iv.as_slice(), false) {
+                        .Some(ns) => opts.interval_ns = ns,
+                        .None => {
+                            osh.sys.write_stderr("${zsys_err_pfx(st)}flock: invalid interval value: '${iv.to_str_lossy()}'\n")
+                            return .Err(1u8)
+                        },
+                    },
+                    .None => {
+                        osh.sys.write_stderr("${zsys_err_pfx(st)}flock: argument expected: -i\n")
+                        return .Err(1u8)
+                    },
+                }
+                break
+            } else if ch == 'f' {
+                match zsys_take_opt_arg(args, mut idx, j, s) {
+                    .Some(fv) => opts.fd_var = .Some(move fv),
+                    .None => {
+                        osh.sys.write_stderr("${zsys_err_pfx(st)}flock: argument expected: -f\n")
+                        return .Err(1u8)
+                    },
+                }
+                break
+            } else if ch == 'u' {
+                match zsys_take_opt_arg(args, mut idx, j, s) {
+                    .Some(uv) => {
+                        let parsed: Option<i64> = try { std.num.parse_i64(uv.to_str_lossy().trim())? }
+                        match parsed {
+                            .Some(fdv) if fdv >= 0i64 => opts.unlock_fd = .Some(fdv.to_i32()),
+                            _ => {
+                                osh.sys.write_stderr("${zsys_err_pfx(st)}flock: invalid file descriptor: ${uv.to_str_lossy()}\n")
+                                return .Err(1u8)
+                            },
+                        }
+                    },
+                    .None => {
+                        osh.sys.write_stderr("${zsys_err_pfx(st)}flock: argument expected: -u\n")
+                        return .Err(1u8)
+                    },
+                }
+                break
+            } else if ch == 'r' {
+                opts.read_lock = true
+            } else if ch == 'e' {
+                opts.exec_fd = true
+            } else {
+                osh.sys.write_stderr("${zsys_err_pfx(st)}flock: bad option: -${zsh_byte_str(ch)}\n")
+                return .Err(1u8)
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    if idx < args.len() { opts.path = .Some(args[idx].clone()) }
+    if opts.unlock_fd.is_none() && opts.path.is_none() {
+        osh.sys.write_stderr("${zsys_err_pfx(st)}flock: not enough arguments\n")
+        return .Err(1u8)
+    }
+    .Ok(move opts)
+}
+
+/// Zsh `zsh/system` `zsystem supports|flock ...` builtin (no `FileLockTimeoutOps` in `run_builtin` `needs` row).
+pub fn builtin_zsystem(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    if args.len() == 0u64 {
+        osh.sys.write_stderr("${zsys_err_pfx(st)}not enough arguments\n")
+        return 1u8
+    }
+    let sub = args[0]
+    if sub.eq_str("supports") {
+        if args.len() < 2u64 { return 1u8 }
+        return if args[1].eq_str("flock") { 0u8 } else { 1u8 }
+    }
+    if !sub.eq_str("flock") {
+        osh.sys.write_stderr("${zsys_err_pfx(st)}unknown subcommand: ${sub.to_str_lossy()}\n")
+        return 1u8
+    }
+    let opts = match parse_zsys_flock_args(args, 1u64, st) {
+        .Ok(o) => o,
+        .Err(rc) => return rc,
+    }
+    if opts.unlock_fd.is_some() { return 0u8 }
+    if opts.path is .Some(p) {
+        let fd = try { osh.sys.FdIo.open(p.as_slice(), osh.sys.O_RDONLY | osh.sys.O_CREAT, 0o644u32)? } catch {
+            osh.sys.SysError { kind, .. } => {
+                osh.sys.write_stderr("${zsys_err_pfx(st)}flock: ${p.to_str_lossy()}: ${kind.message()}\n")
+                return 1u8
+            },
+        }
+        if opts.fd_var is .Some(vn) {
+            let fbs = osh.core.ByteStr.empty()
+            fbs.push_i64(fd.to_i64())
+            let _ = try { st.core.scopes.set_var(vn, move fbs, st.core.options.allexport)? } catch { _ => () }
+        }
+        return 0u8
+    }
+    1u8
+}
+
+/// Zsh `zsh/system` `zsystem flock` backed by `osh.sys.FileLockTimeoutOps` (for VM dispatch hookup).
+pub fn builtin_zsystem_flock_sys(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FileLockTimeoutOps } {
+    if args.len() == 0u64 || !args[0].eq_str("flock") { return 1u8 }
+    let opts = match parse_zsys_flock_args(args, 1u64, st) {
+        .Ok(o) => o,
+        .Err(rc) => return rc,
+    }
+    let fd: i32 = -1
+    if opts.unlock_fd is .Some(ufd) {
+        fd = ufd
+        let _ = try { osh.sys.FileLockTimeoutOps.flock_timeout(fd, 8, 0i64, 0i64)? } catch { _ => return 1u8 }
+        return 0u8
+    }
+    if opts.path is .Some(p) {
+        fd = try { osh.sys.FdIo.open(p.as_slice(), osh.sys.O_RDONLY | osh.sys.O_CREAT, 0o644u32)? } catch { _ => return 1u8 }
+        let op_mask: i32 = if opts.read_lock { 1 } else { 2 }
+        let lock_ok = try {
+            osh.sys.FileLockTimeoutOps.flock_timeout(fd, op_mask, opts.timeout_ns, opts.interval_ns)?
+            true
+        } catch {
+            osh.sys.SysError { code, .. } => {
+                let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+                return if code == 11 || code == 110 { 2u8 } else { 1u8 }
+            },
+        }
+        if lock_ok {
+            if opts.fd_var is .Some(vn) {
+                let fbs = osh.core.ByteStr.empty()
+                fbs.push_i64(fd.to_i64())
+                let _ = try { st.core.scopes.set_var(vn, move fbs, st.core.options.allexport)? } catch { _ => () }
+            }
+            return 0u8
+        }
+    }
+    1u8
+}
