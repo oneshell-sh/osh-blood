@@ -1,0 +1,302 @@
+namespace osh.vm
+
+priv fn zsh_named_color_code(spec: [u8]) -> Option<u32> {
+    if spec.len == 0u64 { return .None }
+    let bs = osh.core.ByteStr.from_bytes(spec)
+    if bs.eq_str("black") { return .Some(0u32) }
+    if bs.eq_str("red") { return .Some(1u32) }
+    if bs.eq_str("green") { return .Some(2u32) }
+    if bs.eq_str("yellow") { return .Some(3u32) }
+    if bs.eq_str("blue") { return .Some(4u32) }
+    if bs.eq_str("magenta") { return .Some(5u32) }
+    if bs.eq_str("cyan") { return .Some(6u32) }
+    if bs.eq_str("white") { return .Some(7u32) }
+    if bs.eq_str("default") { return .Some(9u32) }
+    let parsed: Option<i64> = try { std.num.parse_i64(bs.to_str_lossy())? }
+    let n = parsed?
+    if n >= 0i64 && n <= 255i64 { .Some(n.to_u32()) } else { .None }
+}
+
+priv fn push_zsh_sgr_color(code: u32, is_bg: bool, mut out: osh.core.ByteStr) {
+    if code == 9u32 {
+        out.push_str(if is_bg { "\x1b[49m" } else { "\x1b[39m" })
+    } else if code <= 7u32 {
+        out.push_str("\x1b[")
+        out.push_u64((if is_bg { 40u32 } else { 30u32 } + code).to_u64())
+        out.push_byte('m')
+    } else {
+        out.push_str(if is_bg { "\x1b[48;5;" } else { "\x1b[38;5;" })
+        out.push_u64(code.to_u64())
+        out.push_byte('m')
+    }
+}
+
+priv fn push_tail_path_components(cwd: [u8], n: u64, mut out: osh.core.ByteStr) {
+    if n == 0u64 || cwd.len == 0u64 { out.push_slice(cwd); return }
+    let found: u64 = 0u64
+    let i = cwd.len
+    while i > 0u64 {
+        i -= 1u64
+        if cwd[i] == '/' {
+            found += 1u64
+            if found == n {
+                out.push_slice(cwd[i + 1u64..cwd.len])
+                return
+            }
+        }
+    }
+    out.push_slice(cwd)
+}
+
+priv fn push_prompt_tilde_dir(cwd: [u8], st: osh.state.ShellState, mut out: osh.core.ByteStr) {
+    let best_name = osh.core.ByteStr.empty()
+    let best_len: u64 = 0u64
+    for nm in st.session.zsh.named_dirs.keys_view() {
+        if st.session.zsh.named_dirs.get_view(nm) is .Some(dp) {
+            let ds = dp.as_slice()
+            if ds.len > best_len && cwd.len >= ds.len && osh.core.bytes_eq(cwd[0..ds.len], ds)
+                && (cwd.len == ds.len || cwd[ds.len] == '/')
+            {
+                best_name = nm.clone()
+                best_len = ds.len
+            }
+        }
+    }
+    if best_len > 0u64 {
+        out.push_byte('~')
+        out.push_other(best_name)
+        out.push_slice(cwd[best_len..cwd.len])
+        return
+    }
+    match st.core.scopes.get_str("HOME") {
+        .Some(home) => {
+            let hs = home.as_slice()
+            if hs.len > 0u64 && cwd.len >= hs.len && osh.core.bytes_eq(cwd[0..hs.len], hs)
+                && (cwd.len == hs.len || cwd[hs.len] == '/')
+            {
+                out.push_byte('~')
+                out.push_slice(cwd[hs.len..cwd.len])
+            } else { out.push_slice(cwd) }
+        },
+        .None => out.push_slice(cwd),
+    }
+}
+
+priv fn eval_prompt_cond_ok(cond: u8, num_arg: i64, has_num: bool, st: osh.state.ShellState) -> bool {
+    match cond {
+        '?' => {
+            let target: i64 = if has_num { num_arg } else { 0i64 }
+            st.core.last_status.to_i64() == target
+        },
+        '!' => false,
+        '#' => {
+            let target: i64 = if has_num { num_arg } else { 0i64 }
+            0i64 >= target
+        },
+        'L' => {
+            let lvl: i64 = match st.core.scopes.get_str("SHLVL") {
+                .Some(s) => {
+                    let p: Option<i64> = try { std.num.parse_i64(s.to_str_lossy())? }
+                    p ?? 1i64
+                },
+                .None => 1i64,
+            }
+            let target: i64 = if has_num { num_arg } else { 1i64 }
+            lvl >= target
+        },
+        'v' => {
+            let idx: i64 = if has_num { num_arg } else { 1i64 }
+            let vals = st.core.scopes.array_values(osh.core.ByteStr.from_str("psvar"))
+            idx >= 1i64 && idx.to_u64() <= vals.len()
+        },
+        _ => false,
+    }
+}
+
+priv fn parse_prompt_ternary(raw: [u8], mut i: u64, st: osh.state.ShellState, mut out: osh.core.ByteStr) -> bool {
+    // raw[i] is '('
+    let save = i
+    i += 1u64
+    let has_num = false
+    let num: i64 = 0i64
+    while i < raw.len && raw[i] >= '0' && raw[i] <= '9' {
+        has_num = true
+        num = num * 10i64 + (raw[i] - '0').to_i64()
+        i += 1u64
+    }
+    if i + 1u64 >= raw.len { i = save; return false }
+    let cond = raw[i]
+    let delim = raw[i + 1u64]
+    i += 2u64
+    let t_start = i
+    let depth: u64 = 1u64
+    while i < raw.len && !(raw[i] == delim && depth == 1u64) {
+        if raw[i] == '%' && i + 1u64 < raw.len && raw[i + 1u64] == '(' { depth += 1u64; i += 2u64; continue }
+        if raw[i] == ')' && depth > 1u64 { depth -= 1u64 }
+        i += 1u64
+    }
+    if i >= raw.len { i = save; return false }
+    let t_part = raw[t_start..i]
+    i += 1u64
+    let f_start = i
+    depth = 1u64
+    while i < raw.len && !(raw[i] == ')' && depth == 1u64) {
+        if raw[i] == '%' && i + 1u64 < raw.len && raw[i + 1u64] == '(' { depth += 1u64; i += 2u64; continue }
+        if raw[i] == ')' && depth > 1u64 { depth -= 1u64 }
+        i += 1u64
+    }
+    if i >= raw.len { i = save; return false }
+    let f_part = raw[f_start..i]
+    i += 1u64
+    let branch = if eval_prompt_cond_ok(cond, num, has_num, st) { t_part } else { f_part }
+    out.push_other(zsh_prompt_expand_full(branch, st))
+    true
+}
+
+priv fn apply_trunc(text: [u8], max_w: u64, trunc_str: [u8], is_left: bool, mut out: osh.core.ByteStr) {
+    if text.len <= max_w || max_w == 0u64 {
+        out.push_slice(text)
+        return
+    }
+    if trunc_str.len >= max_w {
+        out.push_slice(trunc_str[0..max_w])
+        return
+    }
+    let keep = max_w - trunc_str.len
+    if is_left {
+        out.push_slice(trunc_str)
+        out.push_slice(text[text.len - keep..text.len])
+    } else {
+        out.push_slice(text[0..keep])
+        out.push_slice(trunc_str)
+    }
+}
+
+/// Full Zsh prompt escape expansion for `${(%):-...}` and `print -P` (`D01prompt`).
+pub fn zsh_prompt_expand_full(raw: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == '%' && i + 1u64 < raw.len {
+            i += 1u64
+            let has_num = false
+            let num: i64 = 0i64
+            while i < raw.len && raw[i] >= '0' && raw[i] <= '9' {
+                has_num = true
+                num = num * 10i64 + (raw[i] - '0').to_i64()
+                i += 1u64
+            }
+            if i >= raw.len { break }
+            let c = raw[i]
+            i += 1u64
+            match c {
+                '%' => out.push_byte('%'),
+                ')' => out.push_byte(')'),
+                '?' => out.push_u64(st.core.last_status.to_u64()),
+                '#' => out.push_byte('%'),
+                'h' | '!' => out.push_byte('0'),
+                'L' => {
+                    let sv = st.core.scopes.get_str("SHLVL") ?? osh.core.ByteStr.from_str("1")
+                    out.push_other(sv)
+                },
+                'n' => {
+                    let un = st.core.scopes.get_str("USERNAME") ?? (st.core.scopes.get_str("USER") ?? osh.core.ByteStr.empty())
+                    out.push_other(un)
+                },
+                'M' => {
+                    let hn = st.core.scopes.get_str("HOST") ?? (st.core.scopes.get_str("HOSTNAME") ?? osh.core.ByteStr.from_str("localhost"))
+                    out.push_other(hn)
+                },
+                'm' => {
+                    let hn = st.core.scopes.get_str("HOST") ?? (st.core.scopes.get_str("HOSTNAME") ?? osh.core.ByteStr.from_str("localhost"))
+                    let hs = hn.as_slice()
+                    let end = hs.len
+                    for k in 0..hs.len { if hs[k] == '.' { end = k; break } }
+                    out.push_slice(hs[0..end])
+                },
+                'N' => {
+                    match st.core.bash_argv0_override {
+                        .Some(ov) => out.push_other(ov),
+                        .None => out.push_other(st.core.arg0),
+                    }
+                },
+                'x' => {
+                    let n = st.core.source_stack.len()
+                    if n > 0u64 { out.push_other(st.core.source_stack[n - 1u64]) }
+                    else { out.push_other(st.core.arg0) }
+                },
+                'I' | 'i' => out.push_u64(st.core.cur_line.to_u64()),
+                'd' | '/' => {
+                    let cwd = st.session.logical_cwd.as_slice()
+                    if has_num && num > 0i64 { push_tail_path_components(cwd, num.to_u64(), mut out) }
+                    else { out.push_slice(cwd) }
+                },
+                '~' => push_prompt_tilde_dir(st.session.logical_cwd.as_slice(), st, mut out),
+                'v' => {
+                    let idx: u64 = if has_num && num > 0i64 { num.to_u64() - 1u64 } else { 0u64 }
+                    let vals = st.core.scopes.array_values(osh.core.ByteStr.from_str("psvar"))
+                    if idx < vals.len() { out.push_other(vals[idx]) }
+                },
+                'B' => out.push_str("\x1b[1m"),
+                'b' => out.push_str("\x1b[22m"),
+                'U' => out.push_str("\x1b[4m"),
+                'u' => out.push_str("\x1b[24m"),
+                'S' => out.push_str("\x1b[7m"),
+                's' => out.push_str("\x1b[27m"),
+                'f' => out.push_str("\x1b[39m"),
+                'k' => out.push_str("\x1b[49m"),
+                'F' | 'K' => {
+                    let is_bg = c == 'K'
+                    if has_num {
+                        push_zsh_sgr_color(num.to_u32(), is_bg, mut out)
+                    } else if i < raw.len && raw[i] == '{' {
+                        let cs = i + 1u64
+                        let ce = cs
+                        while ce < raw.len && raw[ce] != '}' { ce += 1u64 }
+                        if ce < raw.len {
+                            if zsh_named_color_code(raw[cs..ce]) is .Some(cc) { push_zsh_sgr_color(cc, is_bg, mut out) }
+                            i = ce + 1u64
+                        }
+                    }
+                },
+                '{' => {
+                    let end = i
+                    while end + 1u64 < raw.len && !(raw[end] == '%' && raw[end + 1u64] == '}') { end += 1u64 }
+                    out.push_slice(raw[i..end])
+                    if end + 1u64 < raw.len { i = end + 2u64 } else { i = raw.len }
+                },
+                '(' => {
+                    i -= 1u64
+                    if !parse_prompt_ternary(raw, mut i, st, mut out) {
+                        out.push_byte('%'); out.push_byte('('); i += 1u64
+                    }
+                },
+                '<' | '>' => {
+                    let is_left = c == '<'
+                    let ts = i
+                    while i < raw.len && raw[i] != c { i += 1u64 }
+                    if i < raw.len {
+                        let tstr = raw[ts..i]
+                        i += 1u64
+                        let bs = i
+                        while i + 2u64 < raw.len && !(raw[i] == '%' && raw[i + 1u64] == c && raw[i + 2u64] == c) { i += 1u64 }
+                        let body = if i + 2u64 < raw.len { raw[bs..i] } else { raw[bs..raw.len] }
+                        let exp = zsh_prompt_expand_full(body, st)
+                        let mw: u64 = if has_num && num > 0i64 { num.to_u64() } else { 0u64 }
+                        apply_trunc(exp.as_slice(), mw, tstr, is_left, mut out)
+                        if i + 2u64 < raw.len { i += 3u64 } else { i = raw.len }
+                    }
+                },
+                _ => {
+                    out.push_byte('%')
+                    if has_num { out.push_i64(num) }
+                    out.push_byte(c)
+                },
+            }
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    move out
+}

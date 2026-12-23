@@ -10,6 +10,7 @@ pub enum ZleWidget {
     EndOfLine
     BackwardKillWord
     HistoryIncrementalSearchBackward
+    HistoryIncrementalSearchForward
     CompleteWord
     Unknown
 }
@@ -43,6 +44,7 @@ pub fn parse_zle_widget(name: [u8]) -> ZleWidget {
     else if widget_eq(name, "end-of-line") { .EndOfLine }
     else if widget_eq(name, "backward-kill-word") { .BackwardKillWord }
     else if widget_eq(name, "history-incremental-search-backward") { .HistoryIncrementalSearchBackward }
+    else if widget_eq(name, "history-incremental-search-forward") { .HistoryIncrementalSearchForward }
     else if widget_eq(name, "complete-word") { .CompleteWord }
     else { .Unknown }
 }
@@ -56,14 +58,24 @@ pub fn ZleWidget.name(w: ZleWidget) -> str {
         .EndOfLine => "end-of-line",
         .BackwardKillWord => "backward-kill-word",
         .HistoryIncrementalSearchBackward => "history-incremental-search-backward",
+        .HistoryIncrementalSearchForward => "history-incremental-search-forward",
         .CompleteWord => "complete-word",
         .Unknown => "",
     }
 }
 
-/// State for interactive `Ctrl-R` (`history-incremental-search-backward`).
+/// Direction of an active incremental history search.
+@derive(Copy, Eq, Show)
+pub enum SearchDir {
+    Backward
+    Forward
+}
+
+/// State for interactive `Ctrl-R` / `Ctrl-S` incremental history search.
 pub struct SearchState {
     pub active: bool
+    pub direction: SearchDir
+    pub failing: bool
     pub query: osh.core.ByteStr
     pub match_idx: Option<u64>
     pub saved_line: osh.core.ByteStr
@@ -73,6 +85,8 @@ pub struct SearchState {
 pub fn SearchState.new() -> SearchState {
     SearchState {
         active: false,
+        direction: .Backward,
+        failing: false,
         query: osh.core.ByteStr.empty(),
         match_idx: .None,
         saved_line: osh.core.ByteStr.empty(),
@@ -81,7 +95,13 @@ pub fn SearchState.new() -> SearchState {
 }
 
 pub fn SearchState.start(mut s: SearchState, buf: LineBuffer) {
+    s.start_dir(buf, .Backward)
+}
+
+pub fn SearchState.start_dir(mut s: SearchState, buf: LineBuffer, dir: SearchDir) {
     s.active = true
+    s.direction = dir
+    s.failing = false
     s.query = osh.core.ByteStr.empty()
     s.match_idx = .None
     s.saved_line = buf.text_str()
@@ -90,6 +110,8 @@ pub fn SearchState.start(mut s: SearchState, buf: LineBuffer) {
 
 pub fn SearchState.accept(mut s: SearchState) {
     s.active = false
+    s.direction = .Backward
+    s.failing = false
     s.query = osh.core.ByteStr.empty()
     s.match_idx = .None
     s.saved_line = osh.core.ByteStr.empty()
@@ -135,18 +157,48 @@ pub fn SearchState.find_prev(s: SearchState, history: HistoryList, start_idx: u6
     }
 }
 
+/// Searches `history` forward from `start_idx` (inclusive) for `s.query`.
+pub fn SearchState.find_next(s: SearchState, history: HistoryList, start_idx: u64) -> Option<u64> {
+    let n = history.entries.len()
+    if n == 0u64 || start_idx >= n { return .None }
+    let idx = start_idx
+    let q = s.query.as_slice()
+    while idx < n {
+        if slice_contains_bytes(history.entries[idx].as_slice(), q) {
+            return .Some(idx)
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+/// Formats Zsh-style inline incremental search prompt (`bck-i-search: <q>_` / `fwd-i-search: <q>_`).
 pub fn SearchState.prompt_str(s: SearchState) -> osh.core.ByteStr {
-    let out = osh.core.ByteStr.from_str("(reverse-i-search)`")
+    let prefix = match s.direction {
+        .Backward => if s.failing { "failing bck-i-search: " } else { "bck-i-search: " },
+        .Forward => if s.failing { "failing fwd-i-search: " } else { "fwd-i-search: " },
+    }
+    let out = osh.core.ByteStr.from_str(prefix)
     out.push_other(s.query)
-    out.push_str("': ")
+    out.push_byte('_')
     out
 }
 
 priv fn apply_search_match(mut buf: LineBuffer, history: HistoryList, mut search: SearchState, start_idx: u64) {
-    if search.find_prev(history, start_idx) is .Some(idx) {
-        search.match_idx = .Some(idx)
-        let hit = history.entries[idx]
-        buf.set_text_and_cursor(hit.as_slice(), hit.len())
+    let found = match search.direction {
+        .Backward => search.find_prev(history, start_idx),
+        .Forward => search.find_next(history, start_idx),
+    }
+    match found {
+        .Some(idx) => {
+            search.failing = false
+            search.match_idx = .Some(idx)
+            let hit = history.entries[idx]
+            buf.set_text_and_cursor(hit.as_slice(), hit.len())
+        },
+        .None => {
+            search.failing = true
+        },
     }
 }
 
@@ -179,9 +231,27 @@ pub fn dispatch_widget_state(
         },
         .HistoryIncrementalSearchBackward => {
             if !search.active {
-                search.start(buf)
-            } else if search.match_idx is .Some(idx) && idx > 0u64 {
-                apply_search_match(mut buf, history, mut search, idx - 1u64)
+                search.start_dir(buf, .Backward)
+            } else {
+                search.direction = .Backward
+                if search.match_idx is .Some(idx) && idx > 0u64 {
+                    apply_search_match(mut buf, history, mut search, idx - 1u64)
+                } else {
+                    search.failing = true
+                }
+            }
+            .Redisplay
+        },
+        .HistoryIncrementalSearchForward => {
+            if !search.active {
+                search.start_dir(buf, .Forward)
+            } else {
+                search.direction = .Forward
+                let start = match search.match_idx {
+                    .Some(idx) => idx + 1u64,
+                    .None => 0u64,
+                }
+                apply_search_match(mut buf, history, mut search, start)
             }
             .Redisplay
         },
@@ -190,7 +260,7 @@ pub fn dispatch_widget_state(
     }
 }
 
-/// Processes a key event while incremental reverse history search is active.
+/// Processes a key event while incremental backward/forward history search is active.
 pub fn handle_search_mode_key(
     key: Key,
     mut buf: LineBuffer,
@@ -199,13 +269,25 @@ pub fn handle_search_mode_key(
 ) -> Option<EditOutcome> {
     match key {
         .Ctrl('r') => {
+            search.direction = .Backward
             let start = match search.match_idx {
                 .Some(idx) => if idx > 0u64 { idx - 1u64 } else { 0u64 },
                 .None => history.entries.len(),
             }
-            if !(search.match_idx is .Some(0u64)) {
+            if search.match_idx is .Some(0u64) {
+                search.failing = true
+            } else {
                 apply_search_match(mut buf, history, mut search, start)
             }
+            .None
+        },
+        .Ctrl('s') => {
+            search.direction = .Forward
+            let start = match search.match_idx {
+                .Some(idx) => idx + 1u64,
+                .None => 0u64,
+            }
+            apply_search_match(mut buf, history, mut search, start)
             .None
         },
         .Esc => { search.cancel(mut buf); .None },

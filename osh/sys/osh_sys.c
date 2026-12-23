@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <netdb.h>
 #include <poll.h>
 #include <signal.h>
@@ -1782,4 +1783,60 @@ int32_t osh_sys_listxattr(
     if (got < 0) return err;
     *out_written = (uint64_t)got;
     return 0;
+}
+
+static _Atomic int32_t g_last_signgam = 1;
+
+double osh_sys_math_unary(int32_t op, double x) {
+    switch (op) {
+        case 0: return sin(x);
+        case 1: return cos(x);
+        case 2: return tan(x);
+        case 3: return asin(x);
+        case 4: return acos(x);
+        case 5: return atan(x);
+        case 6: return sinh(x);
+        case 7: return cosh(x);
+        case 8: return tanh(x);
+        case 9: return asinh(x);
+        case 10: return acosh(x);
+        case 11: return atanh(x);
+        case 12: return exp(x);
+        case 13: return expm1(x);
+        case 14: return log(x);
+        case 15: return log10(x);
+        case 16: return log1p(x);
+        case 17: return sqrt(x);
+        case 18: return cbrt(x);
+        case 19: return fabs(x);
+        case 20: return ceil(x);
+        case 21: return floor(x);
+        case 22: return rint(x);
+        case 23: return erf(x);
+        case 24: return erfc(x);
+        case 25: return tgamma(x);
+        case 26: {
+            int sg = 1;
+            double v = lgamma_r(x, &sg);
+            atomic_store_explicit(&g_last_signgam, (int32_t)sg, memory_order_release);
+            return v;
+        }
+        default: return NAN;
+    }
+}
+
+double osh_sys_math_binary(int32_t op, double x, double y) {
+    switch (op) {
+        case 0: return atan2(x, y);
+        case 1: return fmod(x, y);
+        case 2: return hypot(x, y);
+        case 3: return copysign(x, y);
+        case 4: return pow(x, y);
+        case 5: return nextafter(x, y);
+        default: return NAN;
+    }
+}
+
+int32_t osh_sys_math_signgam(void) {
+    return atomic_load_explicit(&g_last_signgam, memory_order_acquire);
 }

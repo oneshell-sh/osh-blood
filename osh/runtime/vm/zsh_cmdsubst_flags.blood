@@ -1,0 +1,246 @@
+namespace osh.vm
+
+priv fn zcf_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn zcf_find_cmdsubst_end(s: [u8], open_paren: u64) -> Option<u64> {
+    let depth: u64 = 1u64
+    let i = open_paren + 1u64
+    while i < s.len && depth > 0u64 {
+        if s[i] == '(' { depth += 1u64 }
+        else if s[i] == ')' { depth -= 1u64; if depth == 0u64 { return .Some(i) } }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn zcf_push_vals_segs(
+    vals: Vec<osh.core.ByteStr>,
+    has_eq: bool,
+    split_lines: bool,
+    in_dquote: bool,
+    mut segs: Vec<ExpSeg>,
+) {
+    for i in 0..vals.len() {
+        if i > 0u64 { segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true, star_break: false }) }
+        if !vals[i].is_empty() { segs.push(ExpSeg { bytes: vals[i].clone(), quoted: in_dquote, split: false, field_break: false, star_break: false }) }
+        else if in_dquote && !has_eq && !split_lines { segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: true, split: false, field_break: false }) }
+    }
+}
+
+priv fn zcf_split_if_eq(
+    move in_vals: Vec<osh.core.ByteStr>,
+    do_split: bool,
+    st: osh.state.ShellState,
+) -> Vec<osh.core.ByteStr> {
+    if !do_split { return move in_vals }
+    let ifs = st.get_ifs()
+    let sp: Vec<osh.core.ByteStr> = []
+    for v in in_vals {
+        for p in zsh_split_on_ifs(v.as_slice(), ifs.as_slice()) { sp.push(p.clone()) }
+    }
+    move sp
+}
+
+/// Extended Zsh command-substitution parameter forms:
+/// - `${(f@):-"$(compaudit 2>/dev/null)"}` (`compfix.zsh:18`)
+/// - `${(u)${=:-$(echo yes yes)}}` (`D04parameter #106/#107`)
+/// - `${${(As: :)$(git version 2>/dev/null)}[3]}` (`git.plugin.zsh:3`)
+pub fn try_eval_zsh_cmd_subst_ext(
+    raw_body: [u8],
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if raw_body.len < 4u64 { return false }
+    let flags = ZshParamFlags {}
+    let idx: u64 = 0u64
+    if raw_body[0] == '(' {
+        match parse_zsh_param_flags(raw_body) {
+            .Some((pf, used)) => { flags = pf; idx = used },
+            .None => return false,
+        }
+    }
+    let rest = raw_body[idx..raw_body.len]
+    // Case 1: `${(flags):-"$(cmd)"}` or `${(flags):-$(cmd)}` or `${(flags)=:-$(cmd)}`
+    let has_eq = rest.len > 0u64 && rest[0] == '='
+    if has_eq { rest = rest[1..rest.len] }
+    if (rest.len >= 5u64 && rest[0] == ':' && rest[1] == '-') || (rest.len >= 4u64 && rest[0] == '-') {
+        let off: u64 = if rest[0] == ':' { 2u64 } else { 1u64 }
+        let rhs = rest[off..rest.len]
+        let unq = zsh_strip_outer_quotes(rhs)
+        let us = unq.as_slice()
+        if us.len >= 3u64 && us[0] == '$' && us[1] == '(' && us[us.len - 1u64] == ')' {
+            let out = eval_cmd_subst(us[2..us.len - 1u64], mut st)
+            let vals = apply_zsh_param_flags_to_list([move out], flags, st)
+            vals = zcf_split_if_eq(move vals, has_eq || flags.word_split, st)
+            zcf_push_vals_segs(vals, has_eq, flags.split_lines, in_dquote, mut segs)
+            return true
+        }
+        return false
+    }
+    // Case 2: `${(outer)${...}}` or `${${(As: :)$(cmd)}[sub]}`
+    if rest.len >= 5u64 && rest[0] == '$' && rest[1] == '{' {
+        let depth: u64 = 1u64
+        let j: u64 = 2u64
+        while j < rest.len && depth > 0u64 {
+            if rest[j] == '{' { depth += 1u64 } else if rest[j] == '}' { depth -= 1u64 }
+            j += 1u64
+        }
+        if depth != 0u64 { return false }
+        let inner = rest[2..j - 1u64]
+        let tail = rest[j..rest.len]
+        let inner_segs: Vec<ExpSeg> = []
+        if !try_eval_zsh_cmd_subst_segs(inner, false, mut st, mut inner_segs) {
+            return false
+        }
+        let vals: Vec<osh.core.ByteStr> = []
+        let cur = osh.core.ByteStr.empty()
+        let had_data = false
+        for sg in inner_segs {
+            if sg.field_break { vals.push(move cur); cur = osh.core.ByteStr.empty(); had_data = false }
+            else { cur.push_other(sg.bytes); had_data = true }
+        }
+        if had_data || vals.len() > 0u64 { vals.push(move cur) }
+        if tail.len >= 3u64 && tail[0] == '[' && tail[tail.len - 1u64] == ']' {
+            let sub = osh.core.ByteStr.from_bytes(tail[1..tail.len - 1u64])
+            let parsed: Option<i64> = try { std.num.parse_i64(sub.to_str_lossy())? }
+            let n = parsed ?? return false
+            let adj: i64 = if n == 0i64 { return true }
+                else if n > 0i64 { n - 1i64 }
+                else { vals.len().to_i64() + n }
+            if adj >= 0i64 && adj.to_u64() < vals.len() {
+                vals = [vals[adj.to_u64()].clone()]
+            } else {
+                vals = []
+            }
+        } else if tail.len != 0u64 {
+            return false
+        }
+        vals = apply_zsh_param_flags_to_list(move vals, flags, st)
+        zcf_push_vals_segs(vals, has_eq, flags.split_lines, in_dquote, mut segs)
+        return true
+    }
+    false
+}
+
+/// Evaluates Zsh positional-parameter expressions with flags/operators:
+/// `${=1}`, `${=2:-$ZSH_VERSION}`, `${~1}`, `${(P)1}`, `${(flags)1:-def}` (`is-at-least`, `regexp-replace`).
+pub fn eval_zsh_pos_param_raw(
+    flags: ZshParamFlags,
+    rest_in: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> {
+    let rest = rest_in
+    if rest.len == 0u64 || !zcf_is_digit(rest[0]) { return .None }
+    let di: u64 = 0u64
+    while di < rest.len && zcf_is_digit(rest[di]) { di += 1u64 }
+    let num_bs = osh.core.ByteStr.from_bytes(rest[0..di])
+    let parsed: Option<i64> = try { std.num.parse_i64(num_bs.to_str_lossy())? }
+    let n = parsed?
+    let val_opt: Option<osh.core.ByteStr> = if n == 0i64 {
+        .Some(st.core.arg0.clone())
+    } else {
+        let pp = st.core.scopes.current_pos_params()
+        let idx = (n - 1i64).to_u64()
+        if idx < pp.len() { .Some(pp[idx].clone()) } else { .None }
+    }
+    let tail = rest[di..rest.len]
+    let resolved: Option<osh.core.ByteStr> = if tail.len == 0u64 {
+        move val_opt
+    } else if (tail.len >= 2u64 && tail[0] == ':' && tail[1] == '-') || tail[0] == '-' {
+        let colon = tail[0] == ':'
+        let is_set = match val_opt { .Some(v) => !colon || !v.is_empty(), .None => false }
+        if is_set { move val_opt } else {
+            let d_raw = if colon { tail[2..tail.len] } else { tail[1..tail.len] }
+            let unq = zsh_strip_outer_quotes(d_raw)
+            .Some(zsh_expand_vars_simple(unq.as_slice(), st))
+        }
+    } else if (tail.len >= 2u64 && tail[0] == ':' && tail[1] == '+') || tail[0] == '+' {
+        let colon = tail[0] == ':'
+        let is_set = match val_opt { .Some(v) => !colon || !v.is_empty(), .None => false }
+        if !is_set { .Some(osh.core.ByteStr.empty()) } else {
+            let d_raw = if colon { tail[2..tail.len] } else { tail[1..tail.len] }
+            let unq = zsh_strip_outer_quotes(d_raw)
+            .Some(zsh_expand_vars_simple(unq.as_slice(), st))
+        }
+    } else {
+        return .None
+    }
+    let vals: Vec<osh.core.ByteStr> = if flags.indirect {
+        match resolved {
+            .Some(target) => {
+                let f2 = flags
+                f2.indirect = false
+                eval_zsh_param_flags(f2, target, st)
+            },
+            .None => [],
+        }
+    } else {
+        let base: Vec<osh.core.ByteStr> = match resolved { .Some(v) => [move v], .None => [] }
+        apply_zsh_param_flags_to_list(move base, flags, st)
+    }
+    .Some(move vals)
+}
+
+/// Handles Zsh `${N=default}` / `${N:=default}` positional-parameter default assignment
+/// (`~/.oh-my-zsh/lib/termsupport.zsh:17`: `: ${2=$1}`).
+pub fn zsh_assign_pos_default_val(name: osh.core.ByteStr, val: osh.core.ByteStr, mut st: osh.state.ShellState) -> bool {
+    let bs = name.as_slice()
+    if bs.len == 0u64 { return false }
+    for i in 0..bs.len { if !zcf_is_digit(bs[i]) { return false } }
+    let parsed: Option<i64> = try { std.num.parse_i64(name.to_str_lossy())? }
+    let n = parsed ?? return false
+    if n < 0i64 { return false }
+    if n == 0i64 {
+        st.core.arg0 = val.clone()
+        return true
+    }
+    let idx = (n - 1i64).to_u64()
+    let pp: Vec<osh.core.ByteStr> = st.core.scopes.current_pos_params().to_owned()
+    while pp.len() <= idx { pp.push(osh.core.ByteStr.empty()) }
+    pp[idx] = val.clone()
+    st.core.scopes.set_pos_params(move pp)
+    true
+}
+
+priv fn is_zsh_mode_qual_inner(inner: [u8]) -> bool {
+    if inner.len < 4u64 || inner[0] != 'N' { return false }
+    let has_f = false
+    let has_u = false
+    let i: u64 = 1u64
+    while i + 2u64 < inner.len {
+        if inner[i] == '-' && inner[i + 1u64] == 'f' && inner[i + 2u64] == ':' { has_f = true }
+        if inner[i] == '-' && inner[i + 1u64] == '^' && inner[i + 2u64] == 'u' { has_u = true }
+        i += 1u64
+    }
+    has_f || has_u
+}
+
+/// Evaluates trailing chained Zsh `(N-f:g+w:,-f:o+w:,-^u...)` nullglob mode qualifiers
+/// used by `compaudit` (`source_blocker[2..12]`).
+pub fn eval_zsh_mode_glob_qual(pat_bytes: [u8], quoted: [bool]) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FsOps } {
+    if pat_bytes.len < 6u64 || pat_bytes[pat_bytes.len - 1u64] != ')' { return .None }
+    let end = pat_bytes.len
+    let peeled = false
+    while end > 0u64 && pat_bytes[end - 1u64] == ')' {
+        let open_opt: Option<u64> = .None
+        let k = end - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            if pat_bytes[k] == '(' {
+                if k >= quoted.len || !quoted[k] { open_opt = .Some(k) }
+                break
+            }
+        }
+        let oi = match open_opt { .Some(v) => v, .None => break }
+        if !is_zsh_mode_qual_inner(pat_bytes[oi + 1u64..end - 1u64]) { break }
+        peeled = true
+        end = oi
+    }
+    if !peeled { return .None }
+    let base = pat_bytes[0..end]
+    let st_opt: Option<osh.sys.FileStat> = try { .Some(osh.sys.FsOps.lstat(base)?) } catch { _ => .None }
+    let fs = st_opt ?? return .Some([])
+    if (fs.mode & 0o002u32) != 0u32 { return .Some([osh.core.ByteStr.from_bytes(base)]) }
+    .Some([])
+}

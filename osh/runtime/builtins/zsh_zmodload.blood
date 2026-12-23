@@ -73,8 +73,7 @@ pub fn zsh_module_on_load(name: [u8], mut st: osh.state.ShellState) needs { osh.
     }
 }
 
-/// Zsh `zmodload` builtin managing module state in `st.session.zsh.loaded_modules` with
-/// upstream diagnostics for unknown modules and unautoloaded `-ub`/`-uc`/`-up`/`-uf`/`-uA` entries.
+/// Zsh `zmodload` builtin backed by `st.session.zsh.{loaded_modules, module_aliases, autoload_*}`.
 pub fn builtin_zmodload(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.ProcessOps } {
     let unload = false; let check_only = false; let silent = false
     let is_auto = false; let is_alias = false
@@ -108,24 +107,153 @@ pub fn builtin_zmodload(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellStat
         idx += 1u64
     }
     let arg0 = st.core.arg0.to_str_lossy()
-    // `zmodload -ub/-uc/-up/-uf name` fails on non-autoloaded entries (V01zmodload #8/#10/#12/#14).
+    // `zmodload -ub/-uc/-up/-uf/-uA name`: remove if registered, else emit upstream diagnostic.
     if unload && !is_feat && (is_b || is_c || is_p || is_f || is_alias) {
         let kind = if is_b { "builtin" } else if is_c { "condition" } else if is_p { "parameter" } else if is_f { "math function" } else { "module alias" }
         let rc: u8 = 0u8
         while idx < args.len() {
-            if is_alias {
-                osh.sys.write_stderr("${arg0}: zmodload: no such module alias: ${args[idx].to_str_lossy()}\n")
-            } else {
-                osh.sys.write_stderr("${arg0}: zmodload: ${args[idx].to_str_lossy()}: no such ${kind}\n")
+            let nm = args[idx]
+            let hit = if is_b { st.session.zsh.autoload_builtins.remove(nm).is_some() }
+                else if is_c { st.session.zsh.autoload_conds.remove(nm).is_some() }
+                else if is_p { st.session.zsh.autoload_params.remove(nm).is_some() }
+                else if is_f { st.session.zsh.autoload_mathfuncs.remove(nm).is_some() }
+                else { st.session.zsh.module_aliases.remove(nm).is_some() }
+            if !hit {
+                if is_alias { osh.sys.write_stderr("${arg0}: zmodload: no such module alias: ${nm.to_str_lossy()}\n") }
+                else { osh.sys.write_stderr("${arg0}: zmodload: ${nm.to_str_lossy()}: no such ${kind}\n") }
+                rc = 1u8
             }
-            rc = 1u8
             idx += 1u64
         }
         return rc
     }
+    // `zmodload -aF mod feats...` or `-ab`/`-ac`/`-ap`/`-af` registration.
+    if is_auto && idx < args.len() {
+        let mod_name = args[idx].clone()
+        if is_feat {
+            if !zsh_module_known(mod_name.as_slice()) {
+                osh.sys.write_stderr("${arg0}: zmodload: no such module ${mod_name.to_str_lossy()}\n")
+                return 1u8
+            }
+            let fi = idx + 1u64
+            while fi < args.len() {
+                let ft = args[fi].as_slice()
+                if ft.len >= 3u64 && ft[1] == ':' {
+                    let fname = osh.core.ByteStr.from_bytes(ft[2..ft.len])
+                    match ft[0] {
+                        'b' => st.session.zsh.autoload_builtins.insert(fname, mod_name.clone()),
+                        'c' => st.session.zsh.autoload_conds.insert(fname, mod_name.clone()),
+                        'p' => st.session.zsh.autoload_params.insert(fname, mod_name.clone()),
+                        'f' => st.session.zsh.autoload_mathfuncs.insert(fname, mod_name.clone()),
+                        _ => (),
+                    }
+                }
+                fi += 1u64
+            }
+            return 0u8
+        }
+        let fi = idx + 1u64
+        if fi >= args.len() && (is_b || is_c || is_p || is_f) {
+            let nm = mod_name
+            if is_b { st.session.zsh.autoload_builtins.insert(nm.clone(), nm) }
+            else if is_c { st.session.zsh.autoload_conds.insert(nm.clone(), nm) }
+            else if is_p { st.session.zsh.autoload_params.insert(nm.clone(), nm) }
+            else { st.session.zsh.autoload_mathfuncs.insert(nm.clone(), nm) }
+            return 0u8
+        }
+        while fi < args.len() {
+            let nm = args[fi].clone()
+            if is_b { st.session.zsh.autoload_builtins.insert(nm, mod_name.clone()) }
+            else if is_c { st.session.zsh.autoload_conds.insert(nm, mod_name.clone()) }
+            else if is_p { st.session.zsh.autoload_params.insert(nm, mod_name.clone()) }
+            else if is_f { st.session.zsh.autoload_mathfuncs.insert(nm, mod_name.clone()) }
+            fi += 1u64
+        }
+        return 0u8
+    }
+    // `zmodload -A` listing/creation/lookup (V01zmodload #27).
+    if is_alias {
+        let out = osh.core.ByteStr.empty()
+        if idx >= args.len() {
+            let keys: Vec<osh.core.ByteStr> = []
+            for k in st.session.zsh.module_aliases.keys_view() { keys.push(k.clone()) }
+            keys.sort()
+            for k in keys {
+                if st.session.zsh.module_aliases.get_view(k) is .Some(v) {
+                    if is_list { out.push_str("zmodload -A "); out.push_other(k); out.push_byte('='); out.push_other(v); out.push_byte('\n') }
+                    else { out.push_other(k); out.push_str(" -> "); out.push_other(v); out.push_byte('\n') }
+                }
+            }
+            if !out.is_empty() { let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 } }
+            return 0u8
+        }
+        while idx < args.len() {
+            let a = args[idx]
+            if a.find_byte('=', 0) is .Some(eq) {
+                let lhs = a.slice(0u64, eq)
+                let rhs = a.slice(eq + 1u64, a.len())
+                st.session.zsh.module_aliases.insert(lhs, rhs)
+            } else if st.session.zsh.module_aliases.get_view(a) is .Some(v) {
+                out.push_other(a); out.push_str(" -> "); out.push_other(v); out.push_byte('\n')
+            } else {
+                osh.sys.write_stderr("${arg0}: zmodload: no such module alias: ${a.to_str_lossy()}\n")
+                return 1u8
+            }
+            idx += 1u64
+        }
+        if !out.is_empty() { let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 } }
+        return 0u8
+    }
+    // `zmodload -LaF` listing autoloaded features grouped by module (V01zmodload #32).
+    if is_auto && is_feat && idx >= args.len() {
+        let by_mod: Map<osh.core.ByteStr, Vec<osh.core.ByteStr>> = Map.new()
+        for k in st.session.zsh.autoload_builtins.keys_view() {
+            if st.session.zsh.autoload_builtins.get_view(k) is .Some(mn) {
+                let cur: Vec<osh.core.ByteStr> = match by_mod.get_view(mn) { .Some(l) => l.to_owned(), .None => [] }
+                let fe = osh.core.ByteStr.from_str("b:"); fe.push_other(k)
+                cur.push(move fe); by_mod.insert(mn.to_owned(), move cur)
+            }
+        }
+        for k in st.session.zsh.autoload_conds.keys_view() {
+            if st.session.zsh.autoload_conds.get_view(k) is .Some(mn) {
+                let cur: Vec<osh.core.ByteStr> = match by_mod.get_view(mn) { .Some(l) => l.to_owned(), .None => [] }
+                let fe = osh.core.ByteStr.from_str("c:"); fe.push_other(k)
+                cur.push(move fe); by_mod.insert(mn.to_owned(), move cur)
+            }
+        }
+        for k in st.session.zsh.autoload_params.keys_view() {
+            if st.session.zsh.autoload_params.get_view(k) is .Some(mn) {
+                let cur: Vec<osh.core.ByteStr> = match by_mod.get_view(mn) { .Some(l) => l.to_owned(), .None => [] }
+                let fe = osh.core.ByteStr.from_str("p:"); fe.push_other(k)
+                cur.push(move fe); by_mod.insert(mn.to_owned(), move cur)
+            }
+        }
+        for k in st.session.zsh.autoload_mathfuncs.keys_view() {
+            if st.session.zsh.autoload_mathfuncs.get_view(k) is .Some(mn) {
+                let cur: Vec<osh.core.ByteStr> = match by_mod.get_view(mn) { .Some(l) => l.to_owned(), .None => [] }
+                let fe = osh.core.ByteStr.from_str("f:"); fe.push_other(k)
+                cur.push(move fe); by_mod.insert(mn.to_owned(), move cur)
+            }
+        }
+        let mkeys: Vec<osh.core.ByteStr> = []
+        for mk in by_mod.keys_view() { mkeys.push(mk.clone()) }
+        mkeys.sort()
+        let out = osh.core.ByteStr.empty()
+        for mk in mkeys {
+            if by_mod.get_view(mk) is .Some(fl) {
+                if is_list { out.push_str("zmodload -Fa ") }
+                out.push_other(mk)
+                let fli: u64 = 0u64
+                while fli < fl.len() { out.push_byte(' '); out.push_other(fl[fli]); fli += 1u64 }
+                out.push_byte('\n')
+            }
+        }
+        if !out.is_empty() { let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 } }
+        return 0u8
+    }
     // `zmodload` (no module args) lists loaded modules.
     if idx >= args.len() {
-        if is_auto || is_alias || is_list { return 0u8 }
+        if is_auto || is_list { return 0u8 }
         let mods: Vec<osh.core.ByteStr> = []
         for m in st.session.zsh.loaded_modules.items_view() { mods.push(m.clone()) }
         mods.sort()
@@ -136,41 +264,15 @@ pub fn builtin_zmodload(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellStat
     }
     if check_only {
         while idx < args.len() {
-            if !st.session.zsh.loaded_modules.contains(args[idx]) { return 1u8 }
+            let resolved = match st.session.zsh.module_aliases.get_view(args[idx]) { .Some(v) => v.to_owned(), .None => args[idx].clone() }
+            if !st.session.zsh.loaded_modules.contains(resolved) { return 1u8 }
             idx += 1u64
         }
-        return 0u8
-    }
-    if is_auto {
-        if is_feat {
-            // Accept `zmodload -aF mod feats...` for known modules.
-            if !zsh_module_known(args[idx].as_slice()) {
-                osh.sys.write_stderr("${arg0}: zmodload: no such module ${args[idx].to_str_lossy()}\n")
-                return 1u8
-            }
-        }
-        return 0u8
-    }
-    if is_alias {
-        let out = osh.core.ByteStr.empty()
-        while idx < args.len() {
-            let a = args[idx]
-            if a.find_byte('=', 0) is .Some(eq) {
-                let lhs = a.slice(0u64, eq)
-                let rhs = a.slice(eq + 1u64, a.len())
-                out.push_other(lhs); out.push_str(" -> "); out.push_other(rhs); out.push_byte('\n')
-            } else {
-                osh.sys.write_stderr("${arg0}: zmodload: no such module alias: ${a.to_str_lossy()}\n")
-                return 1u8
-            }
-            idx += 1u64
-        }
-        let _ = out
         return 0u8
     }
     let rc: u8 = 0u8
     while idx < args.len() {
-        let mod_arg = args[idx]
+        let mod_arg = match st.session.zsh.module_aliases.get_view(args[idx]) { .Some(v) => v.to_owned(), .None => args[idx].clone() }
         if !zsh_module_known(mod_arg.as_slice()) {
             if unload {
                 if !silent && !st.session.zsh.loaded_modules.remove(mod_arg) {
