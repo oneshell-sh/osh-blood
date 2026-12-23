@@ -85,11 +85,11 @@ pub fn exec_arith_cmd(
     u: osh.hir.HirUnit,
     sid: osh.hir.StmtId,
     mut st: osh.state.ShellState,
-) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo } {
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let .ArithCmd { expr, line, .. } = u.stmts[sid.idx()] else { return .None }
     if line > 0u32 { st.core.cur_line = line }
     let val = try {
-        eval_arith(u, expr, mut st)?
+        eval_arith_io(u, expr, mut st)?
     } catch {
         ArithErr { msg } => {
             osh.sys.write_stderr(format_arith_cmd_error(u, expr, msg, st))
@@ -105,7 +105,7 @@ pub fn exec_arith_cmd(
 pub fn exec_let_builtin(
     args: Vec<osh.core.ByteStr>,
     mut st: osh.state.ShellState,
-) -> u8 needs { osh.sys.FdIo } {
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let last: i64 = 0
     for arg in args {
         let tmp = osh.hir.HirUnit.new()
@@ -119,7 +119,7 @@ pub fn exec_let_builtin(
             },
         }
         last = try {
-            eval_arith(tmp, aid, mut st)?
+            eval_arith_io(tmp, aid, mut st)?
         } catch {
             ArithErr { msg } => {
                 osh.sys.write_stderr("let: ${msg}\n")
@@ -581,4 +581,150 @@ pub fn expand_bash_param(
         },
         _ => true,
     }
+}
+
+/// Looks up a builtin unless it has been disabled via `enable -n`.
+pub fn lookup_enabled_builtin(name: [u8], st: osh.state.ShellState) -> Option<osh.builtins.BuiltinKind> {
+    let bk = osh.builtins.lookup_builtin(name)?
+    if st.session.disabled_builtins.len() > 0u64 {
+        let nb = osh.core.ByteStr.from_bytes(name)
+        if st.session.disabled_builtins.contains(nb) { return .None }
+    }
+    .Some(bk)
+}
+
+/// Returns `true` when `execfail` (shopt bit 20) or interactive mode prevents exit on `exec` failure.
+pub fn is_execfail_active(st: osh.state.ShellState) -> bool {
+    st.core.options.interactive || ((st.core.shopt.extra_bits >> 20u64) & 1u64) != 0u64
+}
+
+/// Always wraps `xs` in single quotes (escaping embedded `'` as `'\''`) for `command -v` alias output.
+pub fn single_quote_always(xs: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(xs.len + 2u64)
+    out.push_byte('\'')
+    for i in 0..xs.len {
+        let b = xs[i]
+        if b == '\'' { out.push_str("'\\''") } else { out.push_byte(b) }
+    }
+    out.push_byte('\'')
+    move out
+}
+
+/// Replaces the current process with `argv[0]`, honoring `exec -c`, `-l`, `-a`, and `keep_private_fds`.
+pub fn exec_external_opts(
+    exec_argv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+    use_default_path: bool,
+    clear_env: bool,
+    login_argv0: bool,
+    argv0_override: Option<osh.core.ByteStr>,
+    keep_private_fds: bool,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if exec_argv.len() == 0 { return 0u8 }
+    if st.core.options.restricted && exec_argv[0].contains_byte('/') {
+        osh.sys.write_stderr("${diag_line_prefix(st)}${exec_argv[0].to_str_lossy()}: restricted: cannot specify `/' in command names\n")
+        return 1u8
+    }
+    let path = match resolve_exec_path(exec_argv[0], st, use_default_path) {
+        .Some(p) => p,
+        .None => {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${exec_argv[0].to_str_lossy()}: command not found\n")
+            return 127u8
+        },
+    }
+    let a0 = match argv0_override { .Some(ov) => ov.clone(), .None => exec_argv[0].clone() }
+    if login_argv0 {
+        let dash = osh.core.ByteStr.from_str("-")
+        dash.push_other(a0)
+        a0 = move dash
+    }
+    let call_argv: Vec<osh.core.ByteStr> = [move a0]
+    for i in 1..exec_argv.len() { call_argv.push(exec_argv[i].clone()) }
+    let envp: Vec<osh.core.ByteStr> = if clear_env {
+        []
+    } else {
+        let e = merge_env_pairs(st.core.scopes.exported_env_pairs(), extra_env)
+        append_exported_funcs_env(mut e, st)
+        move e
+    }
+    if !keep_private_fds { close_private_fds(st) }
+    osh.sys.SignalOps.clear_pending()
+    let err = osh.sys.ProcessOps.execve(path.as_slice(), call_argv, envp)
+    if err.kind is .ExecFormat {
+        if !st.core.options.posix {
+            let self_argv: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("bash"), path.clone()]
+            for i in 1..exec_argv.len() { self_argv.push(exec_argv[i].clone()) }
+            let _ = osh.sys.ProcessOps.execve("/proc/self/exe", self_argv, envp)
+        }
+        let sh_argv: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("/bin/sh"), path.clone()]
+        for i in 1..exec_argv.len() { sh_argv.push(exec_argv[i].clone()) }
+        let _ = osh.sys.ProcessOps.execve("/bin/sh", sh_argv, envp)
+    }
+    osh.sys.write_stderr("${path.to_str_lossy()}: ${err.kind.message()}\n")
+    if err.kind is .NotFound { 127u8 } else { 126u8 }
+}
+
+/// Expands a declaration builtin assignment word (`local b=("${!2}")`, `declare a=([k]="v 1")`),
+/// preserving POSIX quoting around quoted compound array elements so `builtin_local`/`builtin_declare`
+/// do not word-split them.
+pub fn expand_decl_assign_word(
+    u: osh.hir.HirUnit,
+    move prefix: osh.core.ByteStr,
+    rhs_parts: Vec<osh.hir.WordPart>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let n = rhs_parts.len()
+    let is_compound = false
+    if n >= 1u64 {
+        let starts = rhs_parts[0] is .Literal(b0) && b0.len() > 0u64 && b0.byte_at(0) == '('
+        let ends = rhs_parts[n - 1u64] is .Literal(bn) && bn.len() > 0u64 && bn.byte_at(bn.len() - 1u64) == ')'
+        if starts && ends {
+            is_compound = if n == 1u64 {
+                rhs_parts[0] is .Literal(b1) && b1.len() >= 2u64
+            } else {
+                true
+            }
+        }
+    }
+    if !is_compound {
+        let rhs = expand_assign_parts(u, rhs_parts, mut st)?
+        prefix.push_other(rhs)
+        return .Some(move prefix)
+    }
+    let inner: Vec<osh.hir.WordPart> = []
+    if n == 1u64 {
+        if rhs_parts[0] is .Literal(b0) && b0.len() > 2u64 {
+            inner.push(.Literal(b0.slice(1u64, b0.len() - 1u64)))
+        }
+    } else {
+        if rhs_parts[0] is .Literal(b0) && b0.len() > 1u64 {
+            inner.push(.Literal(b0.slice(1u64, b0.len())))
+        }
+        for i in 1..(n - 1u64) {
+            inner.push(osh.hir.clone_word_part(rhs_parts[i]))
+        }
+        if rhs_parts[n - 1u64] is .Literal(bn) && bn.len() > 1u64 {
+            inner.push(.Literal(bn.slice(0u64, bn.len() - 1u64)))
+        }
+    }
+    let segs: Vec<ExpSeg> = []
+    if !expand_parts(u, inner, false, mut st, mut segs) { return .None }
+    prefix.push_byte('(')
+    let ifs = st.get_ifs()
+    for sg in segs {
+        if sg.field_break {
+            if sg.star_break {
+                if !ifs.is_empty() { prefix.push_byte(ifs.byte_at(0)) }
+            } else {
+                prefix.push_byte(' ')
+            }
+        } else if sg.quoted {
+            prefix.push_other(osh.core.posix_quote(sg.bytes.as_slice()))
+        } else {
+            prefix.push_other(sg.bytes)
+        }
+    }
+    prefix.push_byte(')')
+    .Some(move prefix)
 }

@@ -158,7 +158,7 @@ pub fn expand_word_to_fields(
         expand_parts(u, w.parts, false, mut st, mut segs)
     }
     if !ok { return .None }
-    .Some(finalize_segs_to_fields(segs, had_quoted, st))
+    finalize_segs_to_fields_checked(segs, had_quoted, mut st)
 }
 
 pub fn finalize_segs_to_fields(
@@ -187,12 +187,53 @@ pub fn finalize_segs_to_fields(
         for f in fields { out.push(f.bytes.clone()) }
         return move out
     }
+    let gi = st.core.scopes.get_str("GLOBIGNORE")
     let globbed: Vec<osh.core.ByteStr> = []
     for f in fields {
-        let expanded = expand_glob_field(f.bytes.as_slice(), f.quoted.view_of(), st.core.shopt)
+        let (expanded, _) = expand_glob_field_ex(f.bytes.as_slice(), f.quoted.view_of(), st.core.shopt, gi.clone())
         for item in expanded { globbed.push(item.clone()) }
     }
     move globbed
+}
+
+pub fn finalize_segs_to_fields_checked(
+    segs: Vec<ExpSeg>,
+    had_quoted: bool,
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let fields = split_fields(segs, had_quoted, st)
+    if !(st.core.options.dialect is .Posix) && st.core.options.braceexpand {
+        let braced: Vec<MaskedField> = []
+        for f in fields {
+            if f.bytes.contains_byte('{') {
+                if osh.pattern.expand_braces_for_word(f.bytes.as_slice(), f.quoted.view_of()) is .Some(items) {
+                    for it in items {
+                        braced.push(MaskedField { bytes: it.clone(), quoted: [] })
+                    }
+                    continue
+                }
+            }
+            braced.push(MaskedField { bytes: f.bytes.clone(), quoted: f.quoted.clone() })
+        }
+        fields = move braced
+    }
+    if st.core.options.noglob {
+        let out: Vec<osh.core.ByteStr> = []
+        for f in fields { out.push(f.bytes.clone()) }
+        return .Some(move out)
+    }
+    let gi = st.core.scopes.get_str("GLOBIGNORE")
+    let globbed: Vec<osh.core.ByteStr> = []
+    for f in fields {
+        let (expanded, failed) = expand_glob_field_ex(f.bytes.as_slice(), f.quoted.view_of(), st.core.shopt, gi.clone())
+        if failed {
+            osh.sys.write_stderr("${diag_line_prefix(st)}no match: ${f.bytes.to_str_lossy()}\n")
+            st.core.last_status = 1u8
+            return .None
+        }
+        for item in expanded { globbed.push(item.clone()) }
+    }
+    .Some(move globbed)
 }
 
 priv fn word_is_literal_at(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> bool {
@@ -309,6 +350,10 @@ priv fn expand_one_part_split(
             let out = eval_cmd_subst(raw.as_slice(), mut st)
             push_seg_exp(mut segs, move out, in_dquote)
         },
+        .NoForkCmdSubst(raw) => {
+            let out = eval_nofork_cmd_subst(raw.as_slice(), mut st)
+            push_seg_exp(mut segs, move out, in_dquote)
+        },
         .Arith(aid) => {
             let val = try {
                 eval_arith(u, aid, mut st)?
@@ -350,13 +395,16 @@ pub fn report_nounset(name: osh.core.ByteStr, mut st: osh.state.ShellState) need
     }
 }
 
-priv fn expand_param(
+pub fn expand_param(
     u: osh.hir.HirUnit,
     pe: osh.hir.ParamExpand,
     in_dquote: bool,
     mut st: osh.state.ShellState,
     mut segs: Vec<ExpSeg>,
 ) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if pe.indirect {
+        return expand_indirect_with_op(u, pe, in_dquote, mut st, mut segs)
+    }
     // Special handling for subscripted array expansions (`${a[i]}`, `${a[@]}`, `${#a[@]}`).
     if pe.subscript is .Some(sub_wid) {
         return expand_array_subscript(u, pe, sub_wid, in_dquote, mut st, mut segs)
@@ -384,11 +432,22 @@ priv fn expand_param(
             _ => (),
         }
     }
-    let val_opt = lookup_param(mut st, pe.name)
+    let val_opt: Option<osh.core.ByteStr> = if pe.op is .PrefixNames { .. } { .None } else { lookup_param(mut st, pe.name) }
+    apply_param_op_with_val(u, pe, val_opt, in_dquote, mut st, mut segs)
+}
+
+pub fn apply_param_op_with_val(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    val_opt: Option<osh.core.ByteStr>,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     match pe.op {
         .Plain => {
             match val_opt {
-                .Some(v) => push_seg_exp(mut segs, move v, in_dquote),
+                .Some(v) => push_seg_exp(mut segs, v.clone(), in_dquote),
                 .None => {
                     if st.core.options.nounset && !pe.name.eq_str("@") && !pe.name.eq_str("*") {
                         report_nounset_param(pe, mut st)
@@ -426,7 +485,7 @@ priv fn expand_param(
             } else {
                 let use_def = match val_opt { .None => true, .Some(v) => colon && v.is_empty() }
                 if !use_def {
-                    if val_opt is .Some(v) { push_seg_exp(mut segs, move v, in_dquote) }
+                    if val_opt is .Some(v) { push_seg_exp(mut segs, v.clone(), in_dquote) }
                     return true
                 }
             }
@@ -452,7 +511,7 @@ priv fn expand_param(
                 let stored = assign_default_var(pe.name, move val, mut st)
                 push_seg_exp(mut segs, move stored, in_dquote)
             } else if val_opt is .Some(v) {
-                push_seg_exp(mut segs, move v, in_dquote)
+                push_seg_exp(mut segs, v.clone(), in_dquote)
             }
         },
         .ErrorIfUnset { colon } => {
@@ -474,7 +533,7 @@ priv fn expand_param(
                 return false
             }
             if val_opt is .Some(v) {
-                push_seg_exp(mut segs, move v, in_dquote)
+                push_seg_exp(mut segs, v.clone(), in_dquote)
             }
         },
         .UseAlt { colon } => {
@@ -497,7 +556,7 @@ priv fn expand_param(
         },
         .TrimPrefix { longest } => {
             let val = match val_opt {
-                .Some(v) => v,
+                .Some(v) => v.clone(),
                 .None => {
                     if st.core.options.nounset {
                         report_nounset(pe.name, mut st)
@@ -505,6 +564,23 @@ priv fn expand_param(
                     }
                     osh.core.ByteStr.empty()
                 },
+            }
+            if st.core.shopt.extglob || st.core.shopt.nocasematch {
+                let (pb, pq) = match pe.arg {
+                    .Some(aid) => match expand_cond_glob_masked(u, aid, mut st) { .Some(x) => x, .None => return false },
+                    .None => { let eq: Vec<bool> = []; (osh.core.ByteStr.empty(), move eq) },
+                }
+                if st.core.shopt.nocasematch || osh.pattern.has_extglob_meta(pb.as_slice(), pq.view_of()) {
+                    push_seg_exp(mut segs, trim_prefix_ext(val, pb.as_slice(), pq.view_of(), longest, st.core.shopt.nocasematch), in_dquote)
+                    return true
+                }
+                let pat = osh.pattern.compile_masked(pb.as_slice(), pq.view_of())
+                let cut = if longest { osh.pattern.strip_prefix_longest(pat, val.as_slice()) } else { osh.pattern.strip_prefix_shortest(pat, val.as_slice()) }
+                match cut {
+                    .Some(idx) => push_seg_exp(mut segs, val.slice(idx, val.len()), in_dquote),
+                    .None => push_seg_exp(mut segs, move val, in_dquote),
+                }
+                return true
             }
             let pat = match pe.arg {
                 .Some(aid) => match compile_pattern_word(u, aid, mut st) { .Some(x) => x, .None => return false },
@@ -522,7 +598,7 @@ priv fn expand_param(
         },
         .TrimSuffix { longest } => {
             let val = match val_opt {
-                .Some(v) => v,
+                .Some(v) => v.clone(),
                 .None => {
                     if st.core.options.nounset {
                         report_nounset(pe.name, mut st)
@@ -530,6 +606,23 @@ priv fn expand_param(
                     }
                     osh.core.ByteStr.empty()
                 },
+            }
+            if st.core.shopt.extglob || st.core.shopt.nocasematch {
+                let (pb, pq) = match pe.arg {
+                    .Some(aid) => match expand_cond_glob_masked(u, aid, mut st) { .Some(x) => x, .None => return false },
+                    .None => { let eq: Vec<bool> = []; (osh.core.ByteStr.empty(), move eq) },
+                }
+                if st.core.shopt.nocasematch || osh.pattern.has_extglob_meta(pb.as_slice(), pq.view_of()) {
+                    push_seg_exp(mut segs, trim_suffix_ext(val, pb.as_slice(), pq.view_of(), longest, st.core.shopt.nocasematch), in_dquote)
+                    return true
+                }
+                let pat = osh.pattern.compile_masked(pb.as_slice(), pq.view_of())
+                let cut = if longest { osh.pattern.strip_suffix_longest(pat, val.as_slice()) } else { osh.pattern.strip_suffix_shortest(pat, val.as_slice()) }
+                match cut {
+                    .Some(idx) => push_seg_exp(mut segs, val.slice(0, idx), in_dquote),
+                    .None => push_seg_exp(mut segs, move val, in_dquote),
+                }
+                return true
             }
             let pat = match pe.arg {
                 .Some(aid) => match compile_pattern_word(u, aid, mut st) { .Some(x) => x, .None => return false },
@@ -558,191 +651,9 @@ priv fn expand_param(
         .Transform { op } => {
             return expand_param_transform(pe, op, val_opt, in_dquote, mut st, mut segs)
         },
-    }
-    true
-}
-
-pub fn lookup_param(mut st: osh.state.ShellState, name: osh.core.ByteStr) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.ProcessOps } {
-    if name.eq_str("?") {
-        let b = osh.core.ByteStr.empty(); b.push_u64(st.core.last_status.to_u64()); return .Some(move b)
-    }
-    if name.eq_str("#") {
-        let b = osh.core.ByteStr.empty(); b.push_u64(st.core.scopes.current_pos_params().len()); return .Some(move b)
-    }
-    if name.eq_str("$") {
-        let b = osh.core.ByteStr.empty(); b.push_i64(st.core.shell_pid.to_i64()); return .Some(move b)
-    }
-    if name.eq_str("!") {
-        if st.core.last_bg_pid == 0 { return .None }
-        let b = osh.core.ByteStr.empty(); b.push_i64(st.core.last_bg_pid.to_i64()); return .Some(move b)
-    }
-    if name.eq_str("-") {
-        return .Some(osh.core.ByteStr.from_str(st.core.options.flag_string()))
-    }
-    if name.eq_str("0") {
-        return match st.core.bash_argv0_override {
-            .Some(v) => .Some(v.clone()),
-            .None => .Some(st.core.arg0.clone()),
-        }
-    }
-    if name.eq_str("*") || name.eq_str("@") {
-        let params = st.core.scopes.current_pos_params()
-        if params.len() == 0 { return .None }
-        let ifs = st.get_ifs()
-        let utf8 = is_utf8_locale(st)
-        let out = osh.core.ByteStr.empty()
-        for i in 0..params.len() {
-            if i > 0 && !ifs.is_empty() { push_ifs_first_char(mut out, ifs, utf8) }
-            out.push_other(params[i])
-        }
-        return .Some(move out)
-    }
-    if name.len() > 0 && name.byte_at(0) >= '1' && name.byte_at(0) <= '9' {
-        let parsed_idx: Option<u64> = try { std.num.parse_u64(name.to_str_lossy())? }
-        if parsed_idx is .Some(idx) {
-            let params = st.core.scopes.current_pos_params()
-            if idx >= 1 && idx <= params.len() {
-                return .Some(params[idx - 1].clone())
-            }
-            return .None
-        }
-    }
-    if name.eq_str("GROUPS") {
-        return lookup_groups_first()
-    }
-    if lookup_dyn_var(mut st, name) is .Some(dv) {
-        return .Some(move dv)
-    }
-    st.core.scopes.get_value(name)
-}
-
-pub fn is_in_ifs(ifs: [u8], b: u8) -> bool {
-    for i in 0..ifs.len { if ifs[i] == b { return true } }
-    false
-}
-
-priv fn is_ws_byte(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n'
-}
-
-priv fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellState) -> Vec<MaskedField> {
-    if is_utf8_locale(st) { return split_fields_utf8(segs, had_quoted, st) }
-    let ifs = st.get_ifs()
-    let ifs_s = ifs.as_slice()
-    let no_split = st.ifs_is_empty()
-
-    let out: Vec<MaskedField> = []
-    let cur_bytes = osh.core.ByteStr.empty()
-    let cur_q: Vec<bool> = []
-    let cur_has_content = false
-    let cur_had_quoted = false
-    let after_ws_flush = false
-    let after_nonws = false
-
-    for sg in segs {
-        if sg.field_break {
-            if cur_has_content || cur_had_quoted || after_nonws {
-                out.push(MaskedField {
-                    bytes: std.mem.replace(mut cur_bytes, osh.core.ByteStr.empty()),
-                    quoted: std.mem.take(mut cur_q),
-                })
-                cur_has_content = false
-                cur_had_quoted = false
-            }
-            after_ws_flush = false
-            after_nonws = false
-            continue
-        }
-        let seg_ifs = sg.ifs_snap ?? ifs
-        let seg_ifs_s = seg_ifs.as_slice()
-        let seg_no_split = match sg.ifs_snap { .Some(s) => s.is_empty(), .None => no_split }
-        if !sg.split || seg_no_split {
-            if sg.quoted { cur_had_quoted = true }
-            let bs = sg.bytes.as_slice()
-            for i in 0..bs.len {
-                cur_bytes.push_byte(bs[i])
-                cur_q.push(sg.quoted)
-                cur_has_content = true
-            }
-            if bs.len > 0 { after_ws_flush = false; after_nonws = false }
-        } else {
-            let bs = sg.bytes.as_slice()
-            for i in 0..bs.len {
-                let b = bs[i]
-                if is_in_ifs(seg_ifs_s, b) {
-                    if cur_has_content || cur_had_quoted {
-                        out.push(MaskedField {
-                            bytes: std.mem.replace(mut cur_bytes, osh.core.ByteStr.empty()),
-                            quoted: std.mem.take(mut cur_q),
-                        })
-                        cur_has_content = false
-                        cur_had_quoted = false
-                        let ws = is_ws_byte(b)
-                        after_ws_flush = ws
-                        after_nonws = !ws
-                    } else if !is_ws_byte(b) {
-                        if after_ws_flush {
-                            after_ws_flush = false
-                            after_nonws = true
-                        } else {
-                            out.push(MaskedField { bytes: osh.core.ByteStr.empty(), quoted: [] })
-                            after_nonws = true
-                        }
-                    }
-                } else {
-                    cur_bytes.push_byte(b)
-                    cur_q.push(false)
-                    cur_has_content = true
-                    after_ws_flush = false
-                    after_nonws = false
-                }
-            }
-        }
-    }
-    if cur_has_content || cur_had_quoted || (had_quoted && out.len() == 0) {
-        out.push(MaskedField { bytes: move cur_bytes, quoted: move cur_q })
-    }
-    out
-}
-
-/// Runs a `$(...)` command substitution in a forked child and captures stdout.
-pub fn eval_cmd_subst(
-    src: [u8],
-    mut st: osh.state.ShellState,
-) -> osh.core.ByteStr needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    if try_read_cmd_subst(src, mut st) is .Some(fast) {
-        return fast
-    }
-    let p = try { osh.sys.FdIo.pipe(true)? } catch { _ => return osh.core.ByteStr.empty() }
-    let pid = try { osh.sys.ProcessOps.fork()? } catch {
-        _ => {
-            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-            return osh.core.ByteStr.empty()
+        .PrefixNames { star } => {
+            return expand_prefix_names(pe, star, in_dquote, st, mut segs)
         },
     }
-    if pid == 0 {
-        let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-        let _ = try { osh.sys.FdIo.dup2(p.write_fd, 1)? } catch { _ => () }
-        let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-        let _ = try { osh.sys.FdIo.set_cloexec(1, false)? } catch { _ => () }
-        st.core.subshell_depth += 1
-        if !st.core.options.posix && !st.core.shopt.inherit_errexit {
-            st.core.options.errexit = false
-        }
-        let rc = eval_script(mut st, src)
-        osh.sys.ProcessOps.exit_raw(rc.to_i32())
-    }
-    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-    let out = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
-    let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-    let wres = try { osh.sys.ProcessOps.waitpid(pid, false)? } catch {
-        _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
-    }
-    st.core.last_status = match wres.status {
-        .Exited(c) => c,
-        .Signaled(sig) => (128 + sig).to_u8(),
-        _ => 1u8,
-    }
-    out.strip_trailing_newlines()
+    true
 }

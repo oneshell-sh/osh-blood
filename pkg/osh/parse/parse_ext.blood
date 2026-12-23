@@ -1,5 +1,90 @@
 namespace osh.parse
 
+/// Returns true if `b` immediately after `${` starts a Bash 5.3 no-fork command substitution.
+pub fn is_nofork_start(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '|'
+}
+
+priv fn is_nofork_brace_prev(b: u8) -> bool {
+    is_nofork_brace_open_next(b) || b == '(' || b == ')'
+}
+
+priv fn is_nofork_brace_open_next(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' ||
+    b == ';' || b == '&' || b == '|' || b == '{' || b == '}'
+}
+
+/// Scans a Bash 5.3 `${ cmd; }` / `${| cmd; }` no-fork command substitution after `${`.
+pub fn scan_nofork_cmdsubst(
+    src: [u8], mut pos: u64, mut line: u32, mut col: u32, mut buf: osh.core.ByteStr,
+    depth: u32, mut warnings: Vec<osh.core.ByteStr>, sline: u32, scol: u32, start: u64,
+) fails { ParseError } {
+    let bdepth: u32 = 1
+    let min_pos = pos
+    while pos < src.len {
+        let ch = src[pos]
+        if ch == '}' && (pos == 0 || is_nofork_brace_prev(src[pos - 1])) {
+            bdepth -= 1
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            if bdepth == 0 { return }
+        } else if ch == '{' && (pos == 0 || is_nofork_brace_prev(src[pos - 1])) && (pos + 1 == src.len || is_nofork_brace_open_next(src[pos + 1])) {
+            bdepth += 1
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        } else if ch == '$' && src.len - pos >= 2 && src[pos + 1] == '{' {
+            scan_brace_param(src, mut pos, mut line, mut col, mut buf, depth + 1, false, mut warnings)?
+        } else if ch == '$' && src.len - pos >= 2 && src[pos + 1] == '\'' {
+            scan_ansi_c_quoted(src, mut pos, mut line, mut col, mut buf)?
+        } else if ch == '\'' {
+            scan_single_quoted(src, mut pos, mut line, mut col, mut buf)?
+        } else if ch == '$' && src.len - pos >= 2 && src[pos + 1] == '"' {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            scan_double_quoted(src, mut pos, mut line, mut col, mut buf, depth + 1, mut warnings)?
+        } else if ch == '"' {
+            scan_double_quoted(src, mut pos, mut line, mut col, mut buf, depth + 1, mut warnings)?
+        } else if ch == '\\' && src.len - pos >= 2 {
+            if src[pos + 1] == '\n' { pos += 2; line += 1; col = 1 }
+            else { advance_byte(src, mut pos, mut line, mut col, mut buf); if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) } }
+        } else if ch == '$' && src.len - pos >= 2 && src[pos + 1] == '[' {
+            scan_legacy_arith(src, mut pos, mut line, mut col, mut buf, mut warnings)?
+        } else if ch == '$' && src.len - pos >= 2 && src[pos + 1] == '(' {
+            if src.len - pos >= 3 && src[pos + 2] == '(' { scan_arith_subst(src, mut pos, mut line, mut col, mut buf, depth + 1, mut warnings)? }
+            else { scan_cmd_subst(src, mut pos, mut line, mut col, mut buf, depth + 1, mut warnings)? }
+        } else if ch == '#' && is_comment_start(src, pos, min_pos) {
+            while pos < src.len && src[pos] != '\n' { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+        } else if ch == '`' {
+            scan_backtick(src, mut pos, mut line, mut col, mut buf)?
+        } else { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+    }
+    fail parse_err_w(osh.core.Span.new(start.to_u32(), pos.to_u32(), sline, scol), "unterminated parameter expansion", warnings)
+}
+
+/// Skips a no-fork `${ cmd; }` / `${| cmd; }` body starting just after `${`.
+/// Returns `true` if a matching `}` was consumed (`pos` placed right after `}`).
+pub fn skip_nofork_cmdsubst_res(raw: [u8], mut pos: u64, span: osh.core.Span, depth: u32) -> bool fails { ParseError } {
+    let bdepth: u32 = 1
+    let min_pos = pos
+    while pos < raw.len {
+        let ch = raw[pos]
+        if ch == '}' && (pos == 0 || is_nofork_brace_prev(raw[pos - 1])) {
+            bdepth -= 1; pos += 1
+            if bdepth == 0 { return true }
+        } else if ch == '{' && (pos == 0 || is_nofork_brace_prev(raw[pos - 1])) && (pos + 1 == raw.len || is_nofork_brace_open_next(raw[pos + 1])) {
+            bdepth += 1; pos += 1
+        } else if ch == '$' && pos + 1 < raw.len && raw[pos + 1] == '{' { skip_braced_param(raw, mut pos, span, depth + 1, false)? }
+        else if ch == '$' && pos + 1 < raw.len && raw[pos + 1] == '\'' { skip_ansi_c_quoted(raw, mut pos) }
+        else if ch == '\'' { pos += 1; while pos < raw.len && raw[pos] != '\'' { pos += 1 }; if pos < raw.len { pos += 1 } }
+        else if ch == '$' && pos + 1 < raw.len && raw[pos + 1] == '"' { pos += 1; skip_double_quoted(raw, mut pos, span, depth + 1)? }
+        else if ch == '"' { skip_double_quoted(raw, mut pos, span, depth + 1)? }
+        else if ch == '\\' && pos + 1 < raw.len { pos += 2 }
+        else if ch == '$' && pos + 1 < raw.len && raw[pos + 1] == '[' { let _ = extract_balanced_legacy_arith(raw, mut pos) }
+        else if ch == '$' && pos + 1 < raw.len && raw[pos + 1] == '(' { let (_, _) = extract_balanced_cmdsubst_res(raw, mut pos) }
+        else if ch == '#' && is_comment_start(raw, pos, min_pos) { while pos < raw.len && raw[pos] != '\n' { pos += 1 } }
+        else if ch == '`' { pos += 1; while pos < raw.len && raw[pos] != '`' { if raw[pos] == '\\' && pos + 1 < raw.len { pos += 2 } else { pos += 1 } }; if pos < raw.len { pos += 1 } }
+        else { pos += 1 }
+    }
+    false
+}
+
 /// Maximum statement and conditional nesting depth accepted by the parser.
 pub const MAX_PARSE_DEPTH: u32 = 512
 

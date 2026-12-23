@@ -1,9 +1,5 @@
 namespace osh.vm
 
-priv fn reset_signals_for_child() needs { osh.sys.SignalOps } {
-    osh.sys.SignalOps.clear_pending()
-}
-
 /// Replaces the current process with `argv[0]` via `execve`, returning exit code on failure.
 pub fn exec_external_here(
     argv: Vec<osh.core.ByteStr>,
@@ -11,36 +7,7 @@ pub fn exec_external_here(
     st: osh.state.ShellState,
     use_default_path: bool,
 ) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    if argv.len() == 0 { return 0u8 }
-    if st.core.options.restricted && argv[0].contains_byte('/') {
-        osh.sys.write_stderr("${diag_line_prefix(st)}${argv[0].to_str_lossy()}: restricted: cannot specify `/' in command names\n")
-        return 1u8
-    }
-    let path = match resolve_exec_path(argv[0], st, use_default_path) {
-        .Some(p) => p,
-        .None => {
-            osh.sys.write_stderr("${diag_line_prefix(st)}${argv[0].to_str_lossy()}: command not found\n")
-            return 127u8
-        },
-    }
-    let envp = merge_env_pairs(st.core.scopes.exported_env_pairs(), extra_env)
-    append_exported_funcs_env(mut envp, st)
-    close_private_fds(st)
-    reset_signals_for_child()
-    let err = osh.sys.ProcessOps.execve(path.as_slice(), argv, envp)
-    // Fallback for scripts lacking a shebang (`ENOEXEC`)
-    if err.kind is .ExecFormat {
-        if !st.core.options.posix {
-            let self_argv: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("bash"), path.clone()]
-            for i in 1..argv.len() { self_argv.push(argv[i].clone()) }
-            let _ = osh.sys.ProcessOps.execve("/proc/self/exe", self_argv, envp)
-        }
-        let sh_argv: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("/bin/sh"), path.clone()]
-        for i in 1..argv.len() { sh_argv.push(argv[i].clone()) }
-        let _ = osh.sys.ProcessOps.execve("/bin/sh", sh_argv, envp)
-    }
-    osh.sys.write_stderr("${path.to_str_lossy()}: ${err.kind.message()}\n")
-    if err.kind is .NotFound { 127u8 } else { 126u8 }
+    exec_external_opts(argv, extra_env, st, use_default_path, false, false, .None, false)
 }
 
 /// Executes a simple command (`assigns`, `words`, `redirs`).
@@ -94,8 +61,8 @@ priv fn exec_simple_inner(
         let wid = words[wi]
         if is_decl {
             if split_decl_assign_parts(u.words[wid.idx()].parts) is .Some((prefix, rhs_parts)) {
-                match expand_assign_parts(u, rhs_parts, mut st) {
-                    .Some(rhs) => { prefix.push_other(rhs); argv.push(move prefix); continue },
+                match expand_decl_assign_word(u, move prefix, rhs_parts, mut st) {
+                    .Some(word) => { argv.push(move word); continue },
                     .None => {
                         if st.core.exit_requested is .Some(ec) { return (.Some(.Exit(ec)), false) }
                         return (.None, false)
@@ -169,7 +136,7 @@ priv fn exec_simple_inner(
         return (exec_time_cmd(u, argv, extra_env, redirs, mut st), false)
     }
     let cmd_name = argv[0].as_slice()
-    let bk_opt = osh.builtins.lookup_builtin(cmd_name)
+    let bk_opt = lookup_enabled_builtin(cmd_name, st)
     // 1. Check special builtins
     if bk_opt is .Some(bk) {
         if osh.builtins.is_special_builtin(bk) {
@@ -237,7 +204,7 @@ priv fn exec_time_cmd(
     } else {
         let sub_argv: Vec<osh.core.ByteStr> = []
         for j in idx..argv.len() { sub_argv.push(argv[j].clone()) }
-        let bk_opt = osh.builtins.lookup_builtin(sub_argv[0].as_slice())
+        let bk_opt = lookup_enabled_builtin(sub_argv[0].as_slice(), st)
         if bk_opt is .Some(bk) {
             cf = run_builtin_with_redirs(u, bk, sub_argv, extra_env, redirs, mut st, false, false)
         } else if st.core.functions.contains(sub_argv[0]) {
@@ -279,9 +246,10 @@ priv fn run_builtin_with_redirs(
     under_command: bool,
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let is_exec = bk is .Exec
+    let save_exec_redirs = is_exec && argv.len() > 1u64 && is_execfail_active(st)
     let has_redirs = redirs.len() > 0
     let (rok, f2): (bool, Option<SavedFdFrame>) = if has_redirs {
-        let frame_opt: Option<SavedFdFrame> = if !is_exec { .Some(SavedFdFrame.new()) } else { .None }
+        let frame_opt: Option<SavedFdFrame> = if !is_exec || save_exec_redirs { .Some(SavedFdFrame.new()) } else { .None }
         apply_redirs(u, redirs, mut st, frame_opt)
     } else {
         (true, .None)
@@ -289,15 +257,20 @@ priv fn run_builtin_with_redirs(
     if !rok {
         if f2 is .Some(fr) { fr.restore(mut st) }
         st.core.last_status = 1u8
+        if is_exec && st.core.options.posix && !under_command && !st.core.options.interactive {
+            st.core.exit_requested = .Some(1u8)
+            return .Some(.Exit(1u8))
+        }
         return .None
     }
     let args: Vec<osh.core.ByteStr> = []
     for i in 1..argv.len() { args.push(argv[i].clone()) }
     // Apply prefix assignments (persist for special builtins, restore for regular ones).
-    let persist_env = osh.builtins.is_special_builtin(bk)
+    let persist_env = osh.builtins.is_special_builtin(bk) && (!is_exec || st.core.options.posix)
     let has_extra = extra_env.len() > 0
     let saved_env: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> = if has_extra { apply_temp_env(extra_env, persist_env, mut st) } else { [] }
     let outcome = osh.builtins.run_builtin(bk, args, mut st)
+    let exec_noop = is_exec && (outcome is .Done(0u8))
     if bk is .Wait { close_reaped_coproc_fds(mut st) }
     if has_extra && !persist_env {
         restore_temp_env(saved_env, mut st)
@@ -412,14 +385,23 @@ priv fn run_builtin_with_redirs(
             }
             .None
         },
-        .NeedExec { argv: eargv } => {
+        .NeedExec { argv: eargv, clear_env, login_argv0, argv0_override } => {
             if st.core.options.restricted {
                 osh.sys.write_stderr("${diag_line_prefix(st)}exec: restricted\n")
                 st.core.last_status = 1u8
                 if f2 is .Some(fr) { fr.restore(mut st) }
                 return .None
             }
-            let code = exec_external_here(eargv, extra_env, st, false)
+            let ef = is_execfail_active(st)
+            let code = exec_external_opts(eargv, extra_env, st, false, clear_env, login_argv0, argv0_override, ef)
+            if ef {
+                if f2 is .Some(fr) { fr.restore(mut st) }
+                st.core.last_status = code
+                return .None
+            }
+            if !(st.core.options.dialect is .Posix) {
+                let _ = st.core.traps.remove(0)
+            }
             .Some(.Exit(code))
         },
         .NeedCommand { use_default_path: udp, mode, argv: cargv } => {
@@ -438,7 +420,7 @@ priv fn run_builtin_with_redirs(
                 },
                 .Run => {
                     if cargv.len() > 0 {
-                        if osh.builtins.lookup_builtin(cargv[0].as_slice()) is .Some(b2) {
+                        if lookup_enabled_builtin(cargv[0].as_slice(), st) is .Some(b2) {
                             if f2 is .Some(fr) { fr.restore(mut st) }
                             return run_builtin_with_redirs(u, b2, cargv, extra_env, [], mut st, udp, true)
                         }
@@ -494,7 +476,7 @@ priv fn run_builtin_with_redirs(
             .None
         },
     }
-    if f2 is .Some(fr) { fr.restore(mut st) }
+    if f2 is .Some(fr) && !exec_noop { fr.restore(mut st) }
     cf
 }
 
@@ -688,6 +670,8 @@ pub fn exec_background(
     if pid == 0 {
         if !st.core.options.interactive {
             let _ = open_and_dup(0, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_RDONLY)
+            let _ = try { osh.sys.SignalOps.set_action(2, osh.sys.SIG_ACTION_IGNORE)? } catch { _ => () }
+            let _ = try { osh.sys.SignalOps.set_action(3, osh.sys.SIG_ACTION_IGNORE)? } catch { _ => () }
         }
         st.core.subshell_depth += 1
         let _ = st.core.traps.remove(0)

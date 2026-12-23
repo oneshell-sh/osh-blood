@@ -73,19 +73,19 @@ priv fn eval_arith_depth(
                     eval_arith_bin(bop, cur, rv)?
                 },
             }
-            store_arith_var(mut st, name, next)?
+            store_arith_var(mut st, name, next, depth)?
             next
         },
         .PreInc { name, inc } => {
             let cur = lookup_arith_var(mut st, name, depth)?
             let next = if inc { cur + 1 } else { cur - 1 }
-            store_arith_var(mut st, name, next)?
+            store_arith_var(mut st, name, next, depth)?
             next
         },
         .PostInc { name, inc } => {
             let cur = lookup_arith_var(mut st, name, depth)?
             let next = if inc { cur + 1 } else { cur - 1 }
-            store_arith_var(mut st, name, next)?
+            store_arith_var(mut st, name, next, depth)?
             cur
         },
         .Raw(raw) => {
@@ -385,7 +385,7 @@ priv fn eval_pow(base: i64, exp: i64) -> i64 fails { ArithErr } {
 }
 
 @overflow(wrap)
-priv fn eval_arith_bin(op: osh.hir.ArithBinOp, a: i64, b: i64) -> i64 fails { ArithErr } {
+pub fn eval_arith_bin(op: osh.hir.ArithBinOp, a: i64, b: i64) -> i64 fails { ArithErr } {
     match op {
         .Add => a + b,
         .Sub => a - b,
@@ -416,7 +416,7 @@ priv fn eval_arith_bin(op: osh.hir.ArithBinOp, a: i64, b: i64) -> i64 fails { Ar
     }
 }
 
-priv fn is_ascii_ws(b: u8) -> bool {
+pub fn is_ascii_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
@@ -463,7 +463,7 @@ pub fn parse_fast_decimal_i64(bs: [u8]) -> Option<i64> {
     }
 }
 
-priv fn eval_var_expr(
+pub fn eval_var_expr(
     mut st: osh.state.ShellState,
     raw: [u8],
     depth: u32,
@@ -489,6 +489,9 @@ priv fn eval_var_expr(
 priv fn lookup_arith_var(mut st: osh.state.ShellState, name: osh.core.ByteStr, depth: u32) -> i64 fails { ArithErr } {
     if depth >= 64u32 {
         fail ArithErr { msg: "${name.to_str_lossy()}: expression recursion level exceeded" }
+    }
+    if split_arith_subscript(name) is .Some((base, sub)) {
+        return read_arith_array_val(base, sub, mut st, depth)?
     }
     if name.len() == 1 {
         let ch = name.byte_at(0)
@@ -559,13 +562,36 @@ priv fn lookup_arith_var(mut st: osh.state.ShellState, name: osh.core.ByteStr, d
     }
 }
 
-priv fn store_arith_var(mut st: osh.state.ShellState, name: osh.core.ByteStr, v: i64) fails { ArithErr } {
+priv fn store_arith_var(mut st: osh.state.ShellState, name: osh.core.ByteStr, v: i64, depth: u32) fails { ArithErr } {
+    if split_arith_subscript(name) is .Some((base, sub)) {
+        write_arith_array_val(base, sub, v, mut st, depth)?
+        return
+    }
     let b = osh.core.ByteStr.empty()
     b.push_i64(v)
     try {
         st.core.scopes.set_var(name.clone(), move b, st.core.options.allexport)?
     } catch {
         osh.state.VarError { name: n, msg } => fail ArithErr { msg: "${n}: ${msg}" },
+    }
+}
+
+priv fn finish_single_arith_assign(
+    name: osh.core.ByteStr,
+    val: i64,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo } {
+    let b = osh.core.ByteStr.empty()
+    b.push_i64(val)
+    emit_xtrace_assign(name, b, false, st)
+    validate_bash_xtracefd(name, b, st)
+    match try { st.core.scopes.set_var(name.clone(), move b, st.core.options.allexport)? } {
+        .Ok(_) => st.core.last_status = 0u8,
+        .Err(osh.state.VarError { name: n, msg }) => {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${n}: ${msg}\n")
+            st.core.last_status = 127u8
+            if !st.core.options.interactive { st.core.exit_requested = .Some(127u8) }
+        },
     }
 }
 
@@ -589,30 +615,12 @@ pub fn apply_single_arith_assign(
         .Err(ArithErr { msg }) => {
             osh.sys.write_stderr("arithmetic error: ${msg}\n")
             st.core.last_status = 127u8
-            if !st.core.options.interactive {
-                st.core.exit_requested = .Some(127u8)
-            }
+            if !st.core.options.interactive { st.core.exit_requested = .Some(127u8) }
             return true
         },
     }
-    let b = osh.core.ByteStr.empty()
-    b.push_i64(val)
-    emit_xtrace_assign(name, b, false, st)
-    validate_bash_xtracefd(name, b, st)
-    match try { st.core.scopes.set_var(name.clone(), move b, st.core.options.allexport)? } {
-        .Ok(_) => {
-            st.core.last_status = 0u8
-            true
-        },
-        .Err(osh.state.VarError { name: n, msg }) => {
-            osh.sys.write_stderr("${diag_line_prefix(st)}${n}: ${msg}\n")
-            st.core.last_status = 127u8
-            if !st.core.options.interactive {
-                st.core.exit_requested = .Some(127u8)
-            }
-            true
-        },
-    }
+    finish_single_arith_assign(name, val, mut st)
+    true
 }
 
 /// Assignment-only execution fast path avoiding `argv`, `extra_env`, and `SavedFdFrame`.
@@ -628,6 +636,24 @@ pub fn exec_assign_only(
             let wparts = u.words[a.value.idx()].parts
             if wparts.len() == 1 {
                 if wparts[0] is .Arith(aid) {
+                    if u.ariths[aid.idx()] is .Raw(rr) && (rr.contains_byte('$') || rr.contains_byte('`')) {
+                        if a.name.len() >= 6u64 && (is_noassign_var(a.name) || (a.name.len() >= 10u64 && a.name.eq_str("BASH_ARGV0"))) {
+                            return .None
+                        }
+                        if st.core.options.restricted && is_restricted_readonly_var(a.name) {
+                            fail_restricted_var(a.name, mut st)
+                            return .None
+                        }
+                        match try { eval_arith_io(u, aid, mut st)? } {
+                            .Ok(v) => finish_single_arith_assign(a.name, v, mut st),
+                            .Err(ArithErr { msg }) => {
+                                osh.sys.write_stderr("arithmetic error: ${msg}\n")
+                                st.core.last_status = 127u8
+                                if !st.core.options.interactive { st.core.exit_requested = .Some(127u8) }
+                            },
+                        }
+                        return if st.core.exit_requested is .Some(ec) { .Some(.Exit(ec)) } else { .None }
+                    }
                     if apply_single_arith_assign(u, a.name, aid, mut st) {
                         return if st.core.exit_requested is .Some(ec) { .Some(.Exit(ec)) } else { .None }
                     }

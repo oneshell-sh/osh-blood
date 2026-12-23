@@ -259,3 +259,200 @@ priv fn emit_stmt(u: osh.hir.HirUnit, sid: osh.hir.StmtId, mut ops: Vec<Op>) {
         },
     }
 }
+
+priv fn raw_has_byte(bs: [u8], needle: u8) -> bool {
+    for i in 0..bs.len { if bs[i] == needle { return true } }
+    false
+}
+
+priv fn find_cmdsub_end_arith(raw: [u8], start: u64) -> Option<u64> {
+    let j = start
+    let depth: u32 = 1u32
+    while j < raw.len {
+        let b = raw[j]
+        if b == '\'' {
+            j += 1u64
+            while j < raw.len && raw[j] != '\'' { j += 1u64 }
+            if j < raw.len { j += 1u64 }
+        } else if b == '"' {
+            j += 1u64
+            while j < raw.len && raw[j] != '"' {
+                if raw[j] == '\\' && j + 1u64 < raw.len { j += 2u64 } else { j += 1u64 }
+            }
+            if j < raw.len { j += 1u64 }
+        } else if b == '\\' && j + 1u64 < raw.len {
+            j += 2u64
+        } else if b == '(' {
+            depth += 1u32
+            j += 1u64
+        } else if b == ')' {
+            depth -= 1u32
+            if depth == 0u32 { return .Some(j) }
+            j += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    .None
+}
+
+/// Pre-expands `$(...)` and `` `...` `` inside raw arithmetic expression text,
+/// preserving `$((...))` and quoted strings for `expand_arith_raw`.
+pub fn expand_arith_cmdsub(
+    raw: [u8],
+    mut st: osh.state.ShellState,
+) -> osh.core.ByteStr needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let out = osh.core.ByteStr.with_capacity(raw.len)
+    let i: u64 = 0u64
+    let in_dq = false
+    while i < raw.len {
+        let b = raw[i]
+        if b == '\'' && !in_dq {
+            out.push_byte(b); i += 1u64
+            while i < raw.len && raw[i] != '\'' { out.push_byte(raw[i]); i += 1u64 }
+            if i < raw.len { out.push_byte(raw[i]); i += 1u64 }
+        } else if b == '"' {
+            in_dq = !in_dq
+            out.push_byte(b); i += 1u64
+        } else if b == '\\' && i + 1u64 < raw.len {
+            out.push_byte(b); out.push_byte(raw[i + 1u64]); i += 2u64
+        } else if b == '$' && i + 1u64 < raw.len && raw[i + 1u64] == '(' {
+            if i + 2u64 < raw.len && raw[i + 2u64] == '(' {
+                out.push_str("$(("); i += 3u64
+            } else if find_cmdsub_end_arith(raw, i + 2u64) is .Some(end) {
+                let res = eval_cmd_subst(raw[i + 2u64..end], mut st)
+                out.push_other(res)
+                i = end + 1u64
+            } else {
+                out.push_byte(b); i += 1u64
+            }
+        } else if b == '`' {
+            let j = i + 1u64
+            let inner = osh.core.ByteStr.empty()
+            while j < raw.len && raw[j] != '`' {
+                if raw[j] == '\\' && j + 1u64 < raw.len && (raw[j + 1u64] == '`' || raw[j + 1u64] == '\\' || raw[j + 1u64] == '$') {
+                    inner.push_byte(raw[j + 1u64]); j += 2u64
+                } else {
+                    inner.push_byte(raw[j]); j += 1u64
+                }
+            }
+            if j < raw.len {
+                let res = eval_cmd_subst(inner.as_slice(), mut st)
+                out.push_other(res)
+                i = j + 1u64
+            } else {
+                out.push_byte(b); i += 1u64
+            }
+        } else {
+            out.push_byte(b); i += 1u64
+        }
+    }
+    move out
+}
+
+/// Evaluates an `ArithExpr` with command-substitution pre-expansion for `Raw` expressions.
+pub fn eval_arith_io(
+    u: osh.hir.HirUnit,
+    id: osh.hir.ArithId,
+    mut st: osh.state.ShellState,
+) -> i64 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } fails { ArithErr } {
+    if u.ariths[id.idx()] is .Raw(raw) {
+        let rs = raw.as_slice()
+        if raw_has_byte(rs, '$') || raw_has_byte(rs, '`') {
+            let pre = expand_arith_cmdsub(rs, mut st)
+            let tmp = osh.hir.HirUnit.new()
+            let tid = tmp.push_arith(.Raw(move pre))
+            return eval_arith(tmp, tid, mut st)?
+        }
+    }
+    eval_arith(u, id, mut st)?
+}
+
+priv fn find_matching_bracket(s: [u8], open: u64) -> Option<u64> {
+    let j = open + 1u64
+    let depth: u32 = 1u32
+    while j < s.len {
+        let b = s[j]
+        if b == '[' { depth += 1u32 }
+        else if b == ']' {
+            depth -= 1u32
+            if depth == 0u32 { return .Some(j) }
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn trim_arith_slice(s: [u8]) -> [u8] {
+    let a: u64 = 0u64
+    let b = s.len
+    while a < b && is_ascii_ws(s[a]) { a += 1u64 }
+    while b > a && is_ascii_ws(s[b - 1u64]) { b -= 1u64 }
+    s[a..b]
+}
+
+/// Splits an arithmetic variable reference of the form `name[sub]` into `(base, sub)`.
+pub fn split_arith_subscript(name: osh.core.ByteStr) -> Option<(osh.core.ByteStr, osh.core.ByteStr)> {
+    let bs = name.as_slice()
+    if bs.len < 3u64 || bs[bs.len - 1u64] != ']' { return .None }
+    let lb = name.find_byte('[', 0u64)?
+    if lb == 0u64 { return .None }
+    if find_matching_bracket(bs, lb) is .Some(rb) && rb + 1u64 == bs.len {
+        return .Some((name.slice(0u64, lb), name.slice(lb + 1u64, rb)))
+    }
+    .None
+}
+
+/// Reads an indexed or associative array element value as an arithmetic `i64`.
+pub fn read_arith_array_val(
+    base: osh.core.ByteStr,
+    sub: osh.core.ByteStr,
+    mut st: osh.state.ShellState,
+    depth: u32,
+) -> i64 fails { ArithErr } {
+    if depth >= 64u32 { fail ArithErr { msg: "${base.to_str_lossy()}: expression recursion level exceeded" } }
+    let is_assoc = match st.core.scopes.lookup_cell(base) {
+        .Some(c) => c.attrs.assoc,
+        .None => false,
+    }
+    if is_assoc {
+        let key = osh.core.ByteStr.from_bytes(trim_arith_slice(sub.as_slice()))
+        return match st.core.scopes.get_assoc_elem(base, key) {
+            .Some(v) => eval_var_expr(mut st, v.as_slice(), depth)?,
+            .None => 0i64,
+        }
+    }
+    let idx = eval_var_expr(mut st, sub.as_slice(), depth)?
+    match st.core.scopes.get_indexed_elem(base, idx) {
+        .Some(v) => eval_var_expr(mut st, v.as_slice(), depth)?,
+        .None => 0i64,
+    }
+}
+
+/// Stores an arithmetic `i64` into an indexed or associative array element.
+pub fn write_arith_array_val(
+    base: osh.core.ByteStr,
+    sub: osh.core.ByteStr,
+    val: i64,
+    mut st: osh.state.ShellState,
+    depth: u32,
+) fails { ArithErr } {
+    if depth >= 64u32 { fail ArithErr { msg: "${base.to_str_lossy()}: expression recursion level exceeded" } }
+    let is_assoc = match st.core.scopes.lookup_cell(base) {
+        .Some(c) => c.attrs.assoc,
+        .None => false,
+    }
+    let idx: i64 = if is_assoc { 0i64 } else { eval_var_expr(mut st, sub.as_slice(), depth)? }
+    let vbs = osh.core.ByteStr.empty()
+    vbs.push_i64(val)
+    try {
+        if is_assoc {
+            let key = osh.core.ByteStr.from_bytes(trim_arith_slice(sub.as_slice()))
+            st.core.scopes.set_assoc_elem(base.clone(), key, move vbs, false)?
+        } else {
+            st.core.scopes.set_indexed_elem(base.clone(), idx, move vbs, false)?
+        }
+    } catch {
+        osh.state.VarError { name: n, msg } => fail ArithErr { msg: "${n}: ${msg}" },
+    }
+}
