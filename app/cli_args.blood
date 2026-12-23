@@ -1,0 +1,189 @@
+namespace osh_cli
+
+/// Prints the GNU Bash 5.3 invocation usage banner to stderr.
+pub fn print_bash_usage(arg0: str) needs { osh.sys.FdIo } {
+    osh.sys.write_stderr("${arg0} [GNU long option] [option] ...\n${arg0} [GNU long option] [option] script-file ...\nGNU long options:\n\t--debug\n\t--debugger\n\t--dump-po-strings\n\t--dump-strings\n\t--help\n\t--init-file\n\t--login\n\t--noediting\n\t--noprofile\n\t--norc\n\t--posix\n\t--pretty-print\n\t--rcfile\n\t--restricted\n\t--verbose\n\t--version\nShell options:\n\t-ilrsD or -c command or -O shopt_option\t\t(invocation only)\n\t-abefhkmnptuvxBCEHPT or -o option\n")
+}
+
+/// Reports an invalid invocation flag using Bash 5.3's message and usage banner.
+pub fn write_invalid_opt(arg0: str, opt: str) needs { osh.sys.FdIo } {
+    osh.sys.write_stderr("${arg0}: ${opt}: invalid option\n")
+    print_bash_usage(arg0)
+}
+
+/// Returns `true` when `path` is a valid non-directory script path; prints Bash's
+/// `Is a directory` diagnostic otherwise.
+pub fn check_script_not_dir(path: osh.core.ByteStr) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } {
+    if try { osh.sys.FsOps.stat(path.as_slice())? } is .Ok(info) && info.is_dir() {
+        let p = path.to_str_lossy()
+        osh.sys.write_stderr("${p}: ${p}: Is a directory\n")
+        return false
+    }
+    true
+}
+
+/// Resolves a script argument directly or through `$PATH` when it contains no `/`.
+pub fn resolve_script_arg_path(path: osh.core.ByteStr, st: osh.state.ShellState) -> osh.core.ByteStr needs { osh.sys.FsOps } {
+    if path.contains_byte('/') { return path.clone() }
+    if try { osh.sys.FsOps.stat(path.as_slice())? } is .Ok(_) { return path.clone() }
+    if st.core.scopes.get_str("PATH") is .Some(pv) {
+        if osh.vm.find_in_search_path(path.as_slice(), pv.as_slice()) is .Some(found) {
+            return found
+        }
+    }
+    path.clone()
+}
+
+priv fn is_known_shopt(name: str) -> bool {
+    match name {
+        "array_expand_once" | "assoc_expand_once" | "autocd" | "bash_source_fullpath"
+        | "cdable_vars" | "cdspell" | "checkhash" | "checkjobs" | "checkwinsize"
+        | "cmdhist" | "compat31" | "compat32" | "compat40" | "compat41" | "compat42"
+        | "compat43" | "compat44" | "complete_fullquote" | "direxpand" | "dirspell"
+        | "dotglob" | "execfail" | "expand_aliases" | "extdebug" | "extglob"
+        | "extquote" | "failglob" | "force_fignore" | "globasciiranges" | "globskipdots"
+        | "globstar" | "gnu_errfmt" | "histappend" | "histreedit" | "histverify"
+        | "hostcomplete" | "huponexit" | "inherit_errexit" | "interactive_comments"
+        | "lastpipe" | "lithist" | "localvar_inherit" | "localvar_unset" | "login_shell"
+        | "mailwarn" | "no_empty_cmd_completion" | "nocaseglob" | "nocasematch"
+        | "noexpand_translation" | "nullglob" | "patsub_replacement" | "progcomp"
+        | "progcomp_alias" | "promptvars" | "restricted_shell" | "shift_verbose"
+        | "sourcepath" | "varredir_close" | "xpg_echo" => true,
+        _ => false,
+    }
+}
+
+/// Applies `-O <opt>` / `+O <opt>` at shell startup, matching Bash's diagnostic format.
+pub fn apply_shopt_cli_flag(
+    mut st: osh.state.ShellState,
+    oname: osh.core.ByteStr,
+    enable: bool,
+) -> bool needs { osh.sys.FdIo } {
+    if !is_known_shopt(oname.to_str_lossy()) {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: line 0: ${oname.to_str_lossy()}: invalid shell option name\n")
+        return false
+    }
+    let fl = if enable { "-s" } else { "-u" }
+    let _ = osh.builtins.builtin_shopt([osh.core.ByteStr.from_str(fl), oname.clone()], mut st)
+    true
+}
+
+priv fn apply_colon_list_set_o(mut st: osh.state.ShellState, val: [u8]) {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= val.len {
+        if i == val.len || val[i] == ':' {
+            if i > start {
+                let nm = std.text.from_utf8_lossy(val[start..i])
+                let _ = osh.builtins.set_set_o_option(mut st, nm, true)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn apply_colon_list_shopt(mut st: osh.state.ShellState, val: [u8]) needs { osh.sys.FdIo } {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= val.len {
+        if i == val.len || val[i] == ':' {
+            if i > start {
+                let nm_bs = osh.core.ByteStr.from_bytes(val[start..i])
+                if is_known_shopt(nm_bs.to_str_lossy()) {
+                    let _ = osh.builtins.builtin_shopt([osh.core.ByteStr.from_str("-s"), nm_bs], mut st)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Imports inherited `SHELLOPTS` and `BASHOPTS` from `startup_env` and removes them from
+/// regular scalar scope so dynamic read-only lookup serves their live values.
+pub fn import_shell_opts_env(
+    mut st: osh.state.ShellState,
+    startup_env: Vec<osh.core.ByteStr>,
+) needs { osh.sys.FdIo } {
+    for kv in startup_env {
+        let bs = kv.as_slice()
+        if bs.len > 10u64 && osh.core.bytes_eq(bs[0..10], "SHELLOPTS=") {
+            apply_colon_list_set_o(mut st, bs[10..bs.len])
+        } else if bs.len > 9u64 && osh.core.bytes_eq(bs[0..9], "BASHOPTS=") {
+            apply_colon_list_shopt(mut st, bs[9..bs.len])
+        }
+    }
+    let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("SHELLOPTS"))? } catch { _ => () }
+    let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("BASHOPTS"))? } catch { _ => () }
+}
+
+/// Applies `BASH_ARGV0` from the inherited environment to `st.core.arg0` when present.
+pub fn apply_inherited_bash_argv0(mut st: osh.state.ShellState) {
+    if st.core.scopes.get_str("BASH_ARGV0") is .Some(v) {
+        st.core.arg0 = v.clone()
+        st.core.bash_argv0_override = .Some(v.clone())
+    }
+}
+
+/// Handles a GNU `--long` invocation flag.
+/// Returns `-1` if not a `--` flag, `0` if consumed, `1` to exit 0, `2` to exit 2.
+pub fn apply_gnu_long_opt(
+    a: osh.core.ByteStr,
+    args: Vec<osh.core.ByteStr>,
+    mut i: u64,
+    mut st: osh.state.ShellState,
+) -> i32 needs { osh.sys.FdIo } {
+    let bs = a.as_slice()
+    if bs.len < 3u64 || bs[0] != '-' || bs[1] != '-' {
+        return -1
+    }
+    let s = a.to_str_lossy()
+    if s == "--posix" {
+        st.core.options.dialect = .Posix
+        let _ = osh.builtins.set_set_o_option(mut st, "posix", true)
+        return 0
+    }
+    if s == "--restricted" {
+        st.core.options.restricted = true
+        return 0
+    }
+    if s == "--no-jit" {
+        st.core.options.no_jit = true
+        return 0
+    }
+    if s == "--version" {
+        osh.sys.write_stdout("osh-blood 0.1.0 (POSIX sh + Tier-2 x86-64 OSR JIT, Blood v0.0.19)\n")
+        return 1
+    }
+    if s == "--help" {
+        osh.sys.write_stdout("usage: osh-blood [-c command_string [name [args...]]] [-euxfCna] [-o opt] [file [args...]]\n")
+        return 1
+    }
+    if s == "--login" {
+        st.core.shopt.extra_bits = st.core.shopt.extra_bits | (1u64 << 37u64)
+        return 0
+    }
+    if s == "--debug" || s == "--debugger" {
+        st.core.shopt.extra_bits = st.core.shopt.extra_bits | (1u64 << 21u64)
+        st.core.options.functrace = true
+        return 0
+    }
+    if s == "--verbose" {
+        st.core.options.verbose = true
+        return 0
+    }
+    if s == "--dump-po-strings" || s == "--dump-strings" || s == "--noediting" || s == "--noprofile" || s == "--norc" || s == "--pretty-print" {
+        return 0
+    }
+    if s == "--init-file" || s == "--rcfile" {
+        if i + 1u64 >= args.len() {
+            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: ${s}: option requires an argument\n")
+            return 2
+        }
+        i += 1u64
+        return 0
+    }
+    write_invalid_opt(st.core.arg0.to_str_lossy(), s)
+    2
+}

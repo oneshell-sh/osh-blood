@@ -54,6 +54,7 @@ pub fn main() -> u8 {
 
         let cmd_str: Option<osh.core.ByteStr> = .None
         let read_stdin = false
+        let one_cmd = false
         let want_restricted = argv0_basename(arg0.as_slice()) == "rbash"
         let i: u64 = 0
         while i < args.len() && args[i].eq_str("--no-jit") {
@@ -77,34 +78,17 @@ pub fn main() -> u8 {
         }
         while i < args.len() {
             let a = args[i]
-            if a.eq_str("--posix") {
-                st.core.options.dialect = .Posix
-                let _ = osh.builtins.set_set_o_option(mut st, "posix", true)
-                i += 1
-                continue
-            }
-            if a.eq_str("--restricted") {
-                want_restricted = true
-                i += 1
-                continue
-            }
-            if a.eq_str("--no-jit") {
-                st.core.options.no_jit = true
-                i += 1
-                continue
-            }
-            if a.eq_str("--version") {
-                osh.sys.write_stdout("osh-blood 0.1.0 (POSIX sh + Tier-2 x86-64 OSR JIT, Blood v0.0.19)\n")
-                return 0u8
-            }
-            if a.eq_str("--help") {
-                osh.sys.write_stdout("usage: osh-blood [-c command_string [name [args...]]] [-euxfCna] [-o opt] [file [args...]]\n")
-                return 0u8
-            }
             if a.eq_str("--") {
                 i += 1
                 break
             }
+            let long_rc = apply_gnu_long_opt(a, args, mut i, mut st)
+            if long_rc == 0 {
+                i += 1
+                continue
+            }
+            if long_rc == 1 { return 0u8 }
+            if long_rc == 2 { return 2u8 }
             if a.eq_str("-s") {
                 read_stdin = true
                 i += 1
@@ -112,7 +96,7 @@ pub fn main() -> u8 {
             }
             if a.eq_str("-c") {
                 if i + 1 >= args.len() {
-                    osh.sys.write_stderr("osh: -c: option requires an argument\n")
+                    osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: -c: option requires an argument\n")
                     return 2u8
                 }
                 cmd_str = .Some(args[i + 1].clone())
@@ -136,28 +120,47 @@ pub fn main() -> u8 {
                         j += 1
                         continue
                     }
+                    if ch == 't' {
+                        one_cmd = enable
+                        j += 1
+                        continue
+                    }
+                    if ch == 'O' {
+                        if i + 1 >= args.len() {
+                            let _ = osh.builtins.builtin_shopt([], mut st)
+                            break
+                        }
+                        i += 1
+                        if !apply_shopt_cli_flag(mut st, args[i].clone(), enable) {
+                            return 2u8
+                        }
+                        break
+                    }
                     if ch == 'o' {
                         if i + 1 >= args.len() {
-                            osh.sys.write_stderr("osh: -o: option requires an argument\n")
+                            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: -o: option requires an argument\n")
                             return 2u8
                         }
                         i += 1
                         let oname = args[i].to_str_lossy()
                         if !osh.builtins.set_set_o_option(mut st, oname, enable) {
-                            osh.sys.write_stderr("osh: unknown option '${oname}'\n")
+                            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: ${oname}: invalid option name\n")
                             return 2u8
                         }
                         break
                     }
                     if !st.core.options.set_short_flag(ch, enable) {
-                        osh.sys.write_stderr("osh: unknown flag\n")
+                        let fbs = osh.core.ByteStr.empty()
+                        fbs.push_byte(bs[0])
+                        fbs.push_byte(ch)
+                        write_invalid_opt(st.core.arg0.to_str_lossy(), fbs.to_str_lossy())
                         return 2u8
                     }
                     j += 1
                 }
                 if want_cmd {
                     if i + 1 >= args.len() {
-                        osh.sys.write_stderr("osh: -c: option requires an argument\n")
+                        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: -c: option requires an argument\n")
                         return 2u8
                     }
                     cmd_str = .Some(args[i + 1].clone())
@@ -173,6 +176,7 @@ pub fn main() -> u8 {
         if want_restricted {
             st.core.options.restricted = true
         }
+        import_shell_opts_env(mut st, startup_env.clone())
         osh.vm.import_exported_funcs(startup_env, mut st)
         let rc: u8 = 0u8
         match cmd_str {
@@ -180,6 +184,8 @@ pub fn main() -> u8 {
                 if i < args.len() {
                     st.core.arg0 = args[i].clone()
                     i += 1
+                } else {
+                    apply_inherited_bash_argv0(mut st)
                 }
                 let pos: Vec<osh.core.ByteStr> = []
                 while i < args.len() {
@@ -191,7 +197,10 @@ pub fn main() -> u8 {
             },
             .None => {
                 if !read_stdin && i < args.len() {
-                    let path = args[i].clone()
+                    let path = resolve_script_arg_path(args[i].clone(), st)
+                    if !check_script_not_dir(path) {
+                        return 126u8
+                    }
                     st.core.arg0 = path.clone()
                     i += 1
                     let pos: Vec<osh.core.ByteStr> = []
@@ -245,11 +254,14 @@ pub fn main() -> u8 {
                                     buf.push_other(line)
                                     buf.push_byte('\n')
                                     if is_stdin_cmd_complete(buf.as_slice()) {
+                                        let ran_one = false
                                         if !is_blank_or_comment(buf.as_slice()) {
                                             osh.vm.record_history_entry(mut st, buf.as_slice())
                                             rc = osh.vm.eval_script(mut st, buf.as_slice())
+                                            ran_one = true
                                         }
                                         buf = osh.core.ByteStr.empty()
+                                        if one_cmd && ran_one { break }
                                         if st.core.exit_requested is .Some(ec) {
                                             rc = ec
                                             break
@@ -273,6 +285,7 @@ pub fn main() -> u8 {
 priv struct PendingHd {
     delim: osh.core.ByteStr
     strip_tabs: bool
+    quoted: bool
 }
 
 priv fn ends_with_line_cont(src: [u8]) -> bool {
@@ -325,11 +338,16 @@ priv fn has_open_heredoc(src: [u8]) -> bool {
                 let consumed = std.mem.take(mut pending)
                 for hd in consumed {
                     let matched = false
+                    let prev_cont = false
                     while pos < n {
                         let lstart = pos
                         while pos < n && src[pos] != '\n' { pos += 1 }
                         let lend = pos
                         if pos < n && src[pos] == '\n' { pos += 1 }
+                        if prev_cont {
+                            prev_cont = !hd.quoted && ends_with_line_cont(src[lstart..lend])
+                            continue
+                        }
                         let cmp_start = lstart
                         if hd.strip_tabs {
                             while cmp_start < lend && src[cmp_start] == '\t' {
@@ -342,6 +360,7 @@ priv fn has_open_heredoc(src: [u8]) -> bool {
                             matched = true
                             break
                         }
+                        prev_cont = !hd.quoted && ends_with_line_cont(src[lstart..lend])
                     }
                     if !matched { return true }
                 }
@@ -428,9 +447,9 @@ priv fn has_open_heredoc(src: [u8]) -> bool {
                 }
             }
             if pos > dstart {
-                let (delim, _) = osh.parse.strip_heredoc_delim(src[dstart..pos])
+                let (delim, hd_quoted) = osh.parse.strip_heredoc_delim(src[dstart..pos])
                 if !delim.is_empty() {
-                    pending.push(PendingHd { delim: move delim, strip_tabs })
+                    pending.push(PendingHd { delim: move delim, strip_tabs, quoted: hd_quoted })
                 }
             }
             continue
@@ -546,7 +565,7 @@ priv fn eval_script_file(
         match try { osh.parse.parse_script(src)? } {
             .Ok(unit) => return exec_parsed_unit(unit, mut st),
             .Err(osh.parse.ParseError { diag, warnings }) => {
-                if st.core.options.posix || osh.core.bytes_eq(diag.msg, "unterminated command substitution") {
+                if st.core.options.posix || osh.core.bytes_eq(diag.msg, "unterminated command substitution") || osh.core.bytes_eq(diag.msg, "unexpected token ')'") {
                     print_warnings(st, warnings, 0u32)
                     osh.sys.write_stderr(format_cli_syntax_error(st, src, diag, false, 0u32))
                     st.core.last_status = 2u8

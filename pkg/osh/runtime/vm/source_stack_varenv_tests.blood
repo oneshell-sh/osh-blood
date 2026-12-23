@@ -1,0 +1,102 @@
+namespace osh.vm
+
+priv fn ss_bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv fn ss_state() -> osh.state.ShellState {
+    let st = osh.state.ShellState.new(.Bash, ss_bs("./main.sh"), 5151, ss_bs("/tmp"))
+    st.core.options.braceexpand = true
+    st.core.options.interactive = false
+    st
+}
+
+test "source_stack_varenv BASH_SOURCE walks source_stack with func_stack" {
+    let st = ss_state()
+    st.core.func_stack.push(ss_bs("fn_outer"))
+    st.core.func_stack.push(ss_bs("source"))
+    st.core.source_stack.push(ss_bs("./a.sub"))
+    st.core.func_stack.push(ss_bs("source"))
+    st.core.source_stack.push(ss_bs("./b.sub"))
+    st.core.func_stack.push(ss_bs("fn_inner"))
+    let vals = dyn_bash_source_from_stack(st)
+    assert vals.len() == 5u64
+    assert vals[0].eq_str("./b.sub")
+    assert vals[1].eq_str("./b.sub")
+    assert vals[2].eq_str("./a.sub")
+    assert vals[3].eq_str("./main.sh")
+    assert vals[4].eq_str("./main.sh")
+}
+
+test "source_stack_varenv RANDOM seeding is deterministic for scalar length and arith" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = ss_state()
+        let rc = eval_script(mut st, r#"
+RANDOM=42
+r1=$RANDOM
+r2=$RANDOM
+RANDOM=42
+len=${#RANDOM}
+r3=$((RANDOM))
+RANDOM=42
+r4=$RANDOM
+"#)
+        assert rc == 0u8
+        assert st.core.scopes.get_str("len") is .Some(v) && v.eq_str("5")
+        assert st.core.scopes.get_str("r1") is .Some(v1) && st.core.scopes.get_str("r4") is .Some(v4) && v1.eq_str(v4.to_str_lossy())
+        assert st.core.scopes.get_str("r2") is .Some(v2) && st.core.scopes.get_str("r3") is .Some(v3) && v2.eq_str(v3.to_str_lossy())
+    }
+}
+
+test "source_stack_varenv BASHOPTS lists enabled shopt options sorted" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = ss_state()
+        let rc = eval_script(mut st, r#"
+b1=$BASHOPTS
+shopt -s nullglob
+shopt -u extquote
+b2=$BASHOPTS
+"#)
+        assert rc == 0u8
+        let def_expected = "checkwinsize:cmdhist:complete_fullquote:extquote:force_fignore:globasciiranges:globskipdots:hostcomplete:interactive_comments:patsub_replacement:progcomp:promptvars:sourcepath"
+        let mod_expected = "checkwinsize:cmdhist:complete_fullquote:force_fignore:globasciiranges:globskipdots:hostcomplete:interactive_comments:nullglob:patsub_replacement:progcomp:promptvars:sourcepath"
+        assert st.core.scopes.get_str("b1") is .Some(v1) && v1.eq_str(def_expected)
+        assert st.core.scopes.get_str("b2") is .Some(v2) && v2.eq_str(mod_expected)
+    }
+}
+
+test "source_stack_varenv apply_temp_env_ex exports and restores exported bit and local unset" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = ss_state()
+        let _ = try { st.core.scopes.set_var(ss_bs("g"), ss_bs("orig"), false)? } catch { _ => () }
+        let s1 = apply_temp_env_ex([ss_bs("g=temp"), ss_bs("u=only")], false, mut st)
+        assert st.core.scopes.lookup_cell_frame(ss_bs("g")) is .Some((_, true, true, gv)) && gv.eq_str("temp")
+        assert st.core.scopes.lookup_cell_frame(ss_bs("u")) is .Some((_, true, true, uv)) && uv.eq_str("only")
+        restore_temp_env_ex(s1, mut st)
+        assert st.core.scopes.lookup_cell_frame(ss_bs("g")) is .Some((_, true, false, gv2)) && gv2.eq_str("orig")
+        assert st.core.scopes.lookup_cell_frame(ss_bs("u")) is .None
+
+        // Local unset variable shadows global after temp env restores.
+        st.core.scopes.push_frame([])
+        let _ = try { st.core.scopes.set_local(ss_bs("g"), .None)? } catch { _ => () }
+        let s2 = apply_temp_env_ex([ss_bs("g=inner")], false, mut st)
+        assert st.core.scopes.lookup_cell_frame(ss_bs("g")) is .Some((1u64, true, true, iv)) && iv.eq_str("inner")
+        restore_temp_env_ex(s2, mut st)
+        assert st.core.scopes.lookup_cell_frame(ss_bs("g")) is .Some((1u64, false, false, _))
+        st.core.scopes.pop_frame()
+
+        // Readonly cell promoted during temp env stays readonly + exported.
+        let _ = try { st.core.scopes.set_var(ss_bs("ro"), ss_bs("1"), false)? } catch { _ => () }
+        let s3 = apply_temp_env_ex([ss_bs("ro=4")], false, mut st)
+        st.core.scopes.set_attr(ss_bs("ro"), false, true)
+        restore_temp_env_ex(s3, mut st)
+        assert st.core.scopes.lookup_cell_frame(ss_bs("ro")) is .Some((_, true, true, rv)) && rv.eq_str("4")
+    }
+}
+
+test "source_stack_varenv format_raw_sub_label formats arith expr" {
+    let u = osh.hir.HirUnit.new()
+    let aid = u.push_arith(.Raw(ss_bs("$$# - 2")))
+    let wid = u.push_word(osh.hir.WordExpr { parts: [.Arith(aid)] })
+    assert format_raw_sub_label(u, wid).eq_str("$$(($$# - 2))")
+}
