@@ -47,12 +47,90 @@ pub fn builtin_strftime(
     builtin_strftime_at(args, mut st, osh.sys.ProcessOps.clock_realtime_us().sec)
 }
 
+priv fn zm_strip_leading_zeros(bs: osh.core.ByteStr) -> osh.core.ByteStr {
+    let s = bs.as_slice()
+    let i: u64 = 0u64
+    while i + 1u64 < s.len && (s[i] == '0' || s[i] == ' ') { i += 1u64 }
+    bs.slice(i, s.len)
+}
+
+priv fn zm_parse_nsec(s: [u8]) -> Option<u64> {
+    if s.len == 0u64 { return .None }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len {
+        if s[i] < '0' || s[i] > '9' { return .None }
+        if v >= 100000000u64 { return .None }
+        v = v * 10u64 + (s[i] - '0').to_u64()
+        i += 1u64
+    }
+    if v >= 1000000000u64 { return .None }
+    .Some(v)
+}
+
+priv fn zm_push_frac_sec(mut out: osh.core.ByteStr, nsec: u64, width_in: u64) {
+    let w: u64 = if width_in == 0u64 { 3u64 } else if width_in > 9u64 { 9u64 } else { width_in }
+    let scale: u64 = 1u64
+    let k: u64 = 0u64
+    while k < w { scale *= 10u64; k += 1u64 }
+    let div: u64 = 1000000000u64 / scale
+    let rounded = if div > 1u64 { (nsec + div / 2u64) / div } else { nsec }
+    if rounded >= scale { rounded = scale - 1u64 }
+    let tmp = osh.core.ByteStr.empty()
+    tmp.push_u64(rounded)
+    let p = tmp.len()
+    while p < w { out.push_byte('0'); p += 1u64 }
+    out.push_other(tmp)
+}
+
+priv fn zsh_expand_strftime_ext(fmt: [u8], epoch: i64, tz_str: str, nsec: u64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < fmt.len {
+        if fmt[i] != '%' || i + 1u64 >= fmt.len { out.push_byte(fmt[i]); i += 1u64; continue }
+        let c = fmt[i + 1u64]
+        if c == '%' { out.push_str("%%"); i += 2u64; continue }
+        if c == 'f' { out.push_other(zm_strip_leading_zeros(format_printf_time("%d", epoch, tz_str))); i += 2u64; continue }
+        if c == 'K' { out.push_other(zm_strip_leading_zeros(format_printf_time("%H", epoch, tz_str))); i += 2u64; continue }
+        if c == 'L' { out.push_other(zm_strip_leading_zeros(format_printf_time("%I", epoch, tz_str))); i += 2u64; continue }
+        if c == 'N' { zm_push_frac_sec(mut out, nsec, 9u64); i += 2u64; continue }
+        if c == '.' { zm_push_frac_sec(mut out, nsec, 3u64); i += 2u64; continue }
+        if c == '-' && i + 2u64 < fmt.len {
+            let n = fmt[i + 2u64]
+            if n == 'm' || n == 'd' || n == 'e' || n == 'H' || n == 'I' || n == 'M' || n == 'S' || n == 'j' {
+                let sp = osh.core.ByteStr.empty()
+                sp.push_byte('%'); sp.push_byte(n)
+                out.push_other(zm_strip_leading_zeros(format_printf_time(sp.as_slice(), epoch, tz_str)))
+                i += 3u64
+                continue
+            }
+        }
+        if c >= '0' && c <= '9' {
+            let j = i + 1u64
+            let w: u64 = 0u64
+            while j < fmt.len && fmt[j] >= '0' && fmt[j] <= '9' {
+                if w < 1000u64 { w = w * 10u64 + (fmt[j] - '0').to_u64() }
+                j += 1u64
+            }
+            if j < fmt.len && fmt[j] == '.' {
+                zm_push_frac_sec(mut out, nsec, w)
+                i = j + 1u64
+                continue
+            }
+        }
+        out.push_byte('%'); out.push_byte(c); i += 2u64
+    }
+    move out
+}
+
 fn builtin_strftime_at(
     args: Vec<osh.core.ByteStr>,
     mut st: osh.state.ShellState,
     now_sec: i64,
 ) -> u8 needs { osh.sys.FdIo } {
     let target_var: Option<osh.core.ByteStr> = .None
+    let trailing_nl = true
+    let is_rev = false
     let idx: u64 = 0u64
     while idx < args.len() {
         let a = args[idx]
@@ -69,16 +147,23 @@ fn builtin_strftime_at(
             idx += 1u64
             continue
         }
-        if a.eq_str("-r") || a.eq_str("-q") { idx += 1u64; continue }
+        if a.eq_str("-n") { trailing_nl = false; idx += 1u64; continue }
+        if a.eq_str("-r") { is_rev = true; idx += 1u64; continue }
+        if a.eq_str("-q") { idx += 1u64; continue }
         osh.sys.write_stderr("${zm_err_pfx(st)}strftime: bad option: -${zm_byte_str(s[1])}\n")
         return 1u8
     }
-    if idx >= args.len() {
+    if idx >= args.len() || (is_rev && idx + 1u64 >= args.len()) {
         osh.sys.write_stderr("${zm_err_pfx(st)}strftime: not enough arguments\n")
         return 1u8
     }
     let fmt = args[idx].as_slice()
     let epoch = if idx + 1u64 < args.len() {
+        let es = args[idx + 1u64].as_slice()
+        if es.len == 0u64 {
+            osh.sys.write_stderr("${zm_err_pfx(st)}strftime: invalid epoch: \n")
+            return 1u8
+        }
         let parsed: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
         match parsed {
             .Some(v) => v,
@@ -90,12 +175,27 @@ fn builtin_strftime_at(
     } else {
         now_sec
     }
+    let nsec: u64 = 0u64
+    if idx + 2u64 < args.len() {
+        match zm_parse_nsec(args[idx + 2u64].as_slice()) {
+            .Some(nv) => nsec = nv,
+            .None => {
+                osh.sys.write_stderr("${zm_err_pfx(st)}strftime: invalid nanoseconds: ${args[idx + 2u64].to_str_lossy()}\n")
+                return 1u8
+            },
+        }
+    }
     let tz_str = match st.core.scopes.get_str("TZ") { .Some(v) => v.to_str_lossy(), .None => "" }
-    let formatted = format_printf_time(fmt, epoch, tz_str)
+    let formatted = if fmt.len == 0u64 {
+        osh.core.ByteStr.empty()
+    } else {
+        let pre = zsh_expand_strftime_ext(fmt, epoch, tz_str, nsec)
+        format_printf_time(pre.as_slice(), epoch, tz_str)
+    }
     if target_var is .Some(vn) {
         return zm_set_var(mut st, vn, move formatted)
     }
-    formatted.push_byte('\n')
+    if trailing_nl { formatted.push_byte('\n') }
     let _ = try { osh.sys.write_all(1, formatted.as_slice())? } catch { _ => return 1u8 }
     0u8
 }
