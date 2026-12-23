@@ -179,7 +179,7 @@ pub fn main() -> u8 {
                     }
                     let script = try { osh.sys.read_all(fd)? } catch { _ => osh.core.ByteStr.empty() }
                     let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
-                    rc = osh.vm.eval_script(mut st, script.as_slice())
+                    rc = eval_script_file(mut st, script.as_slice())
                 } else {
                     if osh.sys.FdIo.isatty(0) {
                         st.core.options.interactive = true
@@ -409,4 +409,101 @@ priv fn is_stdin_cmd_complete(src: [u8]) -> bool {
         .Ok(_) => true,
         .Err(_) => false,
     }
+}
+
+priv fn bytes_starts_with(hay: [u8], needle: [u8]) -> bool {
+    if needle.len > hay.len { return false }
+    for i in 0..needle.len {
+        if hay[i] != needle[i] { return false }
+    }
+    true
+}
+
+priv fn is_incomplete_parse_err(msg: str) -> bool {
+    let mb: [u8] = msg
+    bytes_starts_with(mb, "unterminated ")
+        || bytes_starts_with(mb, "expected '")
+        || bytes_starts_with(mb, "expected pattern")
+}
+
+priv fn exec_parsed_unit(
+    unit: osh.hir.HirUnit,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if st.core.options.noexec {
+        return 0u8
+    }
+    let chunk = osh.vm.compile_hir(unit, unit.root)
+    match osh.vm.exec_bytecode(unit, chunk, mut st) {
+        .Some(.Exit(code)) => {
+            st.core.exit_requested = .Some(code)
+            st.core.last_status = code
+            code
+        },
+        .Some(.Return(code)) => {
+            st.core.last_status = code
+            code
+        },
+        _ => st.core.last_status,
+    }
+}
+
+priv fn eval_script_file(
+    mut st: osh.state.ShellState,
+    src: [u8],
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    match try { osh.parse.parse_script(src)? } {
+        .Ok(unit) => return exec_parsed_unit(unit, mut st),
+        .Err(osh.parse.ParseError { diag }) => {
+            if st.core.options.posix {
+                osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
+                st.core.last_status = 2u8
+                return 2u8
+            }
+        },
+    }
+    let rc: u8 = 0u8
+    let buf = osh.core.ByteStr.empty()
+    let pos: u64 = 0u64
+    while pos < src.len {
+        let lstart = pos
+        while pos < src.len && src[pos] != '\n' { pos += 1u64 }
+        let lend = pos
+        if pos < src.len && src[pos] == '\n' { pos += 1u64 }
+        buf.push_slice(src[lstart..lend])
+        buf.push_byte('\n')
+        let bs = buf.as_slice()
+        if is_blank_or_comment(bs) {
+            buf = osh.core.ByteStr.empty()
+            continue
+        }
+        if ends_with_line_cont(bs) || has_open_heredoc(bs) {
+            continue
+        }
+        match try { osh.parse.parse_script(bs)? } {
+            .Ok(unit) => {
+                rc = exec_parsed_unit(unit, mut st)
+                buf = osh.core.ByteStr.empty()
+                if st.core.exit_requested is .Some(ec) {
+                    return ec
+                }
+            },
+            .Err(osh.parse.ParseError { diag }) => {
+                if is_incomplete_parse_err(diag.msg) {
+                    continue
+                }
+                osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
+                st.core.last_status = 2u8
+                rc = 2u8
+                buf = osh.core.ByteStr.empty()
+                if st.core.options.posix {
+                    return 2u8
+                }
+            },
+        }
+    }
+    if !buf.is_empty() && st.core.exit_requested.is_none() && !is_blank_or_comment(buf.as_slice()) {
+        rc = osh.vm.eval_script(mut st, buf.as_slice())
+    }
+    rc
 }
