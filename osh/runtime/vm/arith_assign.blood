@@ -1,5 +1,50 @@
 namespace osh.vm
 
+/// Executes the `time [-p] [!] cmd...` keyword/prefix command.
+pub fn exec_time_cmd(
+    u: osh.hir.HirUnit,
+    argv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
+    redirs: Vec<osh.hir.RedirId>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let idx: u64 = 1u64
+    let posix_fmt = false
+    let negated = false
+    while idx < argv.len() {
+        let a = argv[idx]
+        if a.eq_str("time") { idx += 1u64 }
+        else if a.eq_str("-p") { posix_fmt = true; idx += 1u64 }
+        else if a.eq_str("!") { negated = !negated; idx += 1u64 }
+        else if a.eq_str("--") { idx += 1u64; break }
+        else { break }
+    }
+    let t0 = osh.sys.ProcessOps.clock_realtime_us()
+    let cf: Option<osh.builtins.ControlFlow> = .None
+    if idx >= argv.len() {
+        st.core.last_status = 0u8
+    } else {
+        let sub_argv: Vec<osh.core.ByteStr> = []
+        for j in idx..argv.len() { sub_argv.push(argv[j].clone()) }
+        let bk_opt = lookup_enabled_builtin(sub_argv[0].as_slice(), st)
+        if bk_opt is .Some(bk) {
+            cf = run_builtin_with_redirs(u, bk, sub_argv, extra_env, redirs, mut st, false, false)
+        } else if st.core.functions.contains(sub_argv[0]) {
+            cf = run_function_with_redirs(u, sub_argv, extra_env, redirs, mut st)
+        } else {
+            st.core.last_status = spawn_and_wait_fg_ext(u, sub_argv, extra_env, redirs, false, mut st)
+        }
+    }
+    if negated {
+        st.core.last_status = if st.core.last_status == 0u8 { 1u8 } else { 0u8 }
+    }
+    let t1 = osh.sys.ProcessOps.clock_realtime_us()
+    let real_us = (t1.sec - t0.sec) * 1000000i64 + (t1.usec - t0.usec)
+    let report = format_time_report(real_us, posix_fmt, st)
+    let _ = try { osh.sys.write_all(2, report.as_slice())? } catch { _ => () }
+    cf
+}
+
 /// Returns `true` when `src` contains a non-comment, unquoted, top-level
 /// `alias name=...` definition, `unalias` command, or `expand_aliases` toggle
 /// that requires line-by-line parsing.
@@ -98,6 +143,40 @@ pub fn rewrite_zsh_arith_diag(msg: str) -> Option<str> {
         return .Some("bad math expression: character missing after ##")
     }
     .None
+}
+
+/// Handles Zsh `float_var += expr` (when `cell.attrs.float_fmt > 0`).
+/// Returns `true` if `name` had float formatting and was updated, `false` otherwise.
+pub fn try_apply_zsh_float_append(
+    name: osh.core.ByteStr,
+    rhs: osh.core.ByteStr,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo } {
+    let attrs_opt: Option<(osh.state.VarAttrs, osh.core.ByteStr)> = match st.core.scopes.lookup_cell(name) {
+        .Some(c) if c.attrs.float_fmt > 0u8 => .Some((c.attrs, c.value.clone())),
+        _ => .None,
+    }
+    let .Some((attrs, cur)) = attrs_opt else { return false }
+    let a = match try { eval_zsh_arith_f64(cur.as_slice(), mut st)? } {
+        .Ok(v) => v,
+        .Err(_) => 0.0,
+    }
+    let b = match try { eval_zsh_arith_f64(rhs.as_slice(), mut st)? } {
+        .Ok(v) => v,
+        .Err(ArithErr { msg }) => {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${msg}\n")
+            st.core.last_status = 1u8
+            return true
+        },
+    }
+    let fmt = format_zsh_float_with_attrs(a + b, attrs)
+    let _ = try { st.core.scopes.set_var(name.clone(), move fmt, st.core.options.allexport)? } catch {
+        osh.state.VarError { name: en, msg } => {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${en}: ${msg}\n")
+            st.core.last_status = 1u8
+        },
+    }
+    true
 }
 
 /// Appends `val` as a new element at `max_idx + 1` on a Zsh indexed array (`arr+=val` / `arr[@]+=val`).

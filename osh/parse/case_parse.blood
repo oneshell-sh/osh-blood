@@ -1,0 +1,303 @@
+namespace osh.parse
+
+/// Reads a bare Zsh glob-group argument such as `(y|z)*` in command-arg position
+/// (`C04funcdef #21`), returning `.None` for unrelated parenthesized constructs.
+pub fn try_read_zsh_glob_arg(mut p: Parser) -> Option<(osh.core.ByteStr, osh.core.Span)> {
+    if !p.is_zsh || !(peek_kind(p) is .LParen) { return .None }
+    let save = p.pos
+    let first = peek_tok(p)
+    let start_b = first.span.start
+    let line = first.span.line
+    let col = first.span.col
+    let end_b = first.span.end
+    let depth: u32 = 0
+    let saw_pipe = false
+    while p.pos < p.tokens.len() {
+        let t = p.tokens[p.pos]
+        if t.kind is .Eof || t.kind is .Newline || t.kind is .Semi || t.kind is .Dsemi {
+            p.pos = save
+            return .None
+        }
+        if t.kind is .LParen { depth += 1 }
+        else if t.kind is .RParen {
+            if depth == 0 { p.pos = save; return .None }
+            depth -= 1
+        } else if t.kind is .Pipe || t.kind is .OrIf {
+            saw_pipe = true
+        }
+        end_b = t.span.end
+        let _ = advance(mut p)
+        if depth == 0 { break }
+    }
+    if depth != 0 { p.pos = save; return .None }
+    let has_suffix = false
+    while p.pos < p.tokens.len() {
+        let nxt = p.tokens[p.pos]
+        if nxt.span.start != end_b { break }
+        if nxt.kind is .Word {
+            has_suffix = true
+            end_b = nxt.span.end
+            let _ = advance(mut p)
+            continue
+        }
+        if nxt.kind is .LParen {
+            has_suffix = true
+            let inner_d: u32 = 0
+            while p.pos < p.tokens.len() {
+                let it = p.tokens[p.pos]
+                if it.kind is .Eof || it.kind is .Newline || it.kind is .Semi { p.pos = save; return .None }
+                if it.kind is .LParen { inner_d += 1 }
+                else if it.kind is .RParen { inner_d -= 1 }
+                else if it.kind is .Pipe || it.kind is .OrIf { saw_pipe = true }
+                end_b = it.span.end
+                let _ = advance(mut p)
+                if inner_d == 0 { break }
+            }
+            if inner_d != 0 { p.pos = save; return .None }
+            continue
+        }
+        break
+    }
+    if !saw_pipe && !has_suffix {
+        p.pos = save
+        return .None
+    }
+    let bs = osh.core.ByteStr.empty()
+    let si = start_b.to_u64()
+    let ei = end_b.to_u64()
+    if ei <= p.src.len {
+        let k = si
+        while k < ei { bs.push_byte(p.src[k]); k += 1 }
+    }
+    .Some((bs, osh.core.Span { start: start_b, end: end_b, line, col }))
+}
+
+/// Unquotes a Zsh function name token (`function 'ls,/' () { ... }`, `A01grammar #108`).
+pub fn unquote_zsh_func_name(raw: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0
+    let quote: u8 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if quote == 0 {
+            if b == 39 || b == 34 { quote = b; i += 1; continue }
+            if b == 92 && i + 1 < raw.len { out.push_byte(raw[i + 1]); i += 2; continue }
+            out.push_byte(b); i += 1
+        } else if quote == 39 {
+            if b == 39 { quote = 0 } else { out.push_byte(b) }
+            i += 1
+        } else {
+            if b == 34 { quote = 0; i += 1; continue }
+            if b == 92 && i + 1 < raw.len {
+                let n = raw[i + 1]
+                if n == 34 || n == 92 || n == 36 || n == 96 {
+                    out.push_byte(n); i += 2; continue
+                }
+            }
+            out.push_byte(b); i += 1
+        }
+    }
+    out
+}
+
+/// Returns true if a leading `(` in a Zsh `case` arm is the optional arm opener
+/// rather than part of an unbalanced/leading-group pattern (`A01grammar #96`).
+priv fn has_zsh_case_outer_paren(p: Parser) -> bool {
+    let idx = p.pos
+    let depth: u32 = 0
+    let end_pos: u32 = 0
+    while idx < p.tokens.len() {
+        let t = p.tokens[idx]
+        if t.kind is .LParen {
+            depth += 1
+            idx += 1
+            continue
+        }
+        if t.kind is .RParen {
+            if depth == 0 { return true }
+            depth -= 1
+            end_pos = t.span.end
+            idx += 1
+            if depth == 0 {
+                if idx >= p.tokens.len() { return true }
+                let nxt = p.tokens[idx]
+                if nxt.span.start != end_pos { return true }
+                if nxt.kind is .LParen || nxt.kind is .RParen || nxt.kind is .Pipe || nxt.kind is .OrIf {
+                    return false
+                }
+                if nxt.kind is .Word {
+                    let scan = idx
+                    let sd: u32 = 0
+                    while scan < p.tokens.len() {
+                        let st = p.tokens[scan]
+                        if st.kind is .Newline || st.kind is .Semi || st.kind is .Dsemi || st.kind is .Eof { break }
+                        if st.kind is .LParen { sd += 1 }
+                        else if st.kind is .RParen {
+                            if sd == 0 { return false }
+                            sd -= 1
+                        }
+                        scan += 1
+                    }
+                }
+                return true
+            }
+            continue
+        }
+        if t.kind is .Newline || t.kind is .Dsemi || t.kind is .Eof {
+            return true
+        }
+        idx += 1
+    }
+    true
+}
+
+/// Reads one Zsh `case` pattern, preserving nested `(...)` groups and intra-pattern spaces.
+priv fn read_zsh_case_pattern(mut p: Parser) -> (osh.core.ByteStr, osh.core.Span) fails { ParseError } {
+    let first = peek_tok(p)
+    let first_span = first.span
+    let start_b = first_span.start
+    let line = first_span.line
+    let col = first_span.col
+    let end_b = first_span.end
+    let depth: u32 = 0
+    while p.pos < p.tokens.len() {
+        let t = p.tokens[p.pos]
+        if depth == 0 {
+            if t.kind is .Pipe || t.kind is .OrIf || t.kind is .RParen { break }
+            if t.kind is .Newline || t.kind is .Semi || t.kind is .Dsemi || t.kind is .SemiAmp || t.kind is .DsemiAmp || t.kind is .Eof { break }
+            if !(t.kind is .Word) && !(t.kind is .LParen) { break }
+            if end_b != start_b && t.span.line != line { break }
+            if t.kind is .LParen { depth += 1 }
+            end_b = t.span.end
+            let _ = advance(mut p)
+            if depth == 0 && p.pos < p.tokens.len() {
+                let nxt = p.tokens[p.pos]
+                if nxt.kind is .Pipe || nxt.kind is .OrIf || nxt.kind is .RParen { break }
+                if nxt.kind is .Word && nxt.span.line == line { continue }
+                if nxt.kind is .LParen && nxt.span.start == end_b { continue }
+                break
+            }
+            continue
+        }
+        if t.kind is .Eof {
+            fail parse_err(first_span, "unclosed '(' in case pattern")
+        }
+        if t.kind is .LParen { depth += 1 }
+        else if t.kind is .RParen { depth -= 1 }
+        end_b = t.span.end
+        let _ = advance(mut p)
+        if depth == 0 && p.pos < p.tokens.len() {
+            let nxt = p.tokens[p.pos]
+            if nxt.span.start != end_b { break }
+            if !(nxt.kind is .LParen) && !(nxt.kind is .Word) { break }
+        }
+    }
+    let bs = osh.core.ByteStr.empty()
+    let si = start_b.to_u64()
+    let ei = end_b.to_u64()
+    if ei <= p.src.len {
+        let k = si
+        while k < ei { bs.push_byte(p.src[k]); k += 1 }
+    }
+    (bs, osh.core.Span { start: start_b, end: end_b, line, col })
+}
+
+/// Parses `case subject in [ [(] pat [| pat]* ) body [;;|;&|;;&] ]* esac [redirs]`.
+/// Under `.Zsh`, accepts empty pattern alternatives (`|a)`, `||b)`, `a|)`, `A01grammar #102`)
+/// and nested/grouped pattern parens (`A01grammar #95/#96/#97`).
+pub fn parse_case(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let kw = advance(mut p)
+    if !(peek_kind(p) is .Word) {
+        fail parse_err(peek_tok(p).span, "expected subject word after 'case'")
+    }
+    let subj_tok = advance(mut p)
+    let subject = parse_word(mut u, subj_tok.text.as_slice(), subj_tok.span, depth)?
+    skip_newlines(mut p)
+    if !peek_word_eq(p, "in") {
+        fail parse_err(peek_tok(p).span, "expected 'in' in case statement")
+    }
+    let _ = advance(mut p)
+    let arms: Vec<osh.hir.CaseArmId> = []
+    loop {
+        skip_newlines(mut p)
+        if peek_word_eq(p, "esac") {
+            let _ = advance(mut p)
+            break
+        }
+        if peek_kind(p) is .Eof {
+            fail parse_err(kw.span, "expected 'esac' to close case statement")
+        }
+        if peek_kind(p) is .LParen {
+            if !p.is_zsh || has_zsh_case_outer_paren(p) {
+                let _ = advance(mut p)
+            }
+        }
+        let pats: Vec<osh.hir.WordId> = []
+        loop {
+            if p.is_zsh && peek_kind(p) is .RParen && pats.len() > 0 {
+                pats.push(u.push_word(osh.hir.WordExpr.literal(osh.core.ByteStr.empty())))
+                break
+            }
+            if p.is_zsh && peek_kind(p) is .Pipe {
+                pats.push(u.push_word(osh.hir.WordExpr.literal(osh.core.ByteStr.empty())))
+                let _ = advance(mut p)
+                if peek_kind(p) is .RParen {
+                    pats.push(u.push_word(osh.hir.WordExpr.literal(osh.core.ByteStr.empty())))
+                    break
+                }
+                continue
+            }
+            if p.is_zsh && peek_kind(p) is .OrIf {
+                pats.push(u.push_word(osh.hir.WordExpr.literal(osh.core.ByteStr.empty())))
+                pats.push(u.push_word(osh.hir.WordExpr.literal(osh.core.ByteStr.empty())))
+                let _ = advance(mut p)
+                if peek_kind(p) is .RParen {
+                    pats.push(u.push_word(osh.hir.WordExpr.literal(osh.core.ByteStr.empty())))
+                    break
+                }
+                continue
+            }
+            if p.is_zsh && (peek_kind(p) is .Word || peek_kind(p) is .LParen) {
+                let (ptext, pspan) = read_zsh_case_pattern(mut p)?
+                pats.push(parse_word(mut u, ptext.as_slice(), pspan, depth)?)
+            } else {
+                if !(peek_kind(p) is .Word) {
+                    fail parse_err(peek_tok(p).span, "expected pattern in case arm")
+                }
+                let pt = advance(mut p)
+                pats.push(parse_word(mut u, pt.text.as_slice(), pt.span, depth)?)
+            }
+            if peek_kind(p) is .Pipe {
+                let _ = advance(mut p)
+                continue
+            }
+            if p.is_zsh && peek_kind(p) is .OrIf {
+                pats.push(u.push_word(osh.hir.WordExpr.literal(osh.core.ByteStr.empty())))
+                let _ = advance(mut p)
+                continue
+            }
+            break
+        }
+        if !(peek_kind(p) is .RParen) {
+            fail parse_err(peek_tok(p).span, "expected ')' after case pattern")
+        }
+        let _ = advance(mut p)
+        let body = parse_list_until(mut p, mut u, .Some("esac"), depth)?
+        let term: osh.hir.CaseTerm = match peek_kind(p) {
+            .Dsemi => { let _ = advance(mut p); .Break },
+            .SemiAmp => { let _ = advance(mut p); .Fallthrough },
+            .DsemiAmp => { let _ = advance(mut p); .Continue },
+            _ => {
+                if peek_word_eq(p, "esac") || peek_kind(p) is .Eof {
+                    .Break
+                } else {
+                    let tok = peek_tok(p)
+                    fail parse_err(tok.span, "unexpected token '${tok.text.to_str_lossy()}'")
+                }
+            },
+        }
+        arms.push(u.push_case_arm(osh.hir.CaseArm { patterns: move pats, body, term }))
+    }
+    let redirs = parse_trailing_redirs(mut p, mut u, depth)?
+    u.push_stmt(.Case { subject, arms: move arms, redirs: move redirs })
+}

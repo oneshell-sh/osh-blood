@@ -209,51 +209,7 @@ priv fn exec_simple_inner(
     (.None, false)
 }
 
-priv fn exec_time_cmd(
-    u: osh.hir.HirUnit,
-    argv: Vec<osh.core.ByteStr>,
-    extra_env: Vec<osh.core.ByteStr>,
-    redirs: Vec<osh.hir.RedirId>,
-    mut st: osh.state.ShellState,
-) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    let idx: u64 = 1u64
-    let posix_fmt = false
-    let negated = false
-    while idx < argv.len() {
-        let a = argv[idx]
-        if a.eq_str("time") { idx += 1u64 }
-        else if a.eq_str("-p") { posix_fmt = true; idx += 1u64 }
-        else if a.eq_str("!") { negated = !negated; idx += 1u64 }
-        else if a.eq_str("--") { idx += 1u64; break }
-        else { break }
-    }
-    let t0 = osh.sys.ProcessOps.clock_realtime_us()
-    let cf: Option<osh.builtins.ControlFlow> = .None
-    if idx >= argv.len() {
-        st.core.last_status = 0u8
-    } else {
-        let sub_argv: Vec<osh.core.ByteStr> = []
-        for j in idx..argv.len() { sub_argv.push(argv[j].clone()) }
-        let bk_opt = lookup_enabled_builtin(sub_argv[0].as_slice(), st)
-        if bk_opt is .Some(bk) {
-            cf = run_builtin_with_redirs(u, bk, sub_argv, extra_env, redirs, mut st, false, false)
-        } else if st.core.functions.contains(sub_argv[0]) {
-            cf = run_function_with_redirs(u, sub_argv, extra_env, redirs, mut st)
-        } else {
-            st.core.last_status = spawn_and_wait_fg_ext(u, sub_argv, extra_env, redirs, false, mut st)
-        }
-    }
-    if negated {
-        st.core.last_status = if st.core.last_status == 0u8 { 1u8 } else { 0u8 }
-    }
-    let t1 = osh.sys.ProcessOps.clock_realtime_us()
-    let real_us = (t1.sec - t0.sec) * 1000000i64 + (t1.usec - t0.usec)
-    let report = format_time_report(real_us, posix_fmt, st)
-    let _ = try { osh.sys.write_all(2, report.as_slice())? } catch { _ => () }
-    cf
-}
-
-priv fn run_builtin_with_redirs(
+pub fn run_builtin_with_redirs(
     u: osh.hir.HirUnit,
     bk: osh.builtins.BuiltinKind,
     argv: Vec<osh.core.ByteStr>,
@@ -290,6 +246,13 @@ priv fn run_builtin_with_redirs(
     let is_zsh_cd = st.core.options.dialect is .Zsh && (bk is .Cd | .Pushd | .Popd)
     let is_cd_q = is_zsh_cd && args.len() > 0u64 && args[0].eq_str("-q")
     let outcome = osh.builtins.run_builtin(bk, args, mut st)
+    if (st.core.options.dialect is .Zsh) && (st.session.zsh.pending_emulate_eval is .Some(_)) {
+        if std.mem.replace(mut st.session.zsh.pending_emulate_eval, .None) is .Some((ecmd, saved_opts)) {
+            let erc = eval_script(mut st, ecmd.as_slice())
+            st.session.zsh.zsh_opts = move saved_opts
+            st.core.last_status = erc
+        }
+    }
     if is_zsh_cd && !is_cd_q && (outcome is .Done(0u8)) { run_zsh_hook(mut st, "chpwd", []) }
     st.session.decl_quoted_assign_mask = 0u64
     st.session.decl_cmd_is_typeset = false
@@ -386,9 +349,13 @@ priv fn run_builtin_with_redirs(
                 .Some(rp) => {
                     let fd = try { osh.sys.FdIo.open(rp.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
                         osh.sys.SysError { kind, .. } => {
-                            osh.sys.write_stderr(".: ${path.to_str_lossy()}: ${kind.message()}\n")
+                            osh.sys.write_stderr("${diag_line_prefix(st)}${path.to_str_lossy()}: ${kind.message()}\n")
                             st.core.last_status = 1u8
                             if f2 is .Some(fr) { fr.restore(mut st) }
+                            if st.core.options.posix && !under_command && !st.core.options.interactive {
+                                st.core.exit_requested = .Some(1u8)
+                                return .Some(.Exit(1u8))
+                            }
                             return .None
                         },
                     }
@@ -397,7 +364,17 @@ priv fn run_builtin_with_redirs(
                     st.core.last_status = exec_sourced_script_at(mut st, rp.clone(), content.as_slice(), sargs)
                 },
                 .None => {
-                    osh.sys.write_stderr(".: ${path.to_str_lossy()}: not found\n")
+                    if st.core.options.posix {
+                        osh.sys.write_stderr("${diag_line_prefix(st)}.: ${path.to_str_lossy()}: file not found\n")
+                        st.core.last_status = 1u8
+                        if f2 is .Some(fr) { fr.restore(mut st) }
+                        if !under_command && !st.core.options.interactive {
+                            st.core.exit_requested = .Some(1u8)
+                            return .Some(.Exit(1u8))
+                        }
+                        return .None
+                    }
+                    osh.sys.write_stderr("${diag_line_prefix(st)}${path.to_str_lossy()}: No such file or directory\n")
                     st.core.last_status = 1u8
                 },
             }
@@ -535,10 +512,15 @@ pub fn run_function_with_redirs(
     st.core.scopes.push_frame(fargs)
     let saved_env = apply_temp_env_ex(extra_env, false, mut st)
     let caller_line = st.core.cur_line
+    let saved_fn_start = st.core.func_start_line
+    let saved_err_fired = st.core.err_trap_fired
+    st.core.err_trap_fired = false
     st.core.func_stack.push(argv[0].clone())
     st.core.call_lines.push(caller_line)
     st.core.func_depth += 1
-    if st.core.options.functrace && st.core.traps.len() > 0u64 { trace_at_line(mut st, calc_fn_return_line(entry_unit, entry_body, .None, caller_line)) }
+    let fn_hdr_line = calc_fn_return_line(entry_unit, entry_body, .None, caller_line)
+    st.core.func_start_line = fn_hdr_line
+    if st.core.options.functrace && st.core.traps.len() > 0u64 { trace_at_line(mut st, fn_hdr_line) }
     let saved_arg0 = st.core.arg0.clone()
     let saved_optind: Option<osh.core.ByteStr> = if st.core.options.dialect is .Zsh {
         let prev = st.core.scopes.get_str("OPTIND")
@@ -568,6 +550,8 @@ pub fn run_function_with_redirs(
     if st.core.func_stack.len() > 0 { let _ = try { st.core.func_stack.pop()? } }
     if st.core.call_lines.len() > 0 { let _ = try { st.core.call_lines.pop()? } }
     st.core.cur_line = caller_line; st.core.arg0 = move saved_arg0
+    st.core.func_start_line = saved_fn_start
+    if st.core.last_status == 0u8 { st.core.err_trap_fired = saved_err_fired }
     st.core.scopes.pop_frame()
     if st.core.options.dialect is .Zsh {
         let restore_oi = saved_optind ?? osh.core.ByteStr.from_str("1")
