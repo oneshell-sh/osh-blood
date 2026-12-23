@@ -1,0 +1,366 @@
+namespace osh.zle
+
+/// Active line-editor keymap mode.
+@derive(Copy, Eq, Show)
+pub enum EditMode {
+    Emacs
+    ViInsert
+    ViNormal
+}
+
+priv struct UndoEntry {
+    text: osh.core.ByteStr
+    cursor: u64
+}
+
+priv const MAX_UNDO_ENTRIES: u64 = 128u64
+priv const MAX_KILL_RING: u64 = 32u64
+
+/// UTF-8-aware command-line buffer with Emacs/Vi motions, undo/redo, and kill-ring.
+pub struct LineBuffer {
+    pub bytes: Vec<u8>
+    pub cursor: u64
+    pub mode: EditMode
+    pub kill_ring: Vec<osh.core.ByteStr>
+    undo_stack: Vec<UndoEntry>
+    redo_stack: Vec<UndoEntry>
+}
+
+pub fn LineBuffer.new() -> LineBuffer {
+    LineBuffer {
+        bytes: [],
+        cursor: 0u64,
+        mode: .Emacs,
+        kill_ring: [],
+        undo_stack: [],
+        redo_stack: [],
+    }
+}
+
+pub fn LineBuffer.from_str(s: str) -> LineBuffer {
+    let b = LineBuffer.new()
+    b.insert_bytes(osh.core.ByteStr.from_str(s).as_slice())
+    b.undo_stack.clear()
+    b
+}
+
+pub fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+pub fn clamp_char_boundary(bytes: Vec<u8>, pos: u64) -> u64 {
+    let len = bytes.len()
+    let p = if pos > len { len } else { pos }
+    while p > 0u64 && p < len && is_utf8_cont(bytes[p]) {
+        p -= 1u64
+    }
+    p
+}
+
+pub fn prev_char_boundary(bytes: Vec<u8>, pos: u64) -> u64 {
+    let p = if pos > bytes.len() { bytes.len() } else { pos }
+    if p == 0u64 { return 0u64 }
+    p -= 1u64
+    while p > 0u64 && is_utf8_cont(bytes[p]) {
+        p -= 1u64
+    }
+    p
+}
+
+pub fn next_char_boundary(bytes: Vec<u8>, pos: u64) -> u64 {
+    let len = bytes.len()
+    if pos >= len { return len }
+    let p = pos + 1u64
+    while p < len && is_utf8_cont(bytes[p]) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b >= 0x80u8
+}
+
+pub fn LineBuffer.len(b: LineBuffer) -> u64 { b.bytes.len() }
+pub fn LineBuffer.is_empty(b: LineBuffer) -> bool { b.bytes.len() == 0u64 }
+
+pub fn LineBuffer.text_str(b: LineBuffer) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    for byte in b.bytes {
+        out.push_byte(byte)
+    }
+    out
+}
+
+pub fn LineBuffer.checkpoint(mut b: LineBuffer) {
+    let snap = UndoEntry { text: b.text_str(), cursor: b.cursor }
+    if b.undo_stack.len() > 0u64 {
+        let last = b.undo_stack[b.undo_stack.len() - 1u64]
+        if last.text == snap.text && last.cursor == snap.cursor {
+            return
+        }
+    }
+    if b.undo_stack.len() >= MAX_UNDO_ENTRIES {
+        let trimmed: Vec<UndoEntry> = []
+        let i = 1u64
+        while i < b.undo_stack.len() {
+            trimmed.push(UndoEntry { text: b.undo_stack[i].text.clone(), cursor: b.undo_stack[i].cursor })
+            i += 1u64
+        }
+        b.undo_stack = move trimmed
+    }
+    b.undo_stack.push(move snap)
+    b.redo_stack.clear()
+}
+
+pub fn LineBuffer.undo(mut b: LineBuffer) -> bool {
+    if b.undo_stack.len() == 0u64 { return false }
+    let cur = UndoEntry { text: b.text_str(), cursor: b.cursor }
+    b.redo_stack.push(move cur)
+    let top_idx = b.undo_stack.len() - 1u64
+    let entry_text = b.undo_stack[top_idx].text.clone()
+    let entry_cursor = b.undo_stack[top_idx].cursor
+    let _ = try { b.undo_stack.pop()? } catch { _ => return false }
+    b.set_text_and_cursor(entry_text.as_slice(), entry_cursor)
+    true
+}
+
+pub fn LineBuffer.redo(mut b: LineBuffer) -> bool {
+    if b.redo_stack.len() == 0u64 { return false }
+    let cur = UndoEntry { text: b.text_str(), cursor: b.cursor }
+    b.undo_stack.push(move cur)
+    let top_idx = b.redo_stack.len() - 1u64
+    let entry_text = b.redo_stack[top_idx].text.clone()
+    let entry_cursor = b.redo_stack[top_idx].cursor
+    let _ = try { b.redo_stack.pop()? } catch { _ => return false }
+    b.set_text_and_cursor(entry_text.as_slice(), entry_cursor)
+    true
+}
+
+pub fn LineBuffer.clear(mut b: LineBuffer) {
+    b.bytes.clear()
+    b.cursor = 0u64
+}
+
+pub fn LineBuffer.set_text_and_cursor(mut b: LineBuffer, text: [u8], cursor: u64) {
+    b.bytes.clear()
+    for byte in text {
+        b.bytes.push(byte)
+    }
+    b.cursor = clamp_char_boundary(b.bytes, cursor)
+}
+
+pub fn LineBuffer.push_kill(mut b: LineBuffer, bs: [u8]) {
+    if bs.len == 0u64 { return }
+    let saved = osh.core.ByteStr.from_bytes(bs)
+    if b.kill_ring.len() >= MAX_KILL_RING {
+        let trimmed: Vec<osh.core.ByteStr> = []
+        let i = 1u64
+        while i < b.kill_ring.len() {
+            trimmed.push(b.kill_ring[i].clone())
+            i += 1u64
+        }
+        b.kill_ring = move trimmed
+    }
+    b.kill_ring.push(move saved)
+}
+
+pub fn LineBuffer.replace_range(mut b: LineBuffer, start: u64, end: u64, replacement: [u8]) {
+    let len = b.bytes.len()
+    let s = clamp_char_boundary(b.bytes, start)
+    let e = clamp_char_boundary(b.bytes, if end < s { s } else { end })
+    let next: Vec<u8> = []
+    let i = 0u64
+    while i < s {
+        next.push(b.bytes[i])
+        i += 1u64
+    }
+    for byte in replacement {
+        next.push(byte)
+    }
+    let j = e
+    while j < len {
+        next.push(b.bytes[j])
+        j += 1u64
+    }
+    b.bytes = move next
+    b.cursor = s + replacement.len
+}
+
+pub fn LineBuffer.insert_bytes(mut b: LineBuffer, bs: [u8]) {
+    if bs.len == 0u64 { return }
+    b.checkpoint()
+    b.replace_range(b.cursor, b.cursor, bs)
+}
+
+pub fn LineBuffer.insert_codepoint(mut b: LineBuffer, cp: u32) {
+    let tmp: Vec<u8> = []
+    encode_utf8_into(cp, mut tmp)
+    let bs = osh.core.ByteStr.empty()
+    for byte in tmp {
+        bs.push_byte(byte)
+    }
+    b.insert_bytes(bs.as_slice())
+}
+
+pub fn LineBuffer.move_left(mut b: LineBuffer) {
+    b.cursor = prev_char_boundary(b.bytes, b.cursor)
+}
+
+pub fn LineBuffer.move_right(mut b: LineBuffer) {
+    b.cursor = next_char_boundary(b.bytes, b.cursor)
+}
+
+pub fn LineBuffer.move_home(mut b: LineBuffer) {
+    b.cursor = 0u64
+}
+
+pub fn LineBuffer.move_end(mut b: LineBuffer) {
+    b.cursor = b.bytes.len()
+}
+
+pub fn LineBuffer.move_word_left(mut b: LineBuffer) {
+    let p = b.cursor
+    while p > 0u64 && !is_word_byte(b.bytes[prev_char_boundary(b.bytes, p)]) {
+        p = prev_char_boundary(b.bytes, p)
+    }
+    while p > 0u64 && is_word_byte(b.bytes[prev_char_boundary(b.bytes, p)]) {
+        p = prev_char_boundary(b.bytes, p)
+    }
+    b.cursor = p
+}
+
+pub fn LineBuffer.move_word_right(mut b: LineBuffer) {
+    let len = b.bytes.len()
+    let p = b.cursor
+    while p < len && !is_word_byte(b.bytes[p]) {
+        p = next_char_boundary(b.bytes, p)
+    }
+    while p < len && is_word_byte(b.bytes[p]) {
+        p = next_char_boundary(b.bytes, p)
+    }
+    b.cursor = p
+}
+
+pub fn LineBuffer.backspace(mut b: LineBuffer) -> bool {
+    if b.cursor == 0u64 { return false }
+    b.checkpoint()
+    let start = prev_char_boundary(b.bytes, b.cursor)
+    let empty = osh.core.ByteStr.empty()
+    b.replace_range(start, b.cursor, empty.as_slice())
+    true
+}
+
+pub fn LineBuffer.delete_char(mut b: LineBuffer) -> bool {
+    if b.cursor >= b.bytes.len() { return false }
+    b.checkpoint()
+    let end = next_char_boundary(b.bytes, b.cursor)
+    let empty = osh.core.ByteStr.empty()
+    b.replace_range(b.cursor, end, empty.as_slice())
+    true
+}
+
+pub fn LineBuffer.delete_word_back(mut b: LineBuffer) -> bool {
+    if b.cursor == 0u64 { return false }
+    b.checkpoint()
+    let end = b.cursor
+    let start = end
+    while start > 0u64 && !is_word_byte(b.bytes[prev_char_boundary(b.bytes, start)]) {
+        start = prev_char_boundary(b.bytes, start)
+    }
+    while start > 0u64 && is_word_byte(b.bytes[prev_char_boundary(b.bytes, start)]) {
+        start = prev_char_boundary(b.bytes, start)
+    }
+    let killed = osh.core.ByteStr.empty()
+    let i = start
+    while i < end {
+        killed.push_byte(b.bytes[i])
+        i += 1u64
+    }
+    b.push_kill(killed.as_slice())
+    let empty = osh.core.ByteStr.empty()
+    b.replace_range(start, end, empty.as_slice())
+    true
+}
+
+pub fn LineBuffer.kill_to_end(mut b: LineBuffer) -> bool {
+    if b.cursor >= b.bytes.len() { return false }
+    b.checkpoint()
+    let killed = osh.core.ByteStr.empty()
+    let i = b.cursor
+    while i < b.bytes.len() {
+        killed.push_byte(b.bytes[i])
+        i += 1u64
+    }
+    b.push_kill(killed.as_slice())
+    let empty = osh.core.ByteStr.empty()
+    b.replace_range(b.cursor, b.bytes.len(), empty.as_slice())
+    true
+}
+
+pub fn LineBuffer.kill_to_start(mut b: LineBuffer) -> bool {
+    if b.cursor == 0u64 { return false }
+    b.checkpoint()
+    let killed = osh.core.ByteStr.empty()
+    let i = 0u64
+    while i < b.cursor {
+        killed.push_byte(b.bytes[i])
+        i += 1u64
+    }
+    b.push_kill(killed.as_slice())
+    let empty = osh.core.ByteStr.empty()
+    b.replace_range(0u64, b.cursor, empty.as_slice())
+    true
+}
+
+pub fn LineBuffer.yank(mut b: LineBuffer) -> bool {
+    if b.kill_ring.len() == 0u64 { return false }
+    let top = b.kill_ring[b.kill_ring.len() - 1u64].clone()
+    b.insert_bytes(top.as_slice())
+    true
+}
+
+pub fn LineBuffer.transpose_chars(mut b: LineBuffer) -> bool {
+    let len = b.bytes.len()
+    if len < 2u64 { return false }
+    let right_end = if b.cursor == len { len } else { next_char_boundary(b.bytes, b.cursor) }
+    let mid = prev_char_boundary(b.bytes, right_end)
+    if mid == 0u64 { return false }
+    let left_start = prev_char_boundary(b.bytes, mid)
+    b.checkpoint()
+    let swapped = osh.core.ByteStr.empty()
+    let i = mid
+    while i < right_end {
+        swapped.push_byte(b.bytes[i])
+        i += 1u64
+    }
+    let j = left_start
+    while j < mid {
+        swapped.push_byte(b.bytes[j])
+        j += 1u64
+    }
+    b.replace_range(left_start, right_end, swapped.as_slice())
+    true
+}
+
+pub fn LineBuffer.vi_enter_normal(mut b: LineBuffer) {
+    b.mode = .ViNormal
+    if b.cursor > 0u64 && b.cursor == b.bytes.len() {
+        b.move_left()
+    }
+}
+
+pub fn LineBuffer.vi_enter_insert(mut b: LineBuffer) {
+    b.mode = .ViInsert
+}
+
+pub fn LineBuffer.vi_append(mut b: LineBuffer) {
+    if b.cursor < b.bytes.len() {
+        b.move_right()
+    }
+    b.mode = .ViInsert
+}

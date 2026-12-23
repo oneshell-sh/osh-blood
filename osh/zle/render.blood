@@ -1,0 +1,243 @@
+namespace osh.zle
+
+/// Computes terminal display width of `bs`, ignoring ANSI CSI/OSC escape sequences
+/// and UTF-8 continuation bytes.
+pub fn visible_width(bs: [u8]) -> u64 {
+    let w = 0u64
+    let i = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == 0x1Bu8 && i + 1u64 < bs.len {
+            let nxt = bs[i + 1u64]
+            if nxt == '[' {
+                i += 2u64
+                while i < bs.len && !(bs[i] >= 0x40u8 && bs[i] <= 0x7Eu8) {
+                    i += 1u64
+                }
+                if i < bs.len { i += 1u64 }
+            } else if nxt == ']' {
+                i += 2u64
+                let done = false
+                while i < bs.len && !done {
+                    if bs[i] == 0x07u8 {
+                        i += 1u64
+                        done = true
+                    } else if bs[i] == 0x1Bu8 && i + 1u64 < bs.len && bs[i + 1u64] == '\\' {
+                        i += 2u64
+                        done = true
+                    } else {
+                        i += 1u64
+                    }
+                }
+            } else {
+                i += 2u64
+            }
+        } else if b == '\r' || b == '\n' || b < 0x20u8 || b == 0x7Fu8 {
+            i += 1u64
+        } else if is_utf8_cont(b) {
+            i += 1u64
+        } else {
+            w += 1u64
+            i += 1u64
+        }
+    }
+    w
+}
+
+priv fn advance_pos(bs: [u8], term_cols: u64, mut row: u64, mut col: u64) {
+    let cols = if term_cols == 0u64 { 80u64 } else { term_cols }
+    let i = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == 0x1Bu8 && i + 1u64 < bs.len {
+            let nxt = bs[i + 1u64]
+            if nxt == '[' {
+                i += 2u64
+                while i < bs.len && !(bs[i] >= 0x40u8 && bs[i] <= 0x7Eu8) {
+                    i += 1u64
+                }
+                if i < bs.len { i += 1u64 }
+            } else if nxt == ']' {
+                i += 2u64
+                let done = false
+                while i < bs.len && !done {
+                    if bs[i] == 0x07u8 {
+                        i += 1u64
+                        done = true
+                    } else if bs[i] == 0x1Bu8 && i + 1u64 < bs.len && bs[i + 1u64] == '\\' {
+                        i += 2u64
+                        done = true
+                    } else {
+                        i += 1u64
+                    }
+                }
+            } else {
+                i += 2u64
+            }
+        } else if b == '\n' {
+            row += 1u64
+            col = 0u64
+            i += 1u64
+        } else if b == '\r' {
+            col = 0u64
+            i += 1u64
+        } else if b < 0x20u8 || b == 0x7Fu8 || is_utf8_cont(b) {
+            i += 1u64
+        } else {
+            col += 1u64
+            if col >= cols {
+                row += 1u64
+                col = 0u64
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn push_dec_u64(mut buf: std.bytes.Bytes, val: u64) {
+    if val == 0u64 {
+        buf.push_byte('0')
+        return
+    }
+    let digits: Vec<u8> = []
+    let n = val
+    while n > 0u64 {
+        digits.push(((n % 10u64) + 48u64).to_u8())
+        n /= 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        buf.push_byte(digits[i])
+    }
+}
+
+priv fn push_slice(mut buf: std.bytes.Bytes, bs: [u8]) {
+    for byte in bs {
+        buf.push_byte(byte)
+    }
+}
+
+priv fn push_esc_num(mut buf: std.bytes.Bytes, n: u64, suffix: u8) {
+    buf.push_byte(0x1Bu8)
+    buf.push_byte('[')
+    push_dec_u64(mut buf, n)
+    buf.push_byte(suffix)
+}
+
+/// Snapshot describing a single inline prompt, edit buffer, and completion overlay frame.
+pub struct RenderFrame {
+    pub prompt: osh.core.ByteStr
+    pub line: osh.core.ByteStr
+    pub cursor_byte: u64
+    pub menu_rows: Vec<osh.core.ByteStr>
+    pub term_cols: u64
+    pub always_last_prompt: bool
+}
+
+/// Strictly inline ANSI renderer: redraws prompt/line/menu relative to the current cursor row
+/// using `\r`, `\x1b[nA`, and `\x1b[J`, and NEVER clears the terminal screen.
+pub struct InlineRenderer {
+    pub prev_cursor_row: u64
+    pub prev_end_row: u64
+    pub rendered: bool
+}
+
+pub fn InlineRenderer.new() -> InlineRenderer {
+    InlineRenderer {
+        prev_cursor_row: 0u64,
+        prev_end_row: 0u64,
+        rendered: false,
+    }
+}
+
+pub fn InlineRenderer.reset(mut r: InlineRenderer) {
+    r.prev_cursor_row = 0u64
+    r.prev_end_row = 0u64
+    r.rendered = false
+}
+
+/// Builds ANSI bytes for an inline redisplay frame (never emits full-screen clear `\x1b[2J` or `\x1b[H`).
+pub fn InlineRenderer.build_redisplay(mut r: InlineRenderer, frame: RenderFrame) -> std.bytes.Bytes {
+    let cols = if frame.term_cols == 0u64 { 80u64 } else { frame.term_cols }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+
+    if r.rendered && r.prev_cursor_row > 0u64 {
+        push_esc_num(mut out, r.prev_cursor_row, 'A')
+    }
+    // Move to column 0 and erase only from the prompt line downward.
+    out.push_byte('\r')
+    out.push_byte(0x1Bu8)
+    out.push_byte('[')
+    out.push_byte('J')
+
+    let prompt_bs = frame.prompt.as_slice()
+    let line_bs = frame.line.as_slice()
+    push_slice(mut out, prompt_bs)
+    push_slice(mut out, line_bs)
+
+    let cpos = if frame.cursor_byte > line_bs.len { line_bs.len } else { frame.cursor_byte }
+    let cursor_row = 0u64
+    let cursor_col = 0u64
+    advance_pos(prompt_bs, cols, mut cursor_row, mut cursor_col)
+    advance_pos(line_bs[0..cpos], cols, mut cursor_row, mut cursor_col)
+
+    let end_row = cursor_row
+    let end_col = cursor_col
+    advance_pos(line_bs[cpos..line_bs.len], cols, mut end_row, mut end_col)
+
+    for mrow in frame.menu_rows {
+        out.push_byte('\r')
+        out.push_byte('\n')
+        end_row += 1u64
+        end_col = 0u64
+        let mbs = mrow.as_slice()
+        push_slice(mut out, mbs)
+        advance_pos(mbs, cols, mut end_row, mut end_col)
+    }
+
+    if frame.always_last_prompt || frame.menu_rows.len() == 0u64 {
+        if end_row > cursor_row {
+            push_esc_num(mut out, end_row - cursor_row, 'A')
+        }
+        out.push_byte('\r')
+        if cursor_col > 0u64 {
+            push_esc_num(mut out, cursor_col, 'C')
+        }
+        r.prev_cursor_row = cursor_row
+    } else {
+        r.prev_cursor_row = end_row
+    }
+    r.prev_end_row = end_row
+    r.rendered = true
+    out
+}
+
+/// Builds bytes to commit an accepted line and move to a fresh prompt line.
+pub fn InlineRenderer.finish_line(mut r: InlineRenderer) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    out.push_byte('\r')
+    out.push_byte('\n')
+    r.reset()
+    out
+}
+
+/// Writes `data` completely to `fd`.
+pub fn write_all_fd(fd: i32, data: [u8]) needs { osh.sys.FdIo } {
+    let off = 0u64
+    while off < data.len {
+        let written = try {
+            osh.sys.FdIo.write(fd, data[off..data.len])?
+        } catch {
+            _ => return
+        }
+        if written == 0u64 { return }
+        off += written
+    }
+}
+
+/// Performs an inline terminal redisplay to `out_fd`.
+pub fn InlineRenderer.redisplay(mut r: InlineRenderer, out_fd: i32, frame: RenderFrame) needs { osh.sys.FdIo } {
+    let bytes = r.build_redisplay(frame)
+    write_all_fd(out_fd, bytes.view_of())
+}

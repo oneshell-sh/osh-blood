@@ -949,3 +949,90 @@ int32_t osh_sys_pty_setup_ctty(int32_t slave_fd) {
     }
     return EINTR;
 }
+
+/* Polls multiple descriptors encoded as packed 32-bit little-endian integers in
+ * `fds_le` (length = fd_count * 4). Writes per-fd readiness bitmask into
+ * `out_ready` (1 = POLLIN, 2 = POLLHUP, 4 = POLLERR/POLLNVAL). */
+int32_t osh_sys_poll_multi(
+    const uint8_t *fds_le, uint64_t fds_len,
+    int32_t timeout_ms,
+    uint8_t *out_ready, uint64_t out_cap,
+    uint64_t *out_ready_count
+) {
+    if (out_ready_count == NULL) return EINVAL;
+    *out_ready_count = 0;
+    if ((fds_len % 4) != 0) return EINVAL;
+    uint64_t count = fds_len / 4;
+    if (count == 0) {
+        if (timeout_ms > 0) {
+            int rc;
+            for (;;) {
+                rc = poll(NULL, 0, timeout_ms);
+                if (rc < 0 && errno == EINTR) {
+                    if (atomic_load_explicit(&g_pending_signals, memory_order_acquire) != 0) {
+                        return EINTR;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (rc < 0) return errno;
+        }
+        return 0;
+    }
+    if (fds_le == NULL || out_ready == NULL || out_cap < count) return EINVAL;
+    memset(out_ready, 0, (size_t)count);
+
+    struct pollfd stack_pfds[64];
+    struct pollfd *pfds = stack_pfds;
+    int heap_alloc = 0;
+    if (count > 64) {
+        pfds = (struct pollfd *)calloc((size_t)count, sizeof(struct pollfd));
+        if (pfds == NULL) return ENOMEM;
+        heap_alloc = 1;
+    }
+
+    for (uint64_t i = 0; i < count; ++i) {
+        uint32_t raw = (uint32_t)fds_le[i * 4]
+            | ((uint32_t)fds_le[i * 4 + 1] << 8)
+            | ((uint32_t)fds_le[i * 4 + 2] << 16)
+            | ((uint32_t)fds_le[i * 4 + 3] << 24);
+        int32_t fd = 0;
+        memcpy(&fd, &raw, sizeof(fd));
+        pfds[i].fd = (int)fd;
+        pfds[i].events = POLLIN | POLLHUP | POLLERR;
+        pfds[i].revents = 0;
+    }
+
+    int rc;
+    for (;;) {
+        rc = poll(pfds, (nfds_t)count, timeout_ms);
+        if (rc < 0 && errno == EINTR) {
+            if (atomic_load_explicit(&g_pending_signals, memory_order_acquire) != 0) {
+                if (heap_alloc) free(pfds);
+                return EINTR;
+            }
+            continue;
+        }
+        break;
+    }
+    if (rc < 0) {
+        int err = errno;
+        if (heap_alloc) free(pfds);
+        return err;
+    }
+
+    uint64_t ready_count = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        short rev = pfds[i].revents;
+        uint8_t flags = 0;
+        if (rev & POLLIN) flags |= 1;
+        if (rev & POLLHUP) flags |= 2;
+        if (rev & (POLLERR | POLLNVAL)) flags |= 4;
+        out_ready[i] = flags;
+        if (flags != 0) ++ready_count;
+    }
+    *out_ready_count = ready_count;
+    if (heap_alloc) free(pfds);
+    return 0;
+}

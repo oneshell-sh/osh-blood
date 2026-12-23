@@ -1,0 +1,364 @@
+namespace osh.zle
+
+/// Result of a single interactive `ZleEditor.read_line` session.
+@derive(Eq, Show)
+pub enum EditOutcome {
+    Submit(osh.core.ByteStr)
+    Eof
+    Interrupted
+    IoError(osh.sys.SysError)
+}
+
+/// Simple in-memory command history navigator.
+pub struct HistoryList {
+    pub entries: Vec<osh.core.ByteStr>
+    cursor: Option<u64>
+    saved_line: osh.core.ByteStr
+}
+
+pub fn HistoryList.new() -> HistoryList {
+    HistoryList {
+        entries: [],
+        cursor: .None,
+        saved_line: osh.core.ByteStr.empty(),
+    }
+}
+
+pub fn HistoryList.push(mut h: HistoryList, line: osh.core.ByteStr) {
+    if line.is_empty() { return }
+    if h.entries.len() > 0u64 && h.entries[h.entries.len() - 1u64] == line {
+        return
+    }
+    h.entries.push(line.clone())
+}
+
+pub fn HistoryList.reset_nav(mut h: HistoryList) {
+    h.cursor = .None
+    h.saved_line = osh.core.ByteStr.empty()
+}
+
+pub fn HistoryList.prev(mut h: HistoryList, cur_line: osh.core.ByteStr) -> Option<osh.core.ByteStr> {
+    let n = h.entries.len()
+    if n == 0u64 { return .None }
+    match h.cursor {
+        .None => {
+            h.saved_line = cur_line.clone()
+            let idx = n - 1u64
+            h.cursor = .Some(idx)
+            .Some(h.entries[idx].clone())
+        },
+        .Some(idx) => {
+            if idx == 0u64 { return .None }
+            let next_idx = idx - 1u64
+            h.cursor = .Some(next_idx)
+            .Some(h.entries[next_idx].clone())
+        },
+    }
+}
+
+pub fn HistoryList.next(mut h: HistoryList) -> Option<osh.core.ByteStr> {
+    match h.cursor {
+        .None => .None,
+        .Some(idx) => {
+            if idx + 1u64 < h.entries.len() {
+                let next_idx = idx + 1u64
+                h.cursor = .Some(next_idx)
+                .Some(h.entries[next_idx].clone())
+            } else {
+                h.cursor = .None
+                let saved = h.saved_line.clone()
+                h.saved_line = osh.core.ByteStr.empty()
+                .Some(move saved)
+            }
+        },
+    }
+}
+
+/// Configuration for `ZleEditor`.
+pub struct ZleConfig {
+    pub prompt: osh.core.ByteStr
+    pub in_fd: i32
+    pub out_fd: i32
+    pub default_cols: u64
+    pub always_last_prompt: bool
+    pub vi_mode: bool
+}
+
+pub fn ZleConfig.default_for(prompt: str) -> ZleConfig {
+    ZleConfig {
+        prompt: osh.core.ByteStr.from_str(prompt),
+        in_fd: 0,
+        out_fd: 1,
+        default_cols: 80u64,
+        always_last_prompt: true,
+        vi_mode: false,
+    }
+}
+
+/// Interactive line editor driving `LineBuffer`, `CompMenu`, `InlineRenderer`, and `KeyDecoder`
+/// over `osh.sys.TtyOps` and `osh.sys.FdIo`.
+pub struct ZleEditor {
+    pub buf: LineBuffer
+    pub menu: CompMenu
+    pub history: HistoryList
+    pub renderer: InlineRenderer
+    pub decoder: KeyDecoder
+    pub config: ZleConfig
+}
+
+pub fn ZleEditor.new(config: ZleConfig) -> ZleEditor {
+    let buf = LineBuffer.new()
+    if config.vi_mode { buf.mode = .ViInsert }
+    let menu = CompMenu.new()
+    menu.always_last_prompt = config.always_last_prompt
+    ZleEditor {
+        buf: move buf,
+        menu: move menu,
+        history: HistoryList.new(),
+        renderer: InlineRenderer.new(),
+        decoder: KeyDecoder.new(),
+        config: ZleConfig {
+            prompt: config.prompt.clone(),
+            in_fd: config.in_fd,
+            out_fd: config.out_fd,
+            default_cols: config.default_cols,
+            always_last_prompt: config.always_last_prompt,
+            vi_mode: config.vi_mode,
+        },
+    }
+}
+
+pub fn ZleEditor.current_frame(e: ZleEditor, term_cols: u64) -> RenderFrame {
+    let cols = if term_cols == 0u64 { e.config.default_cols } else { term_cols }
+    RenderFrame {
+        prompt: e.config.prompt.clone(),
+        line: e.buf.text_str(),
+        cursor_byte: e.buf.cursor,
+        menu_rows: e.menu.render_rows(cols),
+        term_cols: cols,
+        always_last_prompt: e.config.always_last_prompt,
+    }
+}
+
+pub fn ZleEditor.open_completion_groups(
+    mut e: ZleEditor,
+    word_start: u64,
+    word_end: u64,
+    groups: Vec<CompMenuGroup>,
+    initial_select: Option<u64>,
+) {
+    e.menu.open_groups(mut e.buf, word_start, word_end, groups, initial_select)
+}
+
+pub fn ZleEditor.trigger_completions(mut e: ZleEditor, word_start: u64, items: Vec<CompMenuItem>) {
+    e.menu.trigger_items(mut e.buf, word_start, items)
+}
+
+priv fn handle_vi_normal_key(mut e: ZleEditor, key: Key) -> Option<EditOutcome> {
+    match key {
+        .Char('h') => e.buf.move_left(),
+        .Char('l') => e.buf.move_right(),
+        .Char('0') => e.buf.move_home(),
+        .Char('^') => e.buf.move_home(),
+        .Char('$') => e.buf.move_end(),
+        .Char('b') => e.buf.move_word_left(),
+        .Char('w') => e.buf.move_word_right(),
+        .Char('i') => e.buf.vi_enter_insert(),
+        .Char('a') => e.buf.vi_append(),
+        .Char('I') => { e.buf.move_home(); e.buf.vi_enter_insert() },
+        .Char('A') => { e.buf.move_end(); e.buf.vi_append() },
+        .Char('x') => { let _ = e.buf.delete_char() },
+        .Char('D') => { let _ = e.buf.kill_to_end() },
+        .Char('p') => { let _ = e.buf.yank() },
+        .Char('u') => { let _ = e.buf.undo() },
+        .Char('k') => {
+            if e.history.prev(e.buf.text_str()) is .Some(prev) {
+                e.buf.set_text_and_cursor(prev.as_slice(), prev.len())
+            }
+        },
+        .Char('j') => {
+            if e.history.next() is .Some(nxt) {
+                e.buf.set_text_and_cursor(nxt.as_slice(), nxt.len())
+            }
+        },
+        .Enter => {
+            e.history.reset_nav()
+            return .Some(.Submit(e.buf.text_str()))
+        },
+        .Ctrl('c') => {
+            e.history.reset_nav()
+            e.buf.clear()
+            return .Some(.Interrupted)
+        },
+        .Ctrl('d') => {
+            if e.buf.is_empty() { return .Some(.Eof) }
+        },
+        _ => (),
+    }
+    .None
+}
+
+/// Processes a single decoded key event purely against editor state (testable without a TTY).
+pub fn ZleEditor.handle_key(mut e: ZleEditor, key: Key, term_cols: u64) -> Option<EditOutcome> {
+    let cols = if term_cols == 0u64 { e.config.default_cols } else { term_cols }
+    if e.menu.is_active() {
+        match key {
+            .Tab => { let _ = e.menu.cycle(mut e.buf, 1i64); return .None },
+            .BackTab => { let _ = e.menu.cycle(mut e.buf, -1i64); return .None },
+            .Right => { let _ = e.menu.cycle(mut e.buf, 1i64); return .None },
+            .Left => { let _ = e.menu.cycle(mut e.buf, -1i64); return .None },
+            .Down => { let _ = e.menu.move_vertical(mut e.buf, 1i64, cols); return .None },
+            .Up => { let _ = e.menu.move_vertical(mut e.buf, -1i64, cols); return .None },
+            .Esc => { e.menu.cancel(mut e.buf); return .None },
+            .Ctrl('g') => { e.menu.cancel(mut e.buf); return .None },
+            .Enter => {
+                if e.menu.is_selecting() {
+                    e.menu.accept()
+                    return .None
+                }
+                e.menu.clear()
+            },
+            .Ctrl('c') => {
+                e.menu.cancel(mut e.buf)
+                e.history.reset_nav()
+                e.buf.clear()
+                return .Some(.Interrupted)
+            },
+            _ => e.menu.clear(),
+        }
+    }
+    if e.buf.mode == .ViNormal {
+        return handle_vi_normal_key(mut e, key)
+    }
+    match key {
+        .Enter => {
+            e.history.reset_nav()
+            .Some(.Submit(e.buf.text_str()))
+        },
+        .Esc => {
+            if e.buf.mode == .ViInsert {
+                e.buf.vi_enter_normal()
+            }
+            .None
+        },
+        .Char(cp) => { e.buf.insert_codepoint(cp); .None },
+        .Backspace => { let _ = e.buf.backspace(); .None },
+        .Delete => { let _ = e.buf.delete_char(); .None },
+        .Left => { e.buf.move_left(); .None },
+        .Right => { e.buf.move_right(); .None },
+        .Home => { e.buf.move_home(); .None },
+        .End => { e.buf.move_end(); .None },
+        .Up => {
+            if e.history.prev(e.buf.text_str()) is .Some(prev) {
+                e.buf.set_text_and_cursor(prev.as_slice(), prev.len())
+            }
+            .None
+        },
+        .Down => {
+            if e.history.next() is .Some(nxt) {
+                e.buf.set_text_and_cursor(nxt.as_slice(), nxt.len())
+            }
+            .None
+        },
+        .Ctrl('a') => { e.buf.move_home(); .None },
+        .Ctrl('e') => { e.buf.move_end(); .None },
+        .Ctrl('b') => { e.buf.move_left(); .None },
+        .Ctrl('f') => { e.buf.move_right(); .None },
+        .Ctrl('k') => { let _ = e.buf.kill_to_end(); .None },
+        .Ctrl('u') => { let _ = e.buf.kill_to_start(); .None },
+        .Ctrl('w') => { let _ = e.buf.delete_word_back(); .None },
+        .Ctrl('y') => { let _ = e.buf.yank(); .None },
+        .Ctrl('t') => { let _ = e.buf.transpose_chars(); .None },
+        .Ctrl('_') => { let _ = e.buf.undo(); .None },
+        .Ctrl('p') => {
+            if e.history.prev(e.buf.text_str()) is .Some(prev) {
+                e.buf.set_text_and_cursor(prev.as_slice(), prev.len())
+            }
+            .None
+        },
+        .Ctrl('n') => {
+            if e.history.next() is .Some(nxt) {
+                e.buf.set_text_and_cursor(nxt.as_slice(), nxt.len())
+            }
+            .None
+        },
+        .Ctrl('d') => {
+            if e.buf.is_empty() { .Some(.Eof) }
+            else { let _ = e.buf.delete_char(); .None }
+        },
+        .Ctrl('c') => {
+            e.history.reset_nav()
+            e.buf.clear()
+            .Some(.Interrupted)
+        },
+        .Alt('b') => { e.buf.move_word_left(); .None },
+        .Alt('f') => { e.buf.move_word_right(); .None },
+        .Alt('y') => { let _ = e.buf.redo(); .None },
+        _ => .None,
+    }
+}
+
+priv fn active_term_cols(e: ZleEditor) -> u64 needs { osh.sys.TtyOps } {
+    match osh.sys.TtyOps.winsize(e.config.out_fd) {
+        .Some(sz) => sz.cols.to_u64(),
+        .None => e.config.default_cols,
+    }
+}
+
+/// Runs an interactive line-editing session with raw-mode enter/restore and inline redisplay.
+pub fn ZleEditor.read_line(mut e: ZleEditor) -> EditOutcome needs { osh.sys.FdIo, osh.sys.TtyOps } {
+    let saved = try {
+        osh.sys.TtyOps.raw_mode_enter(e.config.in_fd)?
+    } catch {
+        err => return .IoError(err)
+    }
+    defer {
+        let _ = try { osh.sys.TtyOps.raw_mode_restore(e.config.in_fd, saved)? } catch { _ => () }
+    }
+    e.buf.clear()
+    e.menu.clear()
+    e.renderer.reset()
+    let cols = active_term_cols(e)
+    e.renderer.redisplay(e.config.out_fd, e.current_frame(cols))
+
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
+    loop {
+        let n = try {
+            osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))?
+        } catch {
+            err => return .IoError(err)
+        }
+        if n == 0u64 {
+            if e.decoder.has_pending() {
+                while e.decoder.next_key_flush() is .Some(k) {
+                    if e.handle_key(k, cols) is .Some(outcome) {
+                        let nl = e.renderer.finish_line()
+                        write_all_fd(e.config.out_fd, nl.view_of())
+                        return outcome
+                    }
+                }
+            }
+            if e.buf.is_empty() {
+                let nl = e.renderer.finish_line()
+                write_all_fd(e.config.out_fd, nl.view_of())
+                return .Eof
+            }
+            let nl = e.renderer.finish_line()
+            write_all_fd(e.config.out_fd, nl.view_of())
+            return .Submit(e.buf.text_str())
+        }
+        e.decoder.feed(read_buf.view_of()[0..n])
+        cols = active_term_cols(e)
+        while e.decoder.next_key() is .Some(k) {
+            if e.handle_key(k, cols) is .Some(outcome) {
+                if outcome is .Submit(line) {
+                    e.history.push(line.clone())
+                }
+                let nl = e.renderer.finish_line()
+                write_all_fd(e.config.out_fd, nl.view_of())
+                return outcome
+            }
+        }
+        e.renderer.redisplay(e.config.out_fd, e.current_frame(cols))
+    }
+}

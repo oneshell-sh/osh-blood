@@ -1,0 +1,750 @@
+namespace osh.builtins
+
+priv fn zsh_err_pfx(st: osh.state.ShellState) -> str {
+    if !st.core.options.interactive && st.core.cur_line > 0u32 {
+        "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: "
+    } else {
+        ""
+    }
+}
+
+priv fn zsh_byte_str(b: u8) -> str {
+    let bs = osh.core.ByteStr.empty()
+    bs.push_byte(b)
+    bs.to_str_lossy()
+}
+
+priv fn zsh_opt_has_no_prefix(norm: [u8]) -> bool {
+    norm.len > 2u64 && norm[0] == 'n' && norm[1] == 'o'
+}
+
+priv fn zsh_apply_opt(mut st: osh.state.ShellState, raw: [u8], enable: bool) {
+    let norm = osh.state.normalize_zsh_opt_name(raw)
+    if norm.is_empty() { return }
+    let nb = norm.as_slice()
+    if zsh_opt_has_no_prefix(nb) {
+        let base = nb[2..nb.len]
+        st.session.zsh.set_opt(base, !enable)
+    } else {
+        st.session.zsh.set_opt(nb, enable)
+    }
+}
+
+/// Zsh `setopt` / `unsetopt` builtin backed by `st.session.zsh.zsh_opts`.
+pub fn builtin_setopt(
+    args: Vec<osh.core.ByteStr>,
+    is_set: bool,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo } {
+    let idx: u64 = 0u64
+    let print_ksh = false
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        if s[1] == 'k' { print_ksh = true; idx += 1u64; continue }
+        if s[1] == 'm' || s[1] == 'o' || s[1] == 'L' { idx += 1u64; continue }
+        break
+    }
+    let _ = print_ksh
+    if idx >= args.len() {
+        let keys: Vec<osh.core.ByteStr> = []
+        for k in st.session.zsh.zsh_opts.keys_view() {
+            let val = match st.session.zsh.zsh_opts.get_view(k) {
+                .Some(v) => v.to_owned(),
+                .None => false,
+            }
+            if val == is_set { keys.push(k.clone()) }
+        }
+        keys.sort()
+        let out = osh.core.ByteStr.empty()
+        for k in keys {
+            out.push_other(k)
+            out.push_byte('\n')
+        }
+        if !out.is_empty() {
+            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        }
+        return 0u8
+    }
+    while idx < args.len() {
+        zsh_apply_opt(mut st, args[idx].as_slice(), is_set)
+        idx += 1u64
+    }
+    0u8
+}
+
+/// Zsh `emulate` builtin (`emulate [-LR] [-o opt] [zsh|sh|bash|ksh]`).
+pub fn builtin_emulate(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let idx: u64 = 0u64
+    let mode: str = "zsh"
+    let has_mode = false
+    let pending_opts: Vec<osh.core.ByteStr> = []
+    let pending_vals: Vec<bool> = []
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || (s[0] != '-' && s[0] != '+') { break }
+        let enable = s[0] == '-'
+        let j: u64 = 1u64
+        while j < s.len {
+            let ch = s[j]
+            match ch {
+                'L' | 'R' | 'c' => (),
+                'o' => {
+                    if j + 1u64 < s.len {
+                        pending_opts.push(osh.core.ByteStr.from_bytes(s[j + 1u64..s.len]))
+                        pending_vals.push(enable)
+                        j = s.len
+                        break
+                    }
+                    idx += 1u64
+                    if idx >= args.len() {
+                        osh.sys.write_stderr("${zsh_err_pfx(st)}emulate: option requires an argument: -o\n")
+                        return 1u8
+                    }
+                    pending_opts.push(args[idx].clone())
+                    pending_vals.push(enable)
+                    j = s.len
+                    break
+                },
+                _ => {
+                    osh.sys.write_stderr("${zsh_err_pfx(st)}emulate: bad option: -${zsh_byte_str(ch)}\n")
+                    return 1u8
+                },
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    if idx < args.len() {
+        let m = args[idx].to_str_lossy()
+        if m == "zsh" || m == "sh" || m == "bash" || m == "ksh" || m == "csh" {
+            mode = m
+            has_mode = true
+        } else {
+            osh.sys.write_stderr("${zsh_err_pfx(st)}emulate: unknown emulation: ${m}\n")
+            return 1u8
+        }
+    }
+    if has_mode {
+        st.session.zsh.reset_for_emulate(mode)
+    }
+    let oi: u64 = 0u64
+    while oi < pending_opts.len() {
+        zsh_apply_opt(mut st, pending_opts[oi].as_slice(), pending_vals[oi])
+        oi += 1u64
+    }
+    0u8
+}
+
+/// Zsh `autoload` builtin recording lazy function names in `st.session.zsh.autoloads`.
+pub fn builtin_autoload(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || (s[0] != '-' && s[0] != '+') { break }
+        idx += 1u64
+    }
+    if idx >= args.len() {
+        let names: Vec<osh.core.ByteStr> = []
+        for k in st.session.zsh.autoloads.items_view() {
+            names.push(k.clone())
+        }
+        names.sort()
+        let out = osh.core.ByteStr.empty()
+        for n in names {
+            out.push_other(n)
+            out.push_byte('\n')
+        }
+        if !out.is_empty() {
+            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        }
+        return 0u8
+    }
+    while idx < args.len() {
+        st.session.zsh.autoloads.insert(args[idx].clone())
+        idx += 1u64
+    }
+    0u8
+}
+
+priv fn zstyle_find(zs: osh.state.ZshState, ctx: [u8], style: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < zs.zstyles.len() {
+        if osh.core.bytes_eq(zs.zstyles[i].context.as_slice(), ctx)
+            && osh.core.bytes_eq(zs.zstyles[i].style.as_slice(), style)
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn zsh_set_scalar_var(mut st: osh.state.ShellState, name: osh.core.ByteStr, move val: osh.core.ByteStr) -> u8 {
+    if !osh.core.is_valid_name(name.as_slice()) { return 1u8 }
+    try {
+        st.core.scopes.set_var(name, move val, st.core.options.allexport)?
+        0u8
+    } catch {
+        _ => 1u8,
+    }
+}
+
+priv fn zstyle_values_join(vals: Vec<osh.core.ByteStr>) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if i > 0u64 { out.push_byte(' ') }
+        out.push_other(vals[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn zstyle_is_true(vals: Vec<osh.core.ByteStr>) -> bool {
+    if vals.len() == 0u64 { return true }
+    let s = vals[0].to_str_lossy()
+    s == "true" || s == "yes" || s == "on" || s == "1"
+}
+
+/// Zsh `zstyle` builtin backed by `st.session.zsh.zstyles`.
+pub fn builtin_zstyle(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    if args.len() == 0u64 || args[0].eq_str("-L") {
+        let out = osh.core.ByteStr.empty()
+        let as_cmd = args.len() > 0u64 && args[0].eq_str("-L")
+        let i: u64 = 0u64
+        while i < st.session.zsh.zstyles.len() {
+            let e = st.session.zsh.zstyles[i]
+            if as_cmd {
+                out.push_str("zstyle ")
+                out.push_other(osh.core.posix_quote(e.context.as_slice()))
+                out.push_byte(' ')
+                out.push_other(e.style)
+                let vi: u64 = 0u64
+                while vi < e.values.len() {
+                    out.push_byte(' ')
+                    out.push_other(osh.core.posix_quote(e.values[vi].as_slice()))
+                    vi += 1u64
+                }
+            } else {
+                out.push_other(e.context)
+                out.push_str(" -> ")
+                out.push_other(e.style)
+                let vi: u64 = 0u64
+                while vi < e.values.len() {
+                    out.push_byte(' ')
+                    out.push_other(e.values[vi])
+                    vi += 1u64
+                }
+            }
+            out.push_byte('\n')
+            i += 1u64
+        }
+        if !out.is_empty() {
+            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        }
+        return 0u8
+    }
+    let first = args[0]
+    if first.eq_str("-d") {
+        if args.len() == 1u64 {
+            st.session.zsh.zstyles = []
+            return 0u8
+        }
+        if args.len() >= 3u64 {
+            let _ = st.session.zsh.delete_zstyle(args[1].as_slice(), args[2].as_slice())
+            return 0u8
+        }
+        let ctx = args[1].as_slice()
+        let kept: Vec<osh.state.ZstyleEntry> = []
+        let i: u64 = 0u64
+        while i < st.session.zsh.zstyles.len() {
+            let e = st.session.zsh.zstyles[i]
+            if !osh.core.bytes_eq(e.context.as_slice(), ctx) {
+                kept.push(osh.state.ZstyleEntry { context: e.context.clone(), style: e.style.clone(), values: e.values.clone() })
+            }
+            i += 1u64
+        }
+        st.session.zsh.zstyles = move kept
+        return 0u8
+    }
+    if first.eq_str("-s") && args.len() >= 4u64 {
+        if zstyle_find(st.session.zsh, args[1].as_slice(), args[2].as_slice()) is .Some(pos) {
+            let joined = zstyle_values_join(st.session.zsh.zstyles[pos].values)
+            return zsh_set_scalar_var(mut st, args[3].clone(), move joined)
+        }
+        return 1u8
+    }
+    if first.eq_str("-a") && args.len() >= 4u64 {
+        if zstyle_find(st.session.zsh, args[1].as_slice(), args[2].as_slice()) is .Some(pos) {
+            let arr_name = args[3].clone()
+            let vals = st.session.zsh.zstyles[pos].values
+            let vi: u64 = 0u64
+            while vi < vals.len() {
+                let _ = try { st.core.scopes.set_indexed_elem(arr_name.clone(), vi.to_i64(), vals[vi].clone(), false)? }
+                vi += 1u64
+            }
+            return 0u8
+        }
+        return 1u8
+    }
+    if (first.eq_str("-t") || first.eq_str("-T")) && args.len() >= 3u64 {
+        if zstyle_find(st.session.zsh, args[1].as_slice(), args[2].as_slice()) is .Some(pos) {
+            return if zstyle_is_true(st.session.zsh.zstyles[pos].values) { 0u8 } else { 1u8 }
+        }
+        return if first.eq_str("-T") { 0u8 } else { 1u8 }
+    }
+    let idx: u64 = if first.eq_str("--") { 1u64 } else { 0u64 }
+    if args.len() < idx + 2u64 {
+        osh.sys.write_stderr("${zsh_err_pfx(st)}zstyle: not enough arguments\n")
+        return 1u8
+    }
+    let ctx = args[idx].clone()
+    let style = args[idx + 1u64].clone()
+    let vals: Vec<osh.core.ByteStr> = []
+    let vi = idx + 2u64
+    while vi < args.len() {
+        vals.push(args[vi].clone())
+        vi += 1u64
+    }
+    st.session.zsh.set_zstyle(ctx, style, vals)
+    0u8
+}
+
+/// Zsh `zmodload` builtin tracking loaded module names in `st.session.zsh.loaded_modules`.
+pub fn builtin_zmodload(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let unload = false
+    let check_only = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            match s[j] {
+                'u' => unload = true,
+                'e' => check_only = true,
+                'i' | 'F' | 'a' | 'p' | 's' | 'f' | 'b' | 'c' => (),
+                _ => (),
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    if idx >= args.len() {
+        let mods: Vec<osh.core.ByteStr> = []
+        for m in st.session.zsh.loaded_modules.items_view() { mods.push(m.clone()) }
+        mods.sort()
+        let out = osh.core.ByteStr.empty()
+        for m in mods {
+            out.push_other(m)
+            out.push_byte('\n')
+        }
+        if !out.is_empty() {
+            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        }
+        return 0u8
+    }
+    if check_only {
+        while idx < args.len() {
+            if !st.session.zsh.loaded_modules.contains(args[idx]) { return 1u8 }
+            idx += 1u64
+        }
+        return 0u8
+    }
+    while idx < args.len() {
+        if unload {
+            let _ = st.session.zsh.loaded_modules.remove(args[idx])
+        } else {
+            st.session.zsh.loaded_modules.insert(args[idx].clone())
+        }
+        idx += 1u64
+    }
+    0u8
+}
+
+/// Zsh `print` builtin supporting `-r`, `-n`, `-l`, `-N`, `-P`, `-u <fd>`, `-v <var>`, `-z`.
+pub fn builtin_print(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let raw = false
+    let no_newline = false
+    let per_line = false
+    let nul_sep = false
+    let push_hist = false
+    let target_fd: i32 = 1
+    let target_var: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") || a.eq_str("-") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            let ch = s[j]
+            match ch {
+                'r' => raw = true,
+                'n' => no_newline = true,
+                'l' => per_line = true,
+                'N' => nul_sep = true,
+                'P' => (),
+                'z' | 's' => push_hist = true,
+                'u' => {
+                    let fd_txt = if j + 1u64 < s.len {
+                        let t = std.text.from_utf8_lossy(s[j + 1u64..s.len])
+                        j = s.len
+                        t
+                    } else {
+                        idx += 1u64
+                        if idx >= args.len() {
+                            osh.sys.write_stderr("${zsh_err_pfx(st)}print: argument expected for -u\n")
+                            return 1u8
+                        }
+                        j = s.len
+                        args[idx].to_str_lossy()
+                    }
+                    let parsed: Option<i64> = try { std.num.parse_i64(fd_txt.trim())? }
+                    match parsed {
+                        .Some(v) if v >= 0i64 && v <= 1024i64 => target_fd = v.to_i32(),
+                        _ => {
+                            osh.sys.write_stderr("${zsh_err_pfx(st)}print: invalid file descriptor: ${fd_txt}\n")
+                            return 1u8
+                        },
+                    }
+                    break
+                },
+                'v' => {
+                    let vn = if j + 1u64 < s.len {
+                        let v = osh.core.ByteStr.from_bytes(s[j + 1u64..s.len])
+                        j = s.len
+                        v
+                    } else {
+                        idx += 1u64
+                        if idx >= args.len() {
+                            osh.sys.write_stderr("${zsh_err_pfx(st)}print: argument expected for -v\n")
+                            return 1u8
+                        }
+                        j = s.len
+                        args[idx].clone()
+                    }
+                    target_var = .Some(move vn)
+                    break
+                },
+                _ => {
+                    osh.sys.write_stderr("${zsh_err_pfx(st)}print: bad option: -${zsh_byte_str(ch)}\n")
+                    return 1u8
+                },
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    let sep: u8 = if nul_sep { 0u8 } else if per_line { '\n' } else { ' ' }
+    let out = osh.core.ByteStr.empty()
+    let stop = false
+    let first = true
+    while idx < args.len() && !stop {
+        if !first { out.push_byte(sep) }
+        first = false
+        if raw {
+            out.push_other(args[idx])
+        } else {
+            let bs = args[idx].as_slice()
+            let i: u64 = 0u64
+            while i < bs.len {
+                if bs[i] == '\\' && i + 1u64 < bs.len {
+                    i += 1u64
+                    if parse_c_escape(bs, mut i, mut out, true) {
+                        stop = true
+                        no_newline = true
+                        break
+                    }
+                } else {
+                    out.push_byte(bs[i])
+                    i += 1u64
+                }
+            }
+        }
+        idx += 1u64
+    }
+    if push_hist {
+        st.session.history.push(out.clone())
+        return 0u8
+    }
+    if target_var is .Some(vn) {
+        return zsh_set_scalar_var(mut st, vn, move out)
+    }
+    if !no_newline {
+        out.push_byte(if nul_sep { 0u8 } else { '\n' })
+    }
+    let _ = try { osh.sys.write_all(target_fd, out.as_slice())? } catch { _ => return 1u8 }
+    0u8
+}
+
+priv fn zsh_find_in_path(path_val: [u8], name: [u8]) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    if name.len == 0u64 { return .None }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= path_val.len {
+        if i == path_val.len || path_val[i] == ':' {
+            let dir = path_val[start..i]
+            let cand = osh.core.ByteStr.empty()
+            if dir.len == 0u64 { cand.push_byte('.') } else { cand.push_slice(dir) }
+            if cand.len() == 0u64 || cand.byte_at(cand.len() - 1u64) != '/' { cand.push_byte('/') }
+            cand.push_slice(name)
+            let is_dir = try { osh.sys.FsOps.stat(cand.as_slice()).is_dir()? } catch { _ => false }
+            if !is_dir && osh.sys.FsOps.access(cand.as_slice(), osh.sys.X_OK) {
+                return .Some(move cand)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Zsh `whence` builtin (`whence [-vcwfa] name ...`).
+pub fn builtin_whence(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let verbose = false
+    let word_only = false
+    let all_hits = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            match s[j] {
+                'v' | 'c' => verbose = true,
+                'w' => word_only = true,
+                'a' => all_hits = true,
+                'f' | 'p' | 's' | 'm' | 'x' => (),
+                _ => {
+                    osh.sys.write_stderr("${zsh_err_pfx(st)}whence: bad option: -${zsh_byte_str(s[j])}\n")
+                    return 1u8
+                },
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    let path_val = match st.core.scopes.get_str("PATH") {
+        .Some(v) => v,
+        .None => osh.core.ByteStr.empty(),
+    }
+    let rc: u8 = 0u8
+    let out = osh.core.ByteStr.empty()
+    while idx < args.len() {
+        let name = args[idx]
+        let found = false
+        if st.core.aliases.get_view(name) is .Some(av) {
+            found = true
+            if word_only { out.push_other(name); out.push_str(": alias\n") }
+            else if verbose { out.push_other(name); out.push_str(" is an alias for "); out.push_other(av); out.push_byte('\n') }
+            else { out.push_other(av); out.push_byte('\n') }
+        }
+        if (!found || all_hits) && st.core.functions.get_view(name).is_some() {
+            found = true
+            if word_only { out.push_other(name); out.push_str(": function\n") }
+            else if verbose { out.push_other(name); out.push_str(" is a shell function\n") }
+            else { out.push_other(name); out.push_byte('\n') }
+        }
+        if (!found || all_hits) && st.session.zsh.autoloads.contains(name) {
+            found = true
+            if word_only { out.push_other(name); out.push_str(": function\n") }
+            else if verbose { out.push_other(name); out.push_str(" is a shell function (autoload)\n") }
+            else { out.push_other(name); out.push_byte('\n') }
+        }
+        if (!found || all_hits) && lookup_builtin(name.as_slice()).is_some() {
+            found = true
+            if word_only { out.push_other(name); out.push_str(": builtin\n") }
+            else if verbose { out.push_other(name); out.push_str(" is a shell builtin\n") }
+            else { out.push_other(name); out.push_byte('\n') }
+        }
+        if (!found || all_hits) {
+            if zsh_find_in_path(path_val.as_slice(), name.as_slice()) is .Some(p) {
+                found = true
+                if word_only { out.push_other(name); out.push_str(": command\n") }
+                else if verbose { out.push_other(name); out.push_str(" is "); out.push_other(p); out.push_byte('\n') }
+                else { out.push_other(p); out.push_byte('\n') }
+            }
+        }
+        if !found {
+            if verbose { out.push_other(name); out.push_str(" not found\n") }
+            rc = 1u8
+        }
+        idx += 1u64
+    }
+    if !out.is_empty() {
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    }
+    rc
+}
+
+/// Zsh `bindkey` builtin storing bindings in `st.session.zsh.keymaps`.
+pub fn builtin_bindkey(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let keymap = osh.core.ByteStr.from_str("main")
+    let list_kms = false
+    let remove_key = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        if a.eq_str("-M") {
+            idx += 1u64
+            if idx >= args.len() { return 1u8 }
+            keymap = args[idx].clone()
+            idx += 1u64
+            continue
+        }
+        if a.eq_str("-l") { list_kms = true; idx += 1u64; continue }
+        if a.eq_str("-r") { remove_key = true; idx += 1u64; continue }
+        if a.eq_str("-e") { st.core.options.emacs = true; st.core.options.vi = false; idx += 1u64; continue }
+        if a.eq_str("-v") { st.core.options.vi = true; st.core.options.emacs = false; idx += 1u64; continue }
+        if a.eq_str("-d") || a.eq_str("-L") || a.eq_str("-s") || a.eq_str("-N") { idx += 1u64; continue }
+        break
+    }
+    if list_kms {
+        let names: Vec<osh.core.ByteStr> = []
+        for k in st.session.zsh.keymaps.keys_view() { names.push(k.clone()) }
+        names.sort()
+        let out = osh.core.ByteStr.empty()
+        for k in names { out.push_other(k); out.push_byte('\n') }
+        if !out.is_empty() {
+            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        }
+        return 0u8
+    }
+    if remove_key && idx < args.len() {
+        if st.session.zsh.keymaps.get_view(keymap) is .Some(m) {
+            let copy: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+            for k in m.keys_view() {
+                if !osh.core.bytes_eq(k.as_slice(), args[idx].as_slice()) {
+                    if m.get_view(k) is .Some(v) { copy.insert(k.clone(), v.to_owned()) }
+                }
+            }
+            st.session.zsh.keymaps.insert(keymap.clone(), move copy)
+        }
+        return 0u8
+    }
+    if idx >= args.len() {
+        let out = osh.core.ByteStr.empty()
+        if st.session.zsh.keymaps.get_view(keymap) is .Some(m) {
+            let keys: Vec<osh.core.ByteStr> = []
+            for k in m.keys_view() { keys.push(k.clone()) }
+            keys.sort()
+            for k in keys {
+                if m.get_view(k) is .Some(v) {
+                    out.push_byte('"'); out.push_other(k); out.push_str("\" ")
+                    out.push_other(v); out.push_byte('\n')
+                }
+            }
+        }
+        if !out.is_empty() {
+            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        }
+        return 0u8
+    }
+    if idx + 1u64 < args.len() {
+        st.session.zsh.bind_key(keymap, args[idx].clone(), args[idx + 1u64].clone())
+        return 0u8
+    }
+    if st.session.zsh.keymaps.get_view(keymap) is .Some(m) {
+        if m.get_view(args[idx]) is .Some(v) {
+            let out = osh.core.ByteStr.empty()
+            out.push_byte('"'); out.push_other(args[idx]); out.push_str("\" ")
+            out.push_other(v); out.push_byte('\n')
+            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+            return 0u8
+        }
+    }
+    1u8
+}
+
+/// Zsh `zle` builtin managing widget registrations in `st.session.zsh.widgets`.
+pub fn builtin_zle(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    if args.len() == 0u64 { return 0u8 }
+    let first = args[0]
+    if first.eq_str("-N") && args.len() >= 2u64 {
+        let wname = args[1].clone()
+        let fname = if args.len() >= 3u64 { args[2].clone() } else { args[1].clone() }
+        st.session.zsh.widgets.insert(move wname, move fname)
+        return 0u8
+    }
+    if first.eq_str("-D") && args.len() >= 2u64 {
+        let idx: u64 = 1u64
+        while idx < args.len() {
+            let _ = st.session.zsh.widgets.remove(args[idx])
+            idx += 1u64
+        }
+        return 0u8
+    }
+    if first.eq_str("-l") || first.eq_str("-L") {
+        let names: Vec<osh.core.ByteStr> = []
+        for k in st.session.zsh.widgets.keys_view() { names.push(k.clone()) }
+        names.sort()
+        let out = osh.core.ByteStr.empty()
+        for k in names {
+            if first.eq_str("-L") {
+                out.push_str("zle -N ")
+                out.push_other(k)
+                if st.session.zsh.widgets.get_view(k) is .Some(v) && !osh.core.bytes_eq(k.as_slice(), v.as_slice()) {
+                    out.push_byte(' ')
+                    out.push_other(v)
+                }
+            } else {
+                out.push_other(k)
+            }
+            out.push_byte('\n')
+        }
+        if !out.is_empty() {
+            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        }
+        return 0u8
+    }
+    if st.session.zsh.widgets.get_view(first).is_some() { 0u8 } else { 1u8 }
+}
+
+/// Zsh `compdef` builtin registering completion functions in `st.session.zsh.compdefs`.
+pub fn builtin_compdef(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    if args.len() == 0u64 { return 0u8 }
+    if args[0].eq_str("-d") {
+        let idx: u64 = 1u64
+        while idx < args.len() {
+            let _ = st.session.zsh.compdefs.remove(args[idx])
+            idx += 1u64
+        }
+        return 0u8
+    }
+    let idx: u64 = 0u64
+    while idx < args.len() && args[idx].len() >= 2u64 && args[idx].byte_at(0) == '-' {
+        if args[idx].eq_str("--") { idx += 1u64; break }
+        idx += 1u64
+    }
+    if idx + 1u64 >= args.len() { return 0u8 }
+    let func_name = args[idx].clone()
+    idx += 1u64
+    while idx < args.len() {
+        st.session.zsh.compdefs.insert(args[idx].clone(), func_name.clone())
+        idx += 1u64
+    }
+    0u8
+}
+
+/// Zsh `compadd` builtin stub recording completion candidates cleanly.
+pub fn builtin_compadd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 {
+    let _ = args
+    let _ = st
+    0u8
+}

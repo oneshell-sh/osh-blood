@@ -1,0 +1,238 @@
+namespace osh.zle
+
+priv fn contains_subseq(hay: [u8], needle: str) -> bool {
+    let nbs = osh.core.ByteStr.from_str(needle).as_slice()
+    if nbs.len == 0u64 { return true }
+    if nbs.len > hay.len { return false }
+    let i = 0u64
+    while i + nbs.len <= hay.len {
+        let ok = true
+        let j = 0u64
+        while j < nbs.len && ok {
+            if hay[i + j] != nbs[j] { ok = false }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mk_item(ins: str, disp: str) -> CompMenuItem {
+    CompMenuItem {
+        insertion: osh.core.ByteStr.from_str(ins),
+        display: osh.core.ByteStr.from_str(disp),
+        is_dir: false,
+        no_space: false,
+    }
+}
+
+test "zle key decoder handles VT100 CSI SS3 ctrl alt and UTF-8" {
+    let d = KeyDecoder.new()
+    // ASCII + arrows + BackTab + Delete + Home/End + SS3 Up + Ctrl-A + Alt-b + UTF-8 'é' (C3 A9) + '中' (E4 B8 AD)
+    let raw = osh.core.ByteStr.from_str("a\x1b[A\x1b[B\x1b[C\x1b[D\x1b[Z\x1b[3~\x1b[H\x1b[F\x1bOA\x01\x1bb\x7f\r")
+    d.feed(raw.as_slice())
+    assert d.next_key() == .Some(.Char(97u32))
+    assert d.next_key() == .Some(.Up)
+    assert d.next_key() == .Some(.Down)
+    assert d.next_key() == .Some(.Right)
+    assert d.next_key() == .Some(.Left)
+    assert d.next_key() == .Some(.BackTab)
+    assert d.next_key() == .Some(.Delete)
+    assert d.next_key() == .Some(.Home)
+    assert d.next_key() == .Some(.End)
+    assert d.next_key() == .Some(.Up)
+    assert d.next_key() == .Some(.Ctrl('a'))
+    assert d.next_key() == .Some(.Alt(98u32))
+    assert d.next_key() == .Some(.Backspace)
+    assert d.next_key() == .Some(.Enter)
+    assert d.next_key() == .None
+
+    let ubuf: Vec<u8> = [0xC3u8, 0xA9u8, 0xE4u8, 0xB8u8, 0xADu8, 0x1Bu8]
+    let ubs = osh.core.ByteStr.empty()
+    for b in ubuf { ubs.push_byte(b) }
+    d.feed(ubs.as_slice())
+    assert d.next_key() == .Some(.Char(0x00E9u32)) // 'é'
+    assert d.next_key() == .Some(.Char(0x4E2Du32)) // '中'
+    assert d.next_key() == .None                   // partial ESC waits
+    assert d.next_key_flush() == .Some(.Esc)
+}
+
+test "zle line buffer supports UTF-8 motions kill ring undo redo and vi mode" {
+    let b = LineBuffer.new()
+    b.insert_bytes(osh.core.ByteStr.from_str("hi ").as_slice())
+    b.insert_codepoint(0x4E2Du32) // '中' (3 bytes)
+    b.insert_codepoint(0x00E9u32) // 'é' (2 bytes)
+    assert b.len() == 8u64
+    assert b.cursor == 8u64
+
+    b.move_left()
+    assert b.cursor == 6u64
+    b.move_left()
+    assert b.cursor == 3u64
+    b.move_end()
+    assert b.backspace()
+    assert b.cursor == 6u64
+    assert b.undo()
+    assert b.len() == 8u64
+    assert b.redo()
+    assert b.len() == 6u64
+
+    b.move_home()
+    assert b.kill_to_end()
+    assert b.is_empty()
+    assert b.yank()
+    assert b.len() == 6u64
+
+    b.vi_enter_normal()
+    assert b.mode == .ViNormal
+    b.vi_append()
+    assert b.mode == .ViInsert
+}
+
+test "zle completion menu handles unique LCP groups 2D navigation and cancel restore" {
+    let buf = LineBuffer.from_str("git ch")
+    let menu = CompMenu.new()
+
+    // Unique match appends trailing space automatically.
+    menu.trigger_items(mut buf, 4u64, [mk_item("checkout", "checkout")])
+    assert buf.text_str().eq_str("git checkout ")
+    assert !menu.is_active()
+
+    // Multiple matches extend LCP first without jumping into menu selection.
+    buf.set_text_and_cursor(osh.core.ByteStr.from_str("git c").as_slice(), 5u64)
+    let items: Vec<CompMenuItem> = [
+        mk_item("cherry", "cherry"),
+        mk_item("cherry-pick", "cherry-pick"),
+        mk_item("check", "check"),
+    ]
+    menu.trigger_items(mut buf, 4u64, items)
+    assert buf.text_str().eq_str("git che")
+    assert menu.is_active()
+    assert !menu.is_selecting()
+
+    // Grouped overlay with headers, 2 columns at width 24, 2D Down/Right/Left/Up navigation.
+    buf.set_text_and_cursor(osh.core.ByteStr.from_str("ls f").as_slice(), 4u64)
+    let g1 = CompMenuGroup {
+        header: osh.core.ByteStr.from_str("files:"),
+        message: osh.core.ByteStr.empty(),
+        one_per_line: false,
+        items: [
+            mk_item("file1", "file1"),
+            mk_item("file2", "file2"),
+            mk_item("file3", "file3"),
+            mk_item("file4", "file4"),
+        ],
+    }
+    menu.open_groups(mut buf, 3u64, 4u64, [move g1], .Some(0u64))
+    assert buf.text_str().eq_str("ls file1")
+    assert menu.move_vertical(mut buf, 1i64, 16u64)
+    assert buf.text_str().eq_str("ls file3") // row 0 col 0 -> row 1 col 0 (2 cols of width 7)
+    assert menu.cycle(mut buf, 1i64)
+    assert buf.text_str().eq_str("ls file4")
+    let rows = menu.render_rows(16u64)
+    assert rows.len() == 3u64 // header + 2 item rows
+    assert rows[0u64].eq_str("files:")
+    assert contains_subseq(rows[2u64].as_slice(), "\x1b[7mfile4\x1b[0m")
+
+    // Cancel restores original text and cursor.
+    menu.cancel(mut buf)
+    assert buf.text_str().eq_str("ls f")
+    assert buf.cursor == 4u64
+    assert !menu.is_active()
+}
+
+test "zle inline renderer never clears screen and keeps alwayslastprompt cursor inline" {
+    assert visible_width(osh.core.ByteStr.from_str("\x1b[32mhi\x1b[0m中").as_slice()) == 3u64
+    let r = InlineRenderer.new()
+    let frame = RenderFrame {
+        prompt: osh.core.ByteStr.from_str("zsh% "),
+        line: osh.core.ByteStr.from_str("ls f"),
+        cursor_byte: 4u64,
+        menu_rows: [
+            osh.core.ByteStr.from_str("files:"),
+            osh.core.ByteStr.from_str("file1  file2"),
+        ],
+        term_cols: 40u64,
+        always_last_prompt: true,
+    }
+    let out1 = r.build_redisplay(frame)
+    let s1 = out1.view_of()
+    // Inline erase-below only; NEVER full-screen clear or cursor-home.
+    assert contains_subseq(s1, "\x1b[J")
+    assert !contains_subseq(s1, "\x1b[2J")
+    assert !contains_subseq(s1, "\x1b[H")
+    // Repositions up 2 rows to stay on prompt line and right to col 9 (5 + 4).
+    assert contains_subseq(s1, "\x1b[2A\r\x1b[9C")
+    assert r.prev_cursor_row == 0u64
+
+    let out2 = r.build_redisplay(RenderFrame {
+        prompt: osh.core.ByteStr.from_str("zsh% "),
+        line: osh.core.ByteStr.from_str("ls file1"),
+        cursor_byte: 8u64,
+        menu_rows: [],
+        term_cols: 40u64,
+        always_last_prompt: true,
+    })
+    let s2 = out2.view_of()
+    assert !contains_subseq(s2, "\x1b[2J")
+    assert !contains_subseq(s2, "\x1b[H")
+    assert contains_subseq(s2, "\r\x1b[J")
+}
+
+test "zle editor drives typing history completion accept cancel and mock read_line" {
+    let ed = ZleEditor.new(ZleConfig.default_for("% "))
+    ed.history.push(osh.core.ByteStr.from_str("echo old"))
+    assert ed.handle_key(.Up, 80u64) == .None
+    assert ed.buf.text_str().eq_str("echo old")
+    assert ed.handle_key(.Down, 80u64) == .None
+    assert ed.buf.is_empty()
+
+    assert ed.handle_key(.Char('g'), 80u64) == .None
+    assert ed.handle_key(.Char('i'), 80u64) == .None
+    assert ed.handle_key(.Char('t'), 80u64) == .None
+    ed.trigger_completions(0u64, [mk_item("git-a", "git-a"), mk_item("git-b", "git-b")])
+    assert ed.menu.is_active()
+    // Move down/tab then Enter accepts selection without submitting line.
+    assert ed.handle_key(.Tab, 80u64) == .None
+    assert ed.handle_key(.Enter, 80u64) == .None
+    assert !ed.menu.is_active()
+    assert ed.buf.text_str().eq_str("git-a")
+    // Second Enter submits.
+    match ed.handle_key(.Enter, 80u64) {
+        .Some(.Submit(line)) => assert line.eq_str("git-a"),
+        _ => assert false,
+    }
+
+    // End-to-end read_line over real pipes with TtyOps.Null (zero TTY required).
+    provide { osh.sys.OshSysRaw, osh.sys.FdIo.Live, osh.sys.TtyOps.Null } {
+        let in_p = osh.sys.FdIo.pipe(true)?
+        let out_p = osh.sys.FdIo.pipe(true)?
+        let _ = osh.sys.FdIo.write(in_p.write_fd, osh.core.ByteStr.from_str("ok\r").as_slice())?
+        osh.sys.FdIo.close(in_p.write_fd)?
+        let cfg = ZleConfig {
+            prompt: osh.core.ByteStr.from_str("> "),
+            in_fd: in_p.read_fd,
+            out_fd: out_p.write_fd,
+            default_cols: 80u64,
+            always_last_prompt: true,
+            vi_mode: false,
+        }
+        let ed2 = ZleEditor.new(cfg)
+        let outcome = ed2.read_line()
+        osh.sys.FdIo.close(in_p.read_fd)?
+        osh.sys.FdIo.close(out_p.write_fd)?
+        match outcome {
+            .Submit(line) => assert line.eq_str("ok"),
+            _ => assert false,
+        }
+        let cap_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(1024u64)
+        let n = osh.sys.FdIo.read(out_p.read_fd, mut cap_buf.slice_mut(0u64, 1024u64))?
+        osh.sys.FdIo.close(out_p.read_fd)?
+        let captured = cap_buf.view_of()[0..n]
+        assert n > 0u64
+        assert contains_subseq(captured, "\x1b[J")
+        assert !contains_subseq(captured, "\x1b[2J")
+        assert !contains_subseq(captured, "\x1b[H")
+    }
+}

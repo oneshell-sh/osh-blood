@@ -1,0 +1,462 @@
+namespace osh.zle
+
+/// Single candidate entry in a structured completion overlay menu.
+pub struct CompMenuItem {
+    pub insertion: osh.core.ByteStr
+    pub display: osh.core.ByteStr
+    pub is_dir: bool
+    pub no_space: bool
+}
+
+/// Logical completion group with optional header, diagnostic message, and layout hint.
+pub struct CompMenuGroup {
+    pub header: osh.core.ByteStr
+    pub message: osh.core.ByteStr
+    pub one_per_line: bool
+    pub items: Vec<CompMenuItem>
+}
+
+priv enum VisualRow {
+    Text(osh.core.ByteStr)
+    Items { col_width: u64, indices: Vec<u64> }
+}
+
+priv const MAX_MENU_ROWS: u64 = 12u64
+
+/// Grouped multi-column completion overlay menu for `alwayslastprompt` with 2D arrow navigation.
+pub struct CompMenu {
+    word_start: u64
+    word_end: u64
+    orig_text: osh.core.ByteStr
+    orig_cursor: u64
+    groups: Vec<CompMenuGroup>
+    flat_items: Vec<CompMenuItem>
+    pub selected: Option<u64>
+    pub show_list: bool
+    pub always_last_prompt: bool
+}
+
+pub fn CompMenu.new() -> CompMenu {
+    CompMenu {
+        word_start: 0u64,
+        word_end: 0u64,
+        orig_text: osh.core.ByteStr.empty(),
+        orig_cursor: 0u64,
+        groups: [],
+        flat_items: [],
+        selected: .None,
+        show_list: false,
+        always_last_prompt: true,
+    }
+}
+
+pub fn CompMenu.clear(mut m: CompMenu) {
+    m.groups.clear()
+    m.flat_items.clear()
+    m.selected = .None
+    m.show_list = false
+    m.orig_text = osh.core.ByteStr.empty()
+    m.orig_cursor = 0u64
+}
+
+priv fn menu_has_text_rows(m: CompMenu) -> bool {
+    for g in m.groups {
+        if !g.header.is_empty() || !g.message.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn CompMenu.is_active(m: CompMenu) -> bool {
+    m.show_list && (m.flat_items.len() > 0u64 || menu_has_text_rows(m))
+}
+
+pub fn CompMenu.has_items(m: CompMenu) -> bool {
+    m.flat_items.len() > 0u64
+}
+
+pub fn CompMenu.is_selecting(m: CompMenu) -> bool {
+    m.selected is .Some(_)
+}
+
+pub fn CompMenu.accept(mut m: CompMenu) {
+    m.clear()
+}
+
+pub fn CompMenu.cancel(mut m: CompMenu, mut buf: LineBuffer) {
+    if m.flat_items.len() > 0u64 {
+        buf.set_text_and_cursor(m.orig_text.as_slice(), m.orig_cursor)
+    }
+    m.clear()
+}
+
+priv fn clone_item(item: CompMenuItem) -> CompMenuItem {
+    CompMenuItem {
+        insertion: item.insertion.clone(),
+        display: item.display.clone(),
+        is_dir: item.is_dir,
+        no_space: item.no_space,
+    }
+}
+
+priv fn clone_group(g: CompMenuGroup) -> CompMenuGroup {
+    let items: Vec<CompMenuItem> = []
+    for it in g.items {
+        items.push(clone_item(it))
+    }
+    CompMenuGroup {
+        header: g.header.clone(),
+        message: g.message.clone(),
+        one_per_line: g.one_per_line,
+        items: move items,
+    }
+}
+
+/// Computes the longest common byte prefix shared by all completion insertions.
+pub fn longest_common_prefix(items: Vec<CompMenuItem>) -> osh.core.ByteStr {
+    if items.len() == 0u64 {
+        return osh.core.ByteStr.empty()
+    }
+    let first = items[0u64].insertion.as_slice()
+    let lcp_len = first.len
+    let i = 1u64
+    while i < items.len() {
+        let cur = items[i].insertion.as_slice()
+        let max_k = if cur.len < lcp_len { cur.len } else { lcp_len }
+        let k = 0u64
+        while k < max_k && first[k] == cur[k] {
+            k += 1u64
+        }
+        lcp_len = k
+        i += 1u64
+    }
+    osh.core.ByteStr.from_bytes(first[0..lcp_len])
+}
+
+priv fn apply_selected(mut m: CompMenu, mut buf: LineBuffer) {
+    match m.selected {
+        .Some(idx) => {
+            if idx < m.flat_items.len() {
+                let rep = m.flat_items[idx].insertion.clone()
+                buf.replace_range(m.word_start, m.word_end, rep.as_slice())
+                m.word_end = m.word_start + rep.len()
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Opens a pre-grouped completion overlay (e.g. from `compdef`/`zstyle` menu providers).
+pub fn CompMenu.open_groups(
+    mut m: CompMenu,
+    mut buf: LineBuffer,
+    word_start: u64,
+    word_end: u64,
+    groups: Vec<CompMenuGroup>,
+    initial_select: Option<u64>,
+) {
+    m.word_start = word_start
+    m.word_end = word_end
+    m.orig_text = buf.text_str()
+    m.orig_cursor = buf.cursor
+    let flat: Vec<CompMenuItem> = []
+    let saved_groups: Vec<CompMenuGroup> = []
+    for g in groups {
+        for it in g.items {
+            flat.push(clone_item(it))
+        }
+        saved_groups.push(clone_group(g))
+    }
+    m.groups = move saved_groups
+    m.selected = match initial_select {
+        .Some(i) => if i < flat.len() { .Some(i) } else { .None },
+        .None => .None,
+    }
+    m.flat_items = move flat
+    m.show_list = m.flat_items.len() > 0u64 || menu_has_text_rows(m)
+    if m.selected is .Some(_) {
+        apply_selected(mut m, mut buf)
+    }
+}
+
+/// Triggers completion for flat candidates: auto-inserts a single match, extends LCP first,
+/// or enters interactive menu selection immediately.
+pub fn CompMenu.trigger_items(
+    mut m: CompMenu,
+    mut buf: LineBuffer,
+    word_start: u64,
+    items: Vec<CompMenuItem>,
+) {
+    if items.len() == 0u64 {
+        m.clear()
+        return
+    }
+    let cursor = buf.cursor
+    let ws = clamp_char_boundary(buf.bytes, word_start)
+    if items.len() == 1u64 {
+        let item = items[0u64]
+        let rep = item.insertion.clone()
+        let rep_slice = rep.as_slice()
+        let ends_slash = rep_slice.len > 0u64 && rep_slice[rep_slice.len - 1u64] == '/'
+        if !item.is_dir && !item.no_space && !ends_slash {
+            rep.push_byte(' ')
+        }
+        buf.replace_range(ws, cursor, rep.as_slice())
+        m.clear()
+        return
+    }
+    let orig = buf.text_str()
+    let cur_word_len = if cursor > ws { cursor - ws } else { 0u64 }
+    let lcp = longest_common_prefix(items)
+    let cur_matches = true
+    if lcp.len() > cur_word_len {
+        let ls = lcp.as_slice()
+        let k = 0u64
+        while k < cur_word_len {
+            if buf.bytes[ws + k] != ls[k] {
+                cur_matches = false
+            }
+            k += 1u64
+        }
+    } else {
+        cur_matches = false
+    }
+    let flat: Vec<CompMenuItem> = []
+    for it in items {
+        flat.push(clone_item(it))
+    }
+    let grp = CompMenuGroup {
+        header: osh.core.ByteStr.empty(),
+        message: osh.core.ByteStr.empty(),
+        one_per_line: false,
+        items: [],
+    }
+    for it in flat {
+        grp.items.push(clone_item(it))
+    }
+    m.groups = [move grp]
+    m.flat_items = move flat
+    m.orig_text = move orig
+    m.orig_cursor = cursor
+    m.word_start = ws
+    m.show_list = true
+    if cur_matches {
+        buf.replace_range(ws, cursor, lcp.as_slice())
+        m.word_end = ws + lcp.len()
+        m.selected = .None
+        return
+    }
+    m.word_end = cursor
+    m.selected = .Some(0u64)
+    apply_selected(mut m, mut buf)
+}
+
+priv fn build_visual_rows(m: CompMenu, term_cols: u64) -> Vec<VisualRow> {
+    let cols = if term_cols == 0u64 { 80u64 } else { term_cols }
+    let rows: Vec<VisualRow> = []
+    let base_idx = 0u64
+    for g in m.groups {
+        if !g.header.is_empty() {
+            rows.push(.Text(g.header.clone()))
+        }
+        if !g.message.is_empty() {
+            rows.push(.Text(g.message.clone()))
+        }
+        let n = g.items.len()
+        if n > 0u64 {
+            let max_w = 0u64
+            for it in g.items {
+                let w = visible_width(it.display.as_slice())
+                if w > max_w { max_w = w }
+            }
+            let col_w = max_w + 2u64
+            let per_row: u64 = if g.one_per_line {
+                1u64
+            } else if col_w >= cols {
+                1u64
+            } else {
+                let fit = cols / col_w
+                if fit == 0u64 { 1u64 } else { fit }
+            }
+            let off = 0u64
+            while off < n {
+                let indices: Vec<u64> = []
+                let c = 0u64
+                while c < per_row && off + c < n {
+                    indices.push(base_idx + off + c)
+                    c += 1u64
+                }
+                rows.push(.Items { col_width: col_w, indices: move indices })
+                off += per_row
+            }
+            base_idx += n
+        }
+    }
+    rows
+}
+
+priv fn visible_window(total: u64, selected_row: Option<u64>) -> (u64, u64) {
+    if total <= MAX_MENU_ROWS {
+        return (0u64, total)
+    }
+    let sel = match selected_row {
+        .Some(r) => r,
+        .None => 0u64,
+    }
+    let half = MAX_MENU_ROWS / 2u64
+    let start = if sel > half { sel - half } else { 0u64 }
+    if start + MAX_MENU_ROWS > total {
+        start = total - MAX_MENU_ROWS
+    }
+    (start, start + MAX_MENU_ROWS)
+}
+
+/// Cycles selection horizontally (`delta > 0` forward, `delta < 0` backward).
+pub fn CompMenu.cycle(mut m: CompMenu, mut buf: LineBuffer, delta: i64) -> bool {
+    let n = m.flat_items.len()
+    if n == 0u64 { return false }
+    let next = match m.selected {
+        .Some(idx) => {
+            if delta >= 0i64 {
+                (idx + delta.to_u64()) % n
+            } else {
+                let step = (0i64 - delta).to_u64() % n
+                (idx + n - step) % n
+            }
+        },
+        .None => if delta >= 0i64 { 0u64 } else { n - 1u64 },
+    }
+    m.selected = .Some(next)
+    m.show_list = true
+    apply_selected(mut m, mut buf)
+    true
+}
+
+/// Moves selection vertically (`row_delta > 0` down, `< 0` up) across grouped columns.
+pub fn CompMenu.move_vertical(
+    mut m: CompMenu,
+    mut buf: LineBuffer,
+    row_delta: i64,
+    term_cols: u64,
+) -> bool {
+    let n = m.flat_items.len()
+    if n == 0u64 { return false }
+    let vrows = build_visual_rows(m, term_cols)
+    let item_rows: Vec<Vec<u64>> = []
+    for vr in vrows {
+        match vr {
+            .Items { indices, .. } => {
+                let copy: Vec<u64> = []
+                for idx in indices { copy.push(idx) }
+                item_rows.push(move copy)
+            },
+            .Text(_) => (),
+        }
+    }
+    let rc = item_rows.len()
+    if rc == 0u64 { return false }
+    let next = match m.selected {
+        .None => if row_delta >= 0i64 { item_rows[0u64][0u64] } else { n - 1u64 },
+        .Some(cur) => {
+            let cur_r = 0u64
+            let cur_c = 0u64
+            let found = false
+            let r = 0u64
+            while r < rc && !found {
+                let c = 0u64
+                while c < item_rows[r].len() && !found {
+                    if item_rows[r][c] == cur {
+                        cur_r = r
+                        cur_c = c
+                        found = true
+                    }
+                    c += 1u64
+                }
+                r += 1u64
+            }
+            let target_r = if row_delta >= 0i64 {
+                (cur_r + 1u64) % rc
+            } else {
+                (cur_r + rc - 1u64) % rc
+            }
+            let row = item_rows[target_r]
+            let target_c = if cur_c < row.len() { cur_c } else { row.len() - 1u64 }
+            row[target_c]
+        },
+    }
+    m.selected = .Some(next)
+    m.show_list = true
+    apply_selected(mut m, mut buf)
+    true
+}
+
+/// Renders visible completion menu rows with reverse-video highlight on the selected item.
+pub fn CompMenu.render_rows(m: CompMenu, term_cols: u64) -> Vec<osh.core.ByteStr> {
+    if !m.is_active() {
+        return []
+    }
+    let vrows = build_visual_rows(m, term_cols)
+    let sel_vrow: Option<u64> = match m.selected {
+        .None => .None,
+        .Some(sel) => {
+            let hit: Option<u64> = .None
+            let ri = 0u64
+            while ri < vrows.len() && hit is .None {
+                match vrows[ri] {
+                    .Items { indices, .. } => {
+                        for idx in indices {
+                            if idx == sel {
+                                hit = .Some(ri)
+                            }
+                        }
+                    },
+                    .Text(_) => (),
+                }
+                ri += 1u64
+            }
+            hit
+        },
+    }
+    let (start_r, end_r) = visible_window(vrows.len(), sel_vrow)
+    let out: Vec<osh.core.ByteStr> = []
+    let ri = start_r
+    while ri < end_r {
+        match vrows[ri] {
+            .Text(t) => out.push(t.clone()),
+            .Items { col_width, indices } => {
+                let line = osh.core.ByteStr.empty()
+                let ci = 0u64
+                while ci < indices.len() {
+                    let idx = indices[ci]
+                    let item = m.flat_items[idx]
+                    let disp = item.display.as_slice()
+                    let is_sel = match m.selected {
+                        .Some(s) => s == idx,
+                        .None => false,
+                    }
+                    if is_sel {
+                        line.push_str("\x1b[7m")
+                        line.push_slice(disp)
+                        line.push_str("\x1b[0m")
+                    } else {
+                        line.push_slice(disp)
+                    }
+                    if ci + 1u64 < indices.len() {
+                        let w = visible_width(disp)
+                        let pad = if col_width > w { col_width - w } else { 1u64 }
+                        let p = 0u64
+                        while p < pad {
+                            line.push_byte(' ')
+                            p += 1u64
+                        }
+                    }
+                    ci += 1u64
+                }
+                out.push(move line)
+            },
+        }
+        ri += 1u64
+    }
+    out
+}

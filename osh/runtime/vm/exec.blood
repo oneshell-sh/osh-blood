@@ -57,13 +57,20 @@ priv fn exec_simple_inner(
     // and, outside POSIX mode, for assignment-shaped ordinary command arguments).
     let argv: Vec<osh.core.ByteStr> = []
     let is_decl = false
+    let is_assoc_decl = false
+    let decl_opts_done = false
     let decl_mask: u64 = 0u64
     for wi in 0..words.len() {
         let wid = words[wi]
         if is_decl {
             if split_decl_assign_parts(u.words[wid.idx()].parts) is .Some((prefix, rhs_parts)) {
                 let not_comp = !is_compound_decl_rhs(rhs_parts)
-                match expand_decl_assign_word(u, move prefix, rhs_parts, mut st) {
+                let exp_opt = if is_assoc_decl {
+                    expand_assoc_decl_assign_word(u, move prefix, rhs_parts, mut st)
+                } else {
+                    expand_decl_assign_word(u, move prefix, rhs_parts, mut st)
+                }
+                match exp_opt {
                     .Some(word) => {
                         let arg_idx = argv.len() - 1u64
                         if not_comp && arg_idx < 64u64 { decl_mask = decl_mask | (1u64 << arg_idx) }
@@ -92,6 +99,11 @@ priv fn exec_simple_inner(
         match expand_word_to_fields(u, wid, mut st) {
             .Some(fields) => {
                 for f in fields {
+                    if is_decl && !decl_opts_done && f.len() >= 2u64 {
+                        if f.eq_str("--") { decl_opts_done = true }
+                        else if f.byte_at(0) == '-' && f.contains_byte('A') { is_assoc_decl = true }
+                        else if f.byte_at(0) == '+' && f.contains_byte('A') { is_assoc_decl = false }
+                    }
                     argv.push(f.clone())
                     if is_decl && argv.len() >= 2u64 {
                         let arg_idx = argv.len() - 2u64
@@ -132,8 +144,8 @@ priv fn exec_simple_inner(
     }
     let cmd_name = argv[0].as_slice()
     let bk_opt = lookup_enabled_builtin(cmd_name, st)
-    // 1. Check special builtins
-    if bk_opt is .Some(bk) {
+    // 1. Check special builtins (precedence over functions only in POSIX mode)
+    if st.core.options.posix && bk_opt is .Some(bk) {
         if osh.builtins.is_special_builtin(bk) {
             let keep_ps = bk is .Exec && argv.len() == 1 && redirs.len() > 0
             if is_decl {
@@ -484,7 +496,8 @@ priv fn run_function_with_redirs(
         let is_explicit_ret = cf is .Some(.Return(_))
         if cf is .Some(.Return(rc)) { st.core.last_status = rc }
         let rline = calc_fn_return_line(entry_unit, entry_body, cf, st.core.cur_line)
-        if !is_explicit_ret { trace_at_line(mut st, rline) }
+        let has_ret_trap = match st.core.traps.get_view(1003) { .Some(h) => !h.is_empty(), .None => false }
+        if !is_explicit_ret && !has_ret_trap { trace_at_line(mut st, rline) }
         run_return_trap(mut st, rline)
     }
     st.core.func_depth -= 1
@@ -512,6 +525,8 @@ pub fn exec_pipeline(
     let .Pipeline { stages, negated } = u.stmts[sid.idx()] else { return .None }
     let n = stages.len()
     if n == 0 { return .None }
+    let pline = first_stmt_line_pub(u, stages[0])
+    if pline > 0u32 { st.core.cur_line = pline }
     if n == 1 {
         if negated {
             let old = st.core.suppress_errexit
@@ -624,6 +639,8 @@ pub fn exec_subshell(
         _ => { st.core.last_status = 1u8; return },
     }
     if pid == 0 {
+        prepare_child_jobctl(st, 0)
+        st.core.options.monitor = false
         let _ = st.core.traps.remove(0)
         if !st.core.options.errtrace { let _ = st.core.traps.remove(1002) }
         let (rok, _) = apply_redirs(u, redirs, mut st, .None)
@@ -638,9 +655,11 @@ pub fn exec_subshell(
         }
         osh.sys.ProcessOps.exit_raw(run_exit_trap(mut st, code).to_i32())
     }
+    let took_tty = handover_fg_tty(st, pid)
     let wres = try { osh.sys.ProcessOps.waitpid(pid, false)? } catch {
         _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
     }
+    if took_tty { reclaim_fg_tty(st) }
     st.core.last_status = wait_status_code(wres.status)
 }
 
@@ -649,12 +668,24 @@ pub fn exec_background(
     sid: osh.hir.StmtId,
     mut st: osh.state.ShellState,
 ) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    exec_background_ex(u, sid, mut st, false)
+}
+
+/// Spawns a background command, preserving stdin when enclosed in an explicit fd-0 redirection.
+pub fn exec_background_ex(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+    inherit_stdin: bool,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let pid = try { osh.sys.ProcessOps.fork()? } catch {
         _ => { st.core.last_status = 1u8; return },
     }
     if pid == 0 {
         if !st.core.options.interactive {
-            let _ = open_and_dup(0, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_RDONLY)
+            if !inherit_stdin {
+                let _ = open_and_dup(0, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_RDONLY)
+            }
             let _ = try { osh.sys.SignalOps.set_action(2, osh.sys.SIG_ACTION_IGNORE)? } catch { _ => () }
             let _ = try { osh.sys.SignalOps.set_action(3, osh.sys.SIG_ACTION_IGNORE)? } catch { _ => () }
         }
