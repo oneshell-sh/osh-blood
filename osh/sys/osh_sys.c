@@ -15,6 +15,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#if defined(__linux__)
+#include <iconv.h>
+#endif
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
@@ -2560,4 +2563,147 @@ int32_t osh_sys_wcwidth(uint32_t codepoint) {
     if (codepoint > 0x10FFFFu) return -1;
     ensure_ctype_locale();
     return (int32_t)wcwidth((wchar_t)codepoint);
+}
+
+static size_t encode_utf8_cp(uint32_t cp, uint8_t out[4]) {
+    if (cp <= 0x7Fu) {
+        out[0] = (uint8_t)cp;
+        return 1;
+    }
+    if (cp <= 0x7FFu) {
+        out[0] = (uint8_t)(0xC0u | (cp >> 6));
+        out[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp <= 0xFFFFu) {
+        out[0] = (uint8_t)(0xE0u | (cp >> 12));
+        out[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    out[0] = (uint8_t)(0xF0u | (cp >> 18));
+    out[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+    out[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+    out[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
+static int ascii_eq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'a' && ca <= 'z') ca = (unsigned char)(ca - 32);
+        if (cb >= 'a' && cb <= 'z') cb = (unsigned char)(cb - 32);
+        if (ca != cb) return 0;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static void extract_charset_upper(const char *loc, char out_cs[128]) {
+    const char *dot = strchr(loc, '.');
+    const char *src = dot ? (dot + 1) : loc;
+    size_t j = 0;
+    while (src[j] != '\0' && src[j] != '@' && j + 1 < 128) {
+        unsigned char c = (unsigned char)src[j];
+        out_cs[j] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : (char)c;
+        j++;
+    }
+    out_cs[j] = '\0';
+}
+
+int32_t osh_sys_encode_codepoint(
+    const uint8_t *loc, uint64_t loc_len,
+    const uint8_t *locpath, uint64_t locpath_len,
+    uint32_t cp,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    (void)locpath;
+    if (out_len == NULL) return EINVAL;
+    *out_len = 0;
+    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return EILSEQ;
+    if (loc_len >= 256 || locpath_len >= 1024) return EINVAL;
+    if (loc_len > 0 && loc == NULL) return EINVAL;
+
+    if (cp <= 0x7Fu) {
+        if (out_cap < 1) return ERANGE;
+        if (out_buf == NULL) return EINVAL;
+        out_buf[0] = (uint8_t)cp;
+        *out_len = 1;
+        return 0;
+    }
+
+    char loc_c[256];
+    for (uint64_t i = 0; i < loc_len; ++i) {
+        if (loc[i] == 0) return EINVAL;
+        loc_c[i] = (char)loc[i];
+    }
+    loc_c[loc_len] = '\0';
+
+    char cs[128];
+    extract_charset_upper(loc_c, cs);
+
+    if (loc_len > 0 && (strcmp(loc_c, "C") == 0 || strcmp(loc_c, "POSIX") == 0)) {
+        return EILSEQ;
+    }
+
+    uint8_t utf8[4];
+    size_t utf8_len = encode_utf8_cp(cp, utf8);
+
+    if (loc_len == 0 || ascii_eq_ci(cs, "UTF-8") || ascii_eq_ci(cs, "UTF8")) {
+        if (out_cap < (uint64_t)utf8_len) return ERANGE;
+        if (out_buf == NULL) return EINVAL;
+        memcpy(out_buf, utf8, utf8_len);
+        *out_len = (uint64_t)utf8_len;
+        return 0;
+    }
+
+#if defined(__linux__)
+    if (cs[0] != '\0') {
+        iconv_t cd = iconv_open(cs, "UTF-8");
+        if (cd != (iconv_t)-1) {
+            char in_arr[4];
+            memcpy(in_arr, utf8, utf8_len);
+            char *in_ptr = in_arr;
+            size_t in_left = utf8_len;
+            char tmp_out[32];
+            char *out_ptr = tmp_out;
+            size_t out_left = sizeof(tmp_out);
+            size_t rc = iconv(cd, &in_ptr, &in_left, &out_ptr, &out_left);
+            int saved_err = errno;
+            (void)iconv_close(cd);
+            if (rc != (size_t)-1 && in_left == 0) {
+                size_t produced = sizeof(tmp_out) - out_left;
+                if (produced == 0) return EILSEQ;
+                if (out_cap < (uint64_t)produced) return ERANGE;
+                if (out_buf == NULL) return EINVAL;
+                memcpy(out_buf, tmp_out, produced);
+                *out_len = (uint64_t)produced;
+                return 0;
+            }
+            if (rc == (size_t)-1 && saved_err == EILSEQ) {
+                return EILSEQ;
+            }
+        }
+    }
+#endif
+
+    locale_t nl = newlocale(LC_CTYPE_MASK, loc_c, (locale_t)0);
+    if (nl == (locale_t)0) return ENOENT;
+    locale_t old_loc = uselocale(nl);
+    char mb[MB_LEN_MAX + 8];
+    mbstate_t mbs;
+    memset(&mbs, 0, sizeof(mbs));
+    size_t n = wcrtomb(mb, (wchar_t)cp, &mbs);
+    int saved_err = errno;
+    (void)uselocale(old_loc);
+    freelocale(nl);
+    if (n == (size_t)-1 || n == 0) {
+        return saved_err ? saved_err : EILSEQ;
+    }
+    if (out_cap < (uint64_t)n) return ERANGE;
+    if (out_buf == NULL) return EINVAL;
+    memcpy(out_buf, mb, n);
+    *out_len = (uint64_t)n;
+    return 0;
 }
