@@ -1,0 +1,92 @@
+namespace osh.vm
+
+priv fn zx_bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv fn zx_state(dialect: osh.core.DialectId) -> osh.state.ShellState {
+    osh.state.ShellState.new(dialect, zx_bs("zsh"), 7171, zx_bs("/tmp"))
+}
+
+priv fn zx_eq(got: Vec<osh.core.ByteStr>, want: Vec<str>) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if !got[i].eq_str(want[i]) { return false }
+    }
+    true
+}
+
+test "zsh_expand 1-indexed arrays with ksharrays toggle and bash isolation" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.JobCtlOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let sz = zx_state(.Zsh)
+        let _ = try { sz.core.scopes.set_indexed_array(zx_bs("a"), [zx_bs("one"), zx_bs("two"), zx_bs("three")], false, false)? } catch { _ => () }
+        assert zsh_is_one_indexed(sz)
+        assert zsh_or_bash_indexed_elem(sz, zx_bs("a"), 0i64) is .None
+        assert zsh_or_bash_indexed_elem(sz, zx_bs("a"), 1i64) is .Some(v1) && v1.eq_str("one")
+        assert zsh_or_bash_indexed_elem(sz, zx_bs("a"), 2i64) is .Some(v2) && v2.eq_str("two")
+        assert zsh_or_bash_indexed_elem(sz, zx_bs("a"), 3i64) is .Some(v3) && v3.eq_str("three")
+        assert zsh_or_bash_indexed_elem(sz, zx_bs("a"), -1i64) is .Some(vl) && vl.eq_str("three")
+
+        let rc = eval_script(mut sz, r#"
+z0=${a[0]}
+z1=${a[1]}
+z3=${a[3]}
+zneg=${a[-1]}
+"#)
+        assert rc == 0u8
+        assert sz.core.scopes.get_str("z0") is .Some(s0) && s0.eq_str("")
+        assert sz.core.scopes.get_str("z1") is .Some(s1) && s1.eq_str("one")
+        assert sz.core.scopes.get_str("z3") is .Some(s3) && s3.eq_str("three")
+        assert sz.core.scopes.get_str("zneg") is .Some(sn) && sn.eq_str("three")
+
+        // Enabling ksharrays restores 0-indexing inside Zsh.
+        sz.session.zsh.set_opt("ksharrays", true)
+        assert !zsh_is_one_indexed(sz)
+        assert zsh_or_bash_indexed_elem(sz, zx_bs("a"), 0i64) is .Some(k0) && k0.eq_str("one")
+
+        // Bash dialect remains strictly 0-indexed.
+        let sb = zx_state(.Bash)
+        let _ = try { sb.core.scopes.set_indexed_array(zx_bs("a"), [zx_bs("one"), zx_bs("two")], false, false)? } catch { _ => () }
+        assert !zsh_is_one_indexed(sb)
+        assert zsh_or_bash_indexed_elem(sb, zx_bs("a"), 0i64) is .Some(b0) && b0.eq_str("one")
+    }
+}
+
+test "zsh_expand flags U L u o O j s f q e" {
+    let st = zx_state(.Zsh)
+    let _ = try { st.core.scopes.set_var(zx_bs("who"), zx_bs("world"), false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_var(zx_bs("lines"), zx_bs("b\na\nb\nc\n"), false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_var(zx_bs("csv"), zx_bs("x:y:z"), false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_indexed_array(zx_bs("arr"), [zx_bs("c"), zx_bs("a"), zx_bs("b"), zx_bs("a")], false, false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_indexed_array(zx_bs("sp"), [zx_bs("a b"), zx_bs("c")], false, false)? } catch { _ => () }
+
+    assert eval_zsh_param_expr(std.bytes.of_str("(U)who").view_of(), st) is .Some(ru) && zx_eq(ru, ["WORLD"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(L)who").view_of(), st) is .Some(rl) && zx_eq(rl, ["world"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(uo)arr").view_of(), st) is .Some(ro) && zx_eq(ro, ["a", "b", "c"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(uO)arr").view_of(), st) is .Some(rO) && zx_eq(rO, ["c", "b", "a"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(j:,:uo)arr[@]").view_of(), st) is .Some(rj) && zx_eq(rj, ["a,b,c"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(s.:.)csv").view_of(), st) is .Some(rs) && zx_eq(rs, ["x", "y", "z"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(fuo)lines").view_of(), st) is .Some(rf) && zx_eq(rf, ["a", "b", "c"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(q)sp").view_of(), st) is .Some(rq) && zx_eq(rq, ["'a b'", "c"])
+    let _ = try { st.core.scopes.set_var(zx_bs("greet"), zx_bs("hello $$who"), false)? } catch { _ => () }
+    assert eval_zsh_param_expr(std.bytes.of_str("(e)greet").view_of(), st) is .Some(re) && zx_eq(re, ["hello world"])
+}
+
+test "zsh_expand flags t k v on scalar integer array and assoc" {
+    let st = zx_state(.Zsh)
+    let _ = try { st.core.scopes.set_var(zx_bs("s"), zx_bs("hi"), true)? } catch { _ => () }
+    st.core.scopes.declare_var(zx_bs("n"), osh.state.VarAttrs { integer: true, readonly: true, is_set: true }, false, false)
+    let _ = try { st.core.scopes.set_indexed_array(zx_bs("ia"), [zx_bs("x"), zx_bs("y")], false, false)? } catch { _ => () }
+    st.core.scopes.declare_var(zx_bs("aa"), osh.state.VarAttrs { assoc: true, is_set: true }, false, false)
+    let _ = try { st.core.scopes.set_assoc_elem(zx_bs("aa"), zx_bs("k1"), zx_bs("v1"), false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_assoc_elem(zx_bs("aa"), zx_bs("k2"), zx_bs("v2"), false)? } catch { _ => () }
+
+    assert eval_zsh_param_expr(std.bytes.of_str("(t)s").view_of(), st) is .Some(ts) && zx_eq(ts, ["scalar-export"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(t)n").view_of(), st) is .Some(tn) && zx_eq(tn, ["integer-readonly"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(t)ia").view_of(), st) is .Some(tia) && zx_eq(tia, ["array"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(t)aa").view_of(), st) is .Some(taa) && zx_eq(taa, ["association"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(t)missing").view_of(), st) is .Some(tm) && zx_eq(tm, [""])
+    assert eval_zsh_param_expr(std.bytes.of_str("(ko)aa").view_of(), st) is .Some(tk) && zx_eq(tk, ["k1", "k2"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(vo)aa").view_of(), st) is .Some(tv) && zx_eq(tv, ["v1", "v2"])
+    assert eval_zsh_param_expr(std.bytes.of_str("(kv)aa").view_of(), st) is .Some(tkv) && tkv.len() == 4u64
+}

@@ -1,0 +1,342 @@
+namespace osh.zle
+
+/// Terminal color parsed from a Zsh `$region_highlight` style entry.
+@derive(Copy, Eq, Hash, Show)
+pub enum HlColor {
+    Default
+    Named(u8)
+    Palette256(u8)
+    Rgb(u8, u8, u8)
+}
+
+/// Visual attributes for a highlighted command-line span.
+@derive(Copy, Eq, Show)
+pub struct HlStyle {
+    pub fg: Option<HlColor>
+    pub bg: Option<HlColor>
+    pub bold: bool
+    pub dim: bool
+    pub italic: bool
+    pub underline: bool
+    pub standout: bool
+}
+
+pub fn HlStyle.plain() -> HlStyle {
+    HlStyle {
+        fg: .None,
+        bg: .None,
+        bold: false,
+        dim: false,
+        italic: false,
+        underline: false,
+        standout: false,
+    }
+}
+
+pub fn HlStyle.is_plain(s: HlStyle) -> bool {
+    s.fg is .None
+        && s.bg is .None
+        && !s.bold
+        && !s.dim
+        && !s.italic
+        && !s.underline
+        && !s.standout
+}
+
+pub fn HlStyle.merge(mut s: HlStyle, other: HlStyle) {
+    if other.fg is .Some(c) { s.fg = .Some(c) }
+    if other.bg is .Some(c) { s.bg = .Some(c) }
+    if other.bold { s.bold = true }
+    if other.dim { s.dim = true }
+    if other.italic { s.italic = true }
+    if other.underline { s.underline = true }
+    if other.standout { s.standout = true }
+}
+
+priv fn push_u8_dec(mut out: std.bytes.Bytes, v: u8) {
+    let n = v.to_u64()
+    if n >= 100u64 {
+        out.push_byte(((n / 100u64) + 48u64).to_u8())
+        out.push_byte((((n / 10u64) % 10u64) + 48u64).to_u8())
+        out.push_byte(((n % 10u64) + 48u64).to_u8())
+    } else if n >= 10u64 {
+        out.push_byte(((n / 10u64) + 48u64).to_u8())
+        out.push_byte(((n % 10u64) + 48u64).to_u8())
+    } else {
+        out.push_byte((n + 48u64).to_u8())
+    }
+}
+
+priv fn push_sgr_sep(mut out: std.bytes.Bytes, mut first: bool) {
+    if !first { out.push_byte(';') }
+    first = false
+}
+
+priv fn push_color_sgr(mut out: std.bytes.Bytes, mut first: bool, c: HlColor, is_fg: bool) {
+    match c {
+        .Default => {
+            push_sgr_sep(mut out, mut first)
+            push_u8_dec(mut out, if is_fg { 39u8 } else { 49u8 })
+        },
+        .Named(idx) => {
+            push_sgr_sep(mut out, mut first)
+            let code: u8 = if idx < 8u8 {
+                (if is_fg { 30u8 } else { 40u8 }) + idx
+            } else {
+                (if is_fg { 90u8 } else { 100u8 }) + (idx - 8u8)
+            }
+            push_u8_dec(mut out, code)
+        },
+        .Palette256(idx) => {
+            push_sgr_sep(mut out, mut first)
+            push_u8_dec(mut out, if is_fg { 38u8 } else { 48u8 })
+            out.push_byte(';')
+            out.push_byte('5')
+            out.push_byte(';')
+            push_u8_dec(mut out, idx)
+        },
+        .Rgb(r, g, b) => {
+            push_sgr_sep(mut out, mut first)
+            push_u8_dec(mut out, if is_fg { 38u8 } else { 48u8 })
+            out.push_byte(';')
+            out.push_byte('2')
+            out.push_byte(';')
+            push_u8_dec(mut out, r)
+            out.push_byte(';')
+            push_u8_dec(mut out, g)
+            out.push_byte(';')
+            push_u8_dec(mut out, b)
+        },
+    }
+}
+
+/// Appends the ANSI SGR escape sequence for `s` into `out`.
+pub fn HlStyle.write_sgr(s: HlStyle, mut out: std.bytes.Bytes) {
+    if s.is_plain() { return }
+    out.push_byte(0x1Bu8)
+    out.push_byte('[')
+    let first = true
+    if s.bold { push_sgr_sep(mut out, mut first); out.push_byte('1') }
+    if s.dim { push_sgr_sep(mut out, mut first); out.push_byte('2') }
+    if s.italic { push_sgr_sep(mut out, mut first); out.push_byte('3') }
+    if s.underline { push_sgr_sep(mut out, mut first); out.push_byte('4') }
+    if s.standout { push_sgr_sep(mut out, mut first); out.push_byte('7') }
+    if s.fg is .Some(fg) { push_color_sgr(mut out, mut first, fg, true) }
+    if s.bg is .Some(bg) { push_color_sgr(mut out, mut first, bg, false) }
+    out.push_byte('m')
+}
+
+/// Byte-indexed highlight span inside the line buffer (`[start, end)`).
+@derive(Copy, Eq, Show)
+pub struct HlSpan {
+    pub start: u64
+    pub end: u64
+    pub style: HlStyle
+}
+
+priv fn slice_eq_ascii(bs: [u8], s: str) -> bool {
+    let target = osh.core.ByteStr.from_str(s).as_slice()
+    if bs.len != target.len { return false }
+    let i = 0u64
+    while i < bs.len {
+        if bs[i] != target[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_dec_u64_part(bs: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    let val = 0u64
+    let i = start
+    while i < end {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        val = val * 10u64 + (b - '0').to_u64()
+        i += 1u64
+    }
+    .Some(val)
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn parse_color_name(bs: [u8]) -> Option<HlColor> {
+    if slice_eq_ascii(bs, "default") || slice_eq_ascii(bs, "none") { return .Some(.Default) }
+    if slice_eq_ascii(bs, "black") { return .Some(.Named(0u8)) }
+    if slice_eq_ascii(bs, "red") { return .Some(.Named(1u8)) }
+    if slice_eq_ascii(bs, "green") { return .Some(.Named(2u8)) }
+    if slice_eq_ascii(bs, "yellow") { return .Some(.Named(3u8)) }
+    if slice_eq_ascii(bs, "blue") { return .Some(.Named(4u8)) }
+    if slice_eq_ascii(bs, "magenta") { return .Some(.Named(5u8)) }
+    if slice_eq_ascii(bs, "cyan") { return .Some(.Named(6u8)) }
+    if slice_eq_ascii(bs, "white") { return .Some(.Named(7u8)) }
+    if bs.len == 7u64 && bs[0u64] == '#' {
+        if hex_val(bs[1u64]) is .Some(r1) && hex_val(bs[2u64]) is .Some(r2)
+            && hex_val(bs[3u64]) is .Some(g1) && hex_val(bs[4u64]) is .Some(g2)
+            && hex_val(bs[5u64]) is .Some(b1) && hex_val(bs[6u64]) is .Some(b2) {
+            return .Some(.Rgb((r1 << 4u8) | r2, (g1 << 4u8) | g2, (b1 << 4u8) | b2))
+        }
+        return .None
+    }
+    if parse_dec_u64_part(bs, 0u64, bs.len) is .Some(n) {
+        if n <= 255u64 { return .Some(.Palette256(n.to_u8())) }
+    }
+    .None
+}
+
+priv fn parse_style_tokens(bs: [u8]) -> HlStyle {
+    let style = HlStyle.plain()
+    let i = 0u64
+    while i < bs.len {
+        while i < bs.len && (bs[i] == ',' || bs[i] == ' ' || bs[i] == '\t') { i += 1u64 }
+        let start = i
+        while i < bs.len && bs[i] != ',' && bs[i] != ' ' && bs[i] != '\t' { i += 1u64 }
+        if i > start {
+            let tok = bs[start..i]
+            if slice_eq_ascii(tok, "bold") { style.bold = true }
+            else if slice_eq_ascii(tok, "dim") || slice_eq_ascii(tok, "faint") { style.dim = true }
+            else if slice_eq_ascii(tok, "italic") { style.italic = true }
+            else if slice_eq_ascii(tok, "underline") { style.underline = true }
+            else if slice_eq_ascii(tok, "standout") || slice_eq_ascii(tok, "reverse") {
+                style.standout = true
+            } else if tok.len > 3u64 && tok[0u64] == 'f' && tok[1u64] == 'g' && tok[2u64] == '=' {
+                if parse_color_name(tok[3..tok.len]) is .Some(c) { style.fg = .Some(c) }
+            } else if tok.len > 3u64 && tok[0u64] == 'b' && tok[1u64] == 'g' && tok[2u64] == '=' {
+                if parse_color_name(tok[3..tok.len]) is .Some(c) { style.bg = .Some(c) }
+            }
+        }
+    }
+    style
+}
+
+/// Parses Zsh `$region_highlight` entries (`"<start> <end> <style>[ memo=...]"`) into `HlSpan`s.
+pub fn parse_region_highlight_spans(specs: Vec<osh.core.ByteStr>) -> Vec<HlSpan> {
+    let out: Vec<HlSpan> = []
+    for spec in specs {
+        let bs = spec.as_slice()
+        let i = 0u64
+        while i < bs.len && (bs[i] == ' ' || bs[i] == '\t') { i += 1u64 }
+        let s0 = i
+        while i < bs.len && bs[i] != ' ' && bs[i] != '\t' { i += 1u64 }
+        let e0 = i
+        while i < bs.len && (bs[i] == ' ' || bs[i] == '\t') { i += 1u64 }
+        let s1 = i
+        while i < bs.len && bs[i] != ' ' && bs[i] != '\t' { i += 1u64 }
+        let e1 = i
+        while i < bs.len && (bs[i] == ' ' || bs[i] == '\t') { i += 1u64 }
+        let s2 = i
+        while i < bs.len && bs[i] != ' ' && bs[i] != '\t' { i += 1u64 }
+        let e2 = i
+        if parse_dec_u64_part(bs, s0, e0) is .Some(start) && parse_dec_u64_part(bs, s1, e1) is .Some(end) {
+            if end > start && e2 > s2 {
+                let st = parse_style_tokens(bs[s2..e2])
+                if !st.is_plain() {
+                    out.push(HlSpan { start, end, style: st })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lightweight default shell syntax highlighter (command word, flags, quotes, `# comment`).
+pub fn basic_shell_highlight(line: [u8]) -> Vec<HlSpan> {
+    let spans: Vec<HlSpan> = []
+    let len = line.len
+    let i = 0u64
+    let expect_cmd = true
+    while i < len {
+        while i < len && (line[i] == ' ' || line[i] == '\t') { i += 1u64 }
+        if i >= len { return spans }
+        let b = line[i]
+        if b == '#' {
+            let st = HlStyle.plain()
+            st.dim = true
+            st.fg = .Some(.Named(7u8))
+            spans.push(HlSpan { start: i, end: len, style: st })
+            return spans
+        }
+        if b == ';' || b == '|' || b == '&' {
+            i += 1u64
+            expect_cmd = true
+        } else if b == '\'' || b == '"' {
+            let q = b
+            let start = i
+            i += 1u64
+            while i < len && line[i] != q {
+                if q == '"' && line[i] == '\\' && i + 1u64 < len { i += 2u64 }
+                else { i += 1u64 }
+            }
+            if i < len { i += 1u64 }
+            let st = HlStyle.plain()
+            st.fg = .Some(.Named(3u8)) // yellow
+            spans.push(HlSpan { start, end: i, style: st })
+            expect_cmd = false
+        } else {
+            let start = i
+            while i < len && line[i] != ' ' && line[i] != '\t'
+                && line[i] != ';' && line[i] != '|' && line[i] != '&' {
+                i += 1u64
+            }
+            if expect_cmd {
+                let st = HlStyle.plain()
+                st.fg = .Some(.Named(2u8)) // green
+                st.bold = true
+                spans.push(HlSpan { start, end: i, style: st })
+                expect_cmd = false
+            } else if line[start] == '-' && i > start + 1u64 {
+                let st = HlStyle.plain()
+                st.fg = .Some(.Named(6u8)) // cyan
+                spans.push(HlSpan { start, end: i, style: st })
+            }
+        }
+    }
+    spans
+}
+
+/// Renders `line` with ANSI SGR sequences applied from `spans` (byte-indexed).
+pub fn apply_highlight_spans(line: [u8], spans: Vec<HlSpan>, mut out: std.bytes.Bytes) {
+    if spans.len() == 0u64 {
+        for byte in line { out.push_byte(byte) }
+        return
+    }
+    let i = 0u64
+    let active_plain = true
+    let prev_style = HlStyle.plain()
+    while i < line.len {
+        let cur = HlStyle.plain()
+        for sp in spans {
+            if i >= sp.start && i < sp.end {
+                cur.merge(sp.style)
+            }
+        }
+        if cur != prev_style {
+            if !active_plain {
+                out.push_byte(0x1Bu8)
+                out.push_byte('[')
+                out.push_byte('0')
+                out.push_byte('m')
+            }
+            if !cur.is_plain() {
+                cur.write_sgr(mut out)
+                active_plain = false
+            } else {
+                active_plain = true
+            }
+            prev_style = cur
+        }
+        out.push_byte(line[i])
+        i += 1u64
+    }
+    if !active_plain {
+        out.push_byte(0x1Bu8)
+        out.push_byte('[')
+        out.push_byte('0')
+        out.push_byte('m')
+    }
+}

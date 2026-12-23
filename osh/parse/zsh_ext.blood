@@ -1,0 +1,407 @@
+namespace osh.parse
+
+/// Parsed trailing Zsh glob qualifier group such as `(.)`, `(/)`, `(N)`, `(D)`,
+/// or combined/negated forms like `(N.)`, `(D/)`, `(^/N)`.
+pub struct ZshGlobQual {
+    pub pattern: osh.core.ByteStr
+    pub qualifiers: osh.core.ByteStr
+    pub nullglob: bool
+    pub dotglob: bool
+    pub files_only: bool
+    pub dirs_only: bool
+    pub symlinks_only: bool
+    pub negated: bool
+}
+
+/// Parsed Zsh array slice specification from `$name[start,end]` or `${name[start,end]}`.
+pub struct ZshSliceSpec {
+    pub name: osh.core.ByteStr
+    pub start: osh.core.ByteStr
+    pub end: osh.core.ByteStr
+}
+
+/// Parsed Zsh `=cmd` path expansion word.
+pub struct ZshEqCmd {
+    pub cmd: osh.core.ByteStr
+}
+
+/// Returns `true` when `b` is a recognized Zsh glob qualifier flag character.
+pub fn is_zsh_glob_qual_char(b: u8) -> bool {
+    b == '.' || b == '/' || b == '@' || b == '*' || b == '=' || b == '%' ||
+    b == 'N' || b == 'D' || b == 'r' || b == 'w' || b == 'x' || b == 'R' ||
+    b == 'W' || b == 'X' || b == 's' || b == 'u' || b == 'g' || b == 'U' ||
+    b == 'G' || b == 'h' || b == 'p' || b == 'S' || b == 'M' || b == 'T' ||
+    b == 'n' || b == '-' || b == '^'
+}
+
+priv fn is_glob_qual_body_valid(q: [u8]) -> bool {
+    if q.len == 0u64 { return false }
+    let i: u64 = 0u64
+    let seen_flag = false
+    while i < q.len {
+        let ch = q[i]
+        if ch == '^' {
+            if i + 1u64 >= q.len { return false }
+            i += 1u64
+            continue
+        }
+        if !is_zsh_glob_qual_char(ch) { return false }
+        seen_flag = true
+        i += 1u64
+    }
+    seen_flag
+}
+
+/// Parses a trailing unquoted Zsh glob qualifier group from `word`.
+///
+/// Rejects bare `(...)`, Bash extglobs (`?(...)`, `*(...)`, `+(...)`,
+/// `@(...)`, `!(...)`), and quoted trailing parentheses.
+pub fn parse_zsh_glob_qual(word: [u8]) -> Option<ZshGlobQual> {
+    if word.len < 4u64 || word[word.len - 1u64] != ')' { return .None }
+    let i: u64 = 0u64
+    let last_open: Option<u64> = .None
+    while i < word.len {
+        let ch = word[i]
+        if ch == '\\' || ch == '\'' || ch == '"' || (ch == '$' && i + 1u64 < word.len && word[i + 1u64] == '\'') {
+            i = zsh_scan_quoted_or_escape(word, i)
+            continue
+        }
+        if ch == '(' {
+            last_open = .Some(i)
+        }
+        i += 1u64
+    }
+    let open_idx = match last_open {
+        .Some(idx) => idx,
+        .None => return .None,
+    }
+    if open_idx == 0u64 { return .None }
+    let prev = word[open_idx - 1u64]
+    // Do not confuse Bash extglobs `?(...)`, `*(...)`, `+(...)`, `@(...)`, `!(...)`
+    // or command/arith substitutions `$(...)` with Zsh glob qualifiers.
+    if prev == '?' || prev == '+' || prev == '@' || prev == '!' || prev == '$' {
+        return .None
+    }
+    if prev == '*' && open_idx == 1u64 {
+        // Bare `*(N)` IS a Zsh glob qualifier when body contains only qualifier flags;
+        // Bash extglob `*(foo|bar)` fails `is_glob_qual_body_valid`.
+    }
+    let inner = word[open_idx + 1u64..word.len - 1u64]
+    if !is_glob_qual_body_valid(inner) { return .None }
+    let nullglob = false
+    let dotglob = false
+    let files_only = false
+    let dirs_only = false
+    let symlinks_only = false
+    let negated = false
+    let k: u64 = 0u64
+    while k < inner.len {
+        let c = inner[k]
+        if c == '^' { negated = true }
+        else if c == 'N' { nullglob = true }
+        else if c == 'D' { dotglob = true }
+        else if c == '.' { files_only = true }
+        else if c == '/' { dirs_only = true }
+        else if c == '@' { symlinks_only = true }
+        k += 1u64
+    }
+    .Some(ZshGlobQual {
+        pattern: osh.core.ByteStr.from_bytes(word[0u64..open_idx]),
+        qualifiers: osh.core.ByteStr.from_bytes(inner),
+        nullglob,
+        dotglob,
+        files_only,
+        dirs_only,
+        symlinks_only,
+        negated,
+    })
+}
+
+/// Returns `true` when `word` ends with a valid Zsh glob qualifier group.
+pub fn has_zsh_glob_qual(word: [u8]) -> bool {
+    parse_zsh_glob_qual(word) is .Some(_)
+}
+
+priv fn is_valid_slice_bound(b: [u8]) -> bool {
+    let t = trim_ascii_ws(b)
+    if t.len == 0u64 { return false }
+    let i: u64 = 0u64
+    if t[0u64] == '-' || t[0u64] == '+' { i = 1u64 }
+    if i >= t.len { return false }
+    if t[i] == '$' || zsh_is_ident_start(t[i]) {
+        while i < t.len {
+            if t[i] == ' ' || t[i] == '\t' || t[i] == '\n' || t[i] == '[' || t[i] == ']' {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    while i < t.len {
+        if t[i] < '0' || t[i] > '9' { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses `$var[start,end]` or `${var[start,end]}` into structured components.
+pub fn parse_zsh_slice_spec(expr: [u8]) -> Option<ZshSliceSpec> {
+    let s = trim_ascii_ws(expr)
+    if s.len < 6u64 || s[0u64] != '$' { return .None }
+    let inner = s
+    if s[1u64] == '{' {
+        if s[s.len - 1u64] != '}' { return .None }
+        inner = s[2u64..s.len - 1u64]
+    } else {
+        inner = s[1u64..s.len]
+    }
+    if inner.len < 4u64 || !zsh_is_ident_start(inner[0u64]) { return .None }
+    let ne: u64 = 1u64
+    while ne < inner.len && zsh_is_ident_char(inner[ne]) { ne += 1u64 }
+    if ne >= inner.len || inner[ne] != '[' || inner[inner.len - 1u64] != ']' {
+        return .None
+    }
+    let sub = inner[ne + 1u64..inner.len - 1u64]
+    let comma: Option<u64> = .None
+    let j: u64 = 0u64
+    while j < sub.len {
+        if sub[j] == ',' {
+            if comma is .Some(_) { return .None }
+            comma = .Some(j)
+        }
+        j += 1u64
+    }
+    let ci = match comma {
+        .Some(idx) => idx,
+        .None => return .None,
+    }
+    let lo = trim_ascii_ws(sub[0u64..ci])
+    let hi = trim_ascii_ws(sub[ci + 1u64..sub.len])
+    if !is_valid_slice_bound(lo) || !is_valid_slice_bound(hi) { return .None }
+    .Some(ZshSliceSpec {
+        name: osh.core.ByteStr.from_bytes(inner[0u64..ne]),
+        start: osh.core.ByteStr.from_bytes(lo),
+        end: osh.core.ByteStr.from_bytes(hi),
+    })
+}
+
+/// Scans a `$name[start,end]` slice starting at `i` (where `s[i] == '$'`).
+/// Returns the end offset right after `]` if it is a valid Zsh slice.
+priv fn try_match_dollar_slice(s: [u8], i: u64) -> Option<u64> {
+    if i + 5u64 >= s.len || s[i] != '$' || !zsh_is_ident_start(s[i + 1u64]) {
+        return .None
+    }
+    let j = i + 2u64
+    while j < s.len && zsh_is_ident_char(s[j]) { j += 1u64 }
+    if j >= s.len || s[j] != '[' { return .None }
+    let k = j + 1u64
+    while k < s.len && s[k] != ']' && s[k] != '\n' { k += 1u64 }
+    if k >= s.len || s[k] != ']' { return .None }
+    if parse_zsh_slice_spec(s[i..k + 1u64]) is .Some(_) {
+        return .Some(k + 1u64)
+    }
+    .None
+}
+
+/// Rewrites unbraced Zsh `$var[start,end]` slices (outside single quotes,
+/// comments, and heredoc bodies) into `${var[start,end]}` so the core parser
+/// represents each slice as a single parameter expansion node.
+pub fn normalize_zsh_array_slices(s: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    let in_dq = false
+    while i < s.len {
+        let ch = s[i]
+        if ch == '\\' && i + 1u64 < s.len {
+            out.push_byte(ch)
+            out.push_byte(s[i + 1u64])
+            i += 2u64
+            continue
+        }
+        if !in_dq && ch == '\'' {
+            let end = zsh_scan_quoted_or_escape(s, i)
+            out.push_slice(s[i..end])
+            i = end
+            continue
+        }
+        if !in_dq && ch == '$' && i + 1u64 < s.len && s[i + 1u64] == '\'' {
+            let end = zsh_scan_quoted_or_escape(s, i)
+            out.push_slice(s[i..end])
+            i = end
+            continue
+        }
+        if ch == '"' {
+            in_dq = !in_dq
+            out.push_byte(ch)
+            i += 1u64
+            continue
+        }
+        if ch == '$' {
+            if try_match_dollar_slice(s, i) is .Some(end) {
+                out.push_str("$${")
+                out.push_slice(s[i + 1u64..end])
+                out.push_byte('}')
+                i = end
+                continue
+            }
+        }
+        out.push_byte(ch)
+        i += 1u64
+    }
+    move out
+}
+
+/// Detects Zsh `=cmd` path expansion words (e.g. `=ls`, `=git`, `=my-tool`).
+/// Rejects bare `=`, `==`, arithmetic `=1+2`, and variable assignments `x=y`.
+pub fn parse_zsh_eq_cmd(word: [u8]) -> Option<ZshEqCmd> {
+    if word.len < 2u64 || word[0u64] != '=' { return .None }
+    let first = word[1u64]
+    if !zsh_is_ident_start(first) && first != '/' { return .None }
+    let i: u64 = 1u64
+    while i < word.len {
+        let b = word[i]
+        if zsh_is_ws(b) || b == '=' || b == '\'' || b == '"' || b == '\\' ||
+           b == '$' || b == '`' || b == '(' || b == ')' || b == ';' ||
+           b == '&' || b == '|' || b == '<' || b == '>' {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(ZshEqCmd { cmd: osh.core.ByteStr.from_bytes(word[1u64..word.len]) })
+}
+
+/// Returns `true` when `word` is a Zsh `=cmd` path expansion.
+pub fn is_zsh_eq_cmd_word(word: [u8]) -> bool {
+    parse_zsh_eq_cmd(word) is .Some(_)
+}
+
+/// Returns `true` when `op` is a recognized Zsh `[[ ... ]]` unary operator.
+pub fn is_zsh_cond_unary_op(op: [u8]) -> bool {
+    if op.len != 2u64 || op[0u64] != '-' { return false }
+    let c = op[1u64]
+    c == 'a' || c == 'b' || c == 'c' || c == 'd' || c == 'e' ||
+    c == 'f' || c == 'g' || c == 'h' || c == 'k' || c == 'n' ||
+    c == 'o' || c == 'p' || c == 'r' || c == 's' || c == 't' ||
+    c == 'u' || c == 'v' || c == 'w' || c == 'x' || c == 'z' ||
+    c == 'G' || c == 'L' || c == 'N' || c == 'O' || c == 'R' ||
+    c == 'S'
+}
+
+/// Returns `true` when `op` is a recognized Zsh `[[ ... ]]` binary operator.
+pub fn is_zsh_cond_binary_op(op: [u8]) -> bool {
+    osh.core.bytes_eq(op, "=") || osh.core.bytes_eq(op, "==") ||
+    osh.core.bytes_eq(op, "!=") || osh.core.bytes_eq(op, "=~") ||
+    osh.core.bytes_eq(op, "<") || osh.core.bytes_eq(op, ">") ||
+    osh.core.bytes_eq(op, "-eq") || osh.core.bytes_eq(op, "-ne") ||
+    osh.core.bytes_eq(op, "-lt") || osh.core.bytes_eq(op, "-le") ||
+    osh.core.bytes_eq(op, "-gt") || osh.core.bytes_eq(op, "-ge") ||
+    osh.core.bytes_eq(op, "-nt") || osh.core.bytes_eq(op, "-ot") ||
+    osh.core.bytes_eq(op, "-ef")
+}
+
+/// Lowers legacy Zsh `[[ ... ]]` logical `-a` / `-o` operators to `&&` / `||`
+/// when they appear between conditional primaries (preserving unary `-a file`
+/// and `-o option`), and normalizes `$var[start,end]` slices inside `[[ ... ]]`.
+pub fn lower_zsh_cond_block(inner: [u8]) -> osh.core.ByteStr {
+    let norm = normalize_zsh_array_slices(inner)
+    let s = norm.as_slice()
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    let expect_operand = true
+    let after_bin_op = false
+    while i < s.len {
+        let ch = s[i]
+        if zsh_is_ws(ch) {
+            out.push_byte(ch)
+            i += 1u64
+            continue
+        }
+        if ch == '(' || ch == ')' {
+            out.push_byte(ch)
+            expect_operand = ch == '('
+            after_bin_op = false
+            i += 1u64
+            continue
+        }
+        if ch == '!' && (i + 1u64 >= s.len || zsh_is_ws(s[i + 1u64]) || s[i + 1u64] == '(') {
+            out.push_byte(ch)
+            expect_operand = true
+            after_bin_op = false
+            i += 1u64
+            continue
+        }
+        if ch == '&' && i + 1u64 < s.len && s[i + 1u64] == '&' {
+            out.push_str("&&")
+            expect_operand = true
+            after_bin_op = false
+            i += 2u64
+            continue
+        }
+        if ch == '|' && i + 1u64 < s.len && s[i + 1u64] == '|' {
+            out.push_str("||")
+            expect_operand = true
+            after_bin_op = false
+            i += 2u64
+            continue
+        }
+        if ch == '\\' || ch == '\'' || ch == '"' || (ch == '$' && i + 1u64 < s.len && s[i + 1u64] == '\'') {
+            let end = zsh_scan_quoted_or_escape(s, i)
+            out.push_slice(s[i..end])
+            expect_operand = false
+            after_bin_op = false
+            i = end
+            continue
+        }
+        let end = zsh_scan_word_end(s, i)
+        if end == i {
+            out.push_byte(s[i])
+            i += 1u64
+            continue
+        }
+        let tok = s[i..end]
+        if !expect_operand && !after_bin_op && osh.core.bytes_eq(tok, "-a") {
+            out.push_str("&&")
+            expect_operand = true
+            after_bin_op = false
+        } else if !expect_operand && !after_bin_op && osh.core.bytes_eq(tok, "-o") {
+            out.push_str("||")
+            expect_operand = true
+            after_bin_op = false
+        } else if expect_operand && is_zsh_cond_unary_op(tok) {
+            out.push_slice(tok)
+            expect_operand = true
+            after_bin_op = false
+        } else if !expect_operand && is_zsh_cond_binary_op(tok) {
+            out.push_slice(tok)
+            expect_operand = true
+            after_bin_op = true
+        } else {
+            out.push_slice(tok)
+            expect_operand = false
+            after_bin_op = false
+        }
+        i = end
+    }
+    move out
+}
+
+/// Scans a `[[ ... ]]` block starting at `i` (where `s[i..i+2] == "[["`),
+/// lowers its body via `lower_zsh_cond_block`, and returns the offset past `]]`.
+priv fn try_rewrite_zsh_cond_block(
+    s: [u8],
+    i: u64,
+    mut out: osh.core.ByteStr,
+) -> Option<u64> {
+    if i + 1u64 >= s.len || s[i] != '[' || s[i + 1u64] != '[' { return .None }
+    if i + 2u64 < s.len && !zsh_is_ws(s[i + 2u64]) { return .None }
+    let end = match zsh_scan_short_cond_end(s, i) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    if end < i + 4u64 { return .None }
+    out.push_str("[[")
+    let lowered = lower_zsh_cond_block(s[i + 2u64..end - 2u64])
+    out.push_slice(lowered.as_slice())
+    out.push_str("]]")
+    .Some(end)
+}

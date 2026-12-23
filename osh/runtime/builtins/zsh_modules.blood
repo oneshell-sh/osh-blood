@@ -1,0 +1,720 @@
+namespace osh.builtins
+
+priv fn zm_err_pfx(st: osh.state.ShellState) -> str {
+    if !st.core.options.interactive && st.core.cur_line > 0u32 {
+        "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: "
+    } else {
+        ""
+    }
+}
+
+priv fn zm_byte_str(b: u8) -> str {
+    let bs = osh.core.ByteStr.empty()
+    bs.push_byte(b)
+    bs.to_str_lossy()
+}
+
+priv fn zm_set_var(mut st: osh.state.ShellState, name: osh.core.ByteStr, move val: osh.core.ByteStr) -> u8 {
+    if !osh.core.is_valid_name(name.as_slice()) { return 1u8 }
+    try {
+        st.core.scopes.set_var(name, move val, st.core.options.allexport)?
+        0u8
+    } catch {
+        _ => 1u8,
+    }
+}
+
+priv fn zm_i64_bs(v: i64) -> osh.core.ByteStr {
+    let b = osh.core.ByteStr.empty()
+    b.push_i64(v)
+    b
+}
+
+priv fn zm_u64_bs(v: u64) -> osh.core.ByteStr {
+    let b = osh.core.ByteStr.empty()
+    b.push_u64(v)
+    b
+}
+
+priv fn zm_octal_bs(v: u32) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    out.push_byte('0')
+    push_u64_base(mut out, v.to_u64(), 8u64, false)
+    out
+}
+
+/// Returns `true` for core Zsh built-in modules implemented by `osh.builtins`.
+pub fn zsh_module_known(name: [u8]) -> bool {
+    let s = std.text.from_utf8_lossy(name)
+    s == "zsh/parameter" || s == "zsh/datetime" || s == "zsh/stat" ||
+    s == "zsh/system" || s == "zsh/zutil" || s == "zsh/terminfo" ||
+    s == "zsh/zle" || s == "zsh/complete" || s == "zsh/complist" ||
+    s == "zsh/mathfunc"
+}
+
+/// Applies module-load side effects for `zmodload` (e.g. default keymaps or terminfo/parameter tables).
+pub fn zsh_module_on_load(name: [u8], mut st: osh.state.ShellState) {
+    let s = std.text.from_utf8_lossy(name)
+    if s == "zsh/zle" {
+        let km_names = ["main", "emacs", "viins", "vicmd"]
+        for kn in km_names {
+            let kbs = osh.core.ByteStr.from_str(kn)
+            if st.session.zsh.keymaps.get_view(kbs).is_none() {
+                st.session.zsh.keymaps.insert(kbs, Map.new())
+            }
+        }
+    } else if s == "zsh/terminfo" {
+        let ti = osh.core.ByteStr.from_str("terminfo")
+        if st.core.scopes.lookup_cell_raw(ti).is_none() {
+            let m: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+            m.insert(osh.core.ByteStr.from_str("colors"), osh.core.ByteStr.from_str("256"))
+            m.insert(osh.core.ByteStr.from_str("lines"), osh.core.ByteStr.from_str("24"))
+            m.insert(osh.core.ByteStr.from_str("cols"), osh.core.ByteStr.from_str("80"))
+            st.core.scopes.frames[0].vars.insert(ti, osh.state.VarCell {
+                value: osh.core.ByteStr.empty(),
+                attrs: osh.state.VarAttrs { is_set: true, assoc: true },
+                indexed_elems: .None,
+                assoc_elems: .Some(move m),
+            })
+        }
+    } else if s == "zsh/parameter" {
+        let pn = osh.core.ByteStr.from_str("parameters")
+        if st.core.scopes.lookup_cell_raw(pn).is_none() {
+            let m: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+            for k in st.core.scopes.frames[0].vars.keys_view() {
+                m.insert(k.clone(), osh.core.ByteStr.from_str("scalar"))
+            }
+            st.core.scopes.frames[0].vars.insert(pn, osh.state.VarCell {
+                value: osh.core.ByteStr.empty(),
+                attrs: osh.state.VarAttrs { is_set: true, assoc: true },
+                indexed_elems: .None,
+                assoc_elems: .Some(move m),
+            })
+        }
+    }
+}
+
+/// Zsh `zsh/datetime` `strftime [-r] [-s var] [-q] [fmt [epoch]]`.
+pub fn builtin_strftime(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let target_var: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        if a.eq_str("-s") {
+            idx += 1u64
+            if idx >= args.len() {
+                osh.sys.write_stderr("${zm_err_pfx(st)}strftime: argument expected for -s\n")
+                return 1u8
+            }
+            target_var = .Some(args[idx].clone())
+            idx += 1u64
+            continue
+        }
+        if a.eq_str("-r") || a.eq_str("-q") { idx += 1u64; continue }
+        osh.sys.write_stderr("${zm_err_pfx(st)}strftime: bad option: -${zm_byte_str(s[1])}\n")
+        return 1u8
+    }
+    if idx >= args.len() {
+        osh.sys.write_stderr("${zm_err_pfx(st)}strftime: not enough arguments\n")
+        return 1u8
+    }
+    let fmt = args[idx].as_slice()
+    let epoch = if idx + 1u64 < args.len() {
+        let parsed: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
+        match parsed {
+            .Some(v) => v,
+            .None => {
+                osh.sys.write_stderr("${zm_err_pfx(st)}strftime: invalid epoch: ${args[idx + 1u64].to_str_lossy()}\n")
+                return 1u8
+            },
+        }
+    } else {
+        osh.sys.ProcessOps.clock_realtime_us().sec
+    }
+    let tz_str = match st.core.scopes.get_str("TZ") { .Some(v) => v.to_str_lossy(), .None => "" }
+    let formatted = format_printf_time(fmt, epoch, tz_str)
+    if target_var is .Some(vn) {
+        return zm_set_var(mut st, vn, move formatted)
+    }
+    formatted.push_byte('\n')
+    let _ = try { osh.sys.write_all(1, formatted.as_slice())? } catch { _ => return 1u8 }
+    0u8
+}
+
+priv fn zstat_symbolic_mode(mode: u32) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let ftype = mode & 0xF000u32
+    out.push_byte(match ftype {
+        0x4000u32 => 'd',
+        0xA000u32 => 'l',
+        0x1000u32 => 'p',
+        0x2000u32 => 'c',
+        0x6000u32 => 'b',
+        0xC000u32 => 's',
+        _ => '-',
+    })
+    let shifts = [6u32, 3u32, 0u32]
+    for sh in shifts {
+        let p = (mode >> sh) & 7u32
+        out.push_byte(if (p & 4u32) != 0u32 { 'r' } else { '-' })
+        out.push_byte(if (p & 2u32) != 0u32 { 'w' } else { '-' })
+        out.push_byte(if (p & 1u32) != 0u32 { 'x' } else { '-' })
+    }
+    out
+}
+
+priv fn zstat_field_val(fs: osh.sys.FileStat, field: str, symbolic: bool) -> Option<osh.core.ByteStr> {
+    match field {
+        "device" => .Some(zm_u64_bs(fs.dev)),
+        "inode" => .Some(zm_u64_bs(fs.ino)),
+        "mode" => .Some(if symbolic { zstat_symbolic_mode(fs.mode) } else { zm_octal_bs(fs.mode) }),
+        "uid" => .Some(zm_u64_bs(fs.uid.to_u64())),
+        "gid" => .Some(zm_u64_bs(fs.gid.to_u64())),
+        "size" => .Some(zm_i64_bs(fs.size)),
+        "atime" => .Some(zm_i64_bs(fs.atime_sec)),
+        "mtime" => .Some(zm_i64_bs(fs.mtime_sec)),
+        "ctime" => .Some(zm_i64_bs(fs.mtime_sec)),
+        _ => .None,
+    }
+}
+
+priv fn zstat_emit_kv(mut map: Map<osh.core.ByteStr, osh.core.ByteStr>, fs: osh.sys.FileStat, symbolic: bool) {
+    let names = ["device", "inode", "mode", "uid", "gid", "size", "atime", "mtime", "ctime"]
+    for fn_name in names {
+        if zstat_field_val(fs, fn_name, symbolic) is .Some(v) {
+            map.insert(osh.core.ByteStr.from_str(fn_name), move v)
+        }
+    }
+}
+
+/// Zsh `zsh/stat` `zstat [-s] [-n] [-L] [+field] [-A arr] [-H hash] file ...`.
+pub fn builtin_zstat(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let symbolic = false
+    let follow = false
+    let field = ""
+    let arr_var: Option<osh.core.ByteStr> = .None
+    let hash_var: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len >= 2u64 && s[0] == '+' {
+            field = std.text.from_utf8_lossy(s[1..s.len])
+            idx += 1u64
+            continue
+        }
+        if s.len < 2u64 || s[0] != '-' { break }
+        if a.eq_str("-A") {
+            idx += 1u64
+            if idx >= args.len() { return 1u8 }
+            arr_var = .Some(args[idx].clone())
+            idx += 1u64
+            continue
+        }
+        if a.eq_str("-H") {
+            idx += 1u64
+            if idx >= args.len() { return 1u8 }
+            hash_var = .Some(args[idx].clone())
+            idx += 1u64
+            continue
+        }
+        let j: u64 = 1u64
+        while j < s.len {
+            match s[j] {
+                's' => symbolic = true,
+                'L' => follow = true,
+                'n' | 'r' | 'o' | 't' | 'N' => (),
+                _ => (),
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    if idx >= args.len() {
+        osh.sys.write_stderr("${zm_err_pfx(st)}zstat: no files given\n")
+        return 1u8
+    }
+    let out = osh.core.ByteStr.empty()
+    let arr_map: Map<u64, osh.core.ByteStr> = Map.new()
+    let arr_i: u64 = 0u64
+    let hash_map: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let path = args[idx]
+        let st_res: Result<osh.sys.FileStat, osh.sys.SysError> = if follow {
+            try { .Ok(osh.sys.FsOps.stat(path.as_slice())?) } catch { e => .Err(e) }
+        } else {
+            try { .Ok(osh.sys.FsOps.lstat(path.as_slice())?) } catch { e => .Err(e) }
+        }
+        match st_res {
+            .Ok(fs) => {
+                if !field.is_empty() {
+                    let v = zstat_field_val(fs, field, symbolic) ?? osh.core.ByteStr.empty()
+                    if arr_var.is_some() { arr_map.insert(arr_i, move v); arr_i += 1u64 }
+                    else { out.push_other(v); out.push_byte('\n') }
+                } else if hash_var.is_some() {
+                    zstat_emit_kv(mut hash_map, fs, symbolic)
+                } else if arr_var.is_some() {
+                    let names = ["device", "inode", "mode", "uid", "gid", "size", "atime", "mtime", "ctime"]
+                    for fn_name in names {
+                        if zstat_field_val(fs, fn_name, symbolic) is .Some(v) {
+                            arr_map.insert(arr_i, move v)
+                            arr_i += 1u64
+                        }
+                    }
+                } else {
+                    let names = ["device", "inode", "mode", "uid", "gid", "size", "atime", "mtime", "ctime"]
+                    for fn_name in names {
+                        if zstat_field_val(fs, fn_name, symbolic) is .Some(v) {
+                            out.push_str(fn_name); out.push_byte('\t'); out.push_other(v); out.push_byte('\n')
+                        }
+                    }
+                }
+            },
+            .Err(_) => {
+                osh.sys.write_stderr("${zm_err_pfx(st)}zstat: ${path.to_str_lossy()}: No such file or directory\n")
+                rc = 1u8
+            },
+        }
+        idx += 1u64
+    }
+    if hash_var is .Some(hn) {
+        st.core.scopes.frames[st.core.scopes.frames.len() - 1u64].vars.insert(hn, osh.state.VarCell {
+            value: osh.core.ByteStr.empty(),
+            attrs: osh.state.VarAttrs { is_set: true, assoc: true },
+            indexed_elems: .None,
+            assoc_elems: .Some(move hash_map),
+        })
+        return rc
+    }
+    if arr_var is .Some(an) {
+        st.core.scopes.frames[st.core.scopes.frames.len() - 1u64].vars.insert(an, osh.state.VarCell {
+            value: osh.core.ByteStr.empty(),
+            attrs: osh.state.VarAttrs { is_set: true, indexed: true },
+            indexed_elems: .Some(move arr_map),
+            assoc_elems: .None,
+        })
+        return rc
+    }
+    if !out.is_empty() {
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    }
+    rc
+}
+
+/// Zsh `zsh/system` `sysopen [-r] [-w] [-a] [-c] [-t] [-u fdvar] [-m mode] file`.
+pub fn builtin_sysopen(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let rd = false; let wr = false; let ap = false; let cr = false; let tr = false
+    let mode: u32 = 0o666u32
+    let fd_var: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        if a.eq_str("-u") {
+            idx += 1u64
+            if idx >= args.len() { return 1u8 }
+            fd_var = .Some(args[idx].clone())
+            idx += 1u64
+            continue
+        }
+        if a.eq_str("-m") {
+            idx += 1u64
+            if idx >= args.len() { return 1u8 }
+            let mp: Option<i64> = try { std.num.parse_i64(args[idx].to_str_lossy().trim())? }
+            if mp is .Some(mv) { mode = mv.to_u32() }
+            idx += 1u64
+            continue
+        }
+        let j: u64 = 1u64
+        while j < s.len {
+            match s[j] {
+                'r' => rd = true,
+                'w' => wr = true,
+                'a' => ap = true,
+                'c' => cr = true,
+                't' => tr = true,
+                _ => (),
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    if idx >= args.len() {
+        osh.sys.write_stderr("${zm_err_pfx(st)}sysopen: file name required\n")
+        return 1u8
+    }
+    let flags: i32 = if rd && wr { osh.sys.O_RDWR } else if wr { osh.sys.O_WRONLY } else { osh.sys.O_RDONLY }
+    if ap { flags = flags | osh.sys.O_APPEND }
+    if cr { flags = flags | osh.sys.O_CREAT }
+    if tr { flags = flags | osh.sys.O_TRUNC }
+    let fd = try { osh.sys.FdIo.open(args[idx].as_slice(), flags, mode)? } catch {
+        _ => {
+            osh.sys.write_stderr("${zm_err_pfx(st)}sysopen: can't open file ${args[idx].to_str_lossy()}\n")
+            return 1u8
+        },
+    }
+    if fd_var is .Some(vn) {
+        return zm_set_var(mut st, vn, zm_i64_bs(fd.to_i64()))
+    }
+    let out = zm_i64_bs(fd.to_i64())
+    out.push_byte('\n')
+    let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    0u8
+}
+
+/// Zsh `zsh/system` `sysread [-i fd] [-o outfd] [-s size] [-c countvar] [var]`.
+pub fn builtin_sysread(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let in_fd: i32 = 0
+    let out_fd: i32 = -1
+    let max_bytes: u64 = 8192u64
+    let count_var: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        if a.eq_str("-i") && idx + 1u64 < args.len() {
+            let p: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
+            if p is .Some(v) { in_fd = v.to_i32() }
+            idx += 2u64; continue
+        }
+        if a.eq_str("-o") && idx + 1u64 < args.len() {
+            let p: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
+            if p is .Some(v) { out_fd = v.to_i32() }
+            idx += 2u64; continue
+        }
+        if a.eq_str("-s") && idx + 1u64 < args.len() {
+            let p: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
+            if p is .Some(v) && v > 0i64 { max_bytes = v.to_u64() }
+            idx += 2u64; continue
+        }
+        if a.eq_str("-c") && idx + 1u64 < args.len() {
+            count_var = .Some(args[idx + 1u64].clone())
+            idx += 2u64; continue
+        }
+        break
+    }
+    let buf: Vec<u8> = []
+    let bi: u64 = 0u64
+    while bi < max_bytes { buf.push(0u8); bi += 1u64 }
+    let n = try { osh.sys.FdIo.read(in_fd, mut buf.slice_mut(0u64, max_bytes))? } catch { _ => return 1u8 }
+    if count_var is .Some(cv) { let _ = zm_set_var(mut st, cv, zm_u64_bs(n)) }
+    if n == 0u64 { return 5u8 }
+    let data = osh.core.ByteStr.from_bytes(buf.view_of()[0..n])
+    if out_fd >= 0 {
+        let _ = try { osh.sys.write_all(out_fd, data.as_slice())? } catch { _ => return 1u8 }
+        return 0u8
+    }
+    let dest = if idx < args.len() { args[idx].clone() } else { osh.core.ByteStr.from_str("REPLY") }
+    zm_set_var(mut st, dest, move data)
+}
+
+/// Zsh `zsh/system` `syswrite [-o fd] [-c countvar] data`.
+pub fn builtin_syswrite(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let out_fd: i32 = 1
+    let count_var: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        if a.eq_str("-o") && idx + 1u64 < args.len() {
+            let p: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
+            if p is .Some(v) { out_fd = v.to_i32() }
+            idx += 2u64; continue
+        }
+        if a.eq_str("-c") && idx + 1u64 < args.len() {
+            count_var = .Some(args[idx + 1u64].clone())
+            idx += 2u64; continue
+        }
+        break
+    }
+    if idx >= args.len() { return 0u8 }
+    let data = args[idx].as_slice()
+    let _ = try { osh.sys.write_all(out_fd, data)? } catch { _ => return 1u8 }
+    if count_var is .Some(cv) { let _ = zm_set_var(mut st, cv, zm_u64_bs(data.len)) }
+    0u8
+}
+
+priv struct ZpoSpec {
+    opt: osh.core.ByteStr
+    takes_arg: bool
+    target: Option<osh.core.ByteStr>
+}
+
+priv fn parse_zpo_spec(raw: osh.core.ByteStr) -> ZpoSpec {
+    let s = raw.as_slice()
+    let target: Option<osh.core.ByteStr> = .None
+    let end = s.len
+    let i: u64 = 0u64
+    while i < s.len {
+        if s[i] == '=' {
+            target = .Some(osh.core.ByteStr.from_bytes(s[i + 1u64..s.len]))
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let takes_arg = false
+    while end > 0u64 && (s[end - 1u64] == ':' || s[end - 1u64] == '+') {
+        if s[end - 1u64] == ':' { takes_arg = true }
+        end -= 1u64
+    }
+    ZpoSpec { opt: osh.core.ByteStr.from_bytes(s[0..end]), takes_arg, target }
+}
+
+/// Zsh `zsh/zutil` `zparseopts [-D] [-E] [-K] [-M] [-a arr] [-A hash] spec ...`.
+pub fn builtin_zparseopts(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let strip_pos = false
+    let arr_name: Option<osh.core.ByteStr> = .None
+    let hash_name: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        if a.eq_str("-D") { strip_pos = true; idx += 1u64; continue }
+        if a.eq_str("-E") || a.eq_str("-K") || a.eq_str("-M") || a.eq_str("-F") { idx += 1u64; continue }
+        if a.eq_str("-a") && idx + 1u64 < args.len() { arr_name = .Some(args[idx + 1u64].clone()); idx += 2u64; continue }
+        if a.eq_str("-A") && idx + 1u64 < args.len() { hash_name = .Some(args[idx + 1u64].clone()); idx += 2u64; continue }
+        break
+    }
+    let specs: Vec<ZpoSpec> = []
+    while idx < args.len() {
+        specs.push(parse_zpo_spec(args[idx]))
+        idx += 1u64
+    }
+    let pos: Vec<osh.core.ByteStr> = []
+    let pview = st.core.scopes.current_pos_params()
+    let pii: u64 = 0u64
+    while pii < pview.len() { pos.push(pview[pii].clone()); pii += 1u64 }
+    let arr_map: Map<u64, osh.core.ByteStr> = Map.new()
+    let arr_i: u64 = 0u64
+    let hash_map: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+    let rem: Vec<osh.core.ByteStr> = []
+    let pi: u64 = 0u64
+    let stop_opts = false
+    while pi < pos.len() {
+        let cur = pos[pi]
+        if stop_opts || cur.eq_str("--") || cur.len() < 2u64 || cur.byte_at(0) != '-' {
+            if cur.eq_str("--") && !stop_opts { stop_opts = true; pi += 1u64; continue }
+            rem.push(cur.clone())
+            pi += 1u64
+            continue
+        }
+        let body = cur.slice(1u64, cur.len())
+        let matched = false
+        let si: u64 = 0u64
+        while si < specs.len() {
+            let sp = specs[si]
+            if osh.core.bytes_eq(body.as_slice(), sp.opt.as_slice()) {
+                matched = true
+                let val_opt: Option<osh.core.ByteStr> = if sp.takes_arg && pi + 1u64 < pos.len() {
+                    pi += 1u64
+                    .Some(pos[pi].clone())
+                } else { .None }
+                let dash_opt = osh.core.ByteStr.empty()
+                dash_opt.push_byte('-'); dash_opt.push_other(sp.opt)
+                arr_map.insert(arr_i, dash_opt.clone()); arr_i += 1u64
+                if val_opt is .Some(v) {
+                    arr_map.insert(arr_i, v.clone()); arr_i += 1u64
+                    hash_map.insert(dash_opt.clone(), v.clone())
+                } else {
+                    hash_map.insert(dash_opt.clone(), osh.core.ByteStr.empty())
+                }
+                if sp.target is .Some(tn) {
+                    let tm: Map<u64, osh.core.ByteStr> = Map.new()
+                    tm.insert(0u64, dash_opt)
+                    if val_opt is .Some(v2) { tm.insert(1u64, v2) }
+                    st.core.scopes.frames[st.core.scopes.frames.len() - 1u64].vars.insert(tn.clone(), osh.state.VarCell {
+                        value: osh.core.ByteStr.empty(),
+                        attrs: osh.state.VarAttrs { is_set: true, indexed: true },
+                        indexed_elems: .Some(move tm),
+                        assoc_elems: .None,
+                    })
+                }
+                break
+            }
+            si += 1u64
+        }
+        if !matched { rem.push(cur.clone()) }
+        pi += 1u64
+    }
+    let fidx = st.core.scopes.frames.len() - 1u64
+    if arr_name is .Some(an) {
+        st.core.scopes.frames[fidx].vars.insert(an, osh.state.VarCell {
+            value: osh.core.ByteStr.empty(),
+            attrs: osh.state.VarAttrs { is_set: true, indexed: true },
+            indexed_elems: .Some(move arr_map),
+            assoc_elems: .None,
+        })
+    }
+    if hash_name is .Some(hn) {
+        st.core.scopes.frames[fidx].vars.insert(hn, osh.state.VarCell {
+            value: osh.core.ByteStr.empty(),
+            attrs: osh.state.VarAttrs { is_set: true, assoc: true },
+            indexed_elems: .None,
+            assoc_elems: .Some(move hash_map),
+        })
+    }
+    if strip_pos { st.core.scopes.set_pos_params(move rem) }
+    0u8
+}
+
+/// Zsh `zsh/zutil` `zformat -f var fmt spec:val ...`.
+pub fn builtin_zformat(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    if args.len() < 3u64 || !args[0].eq_str("-f") {
+        osh.sys.write_stderr("${zm_err_pfx(st)}zformat: usage: zformat -f var fmt [spec:val ...]\n")
+        return 1u8
+    }
+    let out_var = args[1].clone()
+    let fmt = args[2].as_slice()
+    let specs: Map<u8, osh.core.ByteStr> = Map.new()
+    let si: u64 = 3u64
+    while si < args.len() {
+        let a = args[si]
+        if a.find_byte(':', 0) is .Some(col) && col > 0u64 {
+            specs.insert(a.byte_at(0), a.slice(col + 1u64, a.len()))
+        }
+        si += 1u64
+    }
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < fmt.len {
+        if fmt[i] == '%' && i + 1u64 < fmt.len {
+            let nxt = fmt[i + 1u64]
+            if nxt == '%' { out.push_byte('%'); i += 2u64; continue }
+            if specs.get_view(nxt) is .Some(v) { out.push_other(v); i += 2u64; continue }
+        }
+        out.push_byte(fmt[i])
+        i += 1u64
+    }
+    zm_set_var(mut st, out_var, move out)
+}
+
+/// Deduplicates indexed array elements in-place (preserving first-seen order) for `typeset -U`.
+pub fn zsh_dedup_indexed_array(mut st: osh.state.ShellState, frame_idx: u64, name: osh.core.ByteStr) {
+    if st.core.scopes.frames[frame_idx].vars.index_of_opt(name) is .Some(slot) {
+        st.core.scopes.frames[frame_idx].vars.with_value_mut(slot) { mut cell =>
+            if cell.indexed_elems is .Some(m) {
+                let keys: Vec<u64> = []
+                for k in m.keys_view() { keys.push(k) }
+                keys.sort()
+                let seen: Set<osh.core.ByteStr> = Set.new()
+                let out: Map<u64, osh.core.ByteStr> = Map.new()
+                let ni: u64 = 0u64
+                for k in keys {
+                    if m.get_view(k) is .Some(v) {
+                        if seen.insert(v.to_owned()) {
+                            out.insert(ni, v.to_owned())
+                            ni += 1u64
+                        }
+                    }
+                }
+                cell.indexed_elems = .Some(move out)
+            }
+        }
+    }
+}
+
+/// Splits `scalar` on `sep` (default `:`) and populates `arr_name` for `typeset -T`.
+pub fn zsh_tie_scalar_array(
+    mut st: osh.state.ShellState,
+    frame_idx: u64,
+    scalar_name: osh.core.ByteStr,
+    arr_name: osh.core.ByteStr,
+    sep: u8,
+) {
+    let val = st.core.scopes.get_value(scalar_name) ?? osh.core.ByteStr.empty()
+    let bs = val.as_slice()
+    let out: Map<u64, osh.core.ByteStr> = Map.new()
+    let ni: u64 = 0u64
+    if bs.len > 0u64 {
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= bs.len {
+            if i == bs.len || bs[i] == sep {
+                out.insert(ni, osh.core.ByteStr.from_bytes(bs[start..i]))
+                ni += 1u64
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    st.core.scopes.frames[frame_idx].vars.insert(arr_name.clone(), osh.state.VarCell {
+        value: osh.core.ByteStr.empty(),
+        attrs: osh.state.VarAttrs { is_set: true, indexed: true },
+        indexed_elems: .Some(move out),
+        assoc_elems: .None,
+    })
+}
+
+/// Handles Zsh-mode `typeset`/`local` `-U` (unique array) and `-T` (tied scalar/array) forms.
+/// Returns `Some(rc)` when handled, or `None` to fall through to normal `declare`/`local`.
+pub fn zsh_try_typeset_ut(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> Option<u8> needs { osh.sys.FdIo } {
+    let has_u = false
+    let has_t = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1u64; break }
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        let only_ut = true
+        while j < s.len {
+            if s[j] == 'U' { has_u = true }
+            else if s[j] == 'T' { has_t = true }
+            else { only_ut = false; break }
+            j += 1u64
+        }
+        if !only_ut { return .None }
+        idx += 1u64
+    }
+    if !has_u && !has_t { return .None }
+    let fidx = st.core.scopes.frames.len() - 1u64
+    if has_t {
+        if idx + 1u64 >= args.len() { return .Some(1u8) }
+        let first = args[idx]
+        let scalar_name = if first.find_byte('=', 0) is .Some(eq) {
+            let sn = first.slice(0u64, eq)
+            let sv = first.slice(eq + 1u64, first.len())
+            let _ = zm_set_var(mut st, sn.clone(), move sv)
+            sn
+        } else {
+            first.clone()
+        }
+        let arr_name = args[idx + 1u64].clone()
+        let sep: u8 = if idx + 2u64 < args.len() && args[idx + 2u64].len() > 0u64 {
+            args[idx + 2u64].byte_at(0)
+        } else { ':' }
+        zsh_tie_scalar_array(mut st, fidx, scalar_name, arr_name.clone(), sep)
+        if has_u { zsh_dedup_indexed_array(mut st, fidx, arr_name) }
+        return .Some(0u8)
+    }
+    while idx < args.len() {
+        let a = args[idx]
+        if a.find_byte('=', 0) is .Some(eq) {
+            let k = a.slice(0u64, eq)
+            let rhs = a.slice(eq + 1u64, a.len())
+            if is_compound_array_literal(rhs.as_slice()) {
+                let _ = assign_compound_array_in_frame(mut st, fidx, k.clone(), rhs.as_slice(), false, osh.state.VarAttrs { is_set: true, indexed: true })
+            }
+            zsh_dedup_indexed_array(mut st, fidx, k)
+        } else {
+            let target_f = find_var_frame(st, a)
+            zsh_dedup_indexed_array(mut st, target_f, a.clone())
+        }
+        idx += 1u64
+    }
+    .Some(0u8)
+}

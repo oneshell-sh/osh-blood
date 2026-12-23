@@ -104,6 +104,23 @@ pub struct ZleEditor {
     pub renderer: InlineRenderer
     pub decoder: KeyDecoder
     pub config: ZleConfig
+    pub highlight_spans: Vec<HlSpan>
+    pub auto_highlight: bool
+}
+
+/// Registered non-stdin descriptor watched alongside `in_fd` via `FdWatchOps.poll_multi`.
+@derive(Copy, Eq, Show)
+pub struct FdWatchEntry {
+    pub fd: i32
+    pub errors: u32
+    pub evict_after: u32
+}
+
+/// Outcome of one multiplexed `FdWatchOps.poll_multi` step respecting stdin fairness.
+pub struct WatchStepResult {
+    pub stdin_ready: bool
+    pub ready_fds: Vec<i32>
+    pub evicted_fds: Vec<i32>
 }
 
 pub fn ZleEditor.new(config: ZleConfig) -> ZleEditor {
@@ -125,7 +142,36 @@ pub fn ZleEditor.new(config: ZleConfig) -> ZleEditor {
             always_last_prompt: config.always_last_prompt,
             vi_mode: config.vi_mode,
         },
+        highlight_spans: [],
+        auto_highlight: false,
     }
+}
+
+pub fn ZleEditor.set_highlight_spans(mut e: ZleEditor, spans: Vec<HlSpan>) {
+    e.highlight_spans = spans.clone()
+}
+
+pub fn ZleEditor.set_auto_highlight(mut e: ZleEditor, enabled: bool) {
+    e.auto_highlight = enabled
+}
+
+priv fn active_highlight_spans(e: ZleEditor) -> Vec<HlSpan> {
+    if e.highlight_spans.len() > 0u64 {
+        let out: Vec<HlSpan> = []
+        for sp in e.highlight_spans { out.push(sp) }
+        return out
+    }
+    if e.auto_highlight {
+        return basic_shell_highlight(e.buf.text_str().as_slice())
+    }
+    []
+}
+
+priv fn redisplay_editor(mut e: ZleEditor, cols: u64) needs { osh.sys.FdIo } {
+    let frame = e.current_frame(cols)
+    let spans = active_highlight_spans(e)
+    let bytes = e.renderer.build_redisplay_styled(frame, spans)
+    write_all_fd(e.config.out_fd, bytes.view_of())
 }
 
 pub fn ZleEditor.current_frame(e: ZleEditor, term_cols: u64) -> RenderFrame {
@@ -302,6 +348,122 @@ priv fn active_term_cols(e: ZleEditor) -> u64 needs { osh.sys.TtyOps } {
     match osh.sys.TtyOps.winsize(e.config.out_fd) {
         .Some(sz) => sz.cols.to_u64(),
         .None => e.config.default_cols,
+    }
+}
+
+/// Polls `in_fd` together with watched descriptors using `osh.sys.FdWatchOps.poll_multi`.
+/// Enforces `ZleFdWatchFairness`: stdin is never starved by background burst activity,
+/// and descriptors hitting repeated `POLL_READY_ERR`/`POLL_READY_HUP` errors are evicted.
+pub fn ZleEditor.poll_watched_step(
+    e: ZleEditor,
+    mut watches: Vec<FdWatchEntry>,
+    timeout_ms: i32,
+    max_fd_burst: u32,
+) -> WatchStepResult needs { osh.sys.FdWatchOps } {
+    let poll_fds: Vec<i32> = [e.config.in_fd]
+    for w in watches {
+        poll_fds.push(w.fd)
+    }
+    let res = try {
+        osh.sys.FdWatchOps.poll_multi(poll_fds, timeout_ms)?
+    } catch {
+        _ => return WatchStepResult { stdin_ready: false, ready_fds: [], evicted_fds: [] }
+    }
+    let stdin_ready = res.flags.len() > 0u64 && res.flags[0u64] != 0u8
+    let ready_fds: Vec<i32> = []
+    let evicted_fds: Vec<i32> = []
+    let kept: Vec<FdWatchEntry> = []
+    let burst_cap = if max_fd_burst == 0u32 { 2u32 } else { max_fd_burst }
+    let wi = 0u64
+    while wi < watches.len() {
+        let entry = watches[wi]
+        let f_idx = wi + 1u64
+        let flags: u8 = if f_idx < res.flags.len() { res.flags[f_idx] } else { 0u8 }
+        let is_err = (flags & (osh.sys.POLL_READY_ERR | osh.sys.POLL_READY_HUP)) != 0u8
+        let is_in = (flags & osh.sys.POLL_READY_IN) != 0u8
+        if is_err && !is_in {
+            let next_err = entry.errors + 1u32
+            let limit = if entry.evict_after == 0u32 { 4u32 } else { entry.evict_after }
+            if next_err >= limit {
+                evicted_fds.push(entry.fd)
+            } else {
+                kept.push(FdWatchEntry { fd: entry.fd, errors: next_err, evict_after: entry.evict_after })
+            }
+        } else {
+            if is_in && ready_fds.len().to_u32() < burst_cap {
+                ready_fds.push(entry.fd)
+            }
+            kept.push(FdWatchEntry { fd: entry.fd, errors: 0u32, evict_after: entry.evict_after })
+        }
+        wi += 1u64
+    }
+    watches = move kept
+    WatchStepResult { stdin_ready, ready_fds, evicted_fds }
+}
+
+/// Interactive line-editing loop multiplexing `in_fd` with `watches` via `FdWatchOps.poll_multi`.
+/// Keeps `read_line` unchanged for callers that do not require `FdWatchOps`.
+pub fn ZleEditor.read_line_watched(
+    mut e: ZleEditor,
+    mut watches: Vec<FdWatchEntry>,
+    timeout_ms: i32,
+) -> EditOutcome needs { osh.sys.FdIo, osh.sys.TtyOps, osh.sys.FdWatchOps } {
+    let saved = try {
+        osh.sys.TtyOps.raw_mode_enter(e.config.in_fd)?
+    } catch {
+        err => return .IoError(err)
+    }
+    defer {
+        let _ = try { osh.sys.TtyOps.raw_mode_restore(e.config.in_fd, saved)? } catch { _ => () }
+    }
+    e.buf.clear()
+    e.menu.clear()
+    e.renderer.reset()
+    let cols = active_term_cols(e)
+    redisplay_editor(mut e, cols)
+
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
+    loop {
+        let step = e.poll_watched_step(mut watches, timeout_ms, 2u32)
+        if !step.stdin_ready {
+            if step.evicted_fds.len() > 0u64 {
+                cols = active_term_cols(e)
+                redisplay_editor(mut e, cols)
+            }
+        } else {
+            let n = try {
+                osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))?
+            } catch {
+                err => return .IoError(err)
+            }
+            if n == 0u64 {
+                if e.decoder.has_pending() {
+                    while e.decoder.next_key_flush() is .Some(k) {
+                        if e.handle_key(k, cols) is .Some(outcome) {
+                            let nl = e.renderer.finish_line()
+                            write_all_fd(e.config.out_fd, nl.view_of())
+                            return outcome
+                        }
+                    }
+                }
+                let nl = e.renderer.finish_line()
+                write_all_fd(e.config.out_fd, nl.view_of())
+                return if e.buf.is_empty() { .Eof } else { .Submit(e.buf.text_str()) }
+            }
+            e.decoder.feed(read_buf.view_of()[0..n])
+            cols = active_term_cols(e)
+            while e.decoder.next_key() is .Some(k) {
+                if e.handle_key(k, cols) is .Some(outcome) {
+                    if outcome is .Submit(line) {
+                        e.history.push(line.clone())
+                    }
+                    let nl = e.renderer.finish_line()
+                    write_all_fd(e.config.out_fd, nl.view_of())
+                    return outcome
+                }
+            }
+            redisplay_editor(mut e, cols)
+        }
     }
 }
 

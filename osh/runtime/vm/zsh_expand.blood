@@ -1,0 +1,291 @@
+namespace osh.vm
+
+/// Parsed Zsh parameter expansion flags (`${(flags)name}`).
+pub struct ZshParamFlags {
+    pub upper: bool = false
+    pub lower: bool = false
+    pub unique: bool = false
+    pub sort_asc: bool = false
+    pub sort_desc: bool = false
+    pub quote: bool = false
+    pub eval_vars: bool = false
+    pub type_info: bool = false
+    pub keys: bool = false
+    pub vals: bool = false
+    pub split_lines: bool = false
+    pub join_sep: Option<osh.core.ByteStr> = .None
+    pub split_sep: Option<osh.core.ByteStr> = .None
+}
+
+/// Returns `true` when running in Zsh dialect with default 1-indexed arrays (`!KSH_ARRAYS`).
+pub fn zsh_is_one_indexed(st: osh.state.ShellState) -> bool {
+    (st.core.options.dialect is .Zsh) && !st.session.zsh.get_opt("ksharrays")
+}
+
+/// Reads an indexed array element respecting Zsh 1-indexed semantics when `dialect == .Zsh && !ksharrays`.
+/// Returns `.None` for index `0` in 1-indexed Zsh mode; negative indices always count from the end.
+pub fn zsh_or_bash_indexed_elem(
+    st: osh.state.ShellState,
+    name: osh.core.ByteStr,
+    raw_idx: i64,
+) -> Option<osh.core.ByteStr> {
+    if zsh_is_one_indexed(st) {
+        if raw_idx == 0i64 { return .None }
+        let adj = if raw_idx > 0i64 { raw_idx - 1i64 } else { raw_idx }
+        return st.core.scopes.get_indexed_elem(name, adj)
+    }
+    st.core.scopes.get_indexed_elem(name, raw_idx)
+}
+
+/// Parses a Zsh parameter-expansion flag prefix `(<flags>)` starting at `raw[0] == '('`.
+/// Returns `(flags, bytes_consumed)` or `.None` if malformed.
+pub fn parse_zsh_param_flags(raw: [u8]) -> Option<(ZshParamFlags, u64)> {
+    if raw.len < 2u64 || raw[0] != '(' { return .None }
+    let flags = ZshParamFlags {}
+    let i: u64 = 1u64
+    while i < raw.len {
+        let b = raw[i]
+        if b == ')' {
+            return .Some((flags, i + 1u64))
+        }
+        i += 1u64
+        match b {
+            'U' => flags.upper = true,
+            'L' => flags.lower = true,
+            'u' => flags.unique = true,
+            'o' => { flags.sort_asc = true; flags.sort_desc = false },
+            'O' => { flags.sort_desc = true; flags.sort_asc = false },
+            'q' => flags.quote = true,
+            'e' => flags.eval_vars = true,
+            't' => flags.type_info = true,
+            'k' => flags.keys = true,
+            'v' => flags.vals = true,
+            'f' => flags.split_lines = true,
+            'j' | 's' => {
+                if i >= raw.len { return .None }
+                let delim = raw[i]
+                i += 1u64
+                let start = i
+                while i < raw.len && raw[i] != delim { i += 1u64 }
+                if i >= raw.len { return .None }
+                let sep = osh.core.ByteStr.from_bytes(raw[start..i])
+                i += 1u64
+                if b == 'j' { flags.join_sep = .Some(move sep) }
+                else { flags.split_sep = .Some(move sep) }
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn zsh_split_by_sep(s: [u8], sep: [u8]) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    if sep.len == 0u64 {
+        out.push(osh.core.ByteStr.from_bytes(s))
+        return move out
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i + sep.len <= s.len {
+        if osh.core.bytes_eq(s[i..i + sep.len], sep) {
+            out.push(osh.core.ByteStr.from_bytes(s[start..i]))
+            i += sep.len
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    out.push(osh.core.ByteStr.from_bytes(s[start..s.len]))
+    move out
+}
+
+priv fn zsh_ascii_case(s: [u8], upper: bool) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(s.len)
+    for i in 0..s.len {
+        let b = s[i]
+        if upper && b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) }
+        else if !upper && b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) }
+        else { out.push_byte(b) }
+    }
+    move out
+}
+
+priv fn zsh_expand_vars_simple(s: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(s.len)
+    let i: u64 = 0u64
+    while i < s.len {
+        if s[i] == '$' && i + 1u64 < s.len {
+            if s[i + 1u64] == '{' {
+                let j = i + 2u64
+                while j < s.len && s[j] != '}' { j += 1u64 }
+                if j < s.len {
+                    let vn = osh.core.ByteStr.from_bytes(s[i + 2u64..j])
+                    if st.core.scopes.get_value(vn) is .Some(v) { out.push_other(v) }
+                    i = j + 1u64
+                    continue
+                }
+            } else if osh.core.is_name_start(s[i + 1u64]) {
+                let j = i + 2u64
+                while j < s.len && osh.core.is_name_cont(s[j]) { j += 1u64 }
+                let vn = osh.core.ByteStr.from_bytes(s[i + 1u64..j])
+                if st.core.scopes.get_value(vn) is .Some(v) { out.push_other(v) }
+                i = j
+                continue
+            }
+        }
+        out.push_byte(s[i])
+        i += 1u64
+    }
+    move out
+}
+
+/// Returns Zsh `${(t)name}` variable type description (empty string if unset).
+pub fn zsh_param_type_str(st: osh.state.ShellState, name: osh.core.ByteStr) -> osh.core.ByteStr {
+    let cell = match st.core.scopes.lookup_cell(name) {
+        .Some(c) => c,
+        .None => return osh.core.ByteStr.empty(),
+    }
+    if !cell.attrs.is_set && !cell.attrs.indexed && !cell.attrs.assoc && !cell.attrs.integer {
+        return osh.core.ByteStr.empty()
+    }
+    let out = if cell.attrs.assoc {
+        osh.core.ByteStr.from_str("association")
+    } else if cell.attrs.indexed {
+        osh.core.ByteStr.from_str("array")
+    } else if cell.attrs.integer {
+        osh.core.ByteStr.from_str("integer")
+    } else {
+        osh.core.ByteStr.from_str("scalar")
+    }
+    if cell.attrs.readonly { out.push_str("-readonly") }
+    if cell.attrs.exported { out.push_str("-export") }
+    move out
+}
+
+/// Applies Zsh parameter expansion flags to a list of element values in Zsh evaluation order.
+pub fn apply_zsh_param_flags_to_list(
+    move in_vals: Vec<osh.core.ByteStr>,
+    flags: ZshParamFlags,
+    st: osh.state.ShellState,
+) -> Vec<osh.core.ByteStr> {
+    let vals = move in_vals
+    if flags.eval_vars {
+        let ev: Vec<osh.core.ByteStr> = []
+        for v in vals { ev.push(zsh_expand_vars_simple(v.as_slice(), st)) }
+        vals = move ev
+    }
+    if flags.split_lines {
+        let sp: Vec<osh.core.ByteStr> = []
+        for v in vals {
+            let bs = v.as_slice()
+            let trimmed = if bs.len > 0u64 && bs[bs.len - 1u64] == '\n' { bs[0..bs.len - 1u64] } else { bs }
+            if trimmed.len == 0u64 { continue }
+            for part in zsh_split_by_sep(trimmed, std.bytes.of_str("\n").view_of()) {
+                sp.push(part.clone())
+            }
+        }
+        vals = move sp
+    }
+    if flags.split_sep is .Some(sep) {
+        let sp: Vec<osh.core.ByteStr> = []
+        for v in vals {
+            for part in zsh_split_by_sep(v.as_slice(), sep.as_slice()) {
+                sp.push(part.clone())
+            }
+        }
+        vals = move sp
+    }
+    if flags.upper || flags.lower {
+        let cm: Vec<osh.core.ByteStr> = []
+        for v in vals { cm.push(zsh_ascii_case(v.as_slice(), flags.upper)) }
+        vals = move cm
+    }
+    if flags.unique {
+        let uniq: Vec<osh.core.ByteStr> = []
+        let seen: Set<osh.core.ByteStr> = Set.new()
+        for v in vals {
+            if seen.insert(v.clone()) { uniq.push(v.clone()) }
+        }
+        vals = move uniq
+    }
+    if flags.sort_asc || flags.sort_desc {
+        vals.sort()
+        if flags.sort_desc {
+            let lo: u64 = 0u64
+            let hi = vals.len()
+            while lo + 1u64 < hi {
+                hi -= 1u64
+                let tmp = vals[lo].clone()
+                vals[lo] = vals[hi].clone()
+                vals[hi] = move tmp
+                lo += 1u64
+            }
+        }
+    }
+    if flags.quote {
+        let qv: Vec<osh.core.ByteStr> = []
+        for v in vals { qv.push(osh.core.posix_quote_if_needed(v.as_slice())) }
+        vals = move qv
+    }
+    if flags.join_sep is .Some(sep) {
+        let joined = osh.core.ByteStr.empty()
+        for i in 0..vals.len() {
+            if i > 0u64 { joined.push_other(sep) }
+            joined.push_other(vals[i])
+        }
+        return [move joined]
+    }
+    move vals
+}
+
+/// Evaluates Zsh `${(flags)name}` against `st` (supporting `(t)`, `(k)`, `(v)`, arrays, and scalars).
+pub fn eval_zsh_param_flags(
+    flags: ZshParamFlags,
+    name: osh.core.ByteStr,
+    st: osh.state.ShellState,
+) -> Vec<osh.core.ByteStr> {
+    if flags.type_info {
+        return [zsh_param_type_str(st, name)]
+    }
+    let (is_indexed, is_assoc) = match st.core.scopes.lookup_cell(name) {
+        .Some(c) => (c.attrs.indexed, c.attrs.assoc),
+        .None => (false, false),
+    }
+    let vals: Vec<osh.core.ByteStr> = if is_assoc {
+        if flags.keys && flags.vals {
+            let ks = st.core.scopes.array_keys(name)
+            let vs = st.core.scopes.array_values(name)
+            let out: Vec<osh.core.ByteStr> = []
+            let n = if ks.len() < vs.len() { ks.len() } else { vs.len() }
+            for i in 0..n { out.push(ks[i].clone()); out.push(vs[i].clone()) }
+            move out
+        } else if flags.keys {
+            st.core.scopes.array_keys(name)
+        } else {
+            st.core.scopes.array_values(name)
+        }
+    } else if is_indexed {
+        if flags.keys { st.core.scopes.array_keys(name) }
+        else { st.core.scopes.array_values(name) }
+    } else {
+        match st.core.scopes.get_value(name) {
+            .Some(v) => [move v],
+            .None => [],
+        }
+    }
+    apply_zsh_param_flags_to_list(move vals, flags, st)
+}
+
+/// Evaluates a raw Zsh flagged expansion body (after `${`, e.g. `(U)name` or `(j:,:)arr[@]`).
+pub fn eval_zsh_param_expr(expr: [u8], st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> {
+    let (flags, used) = parse_zsh_param_flags(expr)?
+    let rest = expr[used..expr.len]
+    let name_end = rest.len
+    if name_end >= 3u64 && rest[name_end - 3u64] == '[' && (rest[name_end - 2u64] == '@' || rest[name_end - 2u64] == '*') && rest[name_end - 1u64] == ']' {
+        name_end -= 3u64
+    }
+    let name = osh.core.ByteStr.from_bytes(rest[0..name_end])
+    if !osh.core.is_valid_name(name.as_slice()) { return .None }
+    .Some(eval_zsh_param_flags(flags, name, st))
+}

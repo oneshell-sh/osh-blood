@@ -1,5 +1,96 @@
 namespace osh.zle
 
+struct ZleMockState {
+    input: osh.core.ByteStr
+    pos: u64
+    out: osh.core.ByteStr
+    poll_flags: Vec<u8>
+}
+
+priv fn ZleMockState.new(input_str: str, poll_flags: Vec<u8>) -> ZleMockState {
+    ZleMockState {
+        input: osh.core.ByteStr.from_str(input_str),
+        pos: 0u64,
+        out: osh.core.ByteStr.empty(),
+        poll_flags: poll_flags.clone(),
+    }
+}
+
+priv fn zle_inner_out(inner: std.sync.Mutex<ZleMockState>) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    inner.with { s => out = s.out.clone() }
+    out
+}
+
+priv fn zle_mock_out(m: Shared<std.sync.Mutex<ZleMockState>>) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    m.with { inner => out = zle_inner_out(inner) }
+    out
+}
+
+priv fn zle_inner_read(inner: std.sync.Mutex<ZleMockState>, mut buf: [u8]) -> u64 {
+    let count = 0u64
+    inner.with { mut s =>
+        while count < buf.len && s.pos < s.input.len() {
+            buf[count] = s.input.byte_at(s.pos)
+            s.pos += 1u64
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn zle_inner_write(inner: std.sync.Mutex<ZleMockState>, buf: [u8]) {
+    inner.with { mut s => s.out.push_slice(buf) }
+}
+
+priv fn zle_inner_poll(inner: std.sync.Mutex<ZleMockState>, n: u64) -> osh.sys.PollMultiResult {
+    let flags: Vec<u8> = []
+    let ready = 0u64
+    inner.with { s =>
+        let i = 0u64
+        while i < n {
+            let f: u8 = if i < s.poll_flags.len() { s.poll_flags[i] } else { 0u8 }
+            flags.push(f)
+            if f != 0u8 { ready += 1u64 }
+            i += 1u64
+        }
+    }
+    osh.sys.PollMultiResult { flags, ready_count: ready }
+}
+
+priv layer ZleMockFdIo(st: Shared<std.sync.Mutex<ZleMockState>>): osh.sys.FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { -1 }
+    fn close(_fd: i32) fails { osh.sys.SysError } {}
+    fn read(_fd: i32, mut buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        let count = 0u64
+        st.with { inner => count = zle_inner_read(inner, mut buf) }
+        count
+    }
+    fn write(_fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        st.with { inner => zle_inner_write(inner, buf) }
+        buf.len
+    }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 2 }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } {
+        osh.sys.PipeFds { read_fd: 3, write_fd: 4 }
+    }
+    fn isatty(_fd: i32) -> bool { true }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { true }
+}
+
+priv layer ZleMockWatch(st: Shared<std.sync.Mutex<ZleMockState>>): osh.sys.FdWatchOps {
+    fn poll_multi(fds: Vec<i32>, _timeout_ms: i32) -> osh.sys.PollMultiResult fails { osh.sys.SysError } {
+        let res = osh.sys.PollMultiResult { flags: [], ready_count: 0u64 }
+        st.with { inner => res = zle_inner_poll(inner, fds.len()) }
+        res
+    }
+}
+
 priv fn contains_subseq(hay: [u8], needle: str) -> bool {
     let nbs = osh.core.ByteStr.from_str(needle).as_slice()
     if nbs.len == 0u64 { return true }
@@ -204,35 +295,152 @@ test "zle editor drives typing history completion accept cancel and mock read_li
         _ => assert false,
     }
 
-    // End-to-end read_line over real pipes with TtyOps.Null (zero TTY required).
-    provide { osh.sys.OshSysRaw, osh.sys.FdIo.Live, osh.sys.TtyOps.Null } {
-        let in_p = osh.sys.FdIo.pipe(true)?
-        let out_p = osh.sys.FdIo.pipe(true)?
-        let _ = osh.sys.FdIo.write(in_p.write_fd, osh.core.ByteStr.from_str("ok\r").as_slice())?
-        osh.sys.FdIo.close(in_p.write_fd)?
-        let cfg = ZleConfig {
-            prompt: osh.core.ByteStr.from_str("> "),
-            in_fd: in_p.read_fd,
-            out_fd: out_p.write_fd,
-            default_cols: 80u64,
-            always_last_prompt: true,
-            vi_mode: false,
-        }
-        let ed2 = ZleEditor.new(cfg)
+    // Hermetic read_line over ZleMockFdIo + TtyOps.Null (zero FFI required).
+    let m = Shared.new(std.sync.Mutex.new(ZleMockState.new("ok\r", [])))
+    provide { ZleMockFdIo(m), osh.sys.TtyOps.Null } {
+        let ed2 = ZleEditor.new(ZleConfig.default_for("> "))
         let outcome = ed2.read_line()
-        osh.sys.FdIo.close(in_p.read_fd)?
-        osh.sys.FdIo.close(out_p.write_fd)?
         match outcome {
             .Submit(line) => assert line.eq_str("ok"),
             _ => assert false,
         }
-        let cap_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(1024u64)
-        let n = osh.sys.FdIo.read(out_p.read_fd, mut cap_buf.slice_mut(0u64, 1024u64))?
-        osh.sys.FdIo.close(out_p.read_fd)?
-        let captured = cap_buf.view_of()[0..n]
-        assert n > 0u64
-        assert contains_subseq(captured, "\x1b[J")
-        assert !contains_subseq(captured, "\x1b[2J")
-        assert !contains_subseq(captured, "\x1b[H")
     }
+    let captured = zle_mock_out(m)
+    std.sync.Shared.release_mutex(move m)
+    assert !captured.is_empty()
+    assert contains_subseq(captured.as_slice(), "\x1b[J")
+    assert !contains_subseq(captured.as_slice(), "\x1b[2J")
+    assert !contains_subseq(captured.as_slice(), "\x1b[H")
+}
+
+test "zle syntax highlight parses region_highlight and renders inline SGR" {
+    let specs: Vec<osh.core.ByteStr> = [
+        osh.core.ByteStr.from_str("0 4 fg=green,bold memo=cmd"),
+        osh.core.ByteStr.from_str("5 7 fg=#ff8800,italic"),
+    ]
+    let spans = parse_region_highlight_spans(specs)
+    assert spans.len() == 2u64
+    assert spans[0u64].start == 0u64
+    assert spans[0u64].end == 4u64
+    assert spans[0u64].style.bold
+    assert spans[1u64].style.italic
+    assert spans[1u64].style.fg == .Some(.Rgb(255u8, 136u8, 0u8))
+
+    let rendered = std.bytes.Bytes.new()
+    apply_highlight_spans(osh.core.ByteStr.from_str("echo hi").as_slice(), spans, mut rendered)
+    let rs = rendered.view_of()
+    assert contains_subseq(rs, "\x1b[1;32mecho\x1b[0m")
+    assert contains_subseq(rs, "\x1b[3;38;2;255;136;0mhi\x1b[0m")
+
+    // Default shell highlighter covers command, flag, quoted string, and comment.
+    let line = osh.core.ByteStr.from_str("ls -la \"a b\" # note")
+    let auto_spans = basic_shell_highlight(line.as_slice())
+    assert auto_spans.len() == 4u64
+    let r = InlineRenderer.new()
+    let frame = RenderFrame {
+        prompt: osh.core.ByteStr.from_str("zsh% "),
+        line: line.clone(),
+        cursor_byte: line.len(),
+        menu_rows: [],
+        term_cols: 80u64,
+        always_last_prompt: true,
+    }
+    let out = r.build_redisplay_styled(frame, auto_spans)
+    let os = out.view_of()
+    assert contains_subseq(os, "\x1b[1;32mls\x1b[0m")
+    assert contains_subseq(os, "\x1b[36m-la\x1b[0m")
+    assert contains_subseq(os, "\x1b[33m\"a b\"\x1b[0m")
+    assert !contains_subseq(os, "\x1b[2J")
+    assert !contains_subseq(os, "\x1b[H")
+}
+
+test "zle compinit menu bridge groups candidates and anchors word start" {
+    let buf = LineBuffer.from_str("git |ch")
+    assert extract_word_start_at_cursor(buf.bytes, buf.cursor) == 5u64
+    let cands: Vec<CompBridgeCandidate> = [
+        CompBridgeCandidate {
+            insertion: osh.core.ByteStr.from_str("checkout"),
+            display: osh.core.ByteStr.from_str("checkout"),
+            group: osh.core.ByteStr.from_str("commands"),
+            is_dir: false,
+            no_space: false,
+        },
+        CompBridgeCandidate {
+            insertion: osh.core.ByteStr.from_str("cherry-pick"),
+            display: osh.core.ByteStr.empty(),
+            group: osh.core.ByteStr.from_str("commands"),
+            is_dir: false,
+            no_space: false,
+        },
+        CompBridgeCandidate {
+            insertion: osh.core.ByteStr.from_str("main"),
+            display: osh.core.ByteStr.from_str("main"),
+            group: osh.core.ByteStr.from_str("branches"),
+            is_dir: false,
+            no_space: false,
+        },
+    ]
+    let menu = CompMenu.new()
+    menu.bridge_compinit(mut buf, cands, false, .Some(0u64))
+    assert menu.is_active()
+    assert buf.text_str().eq_str("git |checkout")
+    let rows = menu.render_rows(40u64)
+    assert rows.len() == 4u64 // commands header + row + branches header + row
+    assert rows[0u64].eq_str("commands")
+    assert rows[2u64].eq_str("branches")
+    assert contains_subseq(rows[1u64].as_slice(), "\x1b[7mcheckout\x1b[0m")
+}
+
+test "zle fd watch polling enforces stdin fairness error eviction and read_line_watched" {
+    // Null layer path: zero ready and zero evicted.
+    provide { osh.sys.FdWatchOps.Null } {
+        let ed = ZleEditor.new(ZleConfig.default_for("% "))
+        let ws: Vec<FdWatchEntry> = [FdWatchEntry { fd: 9, errors: 0u32, evict_after: 2u32 }]
+        let step = ed.poll_watched_step(mut ws, 0, 2u32)
+        assert !step.stdin_ready
+        assert step.ready_fds.len() == 0u64
+        assert step.evicted_fds.len() == 0u64
+        assert ws.len() == 1u64
+    }
+
+    // Hermetic FdWatchOps mock: verifies stdin-first fairness, burst cap, error eviction,
+    // and read_line_watched submitting input cleanly (zero FFI required).
+    let flags: Vec<u8> = [
+        osh.sys.POLL_READY_IN,
+        osh.sys.POLL_READY_ERR,
+        osh.sys.POLL_READY_IN,
+        osh.sys.POLL_READY_IN,
+        osh.sys.POLL_READY_IN,
+    ]
+    let m = Shared.new(std.sync.Mutex.new(ZleMockState.new("ok\r", flags)))
+    provide { ZleMockFdIo(m), osh.sys.TtyOps.Null, ZleMockWatch(m) } {
+        let ed = ZleEditor.new(ZleConfig.default_for("w> "))
+        let ws: Vec<FdWatchEntry> = [
+            FdWatchEntry { fd: 10, errors: 0u32, evict_after: 2u32 },
+            FdWatchEntry { fd: 11, errors: 0u32, evict_after: 2u32 },
+            FdWatchEntry { fd: 12, errors: 0u32, evict_after: 2u32 },
+            FdWatchEntry { fd: 13, errors: 0u32, evict_after: 2u32 },
+        ]
+        let s1 = ed.poll_watched_step(mut ws, 20, 2u32)
+        assert s1.stdin_ready
+        assert s1.ready_fds.len() == 2u64 // burst cap = 2 prevents starving stdin
+        assert s1.evicted_fds.len() == 0u64 // 1st error on fd 10 < evict_after(2)
+        assert ws.len() == 4u64
+        let s2 = ed.poll_watched_step(mut ws, 20, 2u32)
+        assert s2.stdin_ready
+        assert s2.evicted_fds.len() == 1u64 // fd 10 evicted after 2 consecutive errors
+        assert s2.evicted_fds[0u64] == 10
+        assert ws.len() == 3u64
+
+        let outcome = ed.read_line_watched(mut ws, 20)
+        match outcome {
+            .Submit(line) => assert line.eq_str("ok"),
+            _ => assert false,
+        }
+    }
+    let wout = zle_mock_out(m)
+    std.sync.Shared.release_mutex(move m)
+    assert contains_subseq(wout.as_slice(), "w> ")
+    assert !contains_subseq(wout.as_slice(), "\x1b[2J")
+    assert !contains_subseq(wout.as_slice(), "\x1b[H")
 }
