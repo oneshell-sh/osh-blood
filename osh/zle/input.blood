@@ -20,16 +20,40 @@ pub enum Key {
     PageDown
     Ctrl(u8)
     Alt(u32)
+    PasteStart
+    PasteEnd
     Unknown
 }
 
-/// Incremental VT100/ANSI/UTF-8 key decoder.
+/// Terminal escape sequence enabling bracketed paste mode (`CSI ? 2004 h`).
+pub const BRACKETED_PASTE_ENABLE: str = "\x1b[?2004h"
+
+/// Terminal escape sequence disabling bracketed paste mode (`CSI ? 2004 l`).
+pub const BRACKETED_PASTE_DISABLE: str = "\x1b[?2004l"
+
+/// Returns the terminal framing bytes that enable bracketed paste mode.
+pub fn bracketed_paste_enable_seq() -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(BRACKETED_PASTE_ENABLE)
+}
+
+/// Returns the terminal framing bytes that disable bracketed paste mode.
+pub fn bracketed_paste_disable_seq() -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(BRACKETED_PASTE_DISABLE)
+}
+
+/// Incremental VT100/ANSI/UTF-8 key decoder with Zsh bracketed paste buffering.
 pub struct KeyDecoder {
     pending: Vec<u8>
+    in_paste: bool
+    paste_buf: Vec<u8>
 }
 
 pub fn KeyDecoder.new() -> KeyDecoder {
-    KeyDecoder { pending: [] }
+    KeyDecoder {
+        pending: [],
+        in_paste: false,
+        paste_buf: [],
+    }
 }
 
 pub fn KeyDecoder.feed(mut d: KeyDecoder, data: [u8]) {
@@ -40,6 +64,90 @@ pub fn KeyDecoder.feed(mut d: KeyDecoder, data: [u8]) {
 
 pub fn KeyDecoder.has_pending(d: KeyDecoder) -> bool {
     d.pending.len() > 0u64
+}
+
+pub fn KeyDecoder.is_pasting(d: KeyDecoder) -> bool {
+    d.in_paste
+}
+
+/// Drains and returns the verbatim bytes captured between `\x1b[200~` and `\x1b[201~`.
+pub fn KeyDecoder.take_paste(mut d: KeyDecoder) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    for b in d.paste_buf {
+        out.push_byte(b)
+    }
+    d.paste_buf.clear()
+    out
+}
+
+priv fn find_paste_end(pending: Vec<u8>) -> Option<u64> {
+    let len = pending.len()
+    if len < 6u64 { return .None }
+    let i = 0u64
+    while i + 6u64 <= len {
+        if pending[i] == 0x1Bu8
+            && pending[i + 1u64] == '['
+            && pending[i + 2u64] == '2'
+            && pending[i + 3u64] == '0'
+            && pending[i + 4u64] == '1'
+            && pending[i + 5u64] == '~'
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// Returns length of the longest trailing suffix of `pending` that is a proper prefix of `\x1b[201~`.
+priv fn paste_end_prefix_tail(pending: Vec<u8>) -> u64 {
+    let len = pending.len()
+    let max_k = if len < 5u64 { len } else { 5u64 }
+    let k = max_k
+    while k > 0u64 {
+        let start = len - k
+        let matched = true
+        if k >= 1u64 && pending[start] != 0x1Bu8 { matched = false }
+        if matched && k >= 2u64 && pending[start + 1u64] != '[' { matched = false }
+        if matched && k >= 3u64 && pending[start + 2u64] != '2' { matched = false }
+        if matched && k >= 4u64 && pending[start + 3u64] != '0' { matched = false }
+        if matched && k >= 5u64 && pending[start + 4u64] != '1' { matched = false }
+        if matched { return k }
+        k -= 1u64
+    }
+    0u64
+}
+
+priv fn consume_paste_chunk(mut d: KeyDecoder, flush: bool) -> Option<Key> {
+    if find_paste_end(d.pending) is .Some(end_idx) {
+        let i = 0u64
+        while i < end_idx {
+            d.paste_buf.push(d.pending[i])
+            i += 1u64
+        }
+        consume_n(mut d, end_idx + 6u64)
+        d.in_paste = false
+        return .Some(.PasteEnd)
+    }
+    if flush {
+        for b in d.pending {
+            d.paste_buf.push(b)
+        }
+        d.pending.clear()
+        d.in_paste = false
+        return .Some(.PasteEnd)
+    }
+    let keep = paste_end_prefix_tail(d.pending)
+    let move_n = d.pending.len() - keep
+    let j = 0u64
+    while j < move_n {
+        d.paste_buf.push(d.pending[j])
+        j += 1u64
+    }
+    if move_n > 0u64 {
+        consume_n(mut d, move_n)
+    }
+    .None
 }
 
 priv fn consume_n(mut d: KeyDecoder, n: u64) {
@@ -154,6 +262,13 @@ priv fn decode_csi_key(pending: Vec<u8>, start: u64, end_idx: u64) -> Key {
             _ => .Unknown,
         }
     }
+    if final_b == '~' && plen == 3u64
+        && pending[start] == '2'
+        && pending[start + 1u64] == '0'
+    {
+        if pending[start + 2u64] == '0' { return .PasteStart }
+        if pending[start + 2u64] == '1' { return .PasteEnd }
+    }
     if final_b == 'C' && plen == 3u64 && pending[start] == '1' && pending[start + 1u64] == ';' {
         return .Right
     }
@@ -180,6 +295,10 @@ priv fn decode_escape(mut d: KeyDecoder, flush: bool) -> Option<Key> {
             if b >= 0x40u8 && b <= 0x7Eu8 {
                 let k = decode_csi_key(d.pending, 2u64, i)
                 consume_n(mut d, i + 1u64)
+                if k == .PasteStart {
+                    d.in_paste = true
+                    d.paste_buf.clear()
+                }
                 return .Some(k)
             }
             if i >= 16u64 {
@@ -243,6 +362,9 @@ priv fn decode_escape(mut d: KeyDecoder, flush: bool) -> Option<Key> {
 }
 
 priv fn decode_next_inner(mut d: KeyDecoder, flush: bool) -> Option<Key> {
+    if d.in_paste {
+        return consume_paste_chunk(mut d, flush)
+    }
     let len = d.pending.len()
     if len == 0u64 { return .None }
     let b = d.pending[0u64]

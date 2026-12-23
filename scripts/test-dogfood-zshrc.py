@@ -623,6 +623,40 @@ def check_tpgid_compare(shell_path: str, home: str, timeout: float) -> None:
     print(f"tpgid_compare: osh={osh_res} zsh={zsh_res}")
 
 
+def print_startup_phase_profile(shell_path: str, home: str, timeout: float) -> None:
+    zdir, zbin = make_zsh_symlink(shell_path)
+    tmpdir = tempfile.mkdtemp(prefix="osh_dogfood_prof_")
+    main_hl = os.path.join(
+        home,
+        ".config/zsh-custom/plugins/zsh-syntax-highlighting/highlighters/main/main-highlighter.zsh",
+    )
+    zcompdump = os.path.join(tmpdir, "zcompdump")
+    env = make_env(zbin, home)
+    phases = [
+        ("zshenv", '[ -f "$HOME/.zshenv" ] && source "$HOME/.zshenv"', os.path.exists(os.path.join(home, ".zshenv"))),
+        ("compinit", f'autoload -Uz compinit; compinit -C -d "{zcompdump}"', True),
+        ("main_hl", f'source "{main_hl}"', os.path.exists(main_hl)),
+        (
+            "full_zshrc",
+            '[ -f "$HOME/.zshenv" ] && source "$HOME/.zshenv"; [ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc"',
+            os.path.exists(os.path.join(home, ".zshrc")),
+        ),
+    ]
+    parts = []
+    try:
+        for label, cmd, exists in phases:
+            if not exists:
+                parts.append(f"{label}=n/a")
+                continue
+            ms = time_exec_median([zbin, "-f", "-c", cmd], env, timeout)
+            val = f"{ms:.1f}ms" if ms >= 0 else "n/a"
+            parts.append(f"{label}={val}")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        shutil.rmtree(zdir, ignore_errors=True)
+    print("startup_phase_profile: " + " ".join(parts))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--shell", default="./osh-blood-release")
@@ -657,6 +691,7 @@ def main() -> int:
     check_interactive_pty(shell_path, home, args.timeout, no_rcs=True)
     check_interactive_pty(shell_path, home, args.timeout, no_rcs=False)
     print_startup_compare(shell_path, home, args.timeout)
+    print_startup_phase_profile(shell_path, home, args.timeout)
     check_tpgid_compare(shell_path, home, args.timeout)
     if args.require_all_clean and (
         total_count == 0

@@ -173,7 +173,10 @@ priv fn try_rewrite_repeat(
     .Some(next_pos)
 }
 
-/// Tries to rewrite anonymous function `() { body } [args...]` or `function { body } [args...]`.
+/// Tries to rewrite anonymous functions:
+/// - `() { body } [args...]` / `function { body } [args...]`
+/// - `() ( body ) [args...]` (`C04funcdef #18/#24`)
+/// - `() simple_cmd` (`C04funcdef #25`)
 priv fn try_rewrite_anon_func(
     s: [u8],
     i: u64,
@@ -182,31 +185,61 @@ priv fn try_rewrite_anon_func(
     depth: u32,
 ) -> Option<u64> fails { ParseError } {
     let k: u64 = 0u64
+    let is_func_kw = false
     if i < s.len && s[i] == '(' {
         let j = zsh_skip_hws(s, i + 1u64)
         if j >= s.len || s[j] != ')' { return .None }
         k = zsh_skip_hws(s, j + 1u64)
     } else if zsh_match_kw(s, i, "function") {
+        is_func_kw = true
         k = zsh_skip_hws(s, i + 8u64)
     } else {
         return .None
     }
-    if k >= s.len || s[k] != '{' { return .None }
-    let close = match zsh_find_close_balanced(s, k, '{', '}') {
-        .Some(c) => c,
-        .None => fail parse_err(osh.core.Span.zero(), "expected '}' to close anonymous function"),
+    if k >= s.len { return .None }
+    let body_s: u64 = 0u64
+    let body_e: u64 = 0u64
+    let after_body: u64 = 0u64
+    let is_subshell = false
+    let allow_args = true
+    if s[k] == '{' {
+        let close = match zsh_find_close_balanced(s, k, '{', '}') {
+            .Some(c) => c,
+            .None => fail parse_err(osh.core.Span.zero(), "expected '}' to close anonymous function"),
+        }
+        body_s = k + 1u64; body_e = close; after_body = close + 1u64
+    } else if !is_func_kw && s[k] == '(' {
+        let close = match zsh_find_close_balanced(s, k, '(', ')') {
+            .Some(c) => c,
+            .None => fail parse_err(osh.core.Span.zero(), "expected ')' to close anonymous function"),
+        }
+        body_s = k + 1u64; body_e = close; after_body = close + 1u64
+        is_subshell = true
+    } else if !is_func_kw && !zsh_is_word_delim(s[k]) {
+        let be = zsh_scan_inline_cmd_end(s, k)
+        if be <= k { return .None }
+        body_s = k; body_e = be; after_body = be
+        allow_args = false
+    } else {
+        return .None
     }
-    let args_start = zsh_skip_hws(s, close + 1u64)
-    let args_end = zsh_scan_args_end(s, args_start)
-    let args = trim_ascii_ws(s[args_start..args_end])
+    let args_end = after_body
+    let args: [u8] = s[0u64..0u64]
+    if allow_args {
+        let args_start = zsh_skip_hws(s, after_body)
+        args_end = zsh_scan_args_end(s, args_start)
+        args = trim_ascii_ws(s[args_start..args_end])
+    }
     let id = next_id(mut st)
     let fname = "__osh_anon_${id}"
     out.push_str("{ ${fname}() { ")
-    push_lowered_body(s[k + 1u64..close], mut st, mut out, depth)?
+    if is_subshell { out.push_str("( ") }
+    push_lowered_body(s[body_s..body_e], mut st, mut out, depth)?
+    if is_subshell { out.push_str("; )") }
     out.push_str("; }; ${fname}")
     if args.len > 0u64 {
         out.push_byte(' ')
-        let norm_args = normalize_zsh_plus_params(normalize_zsh_array_slices(args).as_slice())
+        let norm_args = zsh_lower_anon_args(normalize_zsh_plus_params(normalize_zsh_array_slices(args).as_slice()).as_slice())
         out.push_slice(norm_args.as_slice())
     }
     out.push_str("; }")
@@ -388,6 +421,10 @@ priv fn try_rewrite_multi_func_def(
         }
         let w = s[start..p]
         if !has_func_kw && names.len() == 0u64 && (osh.core.bytes_eq(w, "if") ||
+           osh.core.bytes_eq(w, "then") || osh.core.bytes_eq(w, "else") || osh.core.bytes_eq(w, "elif") ||
+           osh.core.bytes_eq(w, "do") || osh.core.bytes_eq(w, "time") || osh.core.bytes_eq(w, "coproc") ||
+           osh.core.bytes_eq(w, "export") || osh.core.bytes_eq(w, "readonly") || osh.core.bytes_eq(w, "declare") ||
+           osh.core.bytes_eq(w, "integer") || osh.core.bytes_eq(w, "float") ||
            osh.core.bytes_eq(w, "for") || osh.core.bytes_eq(w, "while") || osh.core.bytes_eq(w, "until") ||
            osh.core.bytes_eq(w, "case") || osh.core.bytes_eq(w, "select") || osh.core.bytes_eq(w, "repeat") ||
            osh.core.bytes_eq(w, "return") || osh.core.bytes_eq(w, "local") || osh.core.bytes_eq(w, "typeset")) {
@@ -569,6 +606,16 @@ priv fn rewrite_zsh_into(
         if arith_depth > 0u32 && ch == ')' && i + 1u64 < s.len && s[i + 1u64] == ')' {
             arith_depth -= 1u32
             out.push_str("))"); i += 2u64; at_cmd = false; continue
+        }
+        // Zsh allows `;` after `|`, `&&`, or `||` as equivalent to newline (`A01grammar #104`).
+        if ch == ';' && !(i + 1u64 < s.len && (s[i + 1u64] == ';' || s[i + 1u64] == '&' || s[i + 1u64] == '|')) {
+            let os = out.as_slice()
+            let pk = os.len
+            while pk > 0u64 && zsh_is_hws(os[pk - 1u64]) { pk -= 1u64 }
+            let after_conn = pk > 0u64 && (os[pk - 1u64] == '|' || (pk >= 2u64 && os[pk - 1u64] == '&' && os[pk - 2u64] == '&'))
+            if after_conn {
+                i += 1u64; at_cmd = true; continue
+            }
         }
         if ch == ';' || ch == '&' || ch == '|' || ch == '(' || ch == '{' {
             if ch == '{' {
