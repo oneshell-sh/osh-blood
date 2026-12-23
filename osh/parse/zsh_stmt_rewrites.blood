@@ -1,0 +1,374 @@
+namespace osh.parse
+
+priv fn try_rewrite_repeat(
+    s: [u8],
+    i: u64,
+    mut st: ZshState,
+    mut out: osh.core.ByteStr,
+    depth: u32,
+) -> Option<u64> fails { ParseError } {
+    if !zsh_match_kw(s, i, "repeat") { return .None }
+    let j = zsh_skip_hws(s, i + 6u64)
+    if j >= s.len || s[j] == '\n' || s[j] == ';' {
+        fail parse_err(osh.core.Span.zero(), "zsh: parse error: expected count after 'repeat'")
+    }
+    let cnt_end = zsh_scan_word_end(s, j)
+    let count = s[j..cnt_end]
+    let k = zsh_skip_hws(s, cnt_end)
+    if k < s.len && s[k] == ';' {
+        k = zsh_skip_ws(s, k + 1u64)
+    } else if k < s.len && s[k] == '\n' {
+        k = zsh_skip_ws(s, k)
+    }
+    let body_start: u64 = 0u64
+    let body_end: u64 = 0u64
+    let next_pos: u64 = 0u64
+    if k < s.len && s[k] == '{' {
+        let close = match zsh_find_close_balanced(s, k, '{', '}') {
+            .Some(c) => c,
+            .None => fail parse_err(osh.core.Span.zero(), "expected '}' to close 'repeat'"),
+        }
+        body_start = k + 1u64
+        body_end = close
+        next_pos = close + 1u64
+    } else if zsh_match_kw(s, k, "do") {
+        let pair = match zsh_find_matching_done(s, k + 2u64) {
+            .Some(p) => p,
+            .None => fail parse_err(osh.core.Span.zero(), "zsh: parse error: missing 'done' for 'repeat'"),
+        }
+        body_start = k + 2u64
+        body_end = pair.0
+        next_pos = pair.1
+    } else {
+        let cmd_end = zsh_scan_inline_cmd_end(s, k)
+        if cmd_end <= k {
+            fail parse_err(osh.core.Span.zero(), "zsh: parse error: expected command after 'repeat'")
+        }
+        body_start = k
+        body_end = cmd_end
+        next_pos = cmd_end
+    }
+    let id = next_id(mut st)
+    let var = "__osh_rep_${id}"
+    let is_lastval = osh.core.bytes_eq(count, "$?") || osh.core.bytes_eq(count, "\"$?\"") ||
+        osh.core.bytes_eq(count, "?") || osh.core.bytes_eq(count, "'?'") || osh.core.bytes_eq(count, "\\?")
+    if is_lastval {
+        let cv = "__osh_rcnt_${id}"
+        out.push_str("${cv}=$?; for ((${var} = 0; ${var} < (${cv}); ${var}++)); do ")
+    } else {
+        out.push_str("for ((${var} = 0; ${var} < (")
+        out.push_slice(count)
+        out.push_str("); ${var}++)); do ")
+    }
+    push_lowered_body(s[body_start..body_end], mut st, mut out, depth)?
+    out.push_str("; done")
+    .Some(next_pos)
+}
+
+/// Tries to rewrite anonymous functions:
+/// - `() { body } [args...]` / `function { body } [args...]`
+/// - `() ( body ) [args...]` (`C04funcdef #18/#24`)
+/// - `() simple_cmd` (`C04funcdef #25`)
+priv fn try_rewrite_anon_func(
+    s: [u8],
+    i: u64,
+    mut st: ZshState,
+    mut out: osh.core.ByteStr,
+    depth: u32,
+) -> Option<u64> fails { ParseError } {
+    let k: u64 = 0u64
+    let is_func_kw = false
+    if i < s.len && s[i] == '(' {
+        let j = zsh_skip_hws(s, i + 1u64)
+        if j >= s.len || s[j] != ')' { return .None }
+        k = zsh_skip_hws(s, j + 1u64)
+    } else if zsh_match_kw(s, i, "function") {
+        is_func_kw = true
+        k = zsh_skip_hws(s, i + 8u64)
+        if k + 2u64 <= s.len && s[k] == '-' && s[k + 1u64] == '-' && (k + 2u64 == s.len || zsh_is_word_delim(s[k + 2u64])) {
+            k = zsh_skip_hws(s, k + 2u64)
+        }
+    } else {
+        return .None
+    }
+    if k >= s.len { return .None }
+    let body_s: u64 = 0u64
+    let body_e: u64 = 0u64
+    let after_body: u64 = 0u64
+    let is_subshell = false
+    let allow_args = true
+    if s[k] == '{' {
+        let close = match zsh_find_close_balanced(s, k, '{', '}') {
+            .Some(c) => c,
+            .None => fail parse_err(osh.core.Span.zero(), "expected '}' to close anonymous function"),
+        }
+        body_s = k + 1u64; body_e = close; after_body = close + 1u64
+    } else if !is_func_kw && s[k] == '(' {
+        let close = match zsh_find_close_balanced(s, k, '(', ')') {
+            .Some(c) => c,
+            .None => fail parse_err(osh.core.Span.zero(), "expected ')' to close anonymous function"),
+        }
+        body_s = k + 1u64; body_e = close; after_body = close + 1u64
+        is_subshell = true
+    } else if !is_func_kw && !zsh_is_word_delim(s[k]) {
+        let be = zsh_scan_inline_cmd_end(s, k)
+        if be <= k { return .None }
+        body_s = k; body_e = be; after_body = be
+        allow_args = false
+    } else {
+        return .None
+    }
+    let args_end = after_body
+    let args: [u8] = s[0u64..0u64]
+    if allow_args {
+        let args_start = zsh_skip_hws(s, after_body)
+        args_end = zsh_scan_args_end(s, args_start)
+        args = trim_ascii_ws(s[args_start..args_end])
+    }
+    let id = next_id(mut st)
+    let fname = "__osh_anon_${id}"
+    out.push_str("{ ${fname}() { ")
+    if is_subshell { out.push_str("( ") }
+    push_lowered_body(s[body_s..body_e], mut st, mut out, depth)?
+    if is_subshell { out.push_str("; )") }
+    out.push_str("; }; ${fname}")
+    if args.len > 0u64 {
+        out.push_byte(' ')
+        let norm_args = zsh_lower_anon_args(normalize_zsh_plus_params(normalize_zsh_array_slices(args).as_slice()).as_slice())
+        out.push_slice(norm_args.as_slice())
+    }
+    out.push_str("; }")
+    .Some(args_end)
+}
+
+/// Tries to rewrite `{ try_body } always { always_body }`.
+priv fn try_rewrite_always(
+    s: [u8],
+    i: u64,
+    mut st: ZshState,
+    mut out: osh.core.ByteStr,
+    depth: u32,
+) -> Option<u64> fails { ParseError } {
+    if i >= s.len || s[i] != '{' { return .None }
+    if i + 1u64 < s.len && !zsh_is_word_delim(s[i + 1u64]) { return .None }
+    let try_close = match zsh_find_close_balanced(s, i, '{', '}') {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let k = zsh_skip_ws(s, try_close + 1u64)
+    if !zsh_match_kw(s, k, "always") { return .None }
+    let m = zsh_skip_ws(s, k + 6u64)
+    if m >= s.len || s[m] != '{' {
+        fail parse_err(osh.core.Span.zero(), "zsh: parse error: expected '{' after 'always'")
+    }
+    let alw_close = match zsh_find_close_balanced(s, m, '{', '}') {
+        .Some(c) => c,
+        .None => fail parse_err(osh.core.Span.zero(), "expected '}' to close 'always' block"),
+    }
+    let id = next_id(mut st)
+    let rc_var = "__osh_try_rc_${id}"
+    out.push_str("{ { ")
+    push_lowered_body(s[i + 1u64..try_close], mut st, mut out, depth)?
+    out.push_str("; }; ")
+    out.push_str(rc_var)
+    out.push_str("=$$?; { ")
+    push_lowered_body(s[m + 1u64..alw_close], mut st, mut out, depth)?
+    out.push_str("; }; (exit $$")
+    out.push_str(rc_var)
+    out.push_str("); }")
+    .Some(alw_close + 1u64)
+}
+
+/// Tries to rewrite Zsh short `if`/`while`/`until` forms.
+priv fn try_rewrite_short_cond_stmt(
+    s: [u8],
+    i: u64,
+    mut st: ZshState,
+    mut out: osh.core.ByteStr,
+    depth: u32,
+) -> Option<u64> fails { ParseError } {
+    let kw = ""
+    let mid_kw = ""
+    let end_kw = ""
+    let kw_len: u64 = 0u64
+    if zsh_match_kw(s, i, "if") {
+        kw = "if"; mid_kw = "then"; end_kw = "fi"; kw_len = 2u64
+    } else if zsh_match_kw(s, i, "while") {
+        kw = "while"; mid_kw = "do"; end_kw = "done"; kw_len = 5u64
+    } else if zsh_match_kw(s, i, "until") {
+        kw = "until"; mid_kw = "do"; end_kw = "done"; kw_len = 5u64
+    } else {
+        return .None
+    }
+    let cond_start = zsh_skip_hws(s, i + kw_len)
+    let cond_end = match zsh_scan_short_cond_end(s, cond_start) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let bstart = zsh_skip_hws(s, cond_end)
+    if bstart >= s.len { return .None }
+    let ch = s[bstart]
+    if ch == ';' || ch == '\n' || ch == '|' || ch == '&' || ch == ')' || ch == '}' || ch == '\\' {
+        return .None
+    }
+    if zsh_match_kw(s, bstart, mid_kw) { return .None }
+    let cond = s[cond_start..cond_end]
+    let body_s: u64 = 0u64
+    let body_e: u64 = 0u64
+    let next_pos: u64 = 0u64
+    if ch == '{' {
+        let bc = match zsh_find_close_balanced(s, bstart, '{', '}') {
+            .Some(c) => c,
+            .None => fail parse_err(osh.core.Span.zero(), "expected '}' to close '${kw}'"),
+        }
+        body_s = bstart + 1u64; body_e = bc; next_pos = bc + 1u64
+    } else {
+        let be = zsh_scan_inline_cmd_end(s, bstart)
+        if be <= bstart { return .None }
+        body_s = bstart; body_e = be; next_pos = be
+    }
+    out.push_str("${kw} ")
+    if cond.len >= 2u64 && cond[0u64] == '{' && cond[cond.len - 1u64] == '}' {
+        out.push_str("{ ")
+        push_lowered_body(cond[1u64..cond.len - 1u64], mut st, mut out, depth)?
+        out.push_str("; }")
+    } else if try_rewrite_zsh_cond_block(cond, 0u64, mut out) is .None {
+        out.push_slice(cond)
+    }
+    out.push_str("; ${mid_kw} ")
+    push_lowered_body(s[body_s..body_e], mut st, mut out, depth)?
+    if kw_len == 2u64 {
+        loop {
+            let look = zsh_skip_hws(s, next_pos)
+            if look < s.len && s[look] == ';' {
+                look = zsh_skip_hws(s, look + 1u64)
+            }
+            if zsh_match_kw(s, look, "elif") {
+                let ec_s = zsh_skip_hws(s, look + 4u64)
+                let ec_e = match zsh_scan_short_cond_end(s, ec_s) {
+                    .Some(c) => c,
+                    .None => break,
+                }
+                let eb_s = zsh_skip_hws(s, ec_e)
+                if eb_s >= s.len || s[eb_s] == ';' || s[eb_s] == '\n' || zsh_match_kw(s, eb_s, "then") { break }
+                let econd = s[ec_s..ec_e]
+                let ebs: u64 = 0u64; let ebe: u64 = 0u64; let enext: u64 = 0u64
+                if s[eb_s] == '{' {
+                    let ebc = match zsh_find_close_balanced(s, eb_s, '{', '}') { .Some(c) => c, .None => break }
+                    ebs = eb_s + 1u64; ebe = ebc; enext = ebc + 1u64
+                } else {
+                    let ebe2 = zsh_scan_inline_cmd_end(s, eb_s)
+                    if ebe2 <= eb_s { break }
+                    ebs = eb_s; ebe = ebe2; enext = ebe2
+                }
+                out.push_str("; elif ")
+                if try_rewrite_zsh_cond_block(econd, 0u64, mut out) is .None { out.push_slice(econd) }
+                out.push_str("; then ")
+                push_lowered_body(s[ebs..ebe], mut st, mut out, depth)?
+                next_pos = enext
+                continue
+            }
+            if zsh_match_kw(s, look, "else") {
+                let eb_s = zsh_skip_ws(s, look + 4u64)
+                if eb_s >= s.len || s[eb_s] == ';' { break }
+                let ebs: u64 = 0u64; let ebe: u64 = 0u64; let enext: u64 = 0u64
+                if s[eb_s] == '{' {
+                    let ebc = match zsh_find_close_balanced(s, eb_s, '{', '}') { .Some(c) => c, .None => break }
+                    ebs = eb_s + 1u64; ebe = ebc; enext = ebc + 1u64
+                } else {
+                    let ebe2 = zsh_scan_inline_cmd_end(s, eb_s)
+                    if ebe2 <= eb_s { break }
+                    ebs = eb_s; ebe = ebe2; enext = ebe2
+                }
+                out.push_str("; else ")
+                push_lowered_body(s[ebs..ebe], mut st, mut out, depth)?
+                next_pos = enext
+            }
+            break
+        }
+    }
+    out.push_str("; ${end_kw}")
+    .Some(next_pos)
+}
+
+/// Tries to rewrite Zsh multi-name function definitions such as
+/// `a a b() { ... } [redirs]` into separate `name() { ... } [redirs]` defs.
+priv fn try_rewrite_multi_func_def(
+    s: [u8],
+    i: u64,
+    mut st: ZshState,
+    mut out: osh.core.ByteStr,
+    depth: u32,
+) -> Option<u64> fails { ParseError } {
+    if i >= s.len || !zsh_is_ident_char(s[i]) { return .None }
+    let names: Vec<osh.core.ByteStr> = []
+    let p = i
+    let has_func_kw = false
+    if zsh_match_kw(s, p, "function") {
+        has_func_kw = true
+        p = zsh_skip_hws_or_cont(s, p + 8u64)
+    }
+    while p < s.len {
+        if !zsh_is_ident_char(s[p]) { break }
+        let start = p
+        while p < s.len && (zsh_is_ident_char(s[p]) || s[p] == '-' || s[p] == '_' || s[p] == ':' || s[p] == '.') {
+            p += 1u64
+        }
+        let w = s[start..p]
+        if !has_func_kw && names.len() == 0u64 && (osh.core.bytes_eq(w, "if") ||
+           osh.core.bytes_eq(w, "then") || osh.core.bytes_eq(w, "else") || osh.core.bytes_eq(w, "elif") ||
+           osh.core.bytes_eq(w, "do") || osh.core.bytes_eq(w, "time") || osh.core.bytes_eq(w, "coproc") ||
+           osh.core.bytes_eq(w, "export") || osh.core.bytes_eq(w, "readonly") || osh.core.bytes_eq(w, "declare") ||
+           osh.core.bytes_eq(w, "integer") || osh.core.bytes_eq(w, "float") ||
+           osh.core.bytes_eq(w, "for") || osh.core.bytes_eq(w, "while") || osh.core.bytes_eq(w, "until") ||
+           osh.core.bytes_eq(w, "case") || osh.core.bytes_eq(w, "select") || osh.core.bytes_eq(w, "repeat") ||
+           osh.core.bytes_eq(w, "return") || osh.core.bytes_eq(w, "local") || osh.core.bytes_eq(w, "typeset")) {
+            return .None
+        }
+        names.push(osh.core.ByteStr.from_bytes(w))
+        p = zsh_skip_hws_or_cont(s, p)
+        if p + 1u64 < s.len && s[p] == '(' && s[p + 1u64] == ')' {
+            break
+        }
+        if has_func_kw && p < s.len && s[p] == '{' {
+            break
+        }
+    }
+    if names.len() < 2u64 { return .None }
+    let k: u64 = 0u64
+    if p + 1u64 < s.len && s[p] == '(' && s[p + 1u64] == ')' {
+        k = zsh_skip_ws(s, p + 2u64)
+    } else if has_func_kw && p < s.len && s[p] == '{' {
+        k = p
+    } else {
+        return .None
+    }
+    if k >= s.len || s[k] != '{' { return .None }
+    let close = match zsh_find_close_balanced(s, k, '{', '}') {
+        .Some(c) => c,
+        .None => fail parse_err(osh.core.Span.zero(), "expected '}' to close function"),
+    }
+    let r_start = zsh_skip_hws(s, close + 1u64)
+    let r_end = r_start
+    if r_start < s.len && (s[r_start] == '<' || s[r_start] == '>') {
+        r_end = zsh_scan_inline_cmd_end(s, r_start)
+    }
+    let redirs = trim_ascii_ws(s[r_start..r_end])
+    let body_buf = osh.core.ByteStr.empty()
+    push_lowered_body(s[k + 1u64..close], mut st, mut body_buf, depth)?
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        if ni > 0u64 { out.push_str("; ") }
+        out.push_slice(names[ni].as_slice())
+        out.push_str("() { ")
+        out.push_slice(body_buf.as_slice())
+        out.push_str("; }")
+        if redirs.len > 0u64 {
+            out.push_byte(' ')
+            out.push_slice(redirs)
+        }
+        ni += 1u64
+    }
+    .Some(if redirs.len > 0u64 { r_end } else { close + 1u64 })
+}
+

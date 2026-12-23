@@ -1,0 +1,388 @@
+namespace osh.vm
+
+/// Splits a Zsh value on `IFS` bytes (skipping empty runs for whitespace delimiters).
+pub fn zsh_split_on_ifs(s: [u8], ifs: [u8]) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    let cur = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s[i]
+        if is_in_ifs(ifs, b) {
+            if !cur.is_empty() {
+                out.push(std.mem.replace(mut cur, osh.core.ByteStr.empty()))
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1u64
+    }
+    if !cur.is_empty() { out.push(move cur) }
+    move out
+}
+
+priv fn replace_bytes_lit(src: [u8], old_b: [u8], new_b: [u8], all: bool) -> osh.core.ByteStr {
+    if old_b.len == 0u64 { return osh.core.ByteStr.from_bytes(src) }
+    let out = osh.core.ByteStr.with_capacity(src.len)
+    let i: u64 = 0u64
+    let done = false
+    while i < src.len {
+        if !done && i + old_b.len <= src.len && osh.core.bytes_eq(src[i..i + old_b.len], old_b) {
+            out.push_slice(new_b)
+            i += old_b.len
+            if !all { done = true }
+        } else {
+            out.push_byte(src[i])
+            i += 1u64
+        }
+    }
+    move out
+}
+
+priv fn replace_glob_shortest(src: [u8], pat_b: [u8], repl_b: [u8], all: bool) -> osh.core.ByteStr {
+    let pat = osh.pattern.compile_masked(pat_b, [])
+    let out = osh.core.ByteStr.with_capacity(src.len)
+    let i: u64 = 0u64
+    let done = false
+    while i < src.len {
+        if !done {
+            let hit: Option<u64> = .None
+            let j = i + 1u64
+            while j <= src.len {
+                if osh.pattern.glob_match(pat, src[i..j]) {
+                    hit = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if hit is .Some(end_j) {
+                out.push_slice(repl_b)
+                i = end_j
+                if !all { done = true }
+                continue
+            }
+        }
+        out.push_byte(src[i])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn unescape_subst_seg(raw: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == '\\' && i + 1u64 < raw.len && (raw[i + 1u64] == '/' || raw[i + 1u64] == '\\') {
+            out.push_byte(raw[i + 1u64])
+            i += 2u64
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    move out
+}
+
+/// Evaluates Zsh `${(S)name/pat/repl}` and `${(S)name//pat/repl}` (plus plain `name/pat/repl`).
+pub fn eval_zsh_flag_subst(
+    flags: ZshParamFlags,
+    rest: [u8],
+    st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> {
+    let slash1: Option<u64> = .None
+    for i in 0..rest.len {
+        if rest[i] == '/' { slash1 = .Some(i); break }
+    }
+    let s1 = slash1?
+    let name = osh.core.ByteStr.from_bytes(rest[0..s1])
+    if !osh.core.is_valid_name(name.as_slice()) { return .None }
+    let all = s1 + 1u64 < rest.len && rest[s1 + 1u64] == '/'
+    let pstart = if all { s1 + 2u64 } else { s1 + 1u64 }
+    let j = pstart
+    let slash2: Option<u64> = .None
+    while j < rest.len {
+        if rest[j] == '\\' && j + 1u64 < rest.len { j += 2u64; continue }
+        if rest[j] == '/' { slash2 = .Some(j); break }
+        j += 1u64
+    }
+    let empty_b: [u8] = []
+    let (pat_raw, repl_raw) = match slash2 {
+        .Some(s2) => (rest[pstart..s2], rest[s2 + 1u64..rest.len]),
+        .None => (rest[pstart..rest.len], empty_b),
+    }
+    let pat_u = unescape_subst_seg(pat_raw)
+    let repl_u = unescape_subst_seg(repl_raw)
+    let vals: Vec<osh.core.ByteStr> = match zsh_bare_array_values(st, name) {
+        .Some(vs) => vs,
+        .None => match st.core.scopes.get_value(name) {
+            .Some(v) => [move v],
+            .None => return .Some([]),
+        },
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    for v in vals {
+        let nv = if flags.shortest {
+            replace_glob_shortest(v.as_slice(), pat_u.as_slice(), repl_u.as_slice(), all)
+        } else {
+            replace_bytes_lit(v.as_slice(), pat_u.as_slice(), repl_u.as_slice(), all)
+        }
+        out.push(move nv)
+    }
+    .Some(apply_zsh_param_flags_to_list(move out, flags, st))
+}
+
+/// Peels trailing unquoted Zsh glob history modifiers `(:h)`, `(:t)`, `(:r)`, `(:e)`, `(:s/a/b/)`.
+pub fn split_zsh_glob_modifiers(pat: [u8], q: [bool]) -> Option<([u8], [u8])> {
+    if pat.len < 4u64 || pat[pat.len - 1u64] != ')' { return .None }
+    let i = pat.len - 1u64
+    while i > 0u64 {
+        i -= 1u64
+        let is_q = i < q.len && q[i]
+        if !is_q && pat[i] == '(' {
+            if i + 1u64 < pat.len && pat[i + 1u64] == ':' {
+                return .Some((pat[0..i], pat[i + 1u64..pat.len - 1u64]))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Applies chained Zsh history modifiers (`:h`, `:t`, `:r`, `:e`, `:s/old/new/`, `:gs/old/new/`).
+pub fn apply_zsh_hist_mods(move in_val: osh.core.ByteStr, mods: [u8]) -> osh.core.ByteStr {
+    let val = move in_val
+    let i: u64 = 0u64
+    while i < mods.len {
+        if mods[i] != ':' { i += 1u64; continue }
+        i += 1u64
+        if i >= mods.len { break }
+        let m = mods[i]
+        i += 1u64
+        if m == 'h' || m == 't' {
+            let n: u64 = 0u64
+            while i < mods.len && mods[i] >= '0' && mods[i] <= '9' {
+                n = n * 10u64 + (mods[i] - '0').to_u64()
+                i += 1u64
+            }
+            val = apply_zsh_ht_mod(val.as_slice(), m, n)
+        } else if m == 'r' || m == 'e' {
+            let bs = val.as_slice()
+            let sl_start: u64 = 0u64
+            for k in 0..bs.len { if bs[k] == '/' { sl_start = k + 1u64 } }
+            let last_dot: Option<u64> = .None
+            for k in sl_start..bs.len { if bs[k] == '.' { last_dot = .Some(k) } }
+            val = match last_dot {
+                .Some(d) => if m == 'r' { osh.core.ByteStr.from_bytes(bs[0..d]) } else { osh.core.ByteStr.from_bytes(bs[d + 1u64..bs.len]) },
+                .None => if m == 'r' { move val } else { osh.core.ByteStr.empty() },
+            }
+        } else if m == 's' || (m == 'g' && i < mods.len && mods[i] == 's') {
+            let global = m == 'g'
+            if global { i += 1u64 }
+            if i >= mods.len { break }
+            let delim = mods[i]
+            i += 1u64
+            let os = i
+            while i < mods.len && mods[i] != delim {
+                if mods[i] == '\\' && i + 1u64 < mods.len && mods[i + 1u64] == delim { i += 2u64 } else { i += 1u64 }
+            }
+            let old_b = mods[os..i]
+            if i < mods.len { i += 1u64 }
+            let ns = i
+            while i < mods.len && mods[i] != delim {
+                if mods[i] == '\\' && i + 1u64 < mods.len && mods[i + 1u64] == delim { i += 2u64 } else { i += 1u64 }
+            }
+            let new_b = mods[ns..i]
+            if i < mods.len { i += 1u64 }
+            val = zsh_replace_hist_subst(val.as_slice(), old_b, new_b, delim, global)
+        }
+    }
+    move val
+}
+
+/// Returns `true` when `name` refers to Zsh's live positional-parameter alias `argv`.
+pub fn zsh_is_argv_alias(st: osh.state.ShellState, name: osh.core.ByteStr) -> bool {
+    (st.core.options.dialect is .Zsh) && name.eq_str("argv") && st.core.scopes.lookup_cell(name).is_none()
+}
+
+/// Reads an element of Zsh `argv` (1-indexed unless `ksharrays`, negative from end).
+pub fn zsh_argv_elem(st: osh.state.ShellState, raw_idx: i64) -> Option<osh.core.ByteStr> {
+    let ps = st.core.scopes.current_pos_params()
+    let len = ps.len().to_i64()
+    if len == 0i64 { return .None }
+    let eff = if zsh_is_one_indexed(st) {
+        if raw_idx == 0i64 { return .None }
+        if raw_idx > 0i64 { raw_idx - 1i64 } else { len + raw_idx }
+    } else {
+        if raw_idx < 0i64 { len + raw_idx } else { raw_idx }
+    }
+    if eff < 0i64 || eff >= len { return .None }
+    .Some(ps[eff.to_u64()].clone())
+}
+
+/// Handles subscripted expansion of Zsh `argv` (`${argv[1]}`, `${argv[@]}`, `${#argv}`, `${argv[(i)--]}`).
+pub fn expand_zsh_argv_sub(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    sub: osh.core.ByteStr,
+    is_all: bool,
+    is_star: bool,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if !zsh_is_argv_alias(st, pe.name) { return false }
+    let ps = st.core.scopes.current_pos_params()
+    if pe.op is .Length {
+        let bs = osh.core.ByteStr.empty()
+        if is_all { bs.push_u64(ps.len()) }
+        else {
+            let ev = if zsh_parse_sub_flag(sub.as_slice()).is_some() { zsh_lookup_sub_flag_elem(st, pe.name, sub.as_slice()) }
+                else { zsh_argv_elem(st, eval_cond_int(sub.as_slice(), mut st)) }
+            bs.push_u64(match ev { .Some(v) => param_str_len(v.as_slice(), st), .None => 0u64 })
+        }
+        push_seg_exp(mut segs, move bs, true)
+        return true
+    }
+    if pe.op is .ArrayKeys {
+        let ks: Vec<osh.core.ByteStr> = []
+        let off: u64 = if zsh_is_one_indexed(st) { 1u64 } else { 0u64 }
+        for i in 0..ps.len() { let kb = osh.core.ByteStr.empty(); kb.push_u64(i + off); ks.push(move kb) }
+        push_array_values(ks, is_star, in_dquote, st, mut segs)
+        return true
+    }
+    if is_all {
+        let vals = ps.to_owned()
+        push_array_values(vals, is_star, in_dquote, st, mut segs)
+        return true
+    }
+    let sub_s = sub.as_slice()
+    let comma_opt: Option<u64> = .None
+    for ci in 0..sub_s.len {
+        if sub_s[ci] == ',' { comma_opt = .Some(ci); break }
+    }
+    if comma_opt is .Some(ci) && (pe.op is .Plain) {
+        let ps_owned = ps.to_owned()
+        let n = ps_owned.len().to_i64()
+        let raw_s = eval_cond_int(sub_s[0..ci], mut st)
+        let raw_e = eval_cond_int(sub_s[ci + 1u64..sub_s.len], mut st)
+        let lo: i64 = if zsh_is_one_indexed(st) {
+            if raw_s > 0i64 { raw_s - 1i64 } else if raw_s < 0i64 { n + raw_s } else { 0i64 }
+        } else {
+            if raw_s < 0i64 { n + raw_s } else { raw_s }
+        }
+        let hi: i64 = if zsh_is_one_indexed(st) {
+            if raw_e > 0i64 { raw_e - 1i64 } else if raw_e < 0i64 { n + raw_e } else { -1i64 }
+        } else {
+            if raw_e < 0i64 { n + raw_e } else { raw_e }
+        }
+        if lo < 0i64 { lo = 0i64 }
+        if hi >= n { hi = n - 1i64 }
+        let sliced: Vec<osh.core.ByteStr> = []
+        let k = lo
+        while k <= hi && k < n {
+            sliced.push(ps_owned[k.to_u64()].clone())
+            k += 1i64
+        }
+        push_array_values(sliced, is_star, in_dquote, st, mut segs)
+        return true
+    }
+    let elem = if zsh_parse_sub_flag(sub_s).is_some() { zsh_lookup_sub_flag_elem(st, pe.name, sub_s) }
+        else { zsh_argv_elem(st, eval_cond_int(sub_s, mut st)) }
+    if pe.op is .Plain {
+        if elem is .Some(v) { push_seg_exp(mut segs, move v, in_dquote) }
+        return true
+    }
+    apply_param_op_with_val(u, pe, elem, in_dquote, mut st, mut segs)
+}
+
+/// Evaluates Zsh `${$(cmd)}`, `${=$(cmd)}`, and `${(f)$(cmd)}` directly into `segs` (`D04parameter #33/#35`).
+pub fn try_eval_zsh_cmd_subst_segs(
+    raw_body: [u8],
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let flags = ZshParamFlags {}
+    let idx: u64 = 0u64
+    if raw_body.len > 0u64 && raw_body[0] == '(' {
+        match parse_zsh_param_flags(raw_body) {
+            .Some((pf, used)) => { flags = pf; idx = used },
+            .None => return false,
+        }
+    }
+    let rest = raw_body[idx..raw_body.len]
+    let has_eq = rest.len > 0u64 && rest[0] == '='
+    if has_eq { rest = rest[1..rest.len] }
+    if rest.len >= 4u64 && rest[0] == '$' && rest[1] == '(' {
+        if find_cmdsubst_close(rest) is .Some(ci) && ci + 1u64 < rest.len {
+            let tail = rest[ci + 1u64..rest.len]
+            if tail[0] == '#' || tail[0] == '%' {
+                let out = eval_cmd_subst(rest[2..ci], mut st); let ob = out.as_slice(); let oe = ob.len
+                while oe > 0u64 && ob[oe - 1u64] == '\n' { oe -= 1u64 }
+                if apply_zsh_trim_op(ob[0..oe], tail) is .Some(tv) {
+                    if !tv.is_empty() { segs.push(ExpSeg { bytes: move tv, quoted: in_dquote, split: false, field_break: false, star_break: false }) }
+                    return true
+                }
+            } else if try_eval_zsh_cmdsubst_alt_default(rest[2..ci], tail, in_dquote, mut st, mut segs) { return true }
+        }
+    }
+    let full_cs = rest.len >= 3u64 && rest[0] == '$' && rest[1] == '(' && rest[rest.len - 1u64] == ')'
+        && (match find_cmdsubst_close(rest) { .Some(ci) => ci == rest.len - 1u64, .None => false })
+    if !full_cs { return try_eval_zsh_cmd_subst_ext(raw_body, in_dquote, mut st, mut segs) }
+    let out = eval_cmd_subst(rest[2..rest.len - 1u64], mut st)
+    let vals = apply_zsh_param_flags_to_list([move out], flags, st)
+    if has_eq {
+        let ifs = st.get_ifs()
+        let sp: Vec<osh.core.ByteStr> = []
+        for v in vals {
+            for p in zsh_split_on_ifs(v.as_slice(), ifs.as_slice()) { sp.push(p.clone()) }
+        }
+        vals = move sp
+    }
+    for i in 0..vals.len() {
+        if i > 0u64 { segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true, star_break: false }) }
+        if !vals[i].is_empty() { segs.push(ExpSeg { bytes: vals[i].clone(), quoted: in_dquote || !st.session.zsh.get_opt("globsubst"), split: false, field_break: false, star_break: false }) }
+        else if in_dquote && !has_eq && !flags.split_lines { segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: true, split: false, field_break: false }) }
+    }
+    true
+}
+
+/// Peels trailing unquoted Zsh `(F)` or `(^F)` full-directory qualifier (`D02glob #12/#13`).
+pub fn split_zsh_full_dir_qual(pat: [u8], q: [bool]) -> Option<([u8], bool)> {
+    if pat.len >= 4u64 && pat[pat.len - 3u64] == '(' && pat[pat.len - 2u64] == 'F' && pat[pat.len - 1u64] == ')' {
+        if pat.len - 3u64 >= q.len || !q[pat.len - 3u64] { return .Some((pat[0..pat.len - 3u64], false)) }
+    }
+    if pat.len >= 5u64 && pat[pat.len - 4u64] == '(' && pat[pat.len - 3u64] == '^' && pat[pat.len - 2u64] == 'F' && pat[pat.len - 1u64] == ')' {
+        if pat.len - 4u64 >= q.len || !q[pat.len - 4u64] { return .Some((pat[0..pat.len - 4u64], true)) }
+    }
+    .None
+}
+
+/// Returns `true` if `path` is a directory containing at least one entry besides `.` and `..`.
+pub fn is_nonempty_dir_fs(path: [u8]) -> bool needs { osh.sys.FsOps } {
+    if !is_real_dir_lstat(path) { return false }
+    let entries = try { osh.sys.FsOps.readdir(path)? } catch { _ => return false }
+    for e in entries {
+        if !is_dot_or_dotdot(e.as_slice()) { return true }
+    }
+    false
+}
+
+/// Collects `root/` and all descendant directories with trailing `/` for Zsh `root/**/`.
+pub fn collect_zsh_globstar_dirs(root: [u8], mut out: Vec<osh.core.ByteStr>) needs { osh.sys.FsOps } {
+    if !is_real_dir_lstat(root) { return }
+    let rb = osh.core.ByteStr.from_bytes(root)
+    if rb.len() > 0u64 && rb.byte_at(rb.len() - 1u64) != '/' { rb.push_byte('/') }
+    out.push(move rb)
+    let entries = try { osh.sys.FsOps.readdir(root)? } catch { _ => return }
+    entries.sort()
+    for e in entries {
+        let es = e.as_slice()
+        if is_dot_or_dotdot(es) || (es.len > 0u64 && es[0] == '.') { continue }
+        let child = osh.core.ByteStr.from_bytes(root)
+        if child.len() > 0u64 && child.byte_at(child.len() - 1u64) != '/' { child.push_byte('/') }
+        child.push_slice(es)
+        if is_real_dir_lstat(child.as_slice()) {
+            collect_zsh_globstar_dirs(child.as_slice(), mut out)
+        }
+    }
+}
