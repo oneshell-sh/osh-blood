@@ -1,0 +1,572 @@
+namespace osh.vm
+
+
+priv fn find_longest_ci_from(pat: [u8], pq: [bool], text: [u8], from: u64) -> Option<(u64, u64)> {
+    let n = text.len
+    let s = from
+    while s <= n {
+        let e = n
+        loop {
+            if osh.pattern.extglob_match(pat, pq, text[s..e], true) {
+                return .Some((s, e))
+            }
+            if e == s { break }
+            e -= 1u64
+        }
+        s += 1u64
+    }
+    .None
+}
+
+priv fn push_repl_ci(mut out: osh.core.ByteStr, repl: [u8], rq: [bool], patsub: bool, matched: [u8]) {
+    if !patsub { out.push_slice(repl); return }
+    let i: u64 = 0u64
+    while i < repl.len {
+        let q = if i < rq.len { rq[i] } else { false }
+        if !q && repl[i] == '\\' && i + 1u64 < repl.len {
+            let nxt = repl[i + 1u64]
+            if nxt == '&' || nxt == '\\' {
+                out.push_byte(nxt)
+                i += 2u64
+                continue
+            }
+        }
+        if !q && repl[i] == '&' {
+            out.push_slice(matched)
+        } else {
+            out.push_byte(repl[i])
+        }
+        i += 1u64
+    }
+}
+
+/// Case-insensitive scalar pattern replacement for `shopt -s nocasematch`.
+pub fn pattern_replace_nocase(
+    pat: [u8],
+    pq: [bool],
+    text: [u8],
+    repl: [u8],
+    rq: [bool],
+    patsub: bool,
+    all: bool,
+    anchor: u8,
+) -> osh.core.ByteStr {
+    let n = text.len
+    if anchor == 1u8 {
+        let e = n
+        loop {
+            if osh.pattern.extglob_match(pat, pq, text[0..e], true) {
+                let out = osh.core.ByteStr.with_capacity(repl.len + n)
+                push_repl_ci(mut out, repl, rq, patsub, text[0..e])
+                out.push_slice(text[e..n])
+                return out
+            }
+            if e == 0u64 { break }
+            e -= 1u64
+        }
+        return osh.core.ByteStr.from_bytes(text)
+    }
+    if anchor == 2u8 {
+        for s in 0..n + 1u64 {
+            if osh.pattern.extglob_match(pat, pq, text[s..n], true) {
+                let out = osh.core.ByteStr.with_capacity(repl.len + n)
+                out.push_slice(text[0..s])
+                push_repl_ci(mut out, repl, rq, patsub, text[s..n])
+                return out
+            }
+        }
+        return osh.core.ByteStr.from_bytes(text)
+    }
+    if anchor == 0u8 && pat.len == 0u64 {
+        return osh.core.ByteStr.from_bytes(text)
+    }
+    let out = osh.core.ByteStr.with_capacity(n + repl.len)
+    let pos: u64 = 0u64
+    let matched_any = false
+    while pos <= n {
+        match find_longest_ci_from(pat, pq, text, pos) {
+            .Some((s, e)) => {
+                matched_any = true
+                out.push_slice(text[pos..s])
+                push_repl_ci(mut out, repl, rq, patsub, text[s..e])
+                if !all {
+                    out.push_slice(text[e..n])
+                    return out
+                }
+                if e == s {
+                    if s < n { out.push_byte(text[s]); pos = s + 1u64 } else { return out }
+                } else {
+                    pos = e
+                    if pos == n { return out }
+                }
+            },
+            .None => break,
+        }
+    }
+    if !matched_any { return osh.core.ByteStr.from_bytes(text) }
+    if pos < n { out.push_slice(text[pos..n]) }
+    out
+}
+
+priv fn abbreviate_home(cwd: [u8], home: Option<osh.core.ByteStr>, base_only: bool) -> osh.core.ByteStr {
+    let abbrev = osh.core.ByteStr.from_bytes(cwd)
+    if home is .Some(h) && !h.is_empty() {
+        let hs = h.as_slice()
+        if cwd.len == hs.len && osh.core.bytes_eq(cwd, hs) {
+            return osh.core.ByteStr.from_str("~")
+        }
+        if cwd.len > hs.len && osh.core.bytes_eq(cwd[0..hs.len], hs) && cwd[hs.len] == '/' {
+            let tilde = osh.core.ByteStr.from_str("~")
+            tilde.push_slice(cwd[hs.len..cwd.len])
+            abbrev = move tilde
+        }
+    }
+    if !base_only { return move abbrev }
+    let ab = abbrev.as_slice()
+    if ab.len == 1u64 && (ab[0] == '/' || ab[0] == '~') { return move abbrev }
+    let last_slash: Option<u64> = .None
+    for i in 0..ab.len {
+        if ab[i] == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(idx) if idx + 1u64 < ab.len => osh.core.ByteStr.from_bytes(ab[idx + 1u64..ab.len]),
+        _ => move abbrev,
+    }
+}
+
+priv fn expand_prompt_vars(src: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(src.len)
+    let i: u64 = 0u64
+    while i < src.len {
+        if src[i] == '\\' && i + 1u64 < src.len && src[i + 1u64] == '$' {
+            out.push_byte('\\')
+            out.push_byte('$')
+            i += 2u64
+            continue
+        }
+        if src[i] == '$' && i + 1u64 < src.len {
+            if src[i + 1u64] == '{' {
+                let end = i + 2u64
+                while end < src.len && src[end] != '}' { end += 1u64 }
+                if end < src.len {
+                    let vname = osh.core.ByteStr.from_bytes(src[i + 2u64..end])
+                    if st.core.scopes.get_value(vname) is .Some(v) { out.push_other(v) }
+                    i = end + 1u64
+                    continue
+                }
+            } else if osh.core.is_name_start(src[i + 1u64]) {
+                let end = i + 2u64
+                while end < src.len && osh.core.is_name_cont(src[end]) { end += 1u64 }
+                let vname = osh.core.ByteStr.from_bytes(src[i + 1u64..end])
+                if st.core.scopes.get_value(vname) is .Some(v) { out.push_other(v) }
+                i = end
+                continue
+            }
+        }
+        out.push_byte(src[i])
+        i += 1u64
+    }
+    move out
+}
+
+/// Expands Bash prompt escapes (`${var@P}`) using shell state (`\W`, `\w`,
+/// `\s`, `\j`, `\!`, `\v`, `\[`/`\]` readline markers, octal, and `$VAR`).
+pub fn expand_prompt_with_state(raw: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(raw.len)
+    let pos: u64 = 0u64
+    while pos < raw.len {
+        let ch = raw[pos]
+        if ch == '!' && st.core.options.posix {
+            out.push_byte('1')
+            pos += 1u64
+        } else if ch == '\\' && pos + 1u64 < raw.len {
+            let e = raw[pos + 1u64]
+            pos += 2u64
+            match e {
+                'a' => out.push_byte(7u8),
+                'e' => out.push_byte(27u8),
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                '\\' => {
+                    if pos < raw.len && raw[pos] == '$' {
+                        out.push_byte('\\'); out.push_byte('$'); pos += 1u64
+                    } else {
+                        out.push_byte('\\')
+                    }
+                },
+                '[' => {
+                    if pos + 1u64 < raw.len && raw[pos] == '\\' && raw[pos + 1u64] == ']' {
+                        pos += 2u64
+                    } else if st.core.options.emacs || st.core.options.vi {
+                        out.push_byte(0x01u8)
+                    }
+                },
+                ']' => {
+                    if st.core.options.emacs || st.core.options.vi {
+                        out.push_byte(0x02u8)
+                    }
+                },
+                '$' => out.push_byte('$'),
+                'v' => out.push_str("5.3"),
+                'V' => out.push_str("5.3.0"),
+                'j' => out.push_u64(st.session.jobs.len()),
+                '!' => out.push_byte('1'),
+                's' => {
+                    if (st.core.options.dialect is .Bash) && !st.core.options.cmd_mode {
+                        out.push_str("bash")
+                    } else {
+                        let a0 = st.core.arg0.as_slice()
+                        let base = a0
+                        for i in 0..a0.len { if a0[i] == '/' { base = a0[i + 1u64..a0.len] } }
+                        out.push_slice(base)
+                    }
+                },
+                'w' => out.push_other(abbreviate_home(st.session.logical_cwd.as_slice(), st.core.scopes.get_str("HOME"), false)),
+                'W' => out.push_other(abbreviate_home(st.session.logical_cwd.as_slice(), st.core.scopes.get_str("HOME"), true)),
+                '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                    let v: u32 = (e - '0').to_u32()
+                    let count: i32 = 1
+                    while count < 3 && pos < raw.len && raw[pos] >= '0' && raw[pos] <= '7' {
+                        v = v * 8u32 + (raw[pos] - '0').to_u32()
+                        pos += 1u64
+                        count += 1
+                    }
+                    out.push_byte((v & 0xffu32).to_u8())
+                },
+                _ => {
+                    out.push_byte('\\')
+                    out.push_byte(e)
+                },
+            }
+        } else {
+            out.push_byte(ch)
+            pos += 1u64
+        }
+    }
+    if out.contains_byte('$') {
+        return expand_prompt_vars(out.as_slice(), st)
+    }
+    move out
+}
+
+priv fn is_pos_digits(bs: [u8]) -> bool {
+    if bs.len == 0u64 { return false }
+    for i in 0..bs.len {
+        if bs[i] < '0' || bs[i] > '9' { return false }
+    }
+    true
+}
+
+/// Reports `nounset` matching Bash 5.3 (`$9: unbound variable` for unbraced positional params).
+pub fn report_nounset_param(pe: osh.hir.ParamExpand, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if !pe.braced && is_pos_digits(pe.name.as_slice()) {
+        let prefixed = osh.core.ByteStr.from_str("$")
+        prefixed.push_other(pe.name)
+        report_nounset(prefixed, mut st)
+    } else {
+        report_nounset(pe.name, mut st)
+    }
+}
+
+priv fn is_valid_indirect_name(bs: [u8]) -> bool {
+    if osh.core.is_valid_name(bs) { return true }
+    if is_pos_digits(bs) { return true }
+    if bs.len == 1u64 {
+        let c = bs[0]
+        if c == '@' || c == '*' || c == '#' || c == '?' || c == '-' || c == '$' || c == '!' {
+            return true
+        }
+    }
+    false
+}
+
+/// Expands `${!name}`, including positional targets (`${!1}`), indirect array
+/// references (`arrayA[@]`, `arrayA[*]`, `arrayA[i]`) in the closest scope,
+/// indirect `@`/`*`, and Bash 5.3 invalid-name / nounset diagnostics.
+pub fn expand_indirect_param(
+    pe: osh.hir.ParamExpand,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    if st.core.scopes.has_nameref {
+        if resolve_nameref_for_bang(st, pe.name) is .Some(res) {
+            match res {
+                .Some(tname) => {
+                    push_seg_exp(mut segs, move tname, in_dquote)
+                    return true
+                },
+                .None => {
+                    osh.sys.write_stderr("${diag_line_prefix(st)}${pe.name.to_str_lossy()}: invalid indirect expansion\n")
+                    st.core.last_status = 1u8
+                    return false
+                },
+            }
+        }
+    }
+    let target = match lookup_param(mut st, pe.name) {
+        .Some(t) => t,
+        .None => {
+            if st.core.options.nounset {
+                report_nounset_param(pe, mut st)
+                return false
+            }
+            return true
+        },
+    }
+    if target.is_empty() { return true }
+    if target.eq_str("@") || target.eq_str("*") {
+        push_array_values(st.core.scopes.current_pos_params(), target.eq_str("*"), in_dquote, st, mut segs)
+        return true
+    }
+    let tb = target.as_slice()
+    if parse_cond_v_subscript(tb) is .Some((aname, sub)) && osh.core.is_valid_name(aname.as_slice()) {
+        let (found, is_assoc, is_indexed, is_set, scalar_val) = match st.core.scopes.lookup_cell(aname) {
+            .Some(c) => (true, c.attrs.assoc, c.attrs.indexed, c.attrs.is_set, c.value.clone()),
+            .None => (false, false, false, false, osh.core.ByteStr.empty()),
+        }
+        if !found { return true }
+        if sub.eq_str("@") || sub.eq_str("*") {
+            let is_star = sub.eq_str("*")
+            if is_indexed || is_assoc {
+                let vals = st.core.scopes.array_values(aname)
+                push_array_values(vals, is_star, in_dquote, st, mut segs)
+            } else if is_set {
+                push_seg_exp(mut segs, move scalar_val, in_dquote)
+            }
+            return true
+        }
+        let elem: Option<osh.core.ByteStr> = if is_assoc {
+            st.core.scopes.get_assoc_elem(aname, sub)
+        } else if is_indexed {
+            let idx = eval_cond_int(sub.as_slice(), mut st)
+            st.core.scopes.get_indexed_elem(aname, idx)
+        } else if is_set && eval_cond_int(sub.as_slice(), mut st) == 0i64 {
+            .Some(move scalar_val)
+        } else {
+            .None
+        }
+        if elem is .Some(v) {
+            push_seg_exp(mut segs, move v, in_dquote)
+        }
+        return true
+    }
+    if !is_valid_indirect_name(tb) {
+        osh.sys.write_stderr("${diag_line_prefix(st)}${target.to_str_lossy()}: invalid variable name\n")
+        st.core.last_status = 1u8
+        return false
+    }
+    match lookup_param(mut st, target) {
+        .Some(tv) => push_seg_exp(mut segs, move tv, in_dquote),
+        .None => {
+            if st.core.options.nounset {
+                report_nounset(target, mut st)
+                return false
+            }
+        },
+    }
+    true
+}
+
+/// Rewrites PCRE `\z` end-of-string anchors to ERE `$` for Zsh `=~` / `-pcre-match`.
+pub fn rewrite_zsh_pcre_z(pat: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(pat.len)
+    let i: u64 = 0u64
+    while i < pat.len {
+        if pat[i] == '\\' && i + 1u64 < pat.len {
+            if pat[i + 1u64] == 'z' { out.push_byte('$'); i += 2u64; continue }
+            out.push_byte('\\'); out.push_byte(pat[i + 1u64]); i += 2u64; continue
+        }
+        out.push_byte(pat[i]); i += 1u64
+    }
+    move out
+}
+
+priv enum PcreTok {
+    Any,
+    Lit(u32),
+    NonAscii,
+    Ascii,
+    CapOpen(u64),
+    CapClose(u64),
+    Quant(u8),
+}
+
+priv fn parse_simple_pcre_utf8(pat: [u8]) -> Option<(bool, bool, Vec<PcreTok>, u64)> {
+    let has_special = false
+    let anchored_start = false
+    let anchored_end = false
+    let i: u64 = 0u64
+    if i < pat.len && pat[i] == '^' { anchored_start = true; i += 1u64 }
+    let end = pat.len
+    if end > i && pat[end - 1u64] == '$' {
+        let bs: u64 = 0u64
+        let k = end - 1u64
+        while k > i && pat[k - 1u64] == '\\' { bs += 1u64; k -= 1u64 }
+        if (bs % 2u64) == 0u64 { anchored_end = true; end -= 1u64 }
+    }
+    let toks: Vec<PcreTok> = []
+    let stack: Vec<u64> = []
+    let next_g: u64 = 0u64
+    while i < end {
+        let b = pat[i]
+        if b == '.' { has_special = true; toks.push(.Any); i += 1u64 }
+        else if b == '(' {
+            if i + 1u64 < end && pat[i + 1u64] == '?' { return .None }
+            let gid = next_g; next_g += 1u64
+            stack.push(gid); toks.push(.CapOpen(gid)); i += 1u64
+        } else if b == ')' {
+            if stack.len() == 0u64 { return .None }
+            let gid = try { stack.pop()? } catch { _ => return .None }
+            toks.push(.CapClose(gid)); i += 1u64
+        } else if b == '*' || b == '+' || b == '?' {
+            if toks.len() == 0u64 { return .None }
+            toks.push(.Quant(b)); i += 1u64
+        } else if b == '[' {
+            let rem = pat[i..end]
+            if rem.len >= 12u64 && osh.core.bytes_eq(rem[0..12], std.bytes.of_str("[^[:ascii:]]").view_of()) {
+                has_special = true; toks.push(.NonAscii); i += 12u64
+            } else if rem.len >= 11u64 && osh.core.bytes_eq(rem[0..11], std.bytes.of_str("[[:ascii:]]").view_of()) {
+                has_special = true; toks.push(.Ascii); i += 11u64
+            } else { return .None }
+        } else if b == '|' || b == '{' || b == '}' || b == '^' || b == '$' || b == '\\' {
+            return .None
+        } else {
+            let (cp, step) = utf8_decode_at(pat[0..end], i)
+            if step == 0u64 { return .None }
+            if cp >= 0x80u32 { has_special = true }
+            toks.push(.Lit(cp)); i += step
+        }
+    }
+    if !has_special || stack.len() != 0u64 { return .None }
+    .Some((anchored_start, anchored_end, move toks, next_g))
+}
+
+priv fn pcre_tok_matches_cp(tok: PcreTok, cp: u32) -> bool {
+    match tok {
+        .Any => cp != 10u32,
+        .Lit(x) => cp == x,
+        .NonAscii => cp >= 0x80u32,
+        .Ascii => cp < 0x80u32,
+        _ => false,
+    }
+}
+
+priv fn pcre_utf8_rec(
+    toks: Vec<PcreTok>, ti: u64, cps: Vec<u32>, ci: u64, anchored_end: bool,
+    mut gs: Vec<i64>, mut ge: Vec<i64>,
+) -> Option<u64> {
+    if ti >= toks.len() {
+        return if !anchored_end || ci == cps.len() { .Some(ci) } else { .None }
+    }
+    match toks[ti] {
+        .CapOpen(gid) => {
+            let prev = gs[gid]
+            gs[gid] = ci.to_i64()
+            if pcre_utf8_rec(toks, ti + 1u64, cps, ci, anchored_end, mut gs, mut ge) is .Some(end_ci) {
+                return .Some(end_ci)
+            }
+            gs[gid] = prev; .None
+        },
+        .CapClose(gid) => {
+            let prev = ge[gid]
+            ge[gid] = ci.to_i64()
+            if pcre_utf8_rec(toks, ti + 1u64, cps, ci, anchored_end, mut gs, mut ge) is .Some(end_ci) {
+                return .Some(end_ci)
+            }
+            ge[gid] = prev; .None
+        },
+        .Quant(_) => .None,
+        atom => {
+            let q: u8 = if ti + 1u64 < toks.len() {
+                match toks[ti + 1u64] { .Quant(qb) => qb, _ => 0u8 }
+            } else { 0u8 }
+            if q == 0u8 {
+                if ci < cps.len() && pcre_tok_matches_cp(atom, cps[ci]) {
+                    return pcre_utf8_rec(toks, ti + 1u64, cps, ci + 1u64, anchored_end, mut gs, mut ge)
+                }
+                return .None
+            }
+            let min_c: u64 = if q == '+' { 1u64 } else { 0u64 }
+            let max_c: u64 = if q == '?' { 1u64 } else { cps.len() - ci }
+            let avail: u64 = 0u64
+            while avail < max_c && pcre_tok_matches_cp(atom, cps[ci + avail]) { avail += 1u64 }
+            if avail < min_c { return .None }
+            let k = avail
+            loop {
+                if pcre_utf8_rec(toks, ti + 2u64, cps, ci + k, anchored_end, mut gs, mut ge) is .Some(end_ci) {
+                    return .Some(end_ci)
+                }
+                if k == min_c { break }
+                k -= 1u64
+            }
+            .None
+        },
+    }
+}
+
+/// Evaluates UTF-8-aware Zsh PCRE patterns containing `.`, `[^[:ascii:]]`, `[:ascii:]`,
+/// and `\z` (`V07pcre #1, #2, #11`), returning `.None` if pattern syntax should fall back
+/// to `regex_match_ere`. Stores `MATCH`/`MBEGIN`/`MEND`/`match`/`mbegin`/`mend` or `BASH_REMATCH`.
+pub fn try_match_zsh_pcre_utf8(
+    raw_pat: [u8],
+    text: [u8],
+    use_bash_rematch: bool,
+    mut st: osh.state.ShellState,
+) -> Option<bool> {
+    let norm = rewrite_zsh_pcre_z(raw_pat)
+    let (anc_s, anc_e, toks, ng) = parse_simple_pcre_utf8(norm.as_slice())?
+    let spans = utf8_char_spans(text)
+    let cps: Vec<u32> = []
+    for sp in spans {
+        let (cp, _) = utf8_decode_at(text, sp.0)
+        cps.push(cp)
+    }
+    let start_lim: u64 = if anc_s { 0u64 } else { cps.len() }
+    let s: u64 = 0u64
+    while s <= start_lim {
+        let gs: Vec<i64> = []
+        let ge: Vec<i64> = []
+        for _ in 0..ng { gs.push(-1i64); ge.push(-1i64) }
+        if pcre_utf8_rec(toks, 0u64, cps, s, anc_e, mut gs, mut ge) is .Some(end_ci) {
+            let b_lo = if s < spans.len() { spans[s].0 } else { text.len }
+            let b_hi = if end_ci > 0u64 && end_ci <= spans.len() { spans[end_ci - 1u64].1 } else { b_lo }
+            let full = osh.core.ByteStr.from_bytes(text[b_lo..b_hi])
+            let groups: Vec<osh.core.ByteStr> = [full.clone()]
+            let m_vals: Vec<osh.core.ByteStr> = []
+            let mb_vals: Vec<osh.core.ByteStr> = []
+            let me_vals: Vec<osh.core.ByteStr> = []
+            for gi in 0..ng {
+                if gs[gi] >= 0i64 && ge[gi] >= gs[gi] {
+                    let cs = gs[gi].to_u64(); let ce = ge[gi].to_u64()
+                    let c_lo = if cs < spans.len() { spans[cs].0 } else { text.len }
+                    let c_hi = if ce > 0u64 && ce <= spans.len() { spans[ce - 1u64].1 } else { c_lo }
+                    let gv = osh.core.ByteStr.from_bytes(text[c_lo..c_hi])
+                    groups.push(gv.clone()); m_vals.push(move gv)
+                    let b1 = osh.core.ByteStr.empty(); b1.push_u64(cs + 1u64); mb_vals.push(move b1)
+                    let e1 = osh.core.ByteStr.empty(); e1.push_u64(ce); me_vals.push(move e1)
+                } else {
+                    groups.push(osh.core.ByteStr.empty()); m_vals.push(osh.core.ByteStr.empty())
+                    mb_vals.push(osh.core.ByteStr.from_str("-1")); me_vals.push(osh.core.ByteStr.from_str("-1"))
+                }
+            }
+            if use_bash_rematch {
+                let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("BASH_REMATCH"), groups, false, false)? } catch { _ => () }
+            } else {
+                let mbs = osh.core.ByteStr.empty(); mbs.push_u64(s + 1u64)
+                let mes = osh.core.ByteStr.empty(); mes.push_u64(end_ci)
+                let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("MATCH"), move full, false)? } catch { _ => () }
+                let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("MBEGIN"), move mbs, false)? } catch { _ => () }
+                let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("MEND"), move mes, false)? } catch { _ => () }
+                if ng > 0u64 {
+                    let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("match"), m_vals, false, false)? } catch { _ => () }
+                    let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("mbegin"), mb_vals, false, false)? } catch { _ => () }
+                    let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("mend"), me_vals, false, false)? } catch { _ => () }
+                }
+            }
+            return .Some(true)
+        }
+        s += 1u64
+    }
+    .Some(false)
+}

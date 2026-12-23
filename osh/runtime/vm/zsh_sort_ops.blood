@@ -1,0 +1,365 @@
+namespace osh.vm
+
+priv fn zf_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_num_start(s: [u8], i: u64, signed: bool) -> bool {
+    if i >= s.len { return false }
+    if zf_is_digit(s[i]) { return true }
+    signed && s[i] == '-' && i + 1u64 < s.len && zf_is_digit(s[i + 1u64])
+}
+
+priv fn parse_num_run(s: [u8], mut i: u64, signed: bool) -> i64 {
+    let neg = false
+    if signed && i < s.len && s[i] == '-' { neg = true; i += 1u64 }
+    let v: i64 = 0i64
+    while i < s.len && zf_is_digit(s[i]) {
+        v = v * 10i64 + (s[i] - '0').to_i64()
+        i += 1u64
+    }
+    if neg { -v } else { v }
+}
+
+priv fn cmp_zsh_numeric(a: [u8], b: [u8], signed: bool) -> i32 {
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while ia < a.len && ib < b.len {
+        if is_num_start(a, ia, signed) && is_num_start(b, ib, signed) {
+            let va = parse_num_run(a, mut ia, signed)
+            let vb = parse_num_run(b, mut ib, signed)
+            if va < vb { return -1i32 }
+            if va > vb { return 1i32 }
+        } else {
+            if a[ia] < b[ib] { return -1i32 }
+            if a[ia] > b[ib] { return 1i32 }
+            ia += 1u64
+            ib += 1u64
+        }
+    }
+    if ia < a.len { 1i32 } else if ib < b.len { -1i32 } else { 0i32 }
+}
+
+/// Sorts Zsh values numerically for `(n)`, `(On)`, `(-)`, and `(O-)`.
+pub fn sort_zsh_numeric(mut vals: Vec<osh.core.ByteStr>, desc: bool, signed: bool) {
+    let n = vals.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let c = cmp_zsh_numeric(vals[j].as_slice(), vals[j - 1u64].as_slice(), signed)
+            let swap = if desc { c > 0i32 } else { c < 0i32 }
+            if !swap { break }
+            let tmp = vals[j - 1u64].clone()
+            vals[j - 1u64] = vals[j].clone()
+            vals[j] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Computes Zsh `${(c)#array}` (sum of element lengths plus joining spaces).
+pub fn zsh_count_chars_joined(vals: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..vals.len() {
+        if i > 0u64 { total += 1u64 }
+        total += param_str_len(vals[i].as_slice(), st)
+    }
+    total
+}
+
+/// Returns `true` when `EPOCHSECONDS`/`EPOCHREALTIME` dynamic lookup is enabled in `st`
+/// (`V04features #19`: respects `zmodload -u zsh/datetime` and `-F zsh/datetime -p:...`).
+pub fn zsh_datetime_param_enabled(name: osh.core.ByteStr, st: osh.state.ShellState) -> bool {
+    if !(st.core.options.dialect is .Zsh) { return true }
+    if st.core.scopes.lookup_cell(name).is_some() { return false }
+    let mod_key = osh.core.ByteStr.from_str("zsh/datetime")
+    if st.session.zsh.enabled_features.get_view(mod_key) is .Some(fs) {
+        let feat = osh.core.ByteStr.from_str("p:")
+        feat.push_other(name)
+        return fs.contains(feat)
+    }
+    if st.core.scopes.lookup_cell(name).is_some() { return false }
+    st.session.zsh.loaded_modules.contains(mod_key)
+}
+
+/// Evaluates `[[ -o <opt> ]]` for Zsh options (including `no<opt>` negation, `#324`).
+pub fn zsh_cond_shell_opt(name: str, st: osh.state.ShellState) -> bool {
+    let norm = osh.state.normalize_zsh_opt_name(std.bytes.of_str(name).view_of())
+    let ns = norm.as_slice()
+    if ns.len == 0u64 { return false }
+    if st.session.zsh.zsh_opts.get_view(norm) is .Some(v) { return v.to_owned() }
+    if ns.len > 2u64 && ns[0] == 'n' && ns[1] == 'o' {
+        let pos = osh.core.ByteStr.from_bytes(ns[2..ns.len])
+        if st.session.zsh.zsh_opts.get_view(pos) is .Some(v) { return !v.to_owned() }
+        if pos.eq_str("noclobber") || pos.eq_str("noglob") || pos.eq_str("nounset") || pos.eq_str("noexec") { return false }
+        return true
+    }
+    st.session.zsh.get_opt(ns)
+}
+
+/// Returns `true` when `src` contains only whitespace and `#` comments (`D08cmdsubst #16`).
+pub fn zsh_is_empty_or_comment(src: [u8]) -> bool {
+    let i: u64 = 0u64
+    let in_comment = false
+    while i < src.len {
+        let b = src[i]
+        if in_comment {
+            if b == '\n' { in_comment = false }
+        } else if b == '#' {
+            in_comment = true
+        } else if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn push_hist_subst_rhs(rhs: [u8], matched: [u8], mut out: osh.core.ByteStr) {
+    let k: u64 = 0u64
+    while k < rhs.len {
+        if rhs[k] == '\\' && k + 1u64 < rhs.len {
+            let nx = rhs[k + 1u64]
+            if nx == '&' || nx == '\\' { out.push_byte(nx); k += 2u64; continue }
+        }
+        if rhs[k] == '&' { out.push_slice(matched); k += 1u64; continue }
+        out.push_byte(rhs[k])
+        k += 1u64
+    }
+}
+
+priv fn unescape_hist_delim(s: [u8], delim: u8) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(s.len)
+    let i: u64 = 0u64
+    while i < s.len {
+        if s[i] == '\\' && i + 1u64 < s.len && s[i + 1u64] == delim {
+            out.push_byte(delim)
+            i += 2u64
+        } else {
+            out.push_byte(s[i])
+            i += 1u64
+        }
+    }
+    move out
+}
+
+/// Applies Zsh `:s/old/new/` / `:gs/old/new/` with escaped delimiter & `&` semantics (`D04parameter #111/#113`).
+pub fn zsh_replace_hist_subst(val: [u8], old_raw: [u8], new_raw: [u8], delim: u8, global: bool) -> osh.core.ByteStr {
+    let old_u = unescape_hist_delim(old_raw, delim)
+    let new_u = unescape_hist_delim(new_raw, delim)
+    let old_b = old_u.as_slice()
+    let new_b = new_u.as_slice()
+    if old_b.len == 0u64 { return osh.core.ByteStr.from_bytes(val) }
+    let out = osh.core.ByteStr.with_capacity(val.len)
+    let i: u64 = 0u64
+    let done = false
+    while i < val.len {
+        if !done && i + old_b.len <= val.len && osh.core.bytes_eq(val[i..i + old_b.len], old_b) {
+            push_hist_subst_rhs(new_b, old_b, mut out)
+            i += old_b.len
+            if !global { done = true }
+        } else {
+            out.push_byte(val[i])
+            i += 1u64
+        }
+    }
+    move out
+}
+
+/// Filters array values against a glob pattern (`${arr:#pat}` drops matches, `${(M)arr:#pat}` keeps).
+pub fn zsh_filter_array_pat(
+    vals: Vec<osh.core.ByteStr>,
+    pat_bytes: [u8],
+    pat_quoted: [bool],
+    keep_matching: bool,
+) -> Vec<osh.core.ByteStr> {
+    let use_ext = has_zsh_extglob_syntax(pat_bytes, pat_quoted)
+    let pat = osh.pattern.compile_masked(pat_bytes, pat_quoted)
+    let out: Vec<osh.core.ByteStr> = []
+    for v in vals {
+        let matched = if use_ext {
+            let (m, _, _, _) = zsh_glob_match_ext_full(pat_bytes, pat_quoted, v.as_slice(), true)
+            m
+        } else {
+            osh.pattern.glob_match(pat, v.as_slice())
+        }
+        if matched == keep_matching { out.push(v.clone()) }
+    }
+    move out
+}
+
+/// Filters array values against another list (`${arr:|excl}` drops present, `${arr:*other}` keeps common).
+pub fn zsh_filter_array_exclude(
+    vals: Vec<osh.core.ByteStr>,
+    excl: Vec<osh.core.ByteStr>,
+    keep_common: bool,
+) -> Vec<osh.core.ByteStr> {
+    let set: Set<osh.core.ByteStr> = Set.new()
+    for e in excl { set.insert(e.clone()) }
+    let out: Vec<osh.core.ByteStr> = []
+    for v in vals {
+        if set.contains(v) == keep_common { out.push(v.clone()) }
+    }
+    move out
+}
+
+priv fn is_z_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn is_z_op_ch(b: u8) -> bool {
+    b == '<' || b == '>' || b == ')' || b == '|' || b == '&' || b == ';'
+}
+
+/// Zsh `${(z)...}` shell-word tokenizer (`D04parameter #52/#57/#58/#59/#60`).
+pub fn zsh_shell_split_z(s: [u8]) -> Vec<osh.core.ByteStr> {
+    zsh_shell_split_z_opts(s, [])
+}
+
+/// Zsh `${(Z+opts+)...}` tokenizer supporting `C` (strip comments), `c` (keep comment tokens),
+/// and `n` (newlines as ordinary whitespace) (`D04parameter #55/#56/#59/#208/#209`).
+pub fn zsh_shell_split_z_opts(s: [u8], opts: [u8]) -> Vec<osh.core.ByteStr> {
+    zsh_shell_split_z_opts_ex(s, opts, false)
+}
+
+/// Same as `zsh_shell_split_z_opts` with optional `CSH_JUNKIE_QUOTES` unclosed-quote handling.
+pub fn zsh_shell_split_z_opts_ex(s: [u8], opts: [u8], csh_junkie: bool) -> Vec<osh.core.ByteStr> {
+    let strip_comments = false
+    let keep_comments = false
+    let nl_is_ws = false
+    for oi in 0..opts.len {
+        if opts[oi] == 'C' { strip_comments = true }
+        else if opts[oi] == 'c' { keep_comments = true }
+        else if opts[oi] == 'n' { nl_is_ws = true }
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    let i: u64 = 0u64
+    while i < s.len {
+        while i < s.len && is_z_ws(s[i]) {
+            if s[i] == '\n' && !nl_is_ws && out.len() > 0u64 && !out[out.len() - 1u64].eq_str(";") {
+                let next_k = i + 1u64
+                while next_k < s.len && (s[next_k] == ' ' || s[next_k] == '\t' || s[next_k] == '\n') { next_k += 1u64 }
+                if next_k < s.len && !(strip_comments && s[next_k] == '#') {
+                    out.push(osh.core.ByteStr.from_str(";"))
+                }
+            }
+            i += 1u64
+        }
+        if i >= s.len { break }
+        if (strip_comments || keep_comments) && s[i] == '#' {
+            let cs = i
+            while i < s.len && s[i] != '\n' { i += 1u64 }
+            if keep_comments {
+                out.push(osh.core.ByteStr.from_bytes(s[cs..i]))
+            }
+            continue
+        }
+        if s[i] == '(' && i + 1u64 < s.len && s[i + 1u64] == '(' {
+            let start = i
+            i += 2u64
+            let depth: u64 = 1u64
+            while i < s.len && depth > 0u64 {
+                if s[i] == '(' && i + 1u64 < s.len && s[i + 1u64] == '(' { depth += 1u64; i += 2u64; continue }
+                if s[i] == ')' && i + 1u64 < s.len && s[i + 1u64] == ')' { depth -= 1u64; i += 2u64; continue }
+                i += 1u64
+            }
+            out.push(osh.core.ByteStr.from_bytes(s[start..i]))
+            continue
+        }
+        if s[i] == '(' {
+            out.push(osh.core.ByteStr.from_str("("))
+            i += 1u64
+            continue
+        }
+        if is_z_op_ch(s[i]) {
+            let op = s[i]
+            if i + 1u64 < s.len && (
+                (op == '|' && s[i + 1u64] == '|')
+                || (op == '&' && s[i + 1u64] == '&')
+                || (op == ';' && s[i + 1u64] == ';')
+                || (op == '<' && (s[i + 1u64] == '<' || s[i + 1u64] == '>'))
+                || (op == '>' && (s[i + 1u64] == '>' || s[i + 1u64] == '&'))
+            ) {
+                out.push(osh.core.ByteStr.from_bytes(s[i..i + 2u64]))
+                i += 2u64
+            } else {
+                out.push(osh.core.ByteStr.from_bytes(s[i..i + 1u64]))
+                i += 1u64
+            }
+            continue
+        }
+        let cur = osh.core.ByteStr.empty()
+        let quote: u8 = 0u8
+        let hit_parse_err = false
+        while i < s.len {
+            let b = s[i]
+            if quote == 1u8 {
+                if csh_junkie && b == '\n' { break }
+                cur.push_byte(b); i += 1u64
+                if b == '\'' { quote = 0u8 }
+            } else if quote == 2u8 {
+                if csh_junkie && b == '\n' { break }
+                if b == '\\' && i + 1u64 < s.len { cur.push_byte(b); cur.push_byte(s[i + 1u64]); i += 2u64 }
+                else { cur.push_byte(b); i += 1u64; if b == '"' { quote = 0u8 } }
+            } else if quote == 3u8 {
+                if csh_junkie && b == '\n' { break }
+                if b == '\\' && i + 1u64 < s.len { cur.push_byte(b); cur.push_byte(s[i + 1u64]); i += 2u64 }
+                else { cur.push_byte(b); i += 1u64; if b == '`' { quote = 0u8 } }
+            } else if b == '\\' && i + 1u64 < s.len {
+                cur.push_byte(b); cur.push_byte(s[i + 1u64]); i += 2u64
+            } else if b == '\'' {
+                cur.push_byte(b); quote = 1u8; i += 1u64
+            } else if b == '"' {
+                cur.push_byte(b); quote = 2u8; i += 1u64
+            } else if b == '`' && csh_junkie {
+                cur.push_byte(b); quote = 3u8; i += 1u64
+            } else if b == '$' && i + 1u64 < s.len && s[i + 1u64] == '{' {
+                cur.push_byte('$'); cur.push_byte('{'); i += 2u64
+                let bd: u64 = 1u64
+                let iq: u8 = 0u8
+                while i < s.len && bd > 0u64 {
+                    let cb = s[i]
+                    if iq == 1u8 { cur.push_byte(cb); i += 1u64; if cb == '\'' { iq = 0u8 } }
+                    else if iq == 2u8 {
+                        if cb == '\\' && i + 1u64 < s.len { cur.push_byte(cb); cur.push_byte(s[i + 1u64]); i += 2u64 }
+                        else { cur.push_byte(cb); i += 1u64; if cb == '"' { iq = 0u8 } }
+                    } else if cb == '\'' { cur.push_byte(cb); iq = 1u8; i += 1u64 }
+                    else if cb == '"' { cur.push_byte(cb); iq = 2u8; i += 1u64 }
+                    else if cb == '{' { bd += 1u64; cur.push_byte(cb); i += 1u64 }
+                    else if cb == '}' { bd -= 1u64; cur.push_byte(cb); i += 1u64 }
+                    else { cur.push_byte(cb); i += 1u64 }
+                }
+            } else if b == '$' && i + 1u64 < s.len && s[i + 1u64] == '(' {
+                cur.push_byte('$'); cur.push_byte('('); i += 2u64
+                let depth: u64 = 1u64
+                while i < s.len && depth > 0u64 {
+                    if s[i] == '|' && i + 1u64 < s.len && s[i + 1u64] == '|' && i + 2u64 < s.len && s[i + 2u64] == '|' {
+                        hit_parse_err = true
+                    }
+                    if s[i] == '(' { depth += 1u64 }
+                    else if s[i] == ')' { depth -= 1u64 }
+                    cur.push_byte(s[i]); i += 1u64
+                }
+                if hit_parse_err {
+                    cur.push_slice(s[i..s.len]); i = s.len
+                    break
+                }
+            } else if is_z_ws(b) || is_z_op_ch(b) {
+                break
+            } else if b == '(' {
+                let is_arr_assign = cur.len() > 0u64 && cur.byte_at(cur.len() - 1u64) == '='
+                cur.push_byte(b); i += 1u64
+                if !is_arr_assign {
+                    while i < s.len && s[i] != ')' {
+                        cur.push_byte(s[i]); i += 1u64
+                    }
+                    if i < s.len { cur.push_byte(s[i]); i += 1u64 }
+                }
+                break
+            } else {
+                cur.push_byte(b); i += 1u64
+            }
+        }
+        if !cur.is_empty() { out.push(move cur) }
+    }
+    move out
+}

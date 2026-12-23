@@ -1,0 +1,260 @@
+namespace osh.builtins
+
+pub fn builtin_local(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    if st.core.options.dialect == .Zsh && args.len() > 0u64 {
+        if zsh_try_typeset_pad(args, mut st, true, false) is .Some(zrc) { return zrc }
+        if zsh_strip_hide_flags(args) is .Some(stripped) { return builtin_local(stripped, mut st) }
+        if zsh_try_typeset_u_combined(args, mut st, true) is .Some(zrc) { return zrc }
+        if zsh_try_typeset_ut(args, mut st) is .Some(zrc) { return zrc }
+    }
+    let idx: u64 = 0
+    let indexed_flag = false
+    let assoc_flag = false
+    let readonly_flag = false
+    let export_flag = false
+    let nameref_flag = false
+    let integer_flag = false
+    let print_mode = false
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1; break }
+        if s.len < 2 || s[0] != '-' { break }
+        for j in 1..s.len {
+            match s[j] {
+                'a' => indexed_flag = true,
+                'A' => assoc_flag = true,
+                'r' => readonly_flag = true,
+                'x' => export_flag = true,
+                'n' => nameref_flag = true,
+                'i' => integer_flag = true,
+                'p' => print_mode = true,
+                't' => (),
+                _ => break,
+            }
+        }
+        idx += 1
+    }
+    let fidx = st.core.scopes.frames.len() - 1
+    if print_mode && st.core.options.dialect != .Zsh {
+        return local_print_vars(args, idx, fidx, st)
+    }
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let arg = args[idx]
+        let a = arg.as_slice()
+        if arg.find_byte('=', 0) is .Some(eq) {
+            let is_append = eq > 0 && a[eq - 1] == '+'
+            let k = osh.core.ByteStr.from_bytes(a[0..(if is_append { eq - 1 } else { eq })])
+            let rhs = osh.core.ByteStr.from_bytes(a[eq + 1..a.len])
+            if !nameref_flag && st.core.scopes.has_nameref {
+                if st.core.scopes.frames[fidx].vars.get_view(k) is .Some(nrc) && nrc.attrs.nameref {
+                    let res = st.core.scopes.resolve_nameref_raw(k, 8u64)
+                    if !res.base.is_empty() && !res.circular && !res.max_depth_exceeded { k = res.base }
+                }
+            }
+            if nameref_flag && k.eq_str(rhs.to_str_lossy()) {
+                osh.sys.write_stderr("${attr_err_pfx(st)}local: ${k.to_str_lossy()}: nameref variable self references not allowed\n")
+                rc = 1u8
+                idx += 1
+                continue
+            }
+            if nameref_flag && !is_valid_nameref_rhs(rhs.as_slice()) {
+                osh.sys.write_stderr("${attr_err_pfx(st)}local: `${rhs.to_str_lossy()}': invalid variable name for name reference\n")
+                rc = 1u8
+                idx += 1
+                continue
+            }
+            let q_assign = idx < 64u64 && ((st.session.decl_quoted_assign_mask >> idx) & 1u64) != 0u64
+            if st.core.options.dialect != .Zsh && st.core.scopes.frames[fidx].vars.get_view(k).is_none() {
+                if st.core.scopes.frames[0].vars.get_view(k) is .Some(gc) && gc.attrs.readonly {
+                    osh.sys.write_stderr("${attr_err_pfx(st)}local: ${k.to_str_lossy()}: readonly variable\n")
+                    rc = 1u8; idx += 1; continue
+                }
+            }
+            maybe_inherit_local_var(mut st, fidx, k.clone())
+            if is_compound_array_literal(rhs.as_slice()) && (indexed_flag || assoc_flag || !q_assign) {
+                let old_ro = match st.core.scopes.frames[fidx].vars.get_view(k) {
+                    .Some(c) => c.attrs.readonly,
+                    .None => false,
+                }
+                let old_assoc = match st.core.scopes.frames[fidx].vars.get_view(k) {
+                    .Some(c) => c.attrs.assoc,
+                    .None => false,
+                }
+                let use_assoc = if assoc_flag { true } else if indexed_flag { false } else { old_assoc }
+                if old_ro {
+                    osh.sys.write_stderr("${attr_err_pfx(st)}local: ${k.to_str_lossy()}: readonly variable\n")
+                    rc = 1u8
+                } else if !assign_compound_array_in_frame(mut st, fidx, k, rhs.as_slice(), is_append, osh.state.VarAttrs {
+                    exported: export_flag,
+                    readonly: readonly_flag,
+                    is_set: true,
+                    integer: integer_flag,
+                    indexed: !use_assoc,
+                    assoc: use_assoc,
+                }) {
+                    rc = 1u8
+                }
+            } else {
+                let is_int = integer_flag || (st.core.scopes.frames[fidx].vars.get_view(k) is .Some(p) && p.attrs.integer)
+                if st.core.options.dialect == .Zsh && fidx > 0u64 && (k.eq_str("EPOCHSECONDS") || k.eq_str("EPOCHREALTIME") || k.eq_str("epochtime")) {
+                    if st.core.scopes.frames[0].vars.get_view(k) is .Some(gc) && gc.attrs.readonly {
+                        let who = if st.core.func_stack.len() > 0u64 { st.core.func_stack[st.core.func_stack.len() - 1u64].to_str_lossy() } else { st.core.arg0.to_str_lossy() }
+                        let rel = if !st.core.options.interactive && st.core.cur_line > 0u32 {
+                            let r = if st.core.func_start_line > 0u32 && st.core.cur_line > st.core.func_start_line { st.core.cur_line - st.core.func_start_line } else { st.core.cur_line }
+                            ":${r}"
+                        } else { "" }
+                        osh.sys.write_stderr("${who}${rel}: read-only variable: ${k.to_str_lossy()}\n")
+                        return 1u8
+                    }
+                }
+                if st.core.options.dialect == .Zsh && !indexed_flag && !assoc_flag && st.session.zsh.private_vars.contains(k) {
+                    if st.core.scopes.frames[fidx].vars.get_view(k) is .Some(pc) && (pc.attrs.indexed || pc.attrs.assoc) {
+                        osh.sys.write_stderr("${attr_err_pfx(st)}local: ${k.to_str_lossy()}: inconsistent type for assignment\n")
+                        rc = 1u8; idx += 1; continue
+                    }
+                }
+                promote_scalar_local_to_array(mut st, fidx, k.clone(), indexed_flag, assoc_flag)
+                let v = if is_append {
+                    let cur = match st.core.scopes.frames[fidx].vars.get_view(k) {
+                        .Some(prev) => prev.value.clone(),
+                        .None => osh.core.ByteStr.empty(),
+                    }
+                    if is_int {
+                        int_to_bytestr(eval_int_str(cur.as_slice(), st) + eval_int_str(rhs.as_slice(), st))
+                    } else {
+                        cur.push_other(rhs); move cur
+                    }
+                } else if is_int {
+                    int_to_bytestr(eval_int_str(rhs.as_slice(), st))
+                } else {
+                    move rhs
+                }
+                try {
+                    st.core.scopes.set_local(k.clone(), .Some(move v))?
+                    if readonly_flag || export_flag || nameref_flag || integer_flag || indexed_flag || assoc_flag {
+                        st.core.scopes.declare_var(k, osh.state.VarAttrs {
+                            exported: export_flag,
+                            readonly: readonly_flag,
+                            is_set: true,
+                            integer: integer_flag,
+                            nameref: nameref_flag,
+                            indexed: indexed_flag,
+                            assoc: assoc_flag,
+                        }, true, false)
+                    }
+                } catch {
+                    osh.state.VarError { name, msg } => {
+                        osh.sys.write_stderr("${attr_err_pfx(st)}local: ${name}: ${msg}\n")
+                        rc = 1u8
+                    },
+                }
+            }
+        } else {
+            maybe_inherit_local_var(mut st, fidx, arg.clone())
+            promote_scalar_local_to_array(mut st, fidx, arg.clone(), indexed_flag, assoc_flag)
+            try {
+                st.core.scopes.set_local(arg.clone(), .None)?
+                if indexed_flag || assoc_flag || readonly_flag || export_flag || nameref_flag || integer_flag {
+                    st.core.scopes.declare_var(arg.clone(), osh.state.VarAttrs {
+                        exported: export_flag,
+                        readonly: readonly_flag,
+                        is_set: false,
+                        integer: integer_flag,
+                        nameref: nameref_flag,
+                        indexed: indexed_flag,
+                        assoc: assoc_flag,
+                    }, true, false)
+                }
+            } catch {
+                osh.state.VarError { name, msg } => {
+                    osh.sys.write_stderr("${attr_err_pfx(st)}local: ${name}: ${msg}\n")
+                    rc = 1u8
+                },
+            }
+        }
+        idx += 1
+    }
+    rc
+}
+
+pub fn builtin_set(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    if st.core.options.dialect == .Zsh && args.len() > 0u64 {
+        if zsh_try_set_array(args, mut st) is .Some(zrc) { return zrc }
+    }
+    if args.len() == 0 {
+        let keys = st.core.scopes.frames[0].vars.keys_view()
+        let sorted: Vec<osh.core.ByteStr> = []
+        for k in keys { sorted.push(k.clone()) }
+        sorted.sort()
+        let out = osh.core.ByteStr.empty()
+        for k in sorted {
+            if st.core.scopes.frames[0].vars.get_view(k) is .Some(cell) {
+                osh.state.append_set_line(mut out, k, cell)
+            }
+        }
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        return 0u8
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].as_slice()
+        if args[i].eq_str("--") {
+            let next: Vec<osh.core.ByteStr> = []
+            for j in (i + 1)..args.len() { next.push(args[j].clone()) }
+            st.core.scopes.set_pos_params(move next)
+            return 0u8
+        }
+        if args[i].eq_str("-") {
+            st.core.options.xtrace = false
+            st.core.options.verbose = false
+            i += 1
+            continue
+        }
+        if a.len >= 2 && (a[0] == '-' || a[0] == '+') {
+            let enable = a[0] == '-'
+            let j: u64 = 1
+            while j < a.len {
+                let ch = a[j]
+                if ch == 'o' {
+                    if i + 1 >= args.len() || (args[i + 1].len() >= 1 && (args[i + 1].byte_at(0) == '-' || args[i + 1].byte_at(0) == '+')) {
+                        print_set_o_options(st, !enable)
+                        if i + 1 >= args.len() { return 0u8 }
+                        break
+                    }
+                    i += 1
+                    let name = args[i].to_str_lossy()
+                    if name == "restricted" && !enable {
+                        osh.sys.write_stderr("${attr_err_pfx(st)}set: restricted: invalid option name\n")
+                        return 1u8
+                    }
+                    let was_hist = st.core.options.history
+                    if !set_set_o_option(mut st, name, enable) {
+                        osh.sys.write_stderr("${attr_err_pfx(st)}set: ${name}: invalid option name\n")
+                        return 2u8
+                    }
+                    if !was_hist && st.core.options.history { load_histfile_if_empty(mut st) }
+                    break
+                }
+                if ch == 'i' || (ch == 'r' && !enable) {
+                    let cb = osh.core.ByteStr.empty(); cb.push_byte(ch)
+                    osh.sys.write_stderr("${attr_err_pfx(st)}set: ${if enable { "-" } else { "+" }}${cb.to_str_lossy()}: invalid option\nset: usage: set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]\n")
+                    return 2u8
+                }
+                if !st.core.options.set_short_flag(ch, enable) {
+                    let cb = osh.core.ByteStr.empty(); cb.push_byte(ch)
+                    osh.sys.write_stderr("${attr_err_pfx(st)}set: ${if enable { "-" } else { "+" }}${cb.to_str_lossy()}: invalid option\nset: usage: set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]\n")
+                    return 2u8
+                }
+                j += 1
+            }
+            i += 1
+        } else {
+            let next: Vec<osh.core.ByteStr> = []
+            for j in i..args.len() { next.push(args[j].clone()) }
+            st.core.scopes.set_pos_params(move next)
+            return 0u8
+        }
+    }
+    0u8
+}
