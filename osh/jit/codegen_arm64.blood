@@ -1,0 +1,458 @@
+namespace osh.jit
+
+/// AAPCS64 lowering for `MirFunc`:
+///   int32_t fn(int64_t *slots, uint64_t num_slots, uint64_t *dirty_mask, const volatile uint64_t *pending_sig)
+///
+/// Register convention inside compiled code:
+///   x29 = frame pointer, x30 = link register
+///   x19..x24 = up to 6 promoted integer loop slots
+///   x25 = slots pointer (from x0)
+///   x26 = dirty_mask pointer (from x2)
+///   x27 = pending_sig pointer (from x3)
+///   x28 = accumulated dirty_mask bits
+///   x9, x10, x11, x12 = caller-saved scratch registers
+///   [sp + 8*v] = VReg stack spill slots (frame aligned to 16 bytes)
+pub fn compile_arm64(f: MirFunc) -> std.bytes.Bytes {
+    let asm = Arm64Asm.new()
+    let promo_regs: Vec<ArmReg> = [.X19, .X20, .X21, .X22, .X23, .X24]
+    let slot_reg: Vec<Option<ArmReg>> = []
+    let promo_slots: Vec<u16> = []
+    let max_promo = promo_regs.len()
+    for s in 0..f.num_slots.to_u64() {
+        if promo_slots.len() < max_promo {
+            let r = promo_regs[promo_slots.len()]
+            slot_reg.push(.Some(r))
+            promo_slots.push(s.to_u16())
+        } else {
+            slot_reg.push(.None)
+        }
+    }
+
+    let bb_labels: Vec<ArmLabel> = []
+    for _ in 0..f.blocks.len() { bb_labels.push(asm.new_label()) }
+    let ret_ok_lbl = asm.new_label()
+    let deopt_div_lbl = asm.new_label()
+    let deopt_sig_lbl = asm.new_label()
+
+    let vreg_bytes = f.num_vregs.to_u64() * 8u64
+    let rem = vreg_bytes % 16u64
+    let frame_size: u64 = if rem == 0u64 { vreg_bytes } else { vreg_bytes + (16u64 - rem) }
+
+    // Prologue: save FP/LR and callee-saved x19..x28 (6 pairs = 96B, keeps SP 16B aligned).
+    asm.stp_pre(.X29, .X30, .Sp, -16)
+    asm.stp_pre(.X19, .X20, .Sp, -16)
+    asm.stp_pre(.X21, .X22, .Sp, -16)
+    asm.stp_pre(.X23, .X24, .Sp, -16)
+    asm.stp_pre(.X25, .X26, .Sp, -16)
+    asm.stp_pre(.X27, .X28, .Sp, -16)
+    asm.mov_rr(.X29, .Sp)
+    arm64_sub_sp(mut asm, frame_size)
+
+    // Save ABI arguments into callee-saved registers.
+    asm.mov_rr(.X25, .X0)     // slots ptr
+    asm.mov_rr(.X26, .X2)     // dirty_mask ptr
+    asm.mov_rr(.X27, .X3)     // pending_sig ptr
+    asm.emit_mov_i64(.X28, 0) // dirty bits accumulator
+
+    // Load promoted slots from [x25 + 8*slot].
+    for ps in promo_slots {
+        if slot_reg[ps.to_u64()] is .Some(r) {
+            arm64_load_slot_mem(mut asm, r, ps.to_u64())
+        }
+    }
+
+    // Emit basic blocks.
+    for bi in 0..f.blocks.len() {
+        asm.bind(bb_labels[bi])
+        for inst in f.blocks[bi].insts {
+            emit_inst_arm64(mut asm, inst, f.str_lits, slot_reg, deopt_sig_lbl, deopt_div_lbl)
+        }
+        match f.blocks[bi].term {
+            .Br { target } => {
+                if target.idx() != bi + 1u64 {
+                    asm.b(bb_labels[target.idx()])
+                }
+            },
+            .CondBr { cond, then_bb, else_bb } => {
+                arm64_load_vreg(mut asm, .X9, cond)
+                asm.cbnz(.X9, bb_labels[then_bb.idx()])
+                if else_bb.idx() != bi + 1u64 {
+                    asm.b(bb_labels[else_bb.idx()])
+                }
+            },
+            .RetOk => asm.b(ret_ok_lbl),
+            .Deopt { code } => {
+                if code == 1 { asm.b(deopt_div_lbl) }
+                else { asm.b(deopt_sig_lbl) }
+            },
+        }
+    }
+
+    // Shared epilogues matching codegen_x64 exit codes: 0=Ok, 1=DeoptDivZero, 2=DeoptSignal.
+    asm.bind(ret_ok_lbl)
+    arm64_emit_epilogue(mut asm, f.write_mask, promo_slots, slot_reg, frame_size, 0i64)
+
+    asm.bind(deopt_div_lbl)
+    arm64_emit_epilogue(mut asm, f.write_mask, promo_slots, slot_reg, frame_size, 1i64)
+
+    asm.bind(deopt_sig_lbl)
+    arm64_emit_epilogue(mut asm, f.write_mask, promo_slots, slot_reg, frame_size, 2i64)
+
+    asm.finish()
+}
+
+priv fn arm64_sub_sp(mut asm: Arm64Asm, bytes: u64) {
+    let rem = bytes
+    while rem >= 4096u64 {
+        let pages = rem >> 12u64
+        let chunk = if pages > 4095u64 { 4095u64 } else { pages }
+        asm.sub_imm_shift(.Sp, .Sp, chunk.to_u16(), true)
+        rem -= chunk << 12u64
+    }
+    if rem > 0u64 {
+        asm.sub_imm(.Sp, .Sp, rem.to_u16())
+    }
+}
+
+priv fn arm64_add_sp(mut asm: Arm64Asm, bytes: u64) {
+    let rem = bytes
+    while rem >= 4096u64 {
+        let pages = rem >> 12u64
+        let chunk = if pages > 4095u64 { 4095u64 } else { pages }
+        asm.add_imm_shift(.Sp, .Sp, chunk.to_u16(), true)
+        rem -= chunk << 12u64
+    }
+    if rem > 0u64 {
+        asm.add_imm(.Sp, .Sp, rem.to_u16())
+    }
+}
+
+priv fn arm64_load_vreg(mut asm: Arm64Asm, dst: ArmReg, v: VReg) {
+    let off = v.idx() * 8u64
+    if off <= 32760u64 {
+        asm.ldr(dst, .Sp, off.to_u32())
+    } else {
+        asm.emit_mov_i64(.X12, off.to_i64())
+        asm.add(.X12, .Sp, .X12)
+        asm.ldr(dst, .X12, 0u32)
+    }
+}
+
+priv fn arm64_store_vreg(mut asm: Arm64Asm, v: VReg, src: ArmReg) {
+    let off = v.idx() * 8u64
+    if off <= 32760u64 {
+        asm.str(src, .Sp, off.to_u32())
+    } else {
+        asm.emit_mov_i64(.X12, off.to_i64())
+        asm.add(.X12, .Sp, .X12)
+        asm.str(src, .X12, 0u32)
+    }
+}
+
+priv fn arm64_load_slot_mem(mut asm: Arm64Asm, dst: ArmReg, slot: u64) {
+    let off = slot * 8u64
+    if off <= 32760u64 {
+        asm.ldr(dst, .X25, off.to_u32())
+    } else {
+        asm.emit_mov_i64(.X12, off.to_i64())
+        asm.add(.X12, .X25, .X12)
+        asm.ldr(dst, .X12, 0u32)
+    }
+}
+
+priv fn arm64_store_slot_mem(mut asm: Arm64Asm, src: ArmReg, slot: u64) {
+    let off = slot * 8u64
+    if off <= 32760u64 {
+        asm.str(src, .X25, off.to_u32())
+    } else {
+        asm.emit_mov_i64(.X12, off.to_i64())
+        asm.add(.X12, .X25, .X12)
+        asm.str(src, .X12, 0u32)
+    }
+}
+
+priv fn arm64_emit_epilogue(
+    mut asm: Arm64Asm,
+    write_mask: u64,
+    promo_slots: Vec<u16>,
+    slot_reg: Vec<Option<ArmReg>>,
+    frame_size: u64,
+    exit_code: i64,
+) {
+    for ps in promo_slots {
+        let si = ps.to_u64()
+        let bit = 1u64 << si
+        if (write_mask & bit) != 0u64 {
+            if slot_reg[si] is .Some(r) {
+                arm64_store_slot_mem(mut asm, r, si)
+            }
+        }
+    }
+    asm.str(.X28, .X26, 0u32)
+    asm.emit_mov_i64(.X0, exit_code)
+    arm64_add_sp(mut asm, frame_size)
+    asm.ldp_post(.X27, .X28, .Sp, 16)
+    asm.ldp_post(.X25, .X26, .Sp, 16)
+    asm.ldp_post(.X23, .X24, .Sp, 16)
+    asm.ldp_post(.X21, .X22, .Sp, 16)
+    asm.ldp_post(.X19, .X20, .Sp, 16)
+    asm.ldp_post(.X29, .X30, .Sp, 16)
+    asm.ret_lr()
+}
+
+priv fn arm64_emit_cmp_cset(mut asm: Arm64Asm, cc: ArmCond) {
+    asm.cmp(.X9, .X10)
+    asm.cset(.X9, cc)
+}
+
+priv fn arm64_add_imm_u64(mut asm: Arm64Asm, reg: ArmReg, val: u64) {
+    if val <= 4095u64 {
+        asm.add_imm(reg, reg, val.to_u16())
+    } else {
+        asm.emit_mov_i64(.X12, val.to_i64())
+        asm.add(reg, reg, .X12)
+    }
+}
+
+priv fn arm64_sub_imm_u64(mut asm: Arm64Asm, reg: ArmReg, val: u64) {
+    if val <= 4095u64 {
+        asm.sub_imm(reg, reg, val.to_u16())
+    } else {
+        asm.emit_mov_i64(.X12, val.to_i64())
+        asm.sub(reg, reg, .X12)
+    }
+}
+
+priv fn arm64_cmp_imm_u64(mut asm: Arm64Asm, reg: ArmReg, val: u64) {
+    if val <= 4095u64 {
+        asm.cmp_imm(reg, val.to_u16())
+    } else {
+        asm.emit_mov_i64(.X12, val.to_i64())
+        asm.cmp(reg, .X12)
+    }
+}
+
+priv fn arm64_emit_match_bytes(mut asm: Arm64Asm, ptr_reg: ArmReg, lit: [u8], miss_lbl: ArmLabel) {
+    let j: u64 = 0u64
+    let base_off: u64 = 0u64
+    let cur_ptr = ptr_reg
+    while j < lit.len {
+        let rel = j - base_off
+        if rel > 4095u64 {
+            if cur_ptr != .X11 {
+                asm.mov_rr(.X11, cur_ptr)
+                cur_ptr = .X11
+            }
+            arm64_add_imm_u64(mut asm, .X11, rel)
+            base_off = j
+        }
+        asm.ldrb(.X12, cur_ptr, (j - base_off).to_u32())
+        asm.cmp_imm(.X12, lit[j].to_u16())
+        asm.b_cond(.Ne, miss_lbl)
+        j += 1u64
+    }
+}
+
+priv fn emit_inst_arm64(
+    mut asm: Arm64Asm,
+    inst: MirInst,
+    str_lits: Vec<osh.core.ByteStr>,
+    slot_reg: Vec<Option<ArmReg>>,
+    deopt_sig_lbl: ArmLabel,
+    deopt_div_lbl: ArmLabel,
+) {
+    match inst {
+        .ConstI64 { dst, val } => {
+            asm.emit_mov_i64(.X9, val)
+            arm64_store_vreg(mut asm, dst, .X9)
+        },
+        .Copy { dst, src } => {
+            arm64_load_vreg(mut asm, .X9, src)
+            arm64_store_vreg(mut asm, dst, .X9)
+        },
+        .LoadSlot { dst, slot } => {
+            let si = slot.to_u64()
+            match slot_reg[si] {
+                .Some(r) => arm64_store_vreg(mut asm, dst, r),
+                .None => {
+                    arm64_load_slot_mem(mut asm, .X9, si)
+                    arm64_store_vreg(mut asm, dst, .X9)
+                },
+            }
+        },
+        .StoreSlot { slot, src } => {
+            let si = slot.to_u64()
+            match slot_reg[si] {
+                .Some(r) => arm64_load_vreg(mut asm, r, src),
+                .None => {
+                    arm64_load_vreg(mut asm, .X9, src)
+                    arm64_store_slot_mem(mut asm, .X9, si)
+                },
+            }
+            if si < 64u64 {
+                asm.emit_mov_i64(.X11, (1u64 << si).to_i64())
+                asm.orr_rr(.X28, .X28, .X11)
+            }
+        },
+        .UnaryOp { dst, op, src } => {
+            arm64_load_vreg(mut asm, .X9, src)
+            match op {
+                .Neg => asm.neg(.X9, .X9),
+                .BitNot => asm.mvn(.X9, .X9),
+                .LogNot => {
+                    asm.cmp_imm(.X9, 0u16)
+                    asm.cset(.X9, .Eq)
+                },
+            }
+            arm64_store_vreg(mut asm, dst, .X9)
+        },
+        .BinOp { dst, op, lhs, rhs } => {
+            arm64_load_vreg(mut asm, .X9, lhs)
+            arm64_load_vreg(mut asm, .X10, rhs)
+            match op {
+                .Add => asm.add(.X9, .X9, .X10),
+                .Sub => asm.sub(.X9, .X9, .X10),
+                .Mul => asm.mul(.X9, .X9, .X10),
+                .BitAnd => asm.and_rr(.X9, .X9, .X10),
+                .BitOr => asm.orr_rr(.X9, .X9, .X10),
+                .BitXor => asm.eor_rr(.X9, .X9, .X10),
+                .Shl => asm.lsl(.X9, .X9, .X10),
+                .Shr => asm.asr(.X9, .X9, .X10),
+                .CmpEq => arm64_emit_cmp_cset(mut asm, .Eq),
+                .CmpNe => arm64_emit_cmp_cset(mut asm, .Ne),
+                .CmpLt => arm64_emit_cmp_cset(mut asm, .Lt),
+                .CmpLe => arm64_emit_cmp_cset(mut asm, .Le),
+                .CmpGt => arm64_emit_cmp_cset(mut asm, .Gt),
+                .CmpGe => arm64_emit_cmp_cset(mut asm, .Ge),
+            }
+            arm64_store_vreg(mut asm, dst, .X9)
+        },
+        .DivMod { dst, is_mod, lhs, rhs } => {
+            let normal_lbl = asm.new_label()
+            let done_lbl = asm.new_label()
+            arm64_load_vreg(mut asm, .X9, lhs)
+            arm64_load_vreg(mut asm, .X10, rhs)
+            // Guard rhs == 0 -> clean deopt exit code 1.
+            asm.cbz(.X10, deopt_div_lbl)
+            // Guard INT64_MIN / -1 explicitly to match POSIX arith & mir_interp semantics.
+            asm.cmn_imm(.X10, 1u16)
+            asm.b_cond(.Ne, normal_lbl)
+            asm.emit_mov_i64(.X11, std.i64.MIN)
+            asm.cmp(.X9, .X11)
+            asm.b_cond(.Ne, normal_lbl)
+            if is_mod {
+                asm.emit_mov_i64(.X9, 0i64)
+            }
+            asm.b(done_lbl)
+            asm.bind(normal_lbl)
+            asm.sdiv(.X11, .X9, .X10)
+            if is_mod {
+                asm.msub(.X9, .X11, .X10, .X9)
+            } else {
+                asm.mov_rr(.X9, .X11)
+            }
+            asm.bind(done_lbl)
+            arm64_store_vreg(mut asm, dst, .X9)
+        },
+        .StrTrimPrefixLit { dst_ptr, dst_len, src_ptr, src_len, lit_idx } => {
+            let lit = str_lits[lit_idx.to_u64()].as_slice()
+            let k = lit.len
+            arm64_load_vreg(mut asm, .X9, src_ptr)
+            arm64_load_vreg(mut asm, .X10, src_len)
+            if k > 0u64 {
+                let no_match_lbl = asm.new_label()
+                arm64_cmp_imm_u64(mut asm, .X10, k)
+                asm.b_cond(.Lo, no_match_lbl)
+                asm.cbz(.X9, no_match_lbl)
+                arm64_emit_match_bytes(mut asm, .X9, lit, no_match_lbl)
+                arm64_add_imm_u64(mut asm, .X9, k)
+                arm64_sub_imm_u64(mut asm, .X10, k)
+                asm.bind(no_match_lbl)
+            }
+            arm64_store_vreg(mut asm, dst_ptr, .X9)
+            arm64_store_vreg(mut asm, dst_len, .X10)
+        },
+        .StrTrimSuffixLit { dst_ptr, dst_len, src_ptr, src_len, lit_idx } => {
+            let lit = str_lits[lit_idx.to_u64()].as_slice()
+            let k = lit.len
+            arm64_load_vreg(mut asm, .X9, src_ptr)
+            arm64_load_vreg(mut asm, .X10, src_len)
+            if k > 0u64 {
+                let no_match_lbl = asm.new_label()
+                arm64_cmp_imm_u64(mut asm, .X10, k)
+                asm.b_cond(.Lo, no_match_lbl)
+                asm.cbz(.X9, no_match_lbl)
+                asm.add(.X11, .X9, .X10)
+                arm64_sub_imm_u64(mut asm, .X11, k)
+                arm64_emit_match_bytes(mut asm, .X11, lit, no_match_lbl)
+                arm64_sub_imm_u64(mut asm, .X10, k)
+                asm.bind(no_match_lbl)
+            }
+            arm64_store_vreg(mut asm, dst_ptr, .X9)
+            arm64_store_vreg(mut asm, dst_len, .X10)
+        },
+        .StrMatchLit { dst, src_ptr, src_len, lit_idx, mode } => {
+            let lit = str_lits[lit_idx.to_u64()].as_slice()
+            let k = lit.len
+            arm64_load_vreg(mut asm, .X9, src_ptr)
+            arm64_load_vreg(mut asm, .X10, src_len)
+            let miss_lbl = asm.new_label()
+            let done_lbl = asm.new_label()
+            match mode {
+                .Exact => {
+                    arm64_cmp_imm_u64(mut asm, .X10, k)
+                    asm.b_cond(.Ne, miss_lbl)
+                    if k > 0u64 {
+                        asm.cbz(.X9, miss_lbl)
+                        arm64_emit_match_bytes(mut asm, .X9, lit, miss_lbl)
+                    }
+                    asm.emit_mov_i64(.X9, 1i64)
+                    asm.b(done_lbl)
+                    asm.bind(miss_lbl)
+                    asm.emit_mov_i64(.X9, 0i64)
+                    asm.bind(done_lbl)
+                },
+                .Prefix => {
+                    if k == 0u64 {
+                        asm.emit_mov_i64(.X9, 1i64)
+                    } else {
+                        arm64_cmp_imm_u64(mut asm, .X10, k)
+                        asm.b_cond(.Lo, miss_lbl)
+                        asm.cbz(.X9, miss_lbl)
+                        arm64_emit_match_bytes(mut asm, .X9, lit, miss_lbl)
+                        asm.emit_mov_i64(.X9, 1i64)
+                        asm.b(done_lbl)
+                        asm.bind(miss_lbl)
+                        asm.emit_mov_i64(.X9, 0i64)
+                        asm.bind(done_lbl)
+                    }
+                },
+                .Suffix => {
+                    if k == 0u64 {
+                        asm.emit_mov_i64(.X9, 1i64)
+                    } else {
+                        arm64_cmp_imm_u64(mut asm, .X10, k)
+                        asm.b_cond(.Lo, miss_lbl)
+                        asm.cbz(.X9, miss_lbl)
+                        asm.add(.X11, .X9, .X10)
+                        arm64_sub_imm_u64(mut asm, .X11, k)
+                        arm64_emit_match_bytes(mut asm, .X11, lit, miss_lbl)
+                        asm.emit_mov_i64(.X9, 1i64)
+                        asm.b(done_lbl)
+                        asm.bind(miss_lbl)
+                        asm.emit_mov_i64(.X9, 0i64)
+                        asm.bind(done_lbl)
+                    }
+                },
+            }
+            arm64_store_vreg(mut asm, dst, .X9)
+        },
+        .Safepoint => {
+            let ok_lbl = asm.new_label()
+            asm.cbz(.X27, ok_lbl)
+            asm.ldr(.X9, .X27, 0u32)
+            asm.cbnz(.X9, deopt_sig_lbl)
+            asm.bind(ok_lbl)
+        },
+    }
+}

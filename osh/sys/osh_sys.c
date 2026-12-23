@@ -21,11 +21,13 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -692,5 +694,183 @@ int32_t osh_sys_errno_kind(int32_t code) {
     if (code == EMFILE || code == ENFILE) return 11;
     if (code == EINVAL) return 12;
     if (code == EAGAIN) return 13;
+    return 0;
+}
+
+static int set_sig_disposition(int sig, void (*handler)(int)) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sa.sa_handler = handler;
+    return (sigaction(sig, &sa, NULL) < 0) ? errno : 0;
+}
+
+static int set_jobctl_sigs(void (*handler)(int)) {
+    static const int k_sigs[] = { SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU };
+    for (size_t i = 0; i < sizeof(k_sigs) / sizeof(k_sigs[0]); ++i) {
+        int err = set_sig_disposition(k_sigs[i], handler);
+        if (err != 0) return err;
+    }
+    return 0;
+}
+
+int32_t osh_sys_setpgid(int32_t pid, int32_t pgid) {
+    return (setpgid((pid_t)pid, (pid_t)pgid) < 0) ? errno : 0;
+}
+
+int32_t osh_sys_getpgrp(void) {
+    return (int32_t)getpgrp();
+}
+
+int32_t osh_sys_tcsetpgrp(int32_t fd, int32_t pgrp) {
+    int rc;
+    do {
+        rc = tcsetpgrp(fd, (pid_t)pgrp);
+    } while (rc < 0 && errno == EINTR);
+    return (rc < 0) ? errno : 0;
+}
+
+int32_t osh_sys_tcgetpgrp(int32_t fd, int32_t *out_pgrp) {
+    if (out_pgrp == NULL) return EINVAL;
+    *out_pgrp = -1;
+    pid_t pgrp = tcgetpgrp(fd);
+    if (pgrp < 0) return errno;
+    *out_pgrp = (int32_t)pgrp;
+    return 0;
+}
+
+int32_t osh_sys_sig_ignore_jobctl(void) {
+    return set_jobctl_sigs(SIG_IGN);
+}
+
+int32_t osh_sys_sig_reset_child(void) {
+    return set_jobctl_sigs(SIG_DFL);
+}
+
+/* Replaces the current process image via execve while temporarily resetting
+ * signals in `reset_mask` (bit `sig - 1` for signals 1..63, matching
+ * `osh_sys_signal_take_pending`) to SIG_DFL. On failure, restores every saved
+ * sigaction before returning errno so interactive callers keep dispositions. */
+int32_t osh_sys_execve_restore_sigs(
+    const uint8_t *path, uint64_t path_len,
+    const uint8_t *argv_nul, uint64_t argv_len,
+    const uint8_t *envp_nul, uint64_t envp_len,
+    uint64_t reset_mask
+) {
+    char *cpath = dup_cstr(path, path_len);
+    if (cpath == NULL) return EINVAL;
+    char **argv = NULL;
+    char **envp = NULL;
+    int err = parse_nul_list(argv_nul, argv_len, &argv);
+    if (err != 0) {
+        free(cpath);
+        return err;
+    }
+    err = parse_nul_list(envp_nul, envp_len, &envp);
+    if (err != 0) {
+        free(argv);
+        free(cpath);
+        return err;
+    }
+
+    int saved_sigs[63];
+    struct sigaction saved_actions[63];
+    size_t saved_len = 0;
+
+    for (int sig = 1; sig <= 63 && reset_mask != 0; ++sig) {
+        uint64_t bit = (uint64_t)1 << (sig - 1);
+        if ((reset_mask & bit) == 0) continue;
+        reset_mask &= ~bit;
+        struct sigaction dfl;
+        memset(&dfl, 0, sizeof(dfl));
+        sigemptyset(&dfl.sa_mask);
+        dfl.sa_flags = 0;
+        dfl.sa_handler = SIG_DFL;
+        struct sigaction prev;
+        if (sigaction(sig, &dfl, &prev) == 0) {
+            saved_sigs[saved_len] = sig;
+            saved_actions[saved_len] = prev;
+            ++saved_len;
+        }
+    }
+
+    execve(cpath, argv, envp);
+    err = errno;
+
+    for (size_t i = 0; i < saved_len; ++i) {
+        (void)sigaction(saved_sigs[i], &saved_actions[i], NULL);
+    }
+
+    free(envp);
+    free(argv);
+    free(cpath);
+    return err;
+}
+
+#define OSH_TERMIOS_MAX_RETRIES 8
+
+static int tcgetattr_retry(int fd, struct termios *out) {
+    for (int attempt = 0; attempt <= OSH_TERMIOS_MAX_RETRIES; ++attempt) {
+        if (tcgetattr(fd, out) == 0) return 0;
+        if (errno != EINTR || attempt == OSH_TERMIOS_MAX_RETRIES) return errno;
+    }
+    return EINTR;
+}
+
+static int tcsetattr_retry(int fd, const struct termios *tio) {
+    for (int attempt = 0; attempt <= OSH_TERMIOS_MAX_RETRIES; ++attempt) {
+        if (tcsetattr(fd, TCSANOW, tio) == 0) return 0;
+        if (errno != EINTR || attempt == OSH_TERMIOS_MAX_RETRIES) return errno;
+    }
+    return EINTR;
+}
+
+int32_t osh_sys_tty_raw_enter(
+    int32_t fd,
+    uint8_t *out_saved, uint64_t saved_cap,
+    uint64_t *out_saved_len
+) {
+    if (out_saved_len == NULL) return EINVAL;
+    *out_saved_len = (uint64_t)sizeof(struct termios);
+    if (out_saved == NULL || saved_cap < (uint64_t)sizeof(struct termios)) {
+        return ERANGE;
+    }
+    struct termios orig;
+    int err = tcgetattr_retry(fd, &orig);
+    if (err != 0) return err;
+
+    struct termios raw = orig;
+    cfmakeraw(&raw);
+    /* Preserve output post-processing (OPOST/ONLCR) so \n translates to \r\n. */
+    raw.c_oflag = orig.c_oflag;
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+
+    err = tcsetattr_retry(fd, &raw);
+    if (err != 0) return err;
+
+    memcpy(out_saved, &orig, sizeof(orig));
+    return 0;
+}
+
+int32_t osh_sys_tty_raw_restore(int32_t fd, const uint8_t *saved, uint64_t saved_len) {
+    if (saved == NULL || saved_len != (uint64_t)sizeof(struct termios)) {
+        return EINVAL;
+    }
+    struct termios orig;
+    memcpy(&orig, saved, sizeof(orig));
+    return tcsetattr_retry(fd, &orig);
+}
+
+int32_t osh_sys_tty_winsize(int32_t fd, uint32_t *out_cols, uint32_t *out_rows) {
+    if (out_cols == NULL || out_rows == NULL) return EINVAL;
+    *out_cols = 0;
+    *out_rows = 0;
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    if (ioctl(fd, TIOCGWINSZ, &ws) < 0) return errno;
+    *out_cols = (uint32_t)ws.ws_col;
+    *out_rows = (uint32_t)ws.ws_row;
     return 0;
 }

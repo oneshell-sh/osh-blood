@@ -1,0 +1,185 @@
+namespace osh.sys
+
+test "sig_bit maps valid signal numbers and rejects out of range" {
+    assert sig_bit(0) == 0u64
+    assert sig_bit(-1) == 0u64
+    assert sig_bit(64) == 0u64
+    assert sig_bit(1) == 1u64
+    assert sig_bit(15) == (1u64 << 14u64)
+    assert sig_bit(63) == (1u64 << 62u64)
+}
+
+test "JobCtlOps.Null provides deterministic no-op behavior" {
+    provide { JobCtlOps.Null } {
+        assert JobCtlOps.getpgrp() == 100
+        JobCtlOps.setpgid(0, 0)?
+        JobCtlOps.tcsetpgrp(0, 100)?
+        assert JobCtlOps.tcgetpgrp(0)? == 100
+        JobCtlOps.sig_ignore_jobctl()?
+        JobCtlOps.sig_reset_child()?
+        let path: [u8] = "/nonexistent"
+        let err = JobCtlOps.execve_restore_sigs(path, [], [], 0u64)
+        assert err.kind is .NotFound
+    }
+}
+
+test "TtyOps.Null provides deterministic no-op behavior" {
+    provide { TtyOps.Null } {
+        assert !TtyOps.isatty(0)
+        assert TtyOps.winsize(0).is_none()
+        let saved = TtyOps.raw_mode_enter(0)?
+        assert saved.raw.is_empty()
+        TtyOps.raw_mode_restore(0, saved)?
+    }
+}
+
+test "JobCtlOps.Live getpgrp and setpgid in forked child" {
+    provide { OshSysRaw, ProcessOps.Live, JobCtlOps.Live } {
+        let pgrp = JobCtlOps.getpgrp()
+        assert pgrp > 0
+        let pid = ProcessOps.fork()?
+        if pid == 0 {
+            let me = ProcessOps.getpid()
+            let r = try {
+                JobCtlOps.setpgid(0, 0)?
+                if JobCtlOps.getpgrp() == me { 0 } else { 1 }
+            } catch { _ => 2 }
+            ProcessOps.exit_raw(r)
+        }
+        let res = ProcessOps.waitpid(pid, false)?
+        assert res.pid == pid
+        assert res.status is .Exited(0u8)
+    }
+}
+
+test "JobCtlOps.Live tcgetpgrp on pipe returns error" {
+    provide { OshSysRaw, FdIo.Live, JobCtlOps.Live } {
+        let p = FdIo.pipe(true)?
+        let got_err = false
+        let _ = try {
+            let _ = JobCtlOps.tcgetpgrp(p.read_fd)?
+            ()
+        } catch {
+            e => {
+                assert e.code > 0
+                got_err = true
+            }
+        }
+        FdIo.close(p.read_fd)?
+        FdIo.close(p.write_fd)?
+        assert got_err
+    }
+}
+
+test "JobCtlOps.Live sig_ignore_jobctl and sig_reset_child in forked child" {
+    provide { OshSysRaw, ProcessOps.Live, SignalOps.Live, JobCtlOps.Live } {
+        let sig_int_n: [u8] = "INT"
+        let sig_quit_n: [u8] = "QUIT"
+        let sig_tstp_n: [u8] = "TSTP"
+        let sig_ttin_n: [u8] = "TTIN"
+        let sig_ttou_n: [u8] = "TTOU"
+        let .Some(s_int) = SignalOps.sig_num_by_name(sig_int_n) else { assert false; return }
+        let .Some(s_quit) = SignalOps.sig_num_by_name(sig_quit_n) else { assert false; return }
+        let .Some(s_tstp) = SignalOps.sig_num_by_name(sig_tstp_n) else { assert false; return }
+        let .Some(s_ttin) = SignalOps.sig_num_by_name(sig_ttin_n) else { assert false; return }
+        let .Some(s_ttou) = SignalOps.sig_num_by_name(sig_ttou_n) else { assert false; return }
+
+        // Child 1: ignore jobctl signals, deliver all 5 to self, survive and exit 0.
+        let pid1 = ProcessOps.fork()?
+        if pid1 == 0 {
+            let me = ProcessOps.getpid()
+            let r = try {
+                JobCtlOps.sig_ignore_jobctl()?
+                ProcessOps.kill(me, s_int)?
+                ProcessOps.kill(me, s_quit)?
+                ProcessOps.kill(me, s_tstp)?
+                ProcessOps.kill(me, s_ttin)?
+                ProcessOps.kill(me, s_ttou)?
+                0
+            } catch { _ => 3 }
+            ProcessOps.exit_raw(r)
+        }
+        let res1 = ProcessOps.waitpid(pid1, false)?
+        assert res1.pid == pid1
+        assert res1.status is .Exited(0u8)
+
+        // Child 2: ignore then reset to SIG_DFL; delivering SIGINT must terminate it.
+        let pid2 = ProcessOps.fork()?
+        if pid2 == 0 {
+            let me = ProcessOps.getpid()
+            let _ = try {
+                JobCtlOps.sig_ignore_jobctl()?
+                JobCtlOps.sig_reset_child()?
+                ProcessOps.kill(me, s_int)?
+                ()
+            } catch { _ => () }
+            ProcessOps.exit_raw(99)
+        }
+        let res2 = ProcessOps.waitpid(pid2, false)?
+        assert res2.pid == pid2
+        assert res2.status is .Signaled(s) && s == s_int
+    }
+}
+
+test "JobCtlOps.Live execve_restore_sigs restores ignored disposition on failure" {
+    provide { OshSysRaw, ProcessOps.Live, SignalOps.Live, JobCtlOps.Live } {
+        let usr2_n: [u8] = "USR2"
+        let .Some(s_usr2) = SignalOps.sig_num_by_name(usr2_n) else { assert false; return }
+        let pid = ProcessOps.fork()?
+        if pid == 0 {
+            let me = ProcessOps.getpid()
+            let r = try {
+                SignalOps.set_action(s_usr2, SIG_ACTION_IGNORE)?
+                let missing: [u8] = "/nonexistent_osh_execve_restore_test"
+                let err = JobCtlOps.execve_restore_sigs(missing, [], [], sig_bit(s_usr2))
+                if !(err.kind is .NotFound) {
+                    ProcessOps.exit_raw(10)
+                }
+                // If SIGUSR2 was properly restored to SIG_IGN, this does not kill the child.
+                ProcessOps.kill(me, s_usr2)?
+                0
+            } catch { _ => 11 }
+            ProcessOps.exit_raw(r)
+        }
+        let res = ProcessOps.waitpid(pid, false)?
+        assert res.pid == pid
+        assert res.status is .Exited(0u8)
+    }
+}
+
+test "TtyOps.Live rejects pipe descriptors cleanly" {
+    provide { OshSysRaw, FdIo.Live, TtyOps.Live } {
+        let p = FdIo.pipe(true)?
+        assert !TtyOps.isatty(p.read_fd)
+        assert !TtyOps.isatty(p.write_fd)
+        assert TtyOps.winsize(p.read_fd).is_none()
+
+        let raw_err = false
+        let _ = try {
+            let _ = TtyOps.raw_mode_enter(p.read_fd)?
+            ()
+        } catch {
+            e => {
+                assert e.code > 0
+                raw_err = true
+            }
+        }
+        assert raw_err
+
+        let restore_err = false
+        let empty = SavedTermios { raw: osh.core.ByteStr.empty() }
+        let _ = try {
+            TtyOps.raw_mode_restore(p.read_fd, empty)?
+            ()
+        } catch {
+            e => {
+                assert e.kind is .Invalid
+                restore_err = true
+            }
+        }
+        assert restore_err
+
+        FdIo.close(p.read_fd)?
+        FdIo.close(p.write_fd)?
+    }
+}

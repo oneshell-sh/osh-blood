@@ -17,8 +17,8 @@ osh-blood/
 │   ├── pattern/           # Pure-Blood iterative binary-safe glob, extglob, ERE (pkg/regex), trim
 │   ├── parse/             # Lexer, word/arith/cond/histexpand parsers, func_fmt, POSIX/Bash grammar
 │   ├── state/             # ScopeStack, PrivateFdTable, ShellState, assoc/array/history/comp state, FdTableLifecycle model
-│   ├── sys/               # Package `osh.sys` (FFI #1): osh_sys.c + Typed Effect services + Live & Null layers
-│   ├── jit/               # Package `osh.jit` (FFI #2): MIR, 4 opt passes, HIR OSR lowerer, x64 encoder/codegen, osh_jit.c W^X CodeArena, 2 verify models
+│   ├── sys/               # Package `osh.sys` (FFI #1): osh_sys.c + Typed Effects (FdIo/ProcessOps/FsOps/SignalOps/JobCtlOps/TtyOps) + FgJobControl verify model
+│   ├── jit/               # Package `osh.jit` (FFI #2): MIR, 4 opt passes, HIR OSR lowerer, x64 + ARM64 encoders/codegens, osh_jit.c W^X CodeArena, 2 verify models
 │   └── runtime/           # Package `osh.runtime`: static DAG-checked builtins + vm
 │       ├── builtins/      # Static enum-dispatched POSIX/Bash builtins returning BuiltinOutcome (zero osh.vm/osh.jit imports)
 │       └── vm/            # Tier-1 statement bytecode compiler/VM, OSR bridge, expansion, arith, redir, pipelines, coproc, JobTableLifecycle model
@@ -73,17 +73,18 @@ Only `osh/sys` (FFI #1) and `osh/jit` (FFI #2) declare `ffi` and link C11 shims.
 - **x86-64 encoder and codegen (`x64.blood`, `codegen_x64.blood`).** Pure-Blood encoder modeled on MIT-licensed `anomalyco/blood/compiler/asm/x64.blood` with full ModRM/SIB handling and `rel32` backpatching. Promotes up to 6 loop slots into `r15`/`r8`/`r9`/`r10`/`rsi`/`rdi`, accumulates dirty slot bits in `rbx`, checks `pending_sig_ptr` at every loop header (`Safepoint`), and guards `rhs == 0` / `INT64_MIN / -1` before `idiv`.
 - **W^X page-sealed `CodeArena` (`osh_jit.c`, `arena.blood`).** Linux allocates `PROT_NONE`, publishes fresh pages `PROT_NONE -> RW -> RX` with `0xCC` trap padding, and never remaps published pages back to writable. macOS uses `MAP_JIT` with `pthread_jit_write_protect_np` and `sys_icache_invalidate`. Exposed behind the `JitRuntime` service (`JitRuntime.Live` and pure `JitRuntime.Disabled`).
 - **OSR bridge (`osh/runtime/vm/osr.blood`).** Triggers after `OSR_THRESHOLD = 32` header hits (unless `OSH_NO_JIT=1`, `xtrace`/`verbose`/`noexec`/`allexport`, or active traps). Validates `readonly` and `nounset` before entry, commits only slots set in `dirty_mask`, and deopts cleanly back to Tier-1 on division-by-zero or pending signal.
+- **AArch64 (ARM64) encoder and codegen (`arm64.blood`, `codegen_arm64.blood`).** Pure-Blood ARMv8-A instruction encoder (`movz`/`movk`/`movn`, ALU, `sdiv`/`msub`, `cmp`/`csel`/`cset`, `b`/`bl`/`b.cond`/`cbz`/`cbnz`/`ret` with `rel26`/`rel19` backpatching, `ldr`/`str`/`stp`/`ldp`, `brk #0`) and AAPCS64 `compile_arm64(MirFunc)` lowering matching `codegen_x64.blood`'s ABI (`x19`–`x24` promoted slots, `x28` dirty mask, safepoint, `rhs == 0` & `INT64_MIN / -1` guards). `62/62` asserted machine words cross-checked via `llvm-mc -triple=aarch64 -disassemble`; native execution unverified on x86-64 hosts.
 
 ## Blood-vs-Rust Architectural Mapping
 
 | Concern | Rust `osh` | Blood `osh-blood` |
 | --- | --- | --- |
 | Binary-safe strings | `SmallBytes` (24B enum) | `osh.core.ByteStr` wrapping `std.bytes.Bytes` |
-| OS capability boundary | 7-trait `OsWorld` + `MockWorld` | Typed Effects (`FdIo`, `ProcessOps`, `FsOps`, `SignalOps`) with `*.Live` & `*.Null` |
+| OS capability boundary | 7-trait `OsWorld` + `MockWorld` | Typed Effects (`FdIo`, `ProcessOps`, `FsOps`, `SignalOps`, `JobCtlOps`, `TtyOps`) with `*.Live` & `*.Null` |
 | Unsafe / C isolation | `osh-sys` + `osh-jit` | `osh/sys/osh_sys.c` + `osh/jit/osh_jit.c` |
 | Builtin dispatch seam | `&mut dyn EvalHost<W>` callbacks | `BuiltinKind` + `BuiltinOutcome` enum (no closures, no `osh.builtins -> osh.vm` edge) |
-| Tier-2 JIT backend | `osh-forge-*` (`109k`L Rust) | Pure-Blood MIR + `x64.blood` encoder (`~1.9k`L Blood + `130`L C11) |
-| Formal verification | 7 TLA+ specs / `everystate` | 4 built-in `pkg/verify` models (`FdTableLifecycle`, `JitCodeArenaLifecycle`, `OsrDeoptBridge`, `JobTableLifecycle`) + 12 `verify.breaks` mutants, 2 real-impl `Spec.conform` proofs, 3-way JIT differential + `ReachTracker`, 8 PBT suites |
+| Tier-2 JIT backend | `osh-forge-*` (`109k`L Rust) | Pure-Blood MIR + `x64.blood` + `arm64.blood`/`codegen_arm64.blood` encoders |
+| Formal verification | 7 TLA+ specs / `everystate` | 5 built-in `pkg/verify` models (`FdTableLifecycle`, `JitCodeArenaLifecycle`, `OsrDeoptBridge`, `JobTableLifecycle`, `FgJobControl` — `14` states / `29` edges / `depth = 6`) + 15 `verify.breaks` mutants, 2 real-impl `Spec.conform` proofs, 3-way JIT differential + `ReachTracker`, 8 PBT suites |
 
 ## Functional Requirements to Design Parameters Matrix
 
