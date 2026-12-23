@@ -9,7 +9,7 @@ osh-blood/
 ├── workspace.blood        # Pins toolchain "0.0.19" and lists the 4+1 packages
 ├── app/                   # Thin multicall CLI (`osh`, `sh`, `dash`, `bash`) wiring Live layers
 │   ├── main.blood
-│   ├── interactive.blood  # Interactive TTY loop driving osh.zle.ZleEditor, default system fpath, ~/.zshenv/.zshrc auto-source, and Zsh precmd/preexec hooks
+│   ├── interactive.blood  # Interactive TTY loop driving osh.zle.ZleEditor.read_line_interactive, HistFileTracker, default system fpath, ~/.zshenv/.zshrc auto-source, and Zsh precmd/preexec hooks
 │   └── cli_args.blood     # GNU long options, -O/+O, SHELLOPTS/BASHOPTS startup helpers
 ├── osh/
 │   ├── package.blood      # Package `osh`: core, hir, pattern, parse, state (pure + pkg/verify)
@@ -18,7 +18,7 @@ osh-blood/
 │   ├── pattern/           # Pure-Blood iterative binary-safe glob, extglob, ERE (pkg/regex), trim
 │   ├── parse/             # Lexer (lexer_ops.blood, tokenize_zsh), word/arith/cond/histexpand parsers, func_fmt, zsh_parse/zsh_scan/zsh_ext/zsh_params, POSIX/Bash/Zsh grammar
 │   ├── state/             # ScopeStack, PrivateFdTable, ShellState, assoc/array/history/comp/zsh_state, FdTableLifecycle model
-│   ├── sys/               # Package `osh.sys` (FFI #1): osh_sys.c + Typed Effects (FdIo/ProcessOps/FsOps/SignalOps/JobCtlOps/TtyOps/FdWatchOps/ZshSysOps/ZselectOps/TerminfoOps/ZptyOps/FileLockOps) + 4 verify models + PTY tests
+│   ├── sys/               # Package `osh.sys` (FFI #1): osh_sys.c + Typed Effects (FdIo/ProcessOps/FsOps/SignalOps/JobCtlOps/TtyOps/FdWatchOps/ZshSysOps/ZselectOps/TerminfoOps/ZptyOps/FileLockOps/FsMutOps) + 4 verify models + PTY tests
 │   ├── jit/               # Package `osh.jit` (FFI #2): MIR, 4 opt passes, HIR OSR lowerer, x64 + ARM64 encoders/codegens, backend.blood dispatch, osh_jit.c W^X CodeArena, 2 verify models
 │   └── runtime/           # Package `osh.runtime`: static DAG-checked builtins + vm
 │       ├── builtins/      # Static enum-dispatched POSIX/Bash/Zsh builtins returning BuiltinOutcome (meta_state.blood, zsh_builtins.blood, zsh_print.blood, zsh_modules.blood, zsh_compat.blood; zero osh.vm/osh.jit imports)

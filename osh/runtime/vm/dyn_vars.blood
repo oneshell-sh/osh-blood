@@ -359,3 +359,205 @@ pub fn check_assoc_empty_length_sub(
     st.core.last_status = 1u8
     false
 }
+
+/// Splits a Zsh value on `IFS` bytes (skipping empty runs for whitespace delimiters).
+pub fn zsh_split_on_ifs(s: [u8], ifs: [u8]) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    let cur = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s[i]
+        if is_in_ifs(ifs, b) {
+            if !cur.is_empty() {
+                out.push(std.mem.replace(mut cur, osh.core.ByteStr.empty()))
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1u64
+    }
+    if !cur.is_empty() { out.push(move cur) }
+    move out
+}
+
+priv fn replace_bytes_lit(src: [u8], old_b: [u8], new_b: [u8], all: bool) -> osh.core.ByteStr {
+    if old_b.len == 0u64 { return osh.core.ByteStr.from_bytes(src) }
+    let out = osh.core.ByteStr.with_capacity(src.len)
+    let i: u64 = 0u64
+    let done = false
+    while i < src.len {
+        if !done && i + old_b.len <= src.len && osh.core.bytes_eq(src[i..i + old_b.len], old_b) {
+            out.push_slice(new_b)
+            i += old_b.len
+            if !all { done = true }
+        } else {
+            out.push_byte(src[i])
+            i += 1u64
+        }
+    }
+    move out
+}
+
+priv fn replace_glob_shortest(src: [u8], pat_b: [u8], repl_b: [u8], all: bool) -> osh.core.ByteStr {
+    let pat = osh.pattern.compile_masked(pat_b, [])
+    let out = osh.core.ByteStr.with_capacity(src.len)
+    let i: u64 = 0u64
+    let done = false
+    while i < src.len {
+        if !done {
+            let hit: Option<u64> = .None
+            let j = i + 1u64
+            while j <= src.len {
+                if osh.pattern.glob_match(pat, src[i..j]) {
+                    hit = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if hit is .Some(end_j) {
+                out.push_slice(repl_b)
+                i = end_j
+                if !all { done = true }
+                continue
+            }
+        }
+        out.push_byte(src[i])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn unescape_subst_seg(raw: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == '\\' && i + 1u64 < raw.len && (raw[i + 1u64] == '/' || raw[i + 1u64] == '\\') {
+            out.push_byte(raw[i + 1u64])
+            i += 2u64
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    move out
+}
+
+/// Evaluates Zsh `${(S)name/pat/repl}` and `${(S)name//pat/repl}` (plus plain `name/pat/repl`).
+pub fn eval_zsh_flag_subst(
+    flags: ZshParamFlags,
+    rest: [u8],
+    st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> {
+    let slash1: Option<u64> = .None
+    for i in 0..rest.len {
+        if rest[i] == '/' { slash1 = .Some(i); break }
+    }
+    let s1 = slash1?
+    let name = osh.core.ByteStr.from_bytes(rest[0..s1])
+    if !osh.core.is_valid_name(name.as_slice()) { return .None }
+    let all = s1 + 1u64 < rest.len && rest[s1 + 1u64] == '/'
+    let pstart = if all { s1 + 2u64 } else { s1 + 1u64 }
+    let j = pstart
+    let slash2: Option<u64> = .None
+    while j < rest.len {
+        if rest[j] == '\\' && j + 1u64 < rest.len { j += 2u64; continue }
+        if rest[j] == '/' { slash2 = .Some(j); break }
+        j += 1u64
+    }
+    let empty_b: [u8] = []
+    let (pat_raw, repl_raw) = match slash2 {
+        .Some(s2) => (rest[pstart..s2], rest[s2 + 1u64..rest.len]),
+        .None => (rest[pstart..rest.len], empty_b),
+    }
+    let pat_u = unescape_subst_seg(pat_raw)
+    let repl_u = unescape_subst_seg(repl_raw)
+    let vals: Vec<osh.core.ByteStr> = match zsh_bare_array_values(st, name) {
+        .Some(vs) => vs,
+        .None => match st.core.scopes.get_value(name) {
+            .Some(v) => [move v],
+            .None => return .Some([]),
+        },
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    for v in vals {
+        let nv = if flags.shortest {
+            replace_glob_shortest(v.as_slice(), pat_u.as_slice(), repl_u.as_slice(), all)
+        } else {
+            replace_bytes_lit(v.as_slice(), pat_u.as_slice(), repl_u.as_slice(), all)
+        }
+        out.push(move nv)
+    }
+    .Some(apply_zsh_param_flags_to_list(move out, flags, st))
+}
+
+/// Peels trailing unquoted Zsh glob history modifiers `(:h)`, `(:t)`, `(:r)`, `(:e)`, `(:s/a/b/)`.
+pub fn split_zsh_glob_modifiers(pat: [u8], q: [bool]) -> Option<([u8], [u8])> {
+    if pat.len < 4u64 || pat[pat.len - 1u64] != ')' { return .None }
+    let i = pat.len - 1u64
+    while i > 0u64 {
+        i -= 1u64
+        let is_q = i < q.len && q[i]
+        if !is_q && pat[i] == '(' {
+            if i + 1u64 < pat.len && pat[i + 1u64] == ':' {
+                return .Some((pat[0..i], pat[i + 1u64..pat.len - 1u64]))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Applies chained Zsh history modifiers (`:h`, `:t`, `:r`, `:e`, `:s/old/new/`, `:gs/old/new/`).
+pub fn apply_zsh_hist_mods(move in_val: osh.core.ByteStr, mods: [u8]) -> osh.core.ByteStr {
+    let val = move in_val
+    let i: u64 = 0u64
+    while i < mods.len {
+        if mods[i] != ':' { i += 1u64; continue }
+        i += 1u64
+        if i >= mods.len { break }
+        let m = mods[i]
+        i += 1u64
+        if m == 'h' || m == 't' {
+            let bs = val.as_slice()
+            let end = bs.len
+            if end > 1u64 && bs[end - 1u64] == '/' { end -= 1u64 }
+            let last_sl: Option<u64> = .None
+            for k in 0..end { if bs[k] == '/' { last_sl = .Some(k) } }
+            val = match last_sl {
+                .Some(sl) => if m == 'h' {
+                    if sl == 0u64 { osh.core.ByteStr.from_str("/") }
+                    else { osh.core.ByteStr.from_bytes(bs[0..sl]) }
+                } else {
+                    osh.core.ByteStr.from_bytes(bs[sl + 1u64..end])
+                },
+                .None => if m == 'h' { osh.core.ByteStr.from_str(".") } else { osh.core.ByteStr.from_bytes(bs[0..end]) },
+            }
+        } else if m == 'r' || m == 'e' {
+            let bs = val.as_slice()
+            let sl_start: u64 = 0u64
+            for k in 0..bs.len { if bs[k] == '/' { sl_start = k + 1u64 } }
+            let last_dot: Option<u64> = .None
+            for k in sl_start..bs.len { if bs[k] == '.' { last_dot = .Some(k) } }
+            val = match last_dot {
+                .Some(d) => if m == 'r' { osh.core.ByteStr.from_bytes(bs[0..d]) } else { osh.core.ByteStr.from_bytes(bs[d + 1u64..bs.len]) },
+                .None => if m == 'r' { move val } else { osh.core.ByteStr.empty() },
+            }
+        } else if m == 's' || (m == 'g' && i < mods.len && mods[i] == 's') {
+            let global = m == 'g'
+            if global { i += 1u64 }
+            if i >= mods.len { break }
+            let delim = mods[i]
+            i += 1u64
+            let os = i
+            while i < mods.len && mods[i] != delim { i += 1u64 }
+            let old_b = mods[os..i]
+            if i < mods.len { i += 1u64 }
+            let ns = i
+            while i < mods.len && mods[i] != delim { i += 1u64 }
+            let new_b = mods[ns..i]
+            if i < mods.len { i += 1u64 }
+            val = replace_bytes_lit(val.as_slice(), old_b, new_b, global)
+        }
+    }
+    move val
+}

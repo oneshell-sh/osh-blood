@@ -251,25 +251,71 @@ pub fn builtin_float(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) 
     builtin_declare(wrapped, mut st)
 }
 
-/// Zsh-mode `typeset` / `export` / `declare` fast-path for `-U`, `-T`, `-m`, `-p`, and `-g`.
+/// Zsh-mode `set -A name [vals...]` (replace array) and `set +A name [vals...]`.
+pub fn zsh_try_set_array(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> Option<u8> needs { osh.sys.FdIo } {
+    if args.len() == 0u64 { return .None }
+    let first = args[0]
+    let replace = first.eq_str("-A")
+    let overlay = first.eq_str("+A")
+    if !replace && !overlay { return .None }
+    let idx: u64 = 1u64
+    if idx < args.len() && args[idx].eq_str("--") { idx += 1u64 }
+    if idx >= args.len() {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: set: argument expected for ${if replace { "-A" } else { "+A" }}\n")
+        return .Some(1u8)
+    }
+    let name = args[idx].clone()
+    if !osh.core.is_valid_name(name.as_slice()) {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: set: not an identifier: ${name.to_str_lossy()}\n")
+        return .Some(1u8)
+    }
+    idx += 1u64
+    let fidx = find_var_frame(st, name)
+    let map: Map<u64, osh.core.ByteStr> = Map.new()
+    if overlay {
+        if st.core.scopes.frames[fidx].vars.get_view(name) is .Some(old) {
+            if old.indexed_elems is .Some(om) { map = osh.state.clone_indexed_map(om) }
+        }
+    }
+    let ai: u64 = 0u64
+    while idx < args.len() {
+        map.insert(ai, args[idx].clone())
+        ai += 1u64
+        idx += 1u64
+    }
+    let zero = match map.get_view(0u64) { .Some(v) => v.to_owned(), .None => osh.core.ByteStr.empty() }
+    st.core.scopes.frames[fidx].vars.insert(name, osh.state.VarCell {
+        value: move zero,
+        attrs: osh.state.VarAttrs { is_set: true, indexed: true },
+        indexed_elems: .Some(move map),
+        assoc_elems: .None,
+    })
+    .Some(0u8)
+}
+
+/// Zsh-mode `typeset` / `export` / `declare` fast-path for `-U`, `-T`, `-m`/`+m`, `-p`, and `-g`.
 pub fn zsh_try_typeset_compat(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> Option<u8> needs { osh.sys.FdIo } {
     if zsh_try_typeset_ut(args, mut st) is .Some(rc) { return .Some(rc) }
-    let has_m = false; let has_p = false; let filt_x = false; let filt_r = false; let filt_i = false; let has_g = false
+    let has_m = false; let plus_m = false; let has_p = false
+    let filt_x = false; let filt_r = false; let filt_i = false; let filt_a = false; let filt_big_a = false; let has_g = false
     let idx: u64 = 0u64
     while idx < args.len() {
         let s = args[idx].as_slice()
         if args[idx].eq_str("--") { idx += 1u64; break }
-        if s.len < 2u64 || s[0] != '-' { break }
+        if s.len < 2u64 || (s[0] != '-' && s[0] != '+') { break }
+        let is_plus = s[0] == '+'
         let j: u64 = 1u64
         let only_mp = true
         while j < s.len {
             match s[j] {
-                'm' => has_m = true,
+                'm' => { has_m = true; if is_plus { plus_m = true } },
                 'p' => has_p = true,
                 'g' => has_g = true,
                 'x' => filt_x = true,
                 'r' => filt_r = true,
                 'i' => filt_i = true,
+                'a' => filt_a = true,
+                'A' => filt_big_a = true,
                 _ => { only_mp = false; break },
             }
             j += 1u64
@@ -282,24 +328,39 @@ pub fn zsh_try_typeset_compat(args: Vec<osh.core.ByteStr>, mut st: osh.state.She
     let out = osh.core.ByteStr.empty()
     let fidx = st.core.scopes.frames.len() - 1u64
     if has_m {
-        let pat: [u8] = if idx < args.len() { args[idx].as_slice() } else { "*" }
+        let pats: Vec<osh.core.ByteStr> = []
+        if idx < args.len() {
+            while idx < args.len() { pats.push(args[idx].clone()); idx += 1u64 }
+        } else { pats.push(osh.core.ByteStr.from_str("*")) }
         let keys: Vec<osh.core.ByteStr> = []
         for k in st.core.scopes.frames[0].vars.keys_view() { keys.push(k.clone()) }
         if fidx > 0u64 {
             for k in st.core.scopes.frames[fidx].vars.keys_view() { keys.push(k.clone()) }
         }
         keys.sort()
-        let seen: Set<osh.core.ByteStr> = Set.new()
-        for k in keys {
-            if !seen.insert(k.clone()) { continue }
-            if zsh_glob_match_simple(pat, k.as_slice()) {
-                if st.core.scopes.lookup_cell_raw(k) is .Some(cell) {
-                    if filt_x && !cell.attrs.exported { continue }
-                    if filt_r && !cell.attrs.readonly { continue }
-                    if filt_i && !cell.attrs.integer { continue }
-                    out.push_other(zsh_format_var_decl(k, cell, has_p))
+        let pi: u64 = 0u64
+        while pi < pats.len() {
+            let pat = pats[pi].as_slice()
+            let seen: Set<osh.core.ByteStr> = Set.new()
+            for k in keys {
+                if !seen.insert(k.clone()) { continue }
+                if zsh_glob_match_simple(pat, k.as_slice()) {
+                    if st.core.scopes.lookup_cell_raw(k) is .Some(cell) {
+                        if filt_x && !cell.attrs.exported { continue }
+                        if filt_r && !cell.attrs.readonly { continue }
+                        if filt_i && !cell.attrs.integer { continue }
+                        if filt_a && !cell.attrs.indexed { continue }
+                        if filt_big_a && !cell.attrs.assoc { continue }
+                        if plus_m {
+                            if cell.attrs.indexed { out.push_str("array ") }
+                            out.push_other(k); out.push_byte('\n')
+                        } else {
+                            out.push_other(zsh_format_var_decl(k, cell, has_p))
+                        }
+                    }
                 }
             }
+            pi += 1u64
         }
     } else if idx < args.len() {
         let rc: u8 = 0u8

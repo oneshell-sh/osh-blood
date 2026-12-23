@@ -39,6 +39,8 @@ def sanitize_line(line: str) -> str:
     if ASSIGN_RE.match(clean):
         name = clean.split("=", 1)[0].strip()
         return f"{name}=[redacted]"
+    if "\\_ bash -c" in clean:
+        return "[omz ps parent line redacted]"
     if len(clean) > 160:
         return clean[:157] + "..."
     return clean
@@ -73,7 +75,7 @@ def make_env(shell_path: str, home: str) -> dict[str, str]:
     return {
         "HOME": home,
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "TERM": os.environ.get("TERM", "xterm-256color"),
+        "TERM": "xterm-256color",
         "USER": os.environ.get("USER", ""),
         "SHELL": shell_path,
     }
@@ -194,13 +196,18 @@ def check_interactive_pty(shell_path: str, home: str, timeout: float, no_rcs: bo
                 buf.extend(chunk)
                 if sentinel in buf:
                     sentinel_ok = True
+                    # Once sentinel appears after `echo ...; exit`, let exit complete cleanly.
+                    break
             if proc.poll() is not None:
                 break
 
         if proc.poll() is None:
-            timed_out = True
-            proc.kill()
-            proc.wait(timeout=2)
+            try:
+                proc.wait(timeout=1.0 if sentinel_ok else 0.05)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                proc.kill()
+                proc.wait(timeout=2)
     finally:
         if slave_fd >= 0:
             try:

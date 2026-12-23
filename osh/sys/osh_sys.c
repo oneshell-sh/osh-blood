@@ -19,6 +19,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -1210,4 +1211,31 @@ int32_t osh_sys_flock(int32_t fd, int32_t op_mask) {
         rc = flock(fd, op);
     } while (rc < 0 && errno == EINTR);
     return (rc < 0) ? errno : 0;
+}
+
+int32_t osh_sys_unlink(const uint8_t *path, uint64_t len) {
+    char *cpath = dup_cstr(path, len);
+    if (cpath == NULL) return EINVAL;
+    int rc = unlink(cpath);
+    int err = (rc < 0) ? errno : 0;
+    free(cpath);
+    return err;
+}
+
+int32_t osh_sys_rename(
+    const uint8_t *old_path, uint64_t old_len,
+    const uint8_t *new_path, uint64_t new_len
+) {
+    char *cold = dup_cstr(old_path, old_len);
+    if (cold == NULL) return EINVAL;
+    char *cnew = dup_cstr(new_path, new_len);
+    if (cnew == NULL) {
+        free(cold);
+        return EINVAL;
+    }
+    int rc = rename(cold, cnew);
+    int err = (rc < 0) ? errno : 0;
+    free(cnew);
+    free(cold);
+    return err;
 }
