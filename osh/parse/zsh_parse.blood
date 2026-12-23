@@ -26,7 +26,7 @@ pub fn parse_script_for_dialect(
 }
 
 priv fn parse_script_zsh(src: [u8]) -> osh.hir.HirUnit fails { ParseError } {
-    let lex = tokenize(src)?
+    let lex = tokenize_zsh(src)?
     let u = osh.hir.HirUnit.new()
     u.uses_bash_command = bytes_contains(src, "BASH_COMMAND")
     u.is_zsh = true
@@ -277,11 +277,9 @@ priv fn try_rewrite_short_for(
         let body_e: u64 = 0u64
         let next_pos: u64 = 0u64
         if bstart < s.len && zsh_match_kw(s, bstart, "do") {
-            let pair = match zsh_find_matching_done(s, bstart + 2u64) {
-                .Some(p) => p,
-                .None => fail parse_err(osh.core.Span.zero(), "zsh: parse error: missing 'done' in 'for'"),
-            }
-            body_s = bstart + 2u64; body_e = pair.0; next_pos = pair.1
+            out.push_str("for "); out.push_slice(var); out.push_str(" in ")
+            out.push_slice(words); out.push_str("; do")
+            return .Some(bstart + 2u64)
         } else if bstart < s.len && s[bstart] == '{' {
             let bc = match zsh_find_close_balanced(s, bstart, '{', '}') {
                 .Some(c) => c,
@@ -382,7 +380,7 @@ priv fn try_rewrite_short_cond_stmt(
     let bstart = zsh_skip_hws(s, cond_end)
     if bstart >= s.len { return .None }
     let ch = s[bstart]
-    if ch == ';' || ch == '\n' || ch == '|' || ch == '&' || ch == ')' || ch == '}' {
+    if ch == ';' || ch == '\n' || ch == '|' || ch == '&' || ch == ')' || ch == '}' || ch == '\\' {
         return .None
     }
     if zsh_match_kw(s, bstart, mid_kw) { return .None }
@@ -461,6 +459,69 @@ priv fn try_rewrite_short_cond_stmt(
     .Some(next_pos)
 }
 
+/// Tries to rewrite Zsh multi-name function definitions such as
+/// `a a b() { ... } [redirs]` into separate `name() { ... } [redirs]` defs.
+priv fn try_rewrite_multi_func_def(
+    s: [u8],
+    i: u64,
+    mut st: ZshState,
+    mut out: osh.core.ByteStr,
+    depth: u32,
+) -> Option<u64> fails { ParseError } {
+    if i >= s.len || !zsh_is_ident_start(s[i]) { return .None }
+    let names: Vec<osh.core.ByteStr> = []
+    let p = i
+    while p < s.len {
+        if !zsh_is_ident_start(s[p]) { break }
+        let start = p
+        while p < s.len && (zsh_is_ident_char(s[p]) || s[p] == '-' || s[p] == '_' || s[p] == ':' || s[p] == '.') {
+            p += 1u64
+        }
+        let w = s[start..p]
+        if names.len() == 0u64 && (osh.core.bytes_eq(w, "function") || osh.core.bytes_eq(w, "if") ||
+           osh.core.bytes_eq(w, "for") || osh.core.bytes_eq(w, "while") || osh.core.bytes_eq(w, "until") ||
+           osh.core.bytes_eq(w, "case") || osh.core.bytes_eq(w, "select") || osh.core.bytes_eq(w, "repeat") ||
+           osh.core.bytes_eq(w, "return") || osh.core.bytes_eq(w, "local") || osh.core.bytes_eq(w, "typeset")) {
+            return .None
+        }
+        names.push(osh.core.ByteStr.from_bytes(w))
+        p = zsh_skip_hws(s, p)
+        if p + 1u64 < s.len && s[p] == '(' && s[p + 1u64] == ')' {
+            break
+        }
+    }
+    if names.len() < 2u64 { return .None }
+    if p + 1u64 >= s.len || s[p] != '(' || s[p + 1u64] != ')' { return .None }
+    let k = zsh_skip_ws(s, p + 2u64)
+    if k >= s.len || s[k] != '{' { return .None }
+    let close = match zsh_find_close_balanced(s, k, '{', '}') {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let r_start = zsh_skip_hws(s, close + 1u64)
+    let r_end = r_start
+    if r_start < s.len && (s[r_start] == '<' || s[r_start] == '>') {
+        r_end = zsh_scan_inline_cmd_end(s, r_start)
+    }
+    let redirs = trim_ascii_ws(s[r_start..r_end])
+    let body_buf = osh.core.ByteStr.empty()
+    push_lowered_body(s[k + 1u64..close], mut st, mut body_buf, depth)?
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        if ni > 0u64 { out.push_str("; ") }
+        out.push_slice(names[ni].as_slice())
+        out.push_str("() { ")
+        out.push_slice(body_buf.as_slice())
+        out.push_str("; }")
+        if redirs.len > 0u64 {
+            out.push_byte(' ')
+            out.push_slice(redirs)
+        }
+        ni += 1u64
+    }
+    .Some(if redirs.len > 0u64 { r_end } else { close + 1u64 })
+}
+
 priv fn rewrite_zsh_into(
     s: [u8],
     mut st: ZshState,
@@ -525,9 +586,16 @@ priv fn rewrite_zsh_into(
             if try_rewrite_short_for(s, i, mut st, mut out, depth)? is .Some(next) {
                 i = next; at_cmd = false; continue
             }
+            if try_rewrite_multi_func_def(s, i, mut st, mut out, depth)? is .Some(next) {
+                i = next; at_cmd = false; continue
+            }
             if try_rewrite_short_cond_stmt(s, i, mut st, mut out, depth)? is .Some(next) {
                 i = next; at_cmd = false; continue
             }
+        }
+        // Zsh disowned background operators `&|` and `&!` lower to `&`.
+        if ch == '&' && i + 1u64 < s.len && (s[i + 1u64] == '|' || s[i + 1u64] == '!') {
+            out.push_byte('&'); i += 2u64; at_cmd = true; continue
         }
         if ch == ';' || ch == '&' || ch == '|' || ch == '(' || ch == '{' {
             out.push_byte(ch); i += 1u64; at_cmd = true; continue

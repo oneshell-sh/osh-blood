@@ -79,6 +79,29 @@ def make_env(shell_path: str, home: str) -> dict[str, str]:
     }
 
 
+def report_component_health(stderr_text: str) -> None:
+    components = [
+        ("omz", r"(?i)oh my zsh|omz"),
+        ("zoxide", r"(?i)\bzoxide\b"),
+        ("starship", r"(?i)\bstarship\b"),
+        ("atuin", r"(?i)\batuin\b"),
+        ("mise", r"(?i)\bmise\b"),
+        ("add-zsh-hook", r"(?i)\badd-zsh-hook\b"),
+        ("compinit", r"(?i)\bcompinit\b"),
+        ("zrecompile", r"(?i)\bzrecompile\b"),
+    ]
+    parts = []
+    for name, pat in components:
+        rx = re.compile(pat)
+        hits = sum(
+            1 for line in stderr_text.splitlines()
+            if rx.search(line) and BLOCKER_RE.search(line)
+        )
+        status = "clean" if hits == 0 else f"err={hits}"
+        parts.append(f"{name}:{status}")
+    print("  components: " + " ".join(parts))
+
+
 def check_source_rc(shell_path: str, home: str, timeout: float) -> None:
     has_zshenv = os.path.exists(os.path.join(home, ".zshenv"))
     has_zshrc = os.path.exists(os.path.join(home, ".zshrc"))
@@ -114,6 +137,7 @@ def check_source_rc(shell_path: str, home: str, timeout: float) -> None:
         f"timed_out={timed_out} rc={rc} elapsed_ms={elapsed_ms:.1f} "
         f"stderr_lines={len(stderr_lines)} unique_blockers={len(blockers)}"
     )
+    report_component_health(stderr_text)
     for i, b in enumerate(blockers, 1):
         print(f"  source_blocker[{i}]: {b}")
 

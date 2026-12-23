@@ -1,0 +1,259 @@
+namespace osh.zle
+
+/// Outcome returned by `HistFileTracker` startup/import/flush operations.
+@derive(Eq, Show)
+pub enum HistSyncStatus {
+    Ok(u64)
+    NoChange
+    SkippedUnreadable
+    SkippedStartupFailure
+    IoError(osh.sys.SysError)
+}
+
+/// Safe `$HISTFILE` tracker enforcing `HistFileSync` invariants:
+/// - Never overwrites an unreadable file or a file whose startup read failed.
+/// - Advances `last_persisted_id` and `imported_file_size` ONLY after a successful I/O operation.
+/// - Supports incremental `append_mode` appends and `share_history` foreign-entry reloads.
+pub struct HistFileTracker {
+    pub path: osh.core.ByteStr
+    pub append_mode: bool
+    pub share_history: bool
+    pub startup_read_failed: bool
+    pub last_persisted_id: u64
+    pub imported_file_size: u64
+    pub max_entries: u64
+}
+
+pub fn HistFileTracker.new(path: osh.core.ByteStr, append_mode: bool, share_history: bool) -> HistFileTracker {
+    HistFileTracker {
+        path: path.clone(),
+        append_mode,
+        share_history,
+        startup_read_failed: false,
+        last_persisted_id: 0u64,
+        imported_file_size: 0u64,
+        max_entries: 10_000u64,
+    }
+}
+
+priv fn strip_zsh_ext_hist_prefix(line: [u8]) -> [u8] {
+    // Matches `: <digits>:<digits>;<cmd>` extended history prefix.
+    if line.len < 4u64 || line[0u64] != ':' || line[1u64] != ' ' {
+        return line
+    }
+    let i = 2u64
+    let ts_start = i
+    while i < line.len && line[i] >= '0' && line[i] <= '9' { i += 1u64 }
+    if i == ts_start || i >= line.len || line[i] != ':' { return line }
+    i += 1u64
+    let dur_start = i
+    while i < line.len && line[i] >= '0' && line[i] <= '9' { i += 1u64 }
+    if i == dur_start || i >= line.len || line[i] != ';' { return line }
+    line[(i + 1u64)..line.len]
+}
+
+/// Parses newline-delimited history bytes (supporting plain and Zsh extended history lines).
+pub fn parse_hist_lines(data: [u8]) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    let i = 0u64
+    while i < data.len {
+        let start = i
+        while i < data.len && data[i] != '\n' { i += 1u64 }
+        let end = i
+        if end > start && data[end - 1u64] == '\r' {
+            end -= 1u64
+        }
+        if end > start {
+            let cmd = strip_zsh_ext_hist_prefix(data[start..end])
+            if cmd.len > 0u64 {
+                out.push(osh.core.ByteStr.from_bytes(cmd))
+            }
+        }
+        if i < data.len { i += 1u64 }
+    }
+    out
+}
+
+/// Encodes `entries[start_idx..]` as newline-terminated lines.
+pub fn encode_hist_lines(entries: Vec<osh.core.ByteStr>, start_idx: u64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i = start_idx
+    while i < entries.len() {
+        out.push_other(entries[i])
+        out.push_byte('\n')
+        i += 1u64
+    }
+    out
+}
+
+priv fn read_all_hist_fd(fd: i32) -> (osh.core.ByteStr, Option<osh.sys.SysError>) needs { osh.sys.FdIo } {
+    let acc = osh.core.ByteStr.empty()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+    loop {
+        let n = try {
+            osh.sys.FdIo.read(fd, mut chunk.slice_mut(0u64, 4096u64))?
+        } catch {
+            err => return (acc, .Some(err))
+        }
+        if n == 0u64 {
+            return (acc, .None)
+        }
+        acc.push_slice(chunk.view_of()[0..n])
+    }
+}
+
+priv fn write_all_checked(fd: i32, data: [u8]) -> Option<osh.sys.SysError> needs { osh.sys.FdIo } {
+    let off = 0u64
+    while off < data.len {
+        let written = try {
+            osh.sys.FdIo.write(fd, data[off..data.len])?
+        } catch {
+            err => return .Some(err)
+        }
+        if written == 0u64 {
+            return .Some(osh.sys.SysError { kind: .Other(5), code: 5, detail: "hist_write_zero" })
+        }
+        off += written
+    }
+    .None
+}
+
+/// Loads initial history from `t.path`. Marks `startup_read_failed = true` if the file
+/// exists but cannot be opened/read, disabling destructive overwrites.
+pub fn HistFileTracker.on_startup(mut t: HistFileTracker, mut hist: HistoryList) -> HistSyncStatus
+    needs { osh.sys.FdIo }
+{
+    if t.path.is_empty() { return .NoChange }
+    let flags = osh.sys.O_RDONLY | osh.sys.O_CLOEXEC
+    let fd = try {
+        osh.sys.FdIo.open(t.path.as_slice(), flags, 0u32)?
+    } catch {
+        err => {
+            if err.kind is .NotFound {
+                t.startup_read_failed = false
+                return .NoChange
+            }
+            t.startup_read_failed = true
+            return .SkippedUnreadable
+        }
+    }
+    let (data, read_err) = read_all_hist_fd(fd)
+    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+    if read_err is .Some(_) {
+        t.startup_read_failed = true
+        return .SkippedUnreadable
+    }
+    let lines = parse_hist_lines(data.as_slice())
+    let added = 0u64
+    for ln in lines {
+        let prev = hist.entries.len()
+        hist.push(ln)
+        if hist.entries.len() > prev { added += 1u64 }
+    }
+    t.startup_read_failed = false
+    t.imported_file_size = data.len()
+    t.last_persisted_id = hist.entries.len()
+    .Ok(added)
+}
+
+/// Incrementally imports bytes appended past `t.imported_file_size` (for `SHARE_HISTORY`).
+/// Does NOT advance cursors on read failure.
+pub fn HistFileTracker.import_new(mut t: HistFileTracker, mut hist: HistoryList) -> HistSyncStatus
+    needs { osh.sys.FdIo }
+{
+    if !t.share_history || t.path.is_empty() { return .NoChange }
+    let flags = osh.sys.O_RDONLY | osh.sys.O_CLOEXEC
+    let fd = try {
+        osh.sys.FdIo.open(t.path.as_slice(), flags, 0u32)?
+    } catch {
+        err => {
+            if err.kind is .NotFound { return .NoChange }
+            return .SkippedUnreadable
+        }
+    }
+    let (data, read_err) = read_all_hist_fd(fd)
+    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+    if read_err is .Some(_) {
+        return .SkippedUnreadable
+    }
+    let ds = data.as_slice()
+    if ds.len <= t.imported_file_size {
+        return .NoChange
+    }
+    let tail = ds[t.imported_file_size..ds.len]
+    let lines = parse_hist_lines(tail)
+    let added = 0u64
+    for ln in lines {
+        let prev = hist.entries.len()
+        hist.push(ln)
+        if hist.entries.len() > prev { added += 1u64 }
+    }
+    t.imported_file_size = ds.len
+    t.last_persisted_id = hist.entries.len()
+    .Ok(added)
+}
+
+/// Persists unsaved entries from `hist` to `t.path`.
+/// - Refuses to overwrite when `t.startup_read_failed` is true (`HistFileSync` invariant).
+/// - In `append_mode`, appends only entries from `t.last_persisted_id..`.
+/// - Advances `last_persisted_id` and `imported_file_size` ONLY after write succeeds.
+pub fn HistFileTracker.flush(mut t: HistFileTracker, hist: HistoryList) -> HistSyncStatus
+    needs { osh.sys.FdIo }
+{
+    if t.path.is_empty() { return .NoChange }
+    if t.startup_read_failed {
+        return .SkippedStartupFailure
+    }
+    let total = hist.entries.len()
+    if t.append_mode {
+        if t.last_persisted_id >= total {
+            return .NoChange
+        }
+        let payload = encode_hist_lines(hist.entries, t.last_persisted_id)
+        let count = total - t.last_persisted_id
+        let flags = osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_APPEND | osh.sys.O_CLOEXEC
+        let fd = try {
+            osh.sys.FdIo.open(t.path.as_slice(), flags, 0o600u32)?
+        } catch {
+            err => return .IoError(err)
+        }
+        let werr = write_all_checked(fd, payload.as_slice())
+        let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+        if werr is .Some(err) {
+            return .IoError(err)
+        }
+        t.last_persisted_id = total
+        t.imported_file_size += payload.len()
+        return .Ok(count)
+    }
+    // Non-append rewrite: verify existing file is readable (or Missing) before truncating.
+    let probe_fd = try {
+        osh.sys.FdIo.open(t.path.as_slice(), osh.sys.O_RDONLY | osh.sys.O_CLOEXEC, 0u32)?
+    } catch {
+        err => {
+            if !(err.kind is .NotFound) {
+                return .SkippedUnreadable
+            }
+            -1
+        }
+    }
+    if probe_fd >= 0 {
+        let _ = try { osh.sys.FdIo.close(probe_fd)? } catch { _ => () }
+    }
+    let start_idx: u64 = if total > t.max_entries { total - t.max_entries } else { 0u64 }
+    let payload = encode_hist_lines(hist.entries, start_idx)
+    let flags = osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC | osh.sys.O_CLOEXEC
+    let fd = try {
+        osh.sys.FdIo.open(t.path.as_slice(), flags, 0o600u32)?
+    } catch {
+        err => return .IoError(err)
+    }
+    let werr = write_all_checked(fd, payload.as_slice())
+    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+    if werr is .Some(err) {
+        return .IoError(err)
+    }
+    t.last_persisted_id = total
+    t.imported_file_size = payload.len()
+    .Ok(total - start_idx)
+}

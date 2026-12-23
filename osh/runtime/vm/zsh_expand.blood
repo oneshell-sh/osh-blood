@@ -542,6 +542,9 @@ pub fn zsh_param_is_set(
                 return st.core.scopes.get_assoc_elem(name, sub).is_some()
             }
             if c.attrs.indexed {
+                if zsh_parse_sub_flag(sub.as_slice()).is_some() {
+                    return zsh_lookup_sub_flag_elem(st, name, sub.as_slice()).is_some()
+                }
                 let parsed: Option<i64> = try { std.num.parse_i64(sub.to_str_lossy())? }
                 let idx = parsed ?? return false
                 return zsh_or_bash_indexed_elem(st, name, idx).is_some()
@@ -621,12 +624,17 @@ pub fn eval_zsh_raw_param(
     }
     // `${#${...}}` nested length:
     if raw_body.len >= 4u64 && raw_body[0] == '#' && raw_body[1] == '$' && raw_body[2] == '{' && raw_body[raw_body.len - 1u64] == '}' {
-        let inner_vals = eval_zsh_raw_param(raw_body[3..raw_body.len - 1u64], mut st)?
+        let inner = raw_body[3..raw_body.len - 1u64]
+        let inner_vals = eval_zsh_raw_param(inner, mut st)?
+        let count_elems = inner_vals.len() > 1u64 || (inner.len > 2u64 && inner[0] == '(' && (inner[1] == 'A' || inner[1] == '@'))
         let bs = osh.core.ByteStr.empty()
-        if inner_vals.len() > 1u64 { bs.push_u64(inner_vals.len()) }
+        if count_elems { bs.push_u64(inner_vals.len()) }
         else if inner_vals.len() == 1u64 { bs.push_u64(param_str_len(inner_vals[0].as_slice(), st)) }
         else { bs.push_u64(0u64) }
         return .Some([move bs])
+    }
+    if raw_body[0] == '^' && raw_body.len > 1u64 {
+        return eval_zsh_raw_param(raw_body[1..raw_body.len], mut st)
     }
     let flags = ZshParamFlags {}
     let idx: u64 = 0u64
@@ -636,6 +644,18 @@ pub fn eval_zsh_raw_param(
         idx = used
     }
     let rest = raw_body[idx..raw_body.len]
+    if rest.len > 0u64 && rest[0] == '=' {
+        flags.word_split = true
+        rest = rest[1..rest.len]
+    }
+    if rest.len > 0u64 && rest[0] == '^' {
+        rest = rest[1..rest.len]
+    }
+    if flags.assign_array {
+        if try_eval_zsh_assign_flag(flags, rest, mut st) is .Some(av) {
+            return .Some(apply_zsh_param_flags_to_list(move av, flags, st))
+        }
+    }
     // Nested `${${...}}`:
     if rest.len >= 3u64 && rest[0] == '$' && rest[1] == '{' && rest[rest.len - 1u64] == '}' {
         let inner_vals = eval_zsh_raw_param(rest[2..rest.len - 1u64], mut st)?
@@ -678,6 +698,8 @@ pub fn eval_zsh_raw_param(
             zsh_lookup_dyn_assoc(st, name, sub)
         } else if st.core.scopes.lookup_cell(name) is .Some(c) && c.attrs.assoc {
             st.core.scopes.get_assoc_elem(name, sub)
+        } else if zsh_parse_sub_flag(sub.as_slice()).is_some() {
+            zsh_lookup_sub_flag_elem(st, name, sub.as_slice())
         } else {
             let parsed: Option<i64> = try { std.num.parse_i64(sub.to_str_lossy())? }
             let n = parsed ?? return .None
@@ -702,43 +724,4 @@ pub fn eval_zsh_raw_param(
         return .Some(apply_zsh_param_flags_to_list(move vals, flags, st))
     }
     .Some(eval_zsh_param_flags(flags, name, st))
-}
-
-priv fn split_zsh_name_sub(raw: [u8]) -> Option<(osh.core.ByteStr, Option<osh.core.ByteStr>)> {
-    if raw.len == 0u64 { return .None }
-    let i: u64 = 0u64
-    while i < raw.len && raw[i] != '[' { i += 1u64 }
-    let name = osh.core.ByteStr.from_bytes(raw[0..i])
-    if !osh.core.is_valid_name(name.as_slice()) { return .None }
-    if i == raw.len { return .Some((move name, .None)) }
-    if raw[raw.len - 1u64] != ']' || i + 1u64 >= raw.len { return .None }
-    .Some((move name, .Some(osh.core.ByteStr.from_bytes(raw[i + 1u64..raw.len - 1u64]))))
-}
-
-/// Evaluates a raw Zsh `${...}` body directly into `segs`, honoring `(=)` splitting and array element boundaries.
-pub fn eval_zsh_raw_param_to_segs(
-    raw_body: [u8],
-    in_dquote: bool,
-    mut st: osh.state.ShellState,
-    mut segs: Vec<ExpSeg>,
-) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
-    let vals = eval_zsh_raw_param(raw_body, mut st) ?? return false
-    let want_split = !in_dquote && (st.session.zsh.get_opt("shwordsplit") || (raw_body.len > 0u64 && raw_body[0] == '(' && (match parse_zsh_param_flags(raw_body) { .Some((f, _)) => f.word_split, .None => false })))
-    for i in 0..vals.len() {
-        if i > 0u64 { segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true, star_break: in_dquote }) }
-        if !vals[i].is_empty() { segs.push(ExpSeg { bytes: vals[i].clone(), quoted: in_dquote, split: want_split, field_break: false, star_break: false }) }
-        else if in_dquote { segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: true, split: false, field_break: false }) }
-    }
-    true
-}
-
-priv fn find_zsh_filter_op(raw: [u8]) -> Option<([u8], u8, [u8])> {
-    let i: u64 = 0u64
-    while i + 1u64 < raw.len {
-        if raw[i] == ':' && (raw[i + 1u64] == '#' || raw[i + 1u64] == '|' || raw[i + 1u64] == '*') {
-            return .Some((raw[0..i], raw[i + 1u64], raw[i + 2u64..raw.len]))
-        }
-        i += 1u64
-    }
-    .None
 }

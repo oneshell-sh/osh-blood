@@ -178,3 +178,379 @@ pub fn expand_assoc_literal_sub(
         _ => apply_param_op_with_val(u, pe, elem, in_dquote, mut st, mut segs),
     }
 }
+
+/// Parses a Zsh subscript search flag prefix `(r)pat`, `(R)pat`, `(i)pat`, or `(I)pat`.
+pub fn zsh_parse_sub_flag(sub: [u8]) -> Option<(u8, [u8])> {
+    if sub.len < 3u64 || sub[0] != '(' || sub[2] != ')' { return .None }
+    let f = sub[1]
+    if f == 'r' || f == 'R' || f == 'i' || f == 'I' {
+        return .Some((f, sub[3..sub.len]))
+    }
+    .None
+}
+
+/// Evaluates Zsh subscript search flags `(r)pat`, `(R)pat`, `(i)pat`, `(I)pat` on an indexed array.
+/// Returns `.Some(matched_value_or_1based_index)` if matched, or `.None` if no match.
+pub fn zsh_lookup_sub_flag_elem(
+    st: osh.state.ShellState,
+    name: osh.core.ByteStr,
+    sub: [u8],
+) -> Option<osh.core.ByteStr> {
+    let (flag, pat_bytes) = zsh_parse_sub_flag(sub)?
+    let vals = zsh_bare_array_values(st, name) ?? st.core.scopes.array_values(name)
+    let pat = osh.pattern.compile_masked(pat_bytes, [])
+    let rev = flag == 'R' || flag == 'I'
+    let want_idx = flag == 'i' || flag == 'I'
+    let n = vals.len()
+    let i: u64 = 0u64
+    while i < n {
+        let pos = if rev { n - 1u64 - i } else { i }
+        if osh.pattern.glob_match(pat, vals[pos].as_slice()) {
+            if want_idx {
+                let bs = osh.core.ByteStr.empty()
+                bs.push_u64(if zsh_is_one_indexed(st) { pos + 1u64 } else { pos })
+                return .Some(move bs)
+            }
+            return .Some(vals[pos].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Looks up one indexed or associative array element (supporting Zsh `(r)/(R)/(i)/(I)` search flags).
+pub fn lookup_array_elem_sub(
+    name: osh.core.ByteStr,
+    sub: osh.core.ByteStr,
+    is_assoc: bool,
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if is_assoc {
+        return st.core.scopes.get_assoc_elem(name, sub)
+    }
+    if (st.core.options.dialect is .Zsh) && zsh_parse_sub_flag(sub.as_slice()).is_some() {
+        return zsh_lookup_sub_flag_elem(st, name, sub.as_slice())
+    }
+    let idx = eval_cond_int(sub.as_slice(), mut st)
+    zsh_or_bash_indexed_elem(st, name, idx)
+}
+
+/// Evaluates Zsh `${(A)name=rhs}` / `${(A)=name=rhs}` inline array assignment.
+pub fn try_eval_zsh_assign_flag(
+    flags: ZshParamFlags,
+    rest: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> {
+    if !flags.assign_array { return .None }
+    let eq_idx: Option<u64> = .None
+    for i in 0..rest.len {
+        if rest[i] == '=' { eq_idx = .Some(i); break }
+    }
+    let pos = eq_idx?
+    let name = osh.core.ByteStr.from_bytes(rest[0..pos])
+    if !osh.core.is_valid_name(name.as_slice()) { return .None }
+    let rhs = rest[pos + 1u64..rest.len]
+    let vals: Vec<osh.core.ByteStr> = if rhs.len == 0u64 {
+        []
+    } else if flags.word_split {
+        let ifs = st.get_ifs()
+        let is_s = ifs.as_slice()
+        let out: Vec<osh.core.ByteStr> = []
+        let cur = osh.core.ByteStr.empty()
+        for i in 0..rhs.len {
+            let b = rhs[i]
+            if is_in_ifs(is_s, b) {
+                if !cur.is_empty() {
+                    out.push(std.mem.replace(mut cur, osh.core.ByteStr.empty()))
+                }
+            } else {
+                cur.push_byte(b)
+            }
+        }
+        if !cur.is_empty() { out.push(move cur) }
+        move out
+    } else {
+        [osh.core.ByteStr.from_bytes(rhs)]
+    }
+    let _ = try { st.core.scopes.set_indexed_array(name, vals, false, false)? } catch { _ => () }
+    .Some(move vals)
+}
+
+/// Returns element count for Zsh arrays or dynamic associative params (`$#aliases`,
+/// `$#functions`, `$#commands`, `$#options`, `$#parameters`, `$#path`, `$#fpath`).
+pub fn zsh_dyn_or_array_len(st: osh.state.ShellState, name: osh.core.ByteStr) -> Option<u64> {
+    if zsh_is_dyn_assoc_name(name) && st.core.scopes.lookup_cell(name).is_none() {
+        let m = zsh_dyn_assoc_map(st, name)?
+        return .Some(m.len())
+    }
+    if st.core.scopes.lookup_cell(name) is .Some(c) && (c.attrs.indexed || c.attrs.assoc) {
+        return .Some(st.core.scopes.array_len(name))
+    }
+    if (name.eq_str("path") || name.eq_str("fpath")) {
+        if zsh_bare_array_values(st, name) is .Some(vs) {
+            return .Some(vs.len())
+        }
+    }
+    .None
+}
+
+priv fn extract_zsh_rc_inner(raw: osh.core.ByteStr) -> Option<osh.core.ByteStr> {
+    let s = raw.as_slice()
+    if s.len > 1u64 && s[0] == '^' {
+        return .Some(raw.slice(1u64, raw.len()))
+    }
+    if s.len > 4u64 && s[0] == '$' && s[1] == '{' && s[2] == '^' && s[s.len - 1u64] == '}' {
+        return .Some(raw.slice(3u64, raw.len() - 1u64))
+    }
+    .None
+}
+
+/// Expands a word containing Zsh `${^array}` rc-expand-param (`IF${^array}THEN`).
+pub fn try_expand_zsh_rc_word(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) { return .None }
+    let rc_idx: Option<u64> = .None
+    let raw_name = osh.core.ByteStr.empty()
+    for i in 0..parts.len() {
+        if parts[i] is .Param(pe) && (pe.op is .BadSubst) {
+            if extract_zsh_rc_inner(pe.name) is .Some(rn) {
+                rc_idx = .Some(i)
+                raw_name = move rn
+                break
+            }
+        }
+    }
+    let idx = rc_idx?
+    let p_segs: Vec<ExpSeg> = []
+    for i in 0..idx {
+        if !expand_parts(u, [parts[i].clone()], false, mut st, mut p_segs) { return .Some([]) }
+    }
+    let pfx = osh.core.ByteStr.empty()
+    for sg in p_segs { pfx.push_other(sg.bytes) }
+    let vals = eval_zsh_raw_param(raw_name.as_slice(), mut st) ?? []
+    let suf_parts: Vec<osh.hir.WordPart> = []
+    for i in (idx + 1u64)..parts.len() { suf_parts.push(parts[i].clone()) }
+    let suffixes: Vec<osh.core.ByteStr> = if suf_parts.len() == 0u64 {
+        [osh.core.ByteStr.empty()]
+    } else if try_expand_zsh_rc_word(u, suf_parts.clone(), mut st) is .Some(rs) {
+        move rs
+    } else {
+        let s_segs: Vec<ExpSeg> = []
+        if !expand_parts(u, suf_parts, false, mut st, mut s_segs) { return .Some([]) }
+        let sb = osh.core.ByteStr.empty()
+        for sg in s_segs { sb.push_other(sg.bytes) }
+        [move sb]
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    for v in vals {
+        for sf in suffixes {
+            let item = pfx.clone()
+            item.push_other(v)
+            item.push_other(sf)
+            out.push(move item)
+        }
+    }
+    .Some(move out)
+}
+
+priv fn find_zsh_top_tilde(pat: [u8], q: [bool]) -> Option<u64> {
+    let depth: u64 = 0u64
+    let in_br = false
+    let i: u64 = 0u64
+    while i < pat.len {
+        let is_q = i < q.len && q[i]
+        let b = pat[i]
+        if !is_q {
+            if b == '\\' { i += 2u64; continue }
+            if b == '[' && !in_br { in_br = true }
+            else if b == ']' && in_br { in_br = false }
+            else if !in_br && b == '(' { depth += 1u64 }
+            else if !in_br && b == ')' && depth > 0u64 { depth -= 1u64 }
+            else if !in_br && depth == 0u64 && b == '~' && i > 0u64 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_zsh_alt_group(pat: [u8], q: [bool]) -> Option<(u64, u64)> {
+    let in_br = false
+    let i: u64 = 0u64
+    while i < pat.len {
+        let is_q = i < q.len && q[i]
+        let b = pat[i]
+        if !is_q {
+            if b == '\\' { i += 2u64; continue }
+            if b == '[' && !in_br { in_br = true }
+            else if b == ']' && in_br { in_br = false }
+            else if !in_br && b == '(' {
+                let prev = if i > 0u64 { pat[i - 1u64] } else { 0u8 }
+                if prev == '?' || prev == '*' || prev == '+' || prev == '@' || prev == '!' {
+                    i += 1u64; continue
+                }
+                let depth: u64 = 1u64
+                let has_pipe = false
+                let j = i + 1u64
+                while j < pat.len && depth > 0u64 {
+                    let jq = j < q.len && q[j]
+                    let jb = pat[j]
+                    if !jq && jb == '\\' { j += 2u64; continue }
+                    if !jq && jb == '(' { depth += 1u64 }
+                    else if !jq && jb == ')' { depth -= 1u64 }
+                    else if !jq && depth == 1u64 && jb == '|' { has_pipe = true }
+                    j += 1u64
+                }
+                if depth == 0u64 && has_pipe {
+                    return .Some((i, j - 1u64))
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn split_zsh_alt_branches(inner: [u8], iq: [bool]) -> Vec<(osh.core.ByteStr, Vec<bool>)> {
+    let out: Vec<(osh.core.ByteStr, Vec<bool>)> = []
+    let depth: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < inner.len {
+        let is_q = i < iq.len && iq[i]
+        let b = inner[i]
+        if !is_q && b == '\\' { i += 2u64; continue }
+        if !is_q && b == '(' { depth += 1u64 }
+        else if !is_q && b == ')' && depth > 0u64 { depth -= 1u64 }
+        else if !is_q && depth == 0u64 && b == '|' {
+            let qs: Vec<bool> = []
+            for k in start..i { qs.push(k < iq.len && iq[k]) }
+            out.push((osh.core.ByteStr.from_bytes(inner[start..i]), move qs))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let qs: Vec<bool> = []
+    for k in start..inner.len { qs.push(k < iq.len && iq[k]) }
+    out.push((osh.core.ByteStr.from_bytes(inner[start..inner.len]), move qs))
+    move out
+}
+
+/// Matches `text` against a Zsh pattern supporting `(a|b)` alternation and `~excl` exclusions.
+pub fn zsh_glob_match_ext(pat: [u8], q: [bool], text: [u8]) -> bool {
+    if find_zsh_top_tilde(pat, q) is .Some(t) {
+        let lq: [bool] = if t <= q.len { q[0..t] } else { q }
+        let rq: [bool] = if t + 1u64 <= q.len { q[t + 1u64..q.len] } else { [] }
+        return zsh_glob_match_ext(pat[0..t], lq, text)
+            && !zsh_glob_match_ext(pat[t + 1u64..pat.len], rq, text)
+    }
+    if find_zsh_alt_group(pat, q) is .Some((open_i, close_i)) {
+        let iq: [bool] = if close_i <= q.len { q[open_i + 1u64..close_i] } else { [] }
+        for (alt, aq) in split_zsh_alt_branches(pat[open_i + 1u64..close_i], iq) {
+            let cand = osh.core.ByteStr.from_bytes(pat[0..open_i])
+            cand.push_other(alt)
+            cand.push_slice(pat[close_i + 1u64..pat.len])
+            let cq: Vec<bool> = []
+            for k in 0..open_i { cq.push(k < q.len && q[k]) }
+            for bq in aq { cq.push(bq) }
+            for k in (close_i + 1u64)..pat.len { cq.push(k < q.len && q[k]) }
+            if zsh_glob_match_ext(cand.as_slice(), cq.view_of(), text) { return true }
+        }
+        return false
+    }
+    osh.pattern.glob_match(osh.pattern.compile_masked(pat, q), text)
+}
+
+/// Expands a Zsh glob field supporting `(a|b)` alternation and `pat~excl` exclusion globs.
+pub fn expand_zsh_pattern_glob(
+    pat_bytes: [u8],
+    quoted: [bool],
+    eff: osh.state.ShoptOptions,
+    globignore: Option<osh.core.ByteStr>,
+    globsort: Option<osh.core.ByteStr>,
+) -> (Vec<osh.core.ByteStr>, bool) needs { osh.sys.FsOps } {
+    if find_zsh_top_tilde(pat_bytes, quoted) is .Some(t) {
+        let lq: [bool] = if t <= quoted.len { quoted[0..t] } else { quoted }
+        let rq: [bool] = if t + 1u64 <= quoted.len { quoted[t + 1u64..quoted.len] } else { [] }
+        let (matches, failed) = expand_zsh_pattern_glob(pat_bytes[0..t], lq, eff, globignore, globsort)
+        if failed { return (move matches, true) }
+        let excl = pat_bytes[t + 1u64..pat_bytes.len]
+        let kept: Vec<osh.core.ByteStr> = []
+        for m in matches {
+            if !zsh_glob_match_ext(excl, rq, m.as_slice()) { kept.push(m.clone()) }
+        }
+        return (move kept, false)
+    }
+    if find_zsh_alt_group(pat_bytes, quoted) is .Some((open_i, close_i)) {
+        let iq: [bool] = if close_i <= quoted.len { quoted[open_i + 1u64..close_i] } else { [] }
+        let all: Vec<osh.core.ByteStr> = []
+        let branch_eff = eff
+        branch_eff.nullglob = true
+        for (alt, aq) in split_zsh_alt_branches(pat_bytes[open_i + 1u64..close_i], iq) {
+            let cand = osh.core.ByteStr.from_bytes(pat_bytes[0..open_i])
+            cand.push_other(alt)
+            cand.push_slice(pat_bytes[close_i + 1u64..pat_bytes.len])
+            let cq: Vec<bool> = []
+            for k in 0..open_i { cq.push(k < quoted.len && quoted[k]) }
+            for bq in aq { cq.push(bq) }
+            for k in (close_i + 1u64)..pat_bytes.len { cq.push(k < quoted.len && quoted[k]) }
+            let (bm, _) = expand_zsh_pattern_glob(cand.as_slice(), cq.view_of(), branch_eff, globignore.clone(), globsort.clone())
+            for item in bm { all.push(item.clone()) }
+        }
+        if all.len() == 0u64 {
+            if eff.nullglob { return ([], false) }
+            return ([osh.core.ByteStr.from_bytes(pat_bytes)], false)
+        }
+        all.sort()
+        let dedup: Vec<osh.core.ByteStr> = []
+        for m in all {
+            if dedup.len() == 0u64 || !(dedup[dedup.len() - 1u64] == m) { dedup.push(m.clone()) }
+        }
+        return (move dedup, false)
+    }
+    expand_glob_field_sorted(pat_bytes, quoted, eff, globignore, globsort)
+}
+
+pub fn split_zsh_name_sub(raw: [u8]) -> Option<(osh.core.ByteStr, Option<osh.core.ByteStr>)> {
+    if raw.len == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < raw.len && raw[i] != '[' { i += 1u64 }
+    let name = osh.core.ByteStr.from_bytes(raw[0..i])
+    if !osh.core.is_valid_name(name.as_slice()) { return .None }
+    if i == raw.len { return .Some((move name, .None)) }
+    if raw[raw.len - 1u64] != ']' || i + 1u64 >= raw.len { return .None }
+    .Some((move name, .Some(osh.core.ByteStr.from_bytes(raw[i + 1u64..raw.len - 1u64]))))
+}
+
+/// Evaluates a raw Zsh `${...}` body directly into `segs`, honoring `(=)` splitting and array element boundaries.
+pub fn eval_zsh_raw_param_to_segs(
+    raw_body: [u8],
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    let body = if raw_body.len > 4u64 && raw_body[0] == '$' && raw_body[1] == '{' && raw_body[2] == '^' && raw_body[raw_body.len - 1u64] == '}' {
+        raw_body[2..raw_body.len - 1u64]
+    } else { raw_body }
+    let vals = eval_zsh_raw_param(body, mut st) ?? return false
+    let want_split = !in_dquote && (st.session.zsh.get_opt("shwordsplit") || (raw_body.len > 0u64 && raw_body[0] == '(' && (match parse_zsh_param_flags(raw_body) { .Some((f, _)) => f.word_split, .None => false })))
+    for i in 0..vals.len() {
+        if i > 0u64 { segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true, star_break: in_dquote }) }
+        if !vals[i].is_empty() { segs.push(ExpSeg { bytes: vals[i].clone(), quoted: in_dquote, split: want_split, field_break: false, star_break: false }) }
+        else if in_dquote { segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: true, split: false, field_break: false }) }
+    }
+    true
+}
+
+pub fn find_zsh_filter_op(raw: [u8]) -> Option<([u8], u8, [u8])> {
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len {
+        if raw[i] == ':' && (raw[i + 1u64] == '#' || raw[i + 1u64] == '|' || raw[i + 1u64] == '*') {
+            return .Some((raw[0..i], raw[i + 1u64], raw[i + 2u64..raw.len]))
+        }
+        i += 1u64
+    }
+    .None
+}

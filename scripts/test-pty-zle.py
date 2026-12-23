@@ -114,12 +114,23 @@ def run_pty_zle_check(shell_path: str, mode: str) -> tuple[bool, str]:
             if b"after" not in out2:
                 return False, f"backspace/Ctrl-U/Ctrl-L edit failed: got {out2!r}"
 
-            # 3. Ctrl-A + Ctrl-E + Tab completion trigger (must not clear screen)
-            os.write(master, b"echo al\t\x1b[B\x01\x05\r")
+            # 3. Ctrl-A + Ctrl-E + Tab completion menu trigger (must not clear screen)
+            os.write(master, b"echo al\t\x1b[B\r")
             out3 = read_until_quiet(master, timeout=1.0, quiet=0.2)
             transcript.extend(out3)
+            # Send Enter to execute if menu accepted, then test Ctrl-A/Ctrl-E line check.
+            os.write(master, b"\x01\x05\r")
+            out3b = read_until_quiet(master, timeout=0.6, quiet=0.15)
+            transcript.extend(out3b)
 
-            # 4. Clean exit
+            # 4. Also verify explicit inline redisplay via Ctrl-L keeps prompt alive.
+            os.write(master, b"echo redisplay_ok\x0c\r")
+            out4a = wait_for_bytes(master, b"redisplay_ok", timeout=2.0)
+            transcript.extend(out4a)
+            if b"redisplay_ok" not in out4a:
+                return False, f"inline Ctrl-L redisplay failed: got {out4a!r}"
+
+            # 5. Clean exit
             os.write(master, b"exit\r")
             out4 = read_until_quiet(master, timeout=1.0, quiet=0.2)
             transcript.extend(out4)

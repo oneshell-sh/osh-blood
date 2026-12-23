@@ -1,0 +1,219 @@
+namespace osh.zle
+
+struct HistMockDisk {
+    content: osh.core.ByteStr
+    read_pos: u64
+    missing: bool
+    unreadable: bool
+    fail_write: bool
+    write_count: u64
+    truncate_count: u64
+    cur_write_append: bool
+}
+
+priv fn HistMockDisk.new(initial: str, missing: bool, unreadable: bool, fail_write: bool) -> HistMockDisk {
+    HistMockDisk {
+        content: osh.core.ByteStr.from_str(initial),
+        read_pos: 0u64,
+        missing,
+        unreadable,
+        fail_write,
+        write_count: 0u64,
+        truncate_count: 0u64,
+        cur_write_append: false,
+    }
+}
+
+priv fn hm_open_inner(inner: std.sync.Mutex<HistMockDisk>, flags: i32) -> i32 {
+    let rc = 3
+    inner.with { mut d =>
+        let is_write = (flags & osh.sys.O_WRONLY) != 0
+        let is_trunc = (flags & osh.sys.O_TRUNC) != 0
+        let is_append = (flags & osh.sys.O_APPEND) != 0
+        if !is_write {
+            if d.missing { rc = -2 }
+            else if d.unreadable { rc = -13 }
+            else { d.read_pos = 0u64; rc = 3 }
+        } else {
+            if d.unreadable { rc = -13 }
+            else {
+                d.missing = false
+                d.cur_write_append = is_append
+                if is_trunc {
+                    d.content = osh.core.ByteStr.empty()
+                    d.truncate_count += 1u64
+                }
+                rc = 4
+            }
+        }
+    }
+    rc
+}
+
+priv fn hm_read_inner(inner: std.sync.Mutex<HistMockDisk>, mut buf: [u8]) -> u64 {
+    let count = 0u64
+    inner.with { mut d =>
+        while count < buf.len && d.read_pos < d.content.len() {
+            buf[count] = d.content.byte_at(d.read_pos)
+            d.read_pos += 1u64
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn hm_write_inner(inner: std.sync.Mutex<HistMockDisk>, buf: [u8]) -> i32 {
+    let rc = 0
+    inner.with { mut d =>
+        if d.fail_write {
+            rc = -28 // ENOSPC
+        } else {
+            d.content.push_slice(buf)
+            d.write_count += 1u64
+        }
+    }
+    rc
+}
+
+priv layer HistMockFdIo(st: Shared<std.sync.Mutex<HistMockDisk>>): osh.sys.FdIo {
+    fn open(_path: [u8], flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } {
+        let rc = -1
+        st.with { inner => rc = hm_open_inner(inner, flags) }
+        if rc == -2 { fail osh.sys.SysError { kind: .NotFound, code: 2, detail: "mock_enoent" } }
+        if rc == -13 { fail osh.sys.SysError { kind: .PermissionDenied, code: 13, detail: "mock_eacces" } }
+        rc
+    }
+    fn close(_fd: i32) fails { osh.sys.SysError } {}
+    fn read(_fd: i32, mut buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        let count = 0u64
+        st.with { inner => count = hm_read_inner(inner, mut buf) }
+        count
+    }
+    fn write(_fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        let rc = 0
+        st.with { inner => rc = hm_write_inner(inner, buf) }
+        if rc != 0 { fail osh.sys.SysError { kind: .Other(28), code: 28, detail: "mock_enospc" } }
+        buf.len
+    }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd >= 0 }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } {
+        osh.sys.PipeFds { read_fd: 5, write_fd: 6 }
+    }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+priv fn hm_snapshot_inner(inner: std.sync.Mutex<HistMockDisk>) -> (osh.core.ByteStr, u64, u64) {
+    let content = osh.core.ByteStr.empty()
+    let writes = 0u64
+    let truncs = 0u64
+    inner.with { d =>
+        content = d.content.clone()
+        writes = d.write_count
+        truncs = d.truncate_count
+    }
+    (content, writes, truncs)
+}
+
+priv fn hm_snapshot(m: Shared<std.sync.Mutex<HistMockDisk>>) -> (osh.core.ByteStr, u64, u64) {
+    let res = (osh.core.ByteStr.empty(), 0u64, 0u64)
+    m.with { inner => res = hm_snapshot_inner(inner) }
+    res
+}
+
+priv fn hm_set_unreadable_inner(inner: std.sync.Mutex<HistMockDisk>, val: bool) {
+    inner.with { mut d => d.unreadable = val }
+}
+
+priv fn hm_append_foreign_inner(inner: std.sync.Mutex<HistMockDisk>, s: str) {
+    inner.with { mut d => d.content.push_str(s) }
+}
+
+test "zle keymap registry handles defaults custom binds unbind prefix and bindkey notation" {
+    let reg = KeymapRegistry.new()
+    assert reg.main_keymap.eq_str("emacs")
+    let em = osh.core.ByteStr.from_str("emacs")
+    let vi = osh.core.ByteStr.from_str("vicmd")
+    assert reg.lookup(em.as_slice(), key_to_bytes(.Ctrl('r')).as_slice())
+        == .Some(osh.core.ByteStr.from_str("history-incremental-search-backward"))
+    assert reg.lookup(vi.as_slice(), key_to_bytes(.Char('$')).as_slice())
+        == .Some(osh.core.ByteStr.from_str("end-of-line"))
+
+    // parse_bindkey_seq translates caret, escape, and hex notation.
+    let seq_ctrl_a = parse_bindkey_seq(osh.core.ByteStr.from_str("^A").as_slice())
+    assert seq_ctrl_a.len() == 1u64 && seq_ctrl_a.byte_at(0u64) == 0x01u8
+    let seq_alt_x = parse_bindkey_seq(osh.core.ByteStr.from_str("\\ex").as_slice())
+    assert seq_alt_x.len() == 2u64 && seq_alt_x.byte_at(0u64) == 0x1Bu8 && seq_alt_x.byte_at(1u64) == 'x'
+    let seq_hex = parse_bindkey_seq(osh.core.ByteStr.from_str("\\x1b[A").as_slice())
+    assert seq_hex == key_to_bytes(.Up)
+
+    // Custom keymap + multi-byte chord prefix detection + unbind.
+    let custom = osh.core.ByteStr.from_str("mykeys")
+    reg.select_main(custom.as_slice())
+    assert reg.main_keymap.eq_str("mykeys")
+    reg.bind(custom.as_slice(), seq_hex.as_slice(), osh.core.ByteStr.from_str("up-line").as_slice())
+    assert reg.lookup_prefix(custom.as_slice(), osh.core.ByteStr.from_str("\x1b[").as_slice())
+    assert reg.lookup(custom.as_slice(), seq_hex.as_slice()) == .Some(osh.core.ByteStr.from_str("up-line"))
+    assert reg.unbind(custom.as_slice(), seq_hex.as_slice())
+    assert reg.lookup(custom.as_slice(), seq_hex.as_slice()) is .None
+}
+
+test "zle hist_sync honors HistFileSync invariants across startup share append and errors" {
+    // 1. Extended history startup + incremental append + foreign share_history reload.
+    let m1 = Shared.new(std.sync.Mutex.new(HistMockDisk.new(": 1700000000:0;git status\n", false, false, false)))
+    provide { HistMockFdIo(m1) } {
+        let hist = HistoryList.new()
+        let tr = HistFileTracker.new(osh.core.ByteStr.from_str("/home/u/.zsh_history"), true, true)
+        assert tr.on_startup(mut hist) == .Ok(1u64)
+        assert hist.entries.len() == 1u64
+        assert hist.entries[0u64].eq_str("git status")
+        assert tr.last_persisted_id == 1u64
+
+        hist.push(osh.core.ByteStr.from_str("echo hi"))
+        assert tr.flush(hist) == .Ok(1u64)
+        assert tr.last_persisted_id == 2u64
+        assert tr.flush(hist) == .NoChange
+
+        m1.with { inner => hm_append_foreign_inner(inner, "ls -la\n") }
+        assert tr.import_new(mut hist) == .Ok(1u64)
+        assert hist.entries.len() == 3u64
+        assert hist.entries[2u64].eq_str("ls -la")
+    }
+    let (c1, w1, t1) = hm_snapshot(m1)
+    assert w1 == 1u64 && t1 == 0u64
+    assert c1.eq_str(": 1700000000:0;git status\necho hi\nls -la\n")
+    std.sync.Shared.release_mutex(move m1)
+
+    // 2. Startup failure disables all subsequent overwrites even after file becomes readable.
+    let m2 = Shared.new(std.sync.Mutex.new(HistMockDisk.new("precious\n", false, true, false)))
+    provide { HistMockFdIo(m2) } {
+        let hist = HistoryList.new()
+        let tr = HistFileTracker.new(osh.core.ByteStr.from_str("/tmp/h2"), false, false)
+        assert tr.on_startup(mut hist) == .SkippedUnreadable
+        assert tr.startup_read_failed
+        m2.with { inner => hm_set_unreadable_inner(inner, false) }
+        hist.push(osh.core.ByteStr.from_str("overwrite"))
+        assert tr.flush(hist) == .SkippedStartupFailure
+    }
+    let (c2, w2, t2) = hm_snapshot(m2)
+    assert w2 == 0u64 && t2 == 0u64 && c2.eq_str("precious\n")
+    std.sync.Shared.release_mutex(move m2)
+
+    // 3. Failed write never advances cursor (last_persisted_id stays unchanged).
+    let m3 = Shared.new(std.sync.Mutex.new(HistMockDisk.new("", true, false, true)))
+    provide { HistMockFdIo(m3) } {
+        let hist = HistoryList.new()
+        let tr = HistFileTracker.new(osh.core.ByteStr.from_str("/tmp/h3"), true, false)
+        assert tr.on_startup(mut hist) == .NoChange
+        hist.push(osh.core.ByteStr.from_str("cmd1"))
+        let res = tr.flush(hist)
+        assert res is .IoError(_)
+        assert tr.last_persisted_id == 0u64
+        assert tr.imported_file_size == 0u64
+    }
+    std.sync.Shared.release_mutex(move m3)
+}

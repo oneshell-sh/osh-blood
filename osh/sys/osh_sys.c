@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -1189,4 +1190,24 @@ int32_t osh_sys_poll_rwe(
     *out_ready_count = ready_count;
     if (heap_alloc) free(pfds);
     return 0;
+}
+
+/* Portable flock op bits (must match `osh/sys/zsh_extra_ops.blood`). */
+#define OSH_FLOCK_SH 1
+#define OSH_FLOCK_EX 2
+#define OSH_FLOCK_UN 4
+#define OSH_FLOCK_NB 8
+
+int32_t osh_sys_flock(int32_t fd, int32_t op_mask) {
+    int op = 0;
+    if (op_mask & OSH_FLOCK_SH) op |= LOCK_SH;
+    else if (op_mask & OSH_FLOCK_EX) op |= LOCK_EX;
+    else if (op_mask & OSH_FLOCK_UN) op |= LOCK_UN;
+    else return EINVAL;
+    if (op_mask & OSH_FLOCK_NB) op |= LOCK_NB;
+    int rc;
+    do {
+        rc = flock(fd, op);
+    } while (rc < 0 && errno == EINTR);
+    return (rc < 0) ? errno : 0;
 }
