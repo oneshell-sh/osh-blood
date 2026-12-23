@@ -1,0 +1,208 @@
+namespace osh.zle
+
+/// Priority-ordered `$region_highlight` layer merged by `merge_multi_highlight_layers`.
+/// Higher `priority` wins on overlapping byte ranges (ties preserve input order).
+pub struct HighlightLayer {
+    pub priority: i32
+    pub label: osh.core.ByteStr
+    pub spans: Vec<HlSpan>
+}
+
+priv fn dl_clone_spans(spans: Vec<HlSpan>) -> Vec<HlSpan> {
+    let out: Vec<HlSpan> = []
+    for sp in spans {
+        out.push(HlSpan { start: sp.start, end: sp.end, style: sp.style })
+    }
+    out
+}
+
+priv fn dl_clone_layer(l: HighlightLayer) -> HighlightLayer {
+    HighlightLayer {
+        priority: l.priority,
+        label: l.label.clone(),
+        spans: dl_clone_spans(l.spans),
+    }
+}
+
+/// Stably merges arbitrarily many `HighlightLayer`s in ascending priority order,
+/// reusing `merge_highlight_layers` so higher-priority layers override lower ones.
+pub fn merge_multi_highlight_layers(layers: Vec<HighlightLayer>, buf_len: u64) -> Vec<HlSpan> {
+    if buf_len == 0u64 || layers.len() == 0u64 {
+        return []
+    }
+    let ordered: Vec<HighlightLayer> = []
+    for l in layers {
+        ordered.push(dl_clone_layer(l))
+    }
+    // Stable insertion sort ascending by priority.
+    let i = 1u64
+    while i < ordered.len() {
+        let cur = dl_clone_layer(ordered[i])
+        let j = i
+        while j > 0u64 && ordered[j - 1u64].priority > cur.priority {
+            ordered[j] = dl_clone_layer(ordered[j - 1u64])
+            j -= 1u64
+        }
+        ordered[j] = cur
+        i += 1u64
+    }
+    let merged: Vec<HlSpan> = []
+    for layer in ordered {
+        merged = merge_highlight_layers(merged, layer.spans, buf_len)
+    }
+    merged
+}
+
+priv fn dl_truncate_visible(bs: [u8], max_cols: u64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let used = 0u64
+    let i = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if is_utf8_cont(b) {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            if used >= max_cols { break }
+            out.push_byte(b)
+            used += 1u64
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Splits a `zle -R` / `zle -M` status message into inline rows clamped to `term_cols`
+/// visible columns and `max_lines`, optionally wrapped in ANSI SGR styling.
+pub fn format_status_lines_clamped(
+    msg: [u8],
+    term_cols: u64,
+    max_lines: u64,
+    style: HlStyle,
+) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    if msg.len == 0u64 { return out }
+    let cols = if term_cols == 0u64 { 80u64 } else { term_cols }
+    let cap = if max_lines == 0u64 { 4u64 } else { max_lines }
+    let start = 0u64
+    let i = 0u64
+    while i <= msg.len && out.len() < cap {
+        if i == msg.len || msg[i] == '\n' {
+            let end = if i > start && msg[i - 1u64] == '\r' { i - 1u64 } else { i }
+            let raw = msg[start..end]
+            let clamped = dl_truncate_visible(raw, cols)
+            if style.is_plain() || clamped.is_empty() {
+                out.push(clamped)
+            } else {
+                let buf = std.bytes.Bytes.with_capacity(clamped.len() + 16u64)
+                style.write_sgr(mut buf)
+                for b in clamped.as_slice() {
+                    buf.push_byte(b)
+                }
+                buf.push_byte(0x1Bu8)
+                buf.push_byte('[')
+                buf.push_byte('0')
+                buf.push_byte('m')
+                out.push(osh.core.ByteStr.from_bytes(buf.view_of()))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Input specification for composing a full inline ZLE frame (`$PREDISPLAY`, `$BUFFER`,
+/// `$POSTDISPLAY`, `zle -R` status lines, completion rows, and multi-layer highlights).
+pub struct InlineDisplaySpec {
+    pub prompt: osh.core.ByteStr
+    pub predisplay: osh.core.ByteStr
+    pub line: osh.core.ByteStr
+    pub cursor_byte: u64
+    pub postdisplay: osh.core.ByteStr
+    pub suppress_postdisplay: bool
+    pub status_line: osh.core.ByteStr
+    pub status_style: HlStyle
+    pub menu_rows: Vec<osh.core.ByteStr>
+    pub layers: Vec<HighlightLayer>
+    pub term_cols: u64
+    pub always_last_prompt: bool
+}
+
+/// Composes `(RenderFrame, merged_spans, effective_postdisplay)` and renders strictly
+/// inline via `InlineRenderer` (NEVER emits `\x1b[2J` or `\x1b[H`).
+pub fn render_inline_display_spec(
+    spec: InlineDisplaySpec,
+    mut renderer: InlineRenderer,
+) -> std.bytes.Bytes {
+    let cols = if spec.term_cols == 0u64 { 80u64 } else { spec.term_cols }
+    let full_prompt = compose_predisplay_prompt(spec.prompt, spec.predisplay)
+    let tail = if spec.suppress_postdisplay {
+        osh.core.ByteStr.empty()
+    } else {
+        spec.postdisplay.clone()
+    }
+    let rows: Vec<osh.core.ByteStr> = []
+    for mr in spec.menu_rows {
+        rows.push(mr.clone())
+    }
+    for sr in format_status_lines_clamped(spec.status_line.as_slice(), cols, 4u64, spec.status_style) {
+        rows.push(sr.clone())
+    }
+    let spans = merge_multi_highlight_layers(spec.layers, spec.line.len())
+    let frame = RenderFrame {
+        prompt: full_prompt,
+        line: spec.line.clone(),
+        cursor_byte: spec.cursor_byte,
+        menu_rows: rows,
+        term_cols: cols,
+        always_last_prompt: spec.always_last_prompt,
+    }
+    renderer.build_redisplay_full(frame, spans, tail.as_slice())
+}
+
+/// Composes an `InlineDisplaySpec` from live `ZleEditor` state plus optional `zle -R`
+/// status override and extra highlight layers.
+pub fn compose_editor_display_spec(
+    e: ZleEditor,
+    status_override: Option<osh.core.ByteStr>,
+    extra_layers: Vec<HighlightLayer>,
+    term_cols: u64,
+) -> InlineDisplaySpec {
+    let cols = if term_cols == 0u64 { e.config.default_cols } else { term_cols }
+    let layers: Vec<HighlightLayer> = []
+    layers.push(HighlightLayer {
+        priority: 10,
+        label: osh.core.ByteStr.from_str("base"),
+        spans: compose_editor_highlights(e),
+    })
+    for ex in extra_layers {
+        layers.push(dl_clone_layer(ex))
+    }
+    let status = match status_override {
+        .Some(ov) => ov.clone(),
+        .None => e.runtime.status_msg.clone(),
+    }
+    let tail = if !e.ghost_text.is_empty() {
+        e.ghost_text.clone()
+    } else {
+        e.hooks.postdisplay.clone()
+    }
+    let suppressed = e.menu.is_active() || e.search.active || e.vi_search.active || e.menu_search.active
+    let dim_st = HlStyle.plain()
+    dim_st.dim = true
+    InlineDisplaySpec {
+        prompt: e.config.prompt.clone(),
+        predisplay: e.hooks.predisplay.clone(),
+        line: e.buf.text_str(),
+        cursor_byte: e.buf.cursor,
+        postdisplay: tail,
+        suppress_postdisplay: suppressed,
+        status_line: status,
+        status_style: dim_st,
+        menu_rows: e.menu.render_rows(cols),
+        layers,
+        term_cols: cols,
+        always_last_prompt: e.config.always_last_prompt,
+    }
+}
