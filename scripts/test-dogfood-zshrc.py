@@ -372,6 +372,68 @@ def check_extra_parse_files(shell_path: str, home: str, timeout: float) -> tuple
     return lib_clean, lib_total, main_hl_clean
 
 
+def time_startup_median(argv: list[str], env: dict[str, str], timeout: float, rounds: int = 3) -> float:
+    samples = []
+    for _ in range(rounds):
+        mfd, sfd = pty.openpty()
+        t0 = time.monotonic()
+        proc = None
+        try:
+            def preexec() -> None:
+                os.setsid()
+                fcntl.ioctl(sfd, termios.TIOCSCTTY, 0)
+
+            proc = subprocess.Popen(
+                argv,
+                env=env,
+                stdin=sfd,
+                stdout=sfd,
+                stderr=sfd,
+                close_fds=True,
+                preexec_fn=preexec,
+            )
+            os.close(sfd)
+            sfd = -1
+            proc.wait(timeout=timeout)
+            samples.append((time.monotonic() - t0) * 1000.0)
+        except (OSError, subprocess.TimeoutExpired):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            return -1.0
+        finally:
+            if sfd >= 0:
+                try:
+                    os.close(sfd)
+                except OSError:
+                    pass
+            try:
+                os.close(mfd)
+            except OSError:
+                pass
+    if not samples:
+        return -1.0
+    samples.sort()
+    return samples[len(samples) // 2]
+
+
+def print_startup_compare(shell_path: str, home: str, timeout: float) -> None:
+    zdir, zbin = make_zsh_symlink(shell_path)
+    try:
+        osh_ms = time_startup_median([zbin, "-i", "-c", "exit"], make_env(zbin, home), timeout)
+        if os.path.exists("/usr/bin/zsh"):
+            zsh_ms = time_startup_median(
+                ["/usr/bin/zsh", "-i", "-c", "exit"], make_env("/usr/bin/zsh", home), timeout
+            )
+        else:
+            zsh_ms = -1.0
+    finally:
+        shutil.rmtree(zdir, ignore_errors=True)
+    osh_s = f"{osh_ms:.1f}ms" if osh_ms >= 0 else "n/a"
+    zsh_s = f"{zsh_ms:.1f}ms" if zsh_ms >= 0 else "n/a"
+    print(f"startup_compare: osh={osh_s} zsh={zsh_s}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--shell", default="./osh-blood-release")
@@ -405,6 +467,7 @@ def main() -> int:
     source_blockers, stderr_count = check_source_rc(shell_path, home, args.timeout)
     check_interactive_pty(shell_path, home, args.timeout, no_rcs=True)
     check_interactive_pty(shell_path, home, args.timeout, no_rcs=False)
+    print_startup_compare(shell_path, home, args.timeout)
     if args.require_all_clean and (
         total_count == 0
         or clean_count != total_count

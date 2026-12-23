@@ -1,0 +1,181 @@
+namespace osh.zle
+
+priv struct SavedBufferEntry {
+    text: osh.core.ByteStr
+    cursor: u64
+}
+
+/// LIFO stack backing Zsh `push-line` / `get-line` buffer-stack widgets.
+pub struct BufferStack {
+    entries: Vec<SavedBufferEntry>
+}
+
+pub fn BufferStack.new() -> BufferStack {
+    BufferStack { entries: [] }
+}
+
+pub fn BufferStack.len(s: BufferStack) -> u64 {
+    s.entries.len()
+}
+
+pub fn BufferStack.is_empty(s: BufferStack) -> bool {
+    s.entries.len() == 0u64
+}
+
+/// Saves the current line & cursor onto `s` and clears `buf` (`push-line`).
+pub fn BufferStack.push_line(mut s: BufferStack, mut buf: LineBuffer) {
+    if buf.is_empty() { return }
+    s.entries.push(SavedBufferEntry {
+        text: buf.text_str(),
+        cursor: buf.cursor,
+    })
+    buf.clear()
+}
+
+/// Pops the most recently pushed line back into `buf` (`get-line`).
+pub fn BufferStack.get_line(mut s: BufferStack, mut buf: LineBuffer) -> bool {
+    let n = s.entries.len()
+    if n == 0u64 { return false }
+    let top_text = s.entries[n - 1u64].text.clone()
+    let top_cursor = s.entries[n - 1u64].cursor
+    let _ = try { s.entries.pop()? } catch { _ => return false }
+    buf.set_text_and_cursor(top_text.as_slice(), top_cursor)
+    true
+}
+
+/// Returns the byte offset of the start of the logical line containing `pos`.
+pub fn line_start_at(bytes: [u8], pos: u64) -> u64 {
+    let p = if pos > bytes.len { bytes.len } else { pos }
+    while p > 0u64 && bytes[p - 1u64] != '\n' {
+        p -= 1u64
+    }
+    p
+}
+
+/// Returns the byte offset of the end (`\n` or `bytes.len`) of the logical line containing `pos`.
+pub fn line_end_at(bytes: [u8], pos: u64) -> u64 {
+    let p = if pos > bytes.len { bytes.len } else { pos }
+    while p < bytes.len && bytes[p] != '\n' {
+        p += 1u64
+    }
+    p
+}
+
+/// Counts total logical lines in `bytes` (always at least 1).
+pub fn total_logical_lines(bytes: [u8]) -> u64 {
+    let lines = 1u64
+    for b in bytes {
+        if b == '\n' { lines += 1u64 }
+    }
+    lines
+}
+
+/// Computes `(0-based logical line, 0-based UTF-8 char column)` for byte offset `pos`.
+pub fn cursor_line_col(bytes: [u8], pos: u64) -> (u64, u64) {
+    let limit = if pos > bytes.len { bytes.len } else { pos }
+    let line = 0u64
+    let col = 0u64
+    let i = 0u64
+    while i < limit {
+        let b = bytes[i]
+        if b == '\n' {
+            line += 1u64
+            col = 0u64
+        } else if !is_utf8_cont(b) {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    (line, col)
+}
+
+/// Resolves `(target_line, target_col)` (UTF-8 char col) to a byte offset on a char boundary.
+pub fn pos_at_line_col(bytes: [u8], target_line: u64, target_col: u64) -> u64 {
+    let line = 0u64
+    let i = 0u64
+    while i < bytes.len && line < target_line {
+        if bytes[i] == '\n' {
+            line += 1u64
+        }
+        i += 1u64
+    }
+    let col = 0u64
+    while i < bytes.len && bytes[i] != '\n' {
+        if !is_utf8_cont(bytes[i]) {
+            if col == target_col {
+                return i
+            }
+            col += 1u64
+        }
+        i += 1u64
+    }
+    i
+}
+
+/// Zsh `up-line-or-history`: moves up one logical line inside a multi-line buffer,
+/// or recalls the previous history entry when already on the first line.
+pub fn up_line_or_history(mut buf: LineBuffer, mut hist: HistoryList) -> bool {
+    let bs = buf.text_str()
+    let (line, col) = cursor_line_col(bs.as_slice(), buf.cursor)
+    if line > 0u64 {
+        buf.cursor = pos_at_line_col(bs.as_slice(), line - 1u64, col)
+        return true
+    }
+    if hist.prev(bs) is .Some(prev) {
+        buf.set_text_and_cursor(prev.as_slice(), prev.len())
+        return true
+    }
+    false
+}
+
+/// Zsh `down-line-or-history`: moves down one logical line inside a multi-line buffer,
+/// or recalls the next history entry when already on the last line.
+pub fn down_line_or_history(mut buf: LineBuffer, mut hist: HistoryList) -> bool {
+    let bs = buf.text_str()
+    let (line, col) = cursor_line_col(bs.as_slice(), buf.cursor)
+    let total = total_logical_lines(bs.as_slice())
+    if line + 1u64 < total {
+        buf.cursor = pos_at_line_col(bs.as_slice(), line + 1u64, col)
+        return true
+    }
+    if hist.next() is .Some(nxt) {
+        buf.set_text_and_cursor(nxt.as_slice(), nxt.len())
+        return true
+    }
+    false
+}
+
+/// Zsh `beginning-of-buffer-or-history`: jumps to byte 0 of `buf`, or to the oldest
+/// history entry when already at byte 0.
+pub fn beginning_of_buffer_or_history(mut buf: LineBuffer, mut hist: HistoryList) -> bool {
+    if buf.cursor > 0u64 {
+        buf.cursor = 0u64
+        return true
+    }
+    if hist.entries.len() == 0u64 {
+        return false
+    }
+    // Step backward until oldest entry is reached.
+    let moved = false
+    while hist.prev(buf.text_str()) is .Some(prev) {
+        buf.set_text_and_cursor(prev.as_slice(), 0u64)
+        moved = true
+    }
+    moved
+}
+
+/// Zsh `end-of-buffer-or-history`: jumps to end of `buf`, or steps forward to the newest
+/// saved buffer when already at end of `buf`.
+pub fn end_of_buffer_or_history(mut buf: LineBuffer, mut hist: HistoryList) -> bool {
+    let len = buf.bytes.len()
+    if buf.cursor < len {
+        buf.cursor = len
+        return true
+    }
+    let moved = false
+    while hist.next() is .Some(nxt) {
+        buf.set_text_and_cursor(nxt.as_slice(), nxt.len())
+        moved = true
+    }
+    moved
+}
