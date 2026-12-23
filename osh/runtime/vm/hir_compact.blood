@@ -348,15 +348,20 @@ pub fn eval_script_at_line(
     base_line: u32,
 ) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
     let delta = if base_line > 1u32 { base_line - 1u32 } else { 0u32 }
+    let eff_start: u64 = 0u64
+    if !(st.core.options.dialect is .Zsh) {
+        while eff_start < src.len && src[eff_start] == '\n' { eff_start += 1u64 }
+    }
+    let eff_src = src[eff_start..src.len]
     if delta == 0u32 {
-        return eval_script(mut st, src)
+        return eval_script(mut st, eff_src)
     }
     let saved_in_dbg = st.core.in_debug_trap
     if !st.core.options.functrace { st.core.in_debug_trap = true }
-    let rc: u8 = if osh.parse.bytes_contains(src, "\n") && (osh.parse.bytes_contains(src, "alias") || (st.core.aliases.len() > 0 && (st.core.options.interactive || st.core.shopt.expand_aliases))) {
-        eval_script_smart_delta(mut st, src, delta)
+    let rc: u8 = if osh.parse.bytes_contains(eff_src, "\n") && (osh.parse.bytes_contains(eff_src, "alias") || (st.core.aliases.len() > 0 && (st.core.options.interactive || st.core.shopt.expand_aliases))) {
+        eval_script_smart_delta(mut st, eff_src, delta)
     } else {
-        let expanded = expand_aliases_in_source(src, st)
+        let expanded = expand_aliases_in_source(eff_src, st)
         match try { osh.parse.parse_script(expanded.as_slice())? } {
             .Err(osh.parse.ParseError { diag, .. }) => {
                 osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
@@ -527,20 +532,30 @@ pub fn exec_sourced_script_at(
 pub fn run_err_trap(
     mut st: osh.state.ShellState,
 ) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
-    if st.core.in_debug_trap || st.core.suppress_errexit { return }
+    let _ = run_err_trap_cf(mut st)
+}
+
+/// Runs the `ERR`/`ZERR`/`TRAPZERR` trap, returning `Some(.Return(rc))` when a Zsh `trap '...' ZERR`
+/// calls `return` or `TRAPZERR` returns a non-zero status (`C03traps #21/#22/#24`).
+pub fn run_err_trap_cf(
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    if st.core.in_debug_trap || st.core.suppress_errexit { return .None }
     let is_zsh = st.core.options.dialect is .Zsh
     if is_zsh && st.core.err_trap_fired {
         st.core.err_trap_fired = false
-        return
+        return .None
     }
-    if !is_zsh && st.core.func_depth > 0u32 && !st.core.options.errtrace { return }
+    if !is_zsh && st.core.func_depth > 0u32 && !st.core.options.errtrace { return .None }
+    let is_func_trap = false
     let handler: osh.core.ByteStr = match st.core.traps.get_view(1002) {
         .Some(h) if !h.is_empty() => osh.core.ByteStr.from_bytes(h.as_slice()),
         _ => {
             if is_zsh && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPZERR")) {
+                is_func_trap = true
                 osh.core.ByteStr.from_str("TRAPZERR")
             } else {
-                return
+                return .None
             }
         },
     }
@@ -548,12 +563,33 @@ pub fn run_err_trap(
     let saved_line = st.core.cur_line
     let saved_cmd = st.core.cur_command.clone()
     st.core.in_debug_trap = true
-    let _ = eval_debug_trap_script(mut st, handler.as_slice(), saved_line)
+    let ret_cf: Option<osh.builtins.ControlFlow> = if is_zsh {
+        let expanded = expand_aliases_in_source(handler.as_slice(), st)
+        match try { parse_script_for_state(expanded.as_slice(), st)? } {
+            .Ok(unit) => {
+                if is_noexec_active(st) { .None } else {
+                    let chunk = compile_hir(unit, unit.root)
+                    match exec_bytecode(unit, chunk, mut st) {
+                        .Some(.Return(rc)) if !is_func_trap || rc != 0u8 => .Some(.Return(rc)),
+                        .Some(.Exit(ec)) => { st.core.exit_requested = .Some(ec); .Some(.Exit(ec)) },
+                        _ => {
+                            if is_func_trap && st.core.last_status != 0u8 { .Some(.Return(st.core.last_status)) } else { .None }
+                        },
+                    }
+                }
+            },
+            .Err(_) => .None,
+        }
+    } else {
+        let _ = eval_debug_trap_script(mut st, handler.as_slice(), saved_line)
+        .None
+    }
     st.core.in_debug_trap = false
-    if is_zsh && st.core.func_depth > 0u32 { st.core.err_trap_fired = true }
+    if is_zsh && st.core.func_depth > 0u32 && ret_cf is .None { st.core.err_trap_fired = true }
     st.core.cur_line = saved_line
     st.core.cur_command = move saved_cmd
-    st.core.last_status = saved_status
+    st.core.last_status = match ret_cf { .Some(.Return(rc)) => rc, .Some(.Exit(ec)) => ec, _ => saved_status }
+    ret_cf
 }
 
 /// Returns the PC immediately after the matching `.PopRedirFrame` for a failed `.PushRedirFrame`.

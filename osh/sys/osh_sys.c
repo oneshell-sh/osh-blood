@@ -1013,6 +1013,16 @@ int32_t osh_sys_tty_winsize(int32_t fd, uint32_t *out_cols, uint32_t *out_rows) 
     return 0;
 }
 
+int32_t osh_sys_tty_set_winsize(int32_t fd, uint32_t cols, uint32_t rows) {
+    if (cols > 65535u || rows > 65535u) return EINVAL;
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_col = (unsigned short)cols;
+    ws.ws_row = (unsigned short)rows;
+    if (ioctl(fd, TIOCSWINSZ, &ws) < 0) return errno;
+    return 0;
+}
+
 int32_t osh_sys_pty_open(int32_t *out_master, int32_t *out_slave) {
     if (out_master == NULL || out_slave == NULL) return EINVAL;
     *out_master = -1;

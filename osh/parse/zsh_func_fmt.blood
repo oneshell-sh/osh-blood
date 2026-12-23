@@ -357,6 +357,81 @@ priv fn try_emit_zsh_anon_block(
     .Some(cj + 3)
 }
 
+priv fn is_zsh_close_brace_line(s: [u8]) -> bool {
+    let t = strip_zsh_trailing_brace_semi(trim_ascii_ws(s))
+    osh.core.bytes_eq(trim_ascii_ws(t), "}")
+}
+
+/// Reconstructs `{ <try_body> } always { <always_body> }` from desugared
+/// `__osh_try_rc_N=$?` wrapper blocks (`A01grammar #58`).
+priv fn try_emit_zsh_always_block(lines: Vec<osh.core.ByteStr>, i: u64, mut out: osh.core.ByteStr, indent: u32) -> Option<u64> {
+    if i + 5 >= lines.len() { return .None }
+    if !osh.core.bytes_eq(lines[i].as_slice(), "{") { return .None }
+    let j = i + 1
+    let try_lines: Vec<osh.core.ByteStr> = []
+    let t0 = lines[j].as_slice()
+    if t0.len >= 2 && t0[0] == '{' && (t0[1] == ' ' || t0[1] == '\t') {
+        let first = trim_ascii_ws(t0[1..t0.len])
+        if first.len > 0 { try_lines.push(osh.core.ByteStr.from_bytes(first)) }
+        j += 1
+        while j < lines.len() && !osh.core.bytes_eq(lines[j].as_slice(), "}") {
+            try_lines.push(lines[j].clone()); j += 1
+        }
+    } else if osh.core.bytes_eq(t0, "{") {
+        j += 1
+        while j < lines.len() && !osh.core.bytes_eq(lines[j].as_slice(), "}") {
+            try_lines.push(lines[j].clone()); j += 1
+        }
+    } else { return .None }
+    if j + 3 >= lines.len() || !is_zsh_close_brace_line(lines[j].as_slice()) { return .None }
+    j += 1
+    let rcs = trim_ascii_ws(lines[j].as_slice())
+    if !bytes_starts_with(rcs, "__osh_try_rc_") || !bytes_ends_with(rcs, "=$?") { return .None }
+    let rc_var = rcs[0..rcs.len - 3]
+    j += 1
+    let alw_lines: Vec<osh.core.ByteStr> = []
+    let a0 = lines[j].as_slice()
+    if a0.len >= 2 && a0[0] == '{' && (a0[1] == ' ' || a0[1] == '\t') {
+        let first = trim_ascii_ws(a0[1..a0.len])
+        if first.len > 0 { alw_lines.push(osh.core.ByteStr.from_bytes(first)) }
+        j += 1
+        while j < lines.len() && !osh.core.bytes_eq(lines[j].as_slice(), "}") {
+            alw_lines.push(lines[j].clone()); j += 1
+        }
+    } else if osh.core.bytes_eq(a0, "{") {
+        j += 1
+        while j < lines.len() && !osh.core.bytes_eq(lines[j].as_slice(), "}") {
+            alw_lines.push(lines[j].clone()); j += 1
+        }
+    } else { return .None }
+    if j + 2 >= lines.len() || !is_zsh_close_brace_line(lines[j].as_slice()) { return .None }
+    j += 1
+    let exs = trim_ascii_ws(lines[j].as_slice())
+    let want_ex = osh.core.ByteStr.from_str("(exit $$")
+    want_ex.push_slice(rc_var)
+    want_ex.push_byte(')')
+    if !osh.core.bytes_eq(exs, want_ex.as_slice()) { return .None }
+    j += 1
+    if !is_zsh_close_brace_line(lines[j].as_slice()) { return .None }
+    push_tabs(mut out, indent)
+    out.push_str("{\n")
+    for tl in try_lines {
+        push_tabs(mut out, indent + 1u32)
+        out.push_other(zsh_rewrite_redir_line(strip_zsh_trailing_brace_semi(tl.as_slice())))
+        out.push_byte('\n')
+    }
+    push_tabs(mut out, indent)
+    out.push_str("} always {\n")
+    for al in alw_lines {
+        push_tabs(mut out, indent + 1u32)
+        out.push_other(zsh_rewrite_redir_line(strip_zsh_trailing_brace_semi(al.as_slice())))
+        out.push_byte('\n')
+    }
+    push_tabs(mut out, indent)
+    out.push_str("}\n")
+    .Some(j + 1)
+}
+
 /// Formats a captured function compound body to match Zsh `which`/`typeset -f`.
 pub fn zsh_format_func_body_src(raw: [u8]) -> osh.core.ByteStr {
     let trimmed = trim_ascii_ws(raw)
@@ -386,6 +461,9 @@ pub fn zsh_format_func_body_src(raw: [u8]) -> osh.core.ByteStr {
         if try_emit_zsh_anon_block(lines, i, mut out, indent) is .Some(next_i) {
             i = next_i; continue
         }
+        if try_emit_zsh_always_block(lines, i, mut out, indent) is .Some(next_i) {
+            i = next_i; continue
+        }
         let ls = lines[i].as_slice()
         if func_line_dedent_before(ls) && indent > 1u32 { indent -= 1u32 }
         if is_kw_line(ls, "esac") && case_expect_pat.len() > 0 {
@@ -413,6 +491,22 @@ pub fn zsh_format_func_body_src(raw: [u8]) -> osh.core.ByteStr {
                 }
                 let last_idx = case_expect_pat.len() - 1
                 case_expect_pat[last_idx] = false
+            }
+        }
+        if ls.len >= 4 && ls[0] == '(' && (ls[1] == ' ' || ls[1] == '\t') && ls[ls.len - 1] == ')' {
+            if find_matching_delim(ls, '(', ')') is .Some(cp) && cp + 1 == ls.len {
+                let inner = strip_zsh_trailing_brace_semi(trim_ascii_ws(ls[1..cp]))
+                if inner.len > 0 && inner[inner.len - 1] == ';' {
+                    inner = trim_ascii_ws(inner[0..inner.len - 1])
+                }
+                push_tabs(mut out, indent)
+                out.push_str("(\n")
+                push_tabs(mut out, indent + 1u32)
+                out.push_other(zsh_rewrite_redir_line(inner))
+                out.push_byte('\n')
+                push_tabs(mut out, indent)
+                out.push_str(")\n")
+                i += 1; continue
             }
         }
         push_tabs(mut out, indent)
