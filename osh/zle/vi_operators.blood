@@ -1,0 +1,234 @@
+namespace osh.zle
+
+/// Target motion or text object consumed by a Vi operator-pending command.
+@derive(Copy, Eq, Show)
+pub enum ViOpTarget {
+    Word(bool)
+    EndOfLine
+    StartOfLine
+    FirstNonBlank
+    WholeLine
+    TextObj(bool, u8)
+}
+
+/// Parsed Vi operator-pending command (e.g. `2dw`, `c0`, `dd`, `di"`, `ci(`).
+@derive(Copy, Eq, Show)
+pub struct ViOperatorCmd {
+    pub op: ViOperator
+    pub count: u64
+    pub target: ViOpTarget
+}
+
+priv fn vo_is_valid_textobj(b: u8) -> bool {
+    b == 'w' || b == 'W' || b == '"' || b == '\'' || b == '`'
+        || b == '(' || b == ')' || b == 'b'
+        || b == '[' || b == ']'
+        || b == '{' || b == '}' || b == 'B'
+}
+
+priv fn vo_parse_op(b: u8) -> Option<ViOperator> {
+    if b == 'd' { .Some(.Delete) }
+    else if b == 'c' { .Some(.Change) }
+    else if b == 'y' { .Some(.Yank) }
+    else { .None }
+}
+
+/// Parses a complete Vi operator-pending sequence (optional count `1..999`, operator
+/// `d`/`c`/`y`, and motion/line/text-object target).
+pub fn parse_vi_operator_seq(seq: [u8]) -> Option<ViOperatorCmd> {
+    if seq.len < 2u64 { return .None }
+    let i = 0u64
+    let count = 0u64
+    let saw_count = false
+    while i < seq.len && seq[i] >= '0' && seq[i] <= '9' {
+        if !saw_count && seq[i] == '0' {
+            return .None
+        }
+        saw_count = true
+        count = count * 10u64 + (seq[i] - '0').to_u64()
+        if count > 999u64 { count = 999u64 }
+        i += 1u64
+    }
+    let eff_count = if saw_count { count } else { 1u64 }
+    if i >= seq.len { return .None }
+    let op_byte = seq[i]
+    let op = match vo_parse_op(op_byte) {
+        .Some(o) => o,
+        .None => return .None,
+    }
+    i += 1u64
+    if i >= seq.len { return .None }
+    let t = seq[i]
+    if t == op_byte && i + 1u64 == seq.len {
+        return .Some(ViOperatorCmd { op, count: eff_count, target: .WholeLine })
+    }
+    if (t == 'i' || t == 'a') && i + 2u64 == seq.len {
+        let obj = seq[i + 1u64]
+        if vo_is_valid_textobj(obj) {
+            return .Some(ViOperatorCmd { op, count: eff_count, target: .TextObj(t == 'i', obj) })
+        }
+        return .None
+    }
+    if i + 1u64 != seq.len {
+        return .None
+    }
+    let target: ViOpTarget = if t == 'w' { .Word(false) }
+    else if t == 'W' { .Word(true) }
+    else if t == '$' { .EndOfLine }
+    else if t == '0' { .StartOfLine }
+    else if t == '^' { .FirstNonBlank }
+    else { return .None }
+    .Some(ViOperatorCmd { op, count: eff_count, target })
+}
+
+priv fn vo_slice_bytes(bytes: Vec<u8>, start: u64, end: u64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let lo = if start > bytes.len() { bytes.len() } else { start }
+    let hi = if end > bytes.len() { bytes.len() } else { end }
+    let i = lo
+    while i < hi {
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn vo_first_non_blank(bytes: [u8], ls: u64, le: u64) -> u64 {
+    let p = ls
+    while p < le && (bytes[p] == ' ' || bytes[p] == '\t') {
+        p += 1u64
+    }
+    p
+}
+
+priv fn vo_record_op(mut e: ZleEditor, op: ViOperator, captured: [u8]) {
+    if captured.len == 0u64 {
+        e.registers.clear_selected()
+        return
+    }
+    if op == .Yank {
+        e.registers.record_yank(captured)
+    } else {
+        e.registers.record_delete(captured)
+    }
+    e.kill_ring.push(captured)
+}
+
+priv fn vo_exec_whole_line(mut e: ZleEditor, op: ViOperator) -> bool {
+    if op == .Yank {
+        return vi_yank_line_into_register(mut e.registers, mut e.kill_ring, e.buf)
+    }
+    let bs = e.buf.text_str()
+    let bslice = bs.as_slice()
+    let ls = line_start_at(bslice, e.buf.cursor)
+    let le = line_end_at(bslice, e.buf.cursor)
+    if op == .Change {
+        let cap = vo_slice_bytes(e.buf.bytes, ls, le)
+        let _ = apply_vi_operator(.Change, mut e.buf, ls, le)
+        vo_record_op(mut e, .Change, cap.as_slice())
+        return true
+    }
+    let del_end = if le < bslice.len && bslice[le] == '\n' { le + 1u64 } else { le }
+    let cap = vo_slice_bytes(e.buf.bytes, ls, del_end)
+    if cap.is_empty() { return false }
+    if del_end < bslice.len || ls == 0u64 {
+        let _ = apply_vi_operator(.Delete, mut e.buf, ls, del_end)
+    } else {
+        // Delete trailing line along with its preceding newline.
+        let _ = apply_vi_operator(.Delete, mut e.buf, ls - 1u64, del_end)
+        e.buf.cursor = line_start_at(e.buf.text_str().as_slice(), e.buf.cursor)
+    }
+    vo_record_op(mut e, .Delete, cap.as_slice())
+    true
+}
+
+/// Executes a parsed `ViOperatorCmd` atomically as one undo step, updating both
+/// `e.registers` and `e.kill_ring` and keeping display strictly inline.
+pub fn exec_vi_operator_cmd(mut e: ZleEditor, cmd: ViOperatorCmd) -> bool {
+    e.kill_ring.reset_yank()
+    let pre_text = e.buf.text_str()
+    let saved_auto = e.undo_ring.auto_undo
+    if cmd.op != .Yank && saved_auto && e.undo_ring.len() == 0u64 {
+        e.undo_ring.record(e.buf)
+    }
+    e.undo_ring.auto_undo = false
+    let ok = false
+    match cmd.target {
+        .WholeLine => {
+            ok = vo_exec_whole_line(mut e, cmd.op)
+        },
+        .TextObj(inner, obj) => {
+            let res = e.registers.apply_text_obj_op(cmd.op, mut e.buf, inner, obj)
+            e.registers.sync_to_kill_ring(mut e.kill_ring)
+            ok = res.mutated || (cmd.op == .Yank && e.registers.get('0') is .Some(_))
+        },
+        .Word(big) => {
+            let start = e.buf.cursor
+            let end = start
+            let step = 0u64
+            while step < cmd.count {
+                let next_end = vi_motion_w_end(e.buf.bytes, end, big, cmd.op == .Change)
+                if next_end == end { break }
+                end = next_end
+                step += 1u64
+            }
+            if end > start {
+                let cap = vo_slice_bytes(e.buf.bytes, start, end)
+                let res = apply_vi_operator(cmd.op, mut e.buf, start, end)
+                vo_record_op(mut e, cmd.op, cap.as_slice())
+                ok = res.mutated || cmd.op == .Yank
+            }
+        },
+        .EndOfLine => {
+            let bs = e.buf.text_str()
+            let le = line_end_at(bs.as_slice(), e.buf.cursor)
+            let start = e.buf.cursor
+            if le > start {
+                let cap = vo_slice_bytes(e.buf.bytes, start, le)
+                let res = apply_vi_operator(cmd.op, mut e.buf, start, le)
+                vo_record_op(mut e, cmd.op, cap.as_slice())
+                ok = res.mutated || cmd.op == .Yank
+            }
+        },
+        .StartOfLine => {
+            let bs = e.buf.text_str()
+            let ls = line_start_at(bs.as_slice(), e.buf.cursor)
+            let end = e.buf.cursor
+            if end > ls {
+                let cap = vo_slice_bytes(e.buf.bytes, ls, end)
+                let res = apply_vi_operator(cmd.op, mut e.buf, ls, end)
+                vo_record_op(mut e, cmd.op, cap.as_slice())
+                ok = res.mutated || cmd.op == .Yank
+            }
+        },
+        .FirstNonBlank => {
+            let bs = e.buf.text_str()
+            let bslice = bs.as_slice()
+            let ls = line_start_at(bslice, e.buf.cursor)
+            let le = line_end_at(bslice, e.buf.cursor)
+            let nb = vo_first_non_blank(bslice, ls, le)
+            let lo = if nb < e.buf.cursor { nb } else { e.buf.cursor }
+            let hi = if nb < e.buf.cursor { e.buf.cursor } else { nb }
+            if hi > lo {
+                let cap = vo_slice_bytes(e.buf.bytes, lo, hi)
+                let res = apply_vi_operator(cmd.op, mut e.buf, lo, hi)
+                vo_record_op(mut e, cmd.op, cap.as_slice())
+                ok = res.mutated || cmd.op == .Yank
+            }
+        },
+    }
+    e.undo_ring.auto_undo = saved_auto
+    if cmd.op != .Yank && saved_auto && e.buf.text_str() != pre_text {
+        e.undo_ring.record(e.buf)
+    }
+    e.runtime.request_redisplay(.None)
+    ok
+}
+
+/// Parses and executes a raw Vi operator-pending sequence on `e`.
+pub fn exec_vi_operator_seq(mut e: ZleEditor, seq: [u8]) -> bool {
+    match parse_vi_operator_seq(seq) {
+        .Some(cmd) => exec_vi_operator_cmd(mut e, cmd),
+        .None => false,
+    }
+}

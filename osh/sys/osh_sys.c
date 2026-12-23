@@ -73,11 +73,17 @@ static char **osh_environ(void) { return environ; }
 
 /* Signal state: async-signal-safe bitmask for signals 1..63. */
 static _Atomic uint64_t g_pending_signals = 0;
+static _Atomic uint64_t g_sigchld_count = 0;
 
 static void osh_signal_handler(int sig) {
     if (sig >= 1 && sig <= 63) {
         int saved = errno;
         atomic_fetch_or_explicit(&g_pending_signals, (uint64_t)1 << (sig - 1), memory_order_release);
+#ifdef SIGCHLD
+        if (sig == SIGCHLD) {
+            atomic_fetch_add_explicit(&g_sigchld_count, 1u, memory_order_release);
+        }
+#endif
         errno = saved;
     }
 }
@@ -747,6 +753,15 @@ uint64_t osh_sys_signal_take_pending(void) {
 
 void osh_sys_signal_clear_pending(void) {
     atomic_store_explicit(&g_pending_signals, 0, memory_order_release);
+    atomic_store_explicit(&g_sigchld_count, 0, memory_order_release);
+}
+
+uint64_t osh_sys_take_sigchld_count(void) {
+    return atomic_exchange_explicit(&g_sigchld_count, 0, memory_order_acq_rel);
+}
+
+void osh_sys_clear_sigchld_count(void) {
+    atomic_store_explicit(&g_sigchld_count, 0, memory_order_release);
 }
 
 uint64_t osh_sys_signal_pending_addr(void) {
