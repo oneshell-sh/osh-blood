@@ -249,27 +249,14 @@ pub fn run_builtin_with_redirs(
     let args: Vec<osh.core.ByteStr> = []
     for i in 1..argv.len() { args.push(argv[i].clone()) }
     // Apply prefix assignments (persist for special builtins, restore for regular ones).
-    let persist_env = osh.builtins.is_special_builtin(bk) && (!is_exec || st.core.options.posix)
+    let persist_env = (osh.builtins.is_special_builtin(bk) && (!is_exec || st.core.options.posix))
+        || ((st.core.options.dialect is .Bash) && (bk is .Declare) && has_declare_export_flag(args))
     let has_extra = extra_env.len() > 0
     let saved_env: Vec<TempEnvSaved> = if has_extra { apply_temp_env_ex(extra_env, persist_env, mut st) } else { [] }
     let is_zsh_cd = st.core.options.dialect is .Zsh && (bk is .Cd | .Pushd | .Popd)
     let is_cd_q = is_zsh_cd && args.len() > 0u64 && args[0].eq_str("-q")
     let outcome = osh.builtins.run_builtin(bk, args, mut st)
-    if (st.core.options.dialect is .Zsh) && (st.session.zsh.pending_emulate_eval is .Some(_)) {
-        if std.mem.replace(mut st.session.zsh.pending_emulate_eval, .None) is .Some((ecmd, saved_opts)) {
-            let pre_fns: Set<osh.core.ByteStr> = Set.new()
-            for fk in st.core.functions.keys_view() { pre_fns.insert(fk.clone()) }
-            let sticky_snap = clone_zsh_opts_map(st.session.zsh.zsh_opts)
-            let erc = eval_script(mut st, ecmd.as_slice())
-            for fk in st.core.functions.keys_view() {
-                if !pre_fns.contains(fk) {
-                    st.session.zsh.sticky_func_opts.insert(fk.clone(), clone_zsh_opts_map(sticky_snap))
-                }
-            }
-            st.session.zsh.zsh_opts = move saved_opts
-            st.core.last_status = erc
-        }
-    }
+    eval_pending_emulate_eval(mut st)
     if is_zsh_cd && !is_cd_q && (outcome is .Done(0u8)) { run_zsh_hook(mut st, "chpwd", []) }
     st.session.decl_quoted_assign_mask = 0u64
     st.session.decl_cmd_is_typeset = false
@@ -281,6 +268,10 @@ pub fn run_builtin_with_redirs(
     let cf: Option<osh.builtins.ControlFlow> = match outcome {
         .Done(code) => {
             st.core.last_status = code
+            if code != 0u8 && (st.core.options.dialect is .Zsh) && (bk is .Break | .Continue) {
+                if f2 is .Some(fr) { fr.restore(mut st) }
+                return .Some(.Return(code))
+            }
             if code != 0u8 && osh.builtins.is_special_builtin(bk) && !under_command && !st.core.options.interactive {
                 match bk {
                     .Set | .Unset | .Trap | .Shift | .Export | .Readonly => {
@@ -295,7 +286,16 @@ pub fn run_builtin_with_redirs(
             }
             .None
         },
-        .Control(ctrl) => .Some(ctrl),
+        .Control(ctrl) => {
+            if (bk is .Exit) && (st.core.options.dialect is .Bash) && !st.core.options.posix {
+                if ctrl is .Exit(2u8) && has_non_numeric_exit_arg(args) {
+                    st.core.last_status = 2u8
+                    if f2 is .Some(fr) { fr.restore(mut st) }
+                    return .None
+                }
+            }
+            .Some(ctrl)
+        },
         .NeedEval(src) => {
             let expanded = expand_aliases_in_source(src.as_slice(), st)
             let unit = try {
@@ -313,11 +313,7 @@ pub fn run_builtin_with_redirs(
                 },
             }
             if !st.core.options.noexec {
-                if (st.core.options.dialect is .Zsh) && unit.stmts[unit.root.idx()] is .Empty {
-                    st.core.last_status = 0u8
-                }
-                let chunk = compile_hir(unit, unit.root)
-                match exec_bytecode(unit, chunk, mut st) {
+                match exec_eval_unit(unit, mut st) {
                     .Some(.Exit(code)) => {
                         st.core.exit_requested = .Some(code)
                         st.core.last_status = code
@@ -464,7 +460,7 @@ pub fn run_builtin_with_redirs(
             .None
         },
         .NeedType { argv: targv } => {
-            st.core.last_status = exec_type_builtin(targv, st)
+            st.core.last_status = exec_type_builtin(targv, mut st)
             .None
         },
         .NeedArith(exprs) => {
@@ -551,16 +547,7 @@ pub fn run_function_with_redirs(
         if !is_anon { st.core.arg0 = argv[0].clone() }
     }
     let saved_zsh_exit = zsh_push_func_exit_trap(mut st)
-    let saved_sticky_opts: Option<Map<osh.core.ByteStr, bool>> = if st.core.options.dialect is .Zsh {
-        match st.session.zsh.sticky_func_opts.get_view(argv[0]) {
-            .Some(sopts) => {
-                let prev = clone_zsh_opts_map(st.session.zsh.zsh_opts)
-                st.session.zsh.zsh_opts = clone_zsh_opts_map(sopts)
-                .Some(move prev)
-            },
-            .None => .None,
-        }
-    } else { .None }
+    let saved_sticky_opts = apply_sticky_func_opts(argv[0], mut st)
     let eb = match entry_unit.stmts[entry_body.idx()] { .BraceGroup { body: inner, .. } => inner, _ => entry_body }
     if st.core.options.dialect is .Zsh && entry_unit.stmts[eb.idx()] is .Empty { st.core.last_status = 0u8 }
     let chunk = compile_hir(entry_unit, entry_body)

@@ -1,0 +1,155 @@
+namespace osh.builtins
+
+priv fn ztp_parse_uint(bs: [u8]) -> Option<u32> {
+    if bs.len == 0u64 { return .None }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] < '0' || bs[i] > '9' { return .None }
+        v = v * 10u64 + (bs[i] - '0').to_u64()
+        if v > 100000u64 { return .None }
+        i += 1u64
+    }
+    .Some(v.to_u32())
+}
+
+/// Handles Zsh `typeset`/`local`/`integer`/`float` `-L [N]`, `-LZ [N]`, `-R [N]`, `-Z [N]`.
+/// Returns `Some(rc)` when handled, or `None` when no justification flag is present.
+pub fn zsh_try_typeset_pad(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+    is_local: bool,
+    is_int_cmd: bool,
+) -> Option<u8> needs { osh.sys.FdIo } {
+    if st.core.options.dialect != .Zsh { return .None }
+    let has_l = false
+    let has_r = false
+    let has_z = false
+    let has_f = false
+    let has_g = false
+    let pad_width: u32 = 0u32
+    let fwd: Vec<osh.core.ByteStr> = []
+    if is_int_cmd { fwd.push(osh.core.ByteStr.from_str("-i")) }
+    let names: Vec<osh.core.ByteStr> = []
+    let in_opts = true
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if in_opts && a.eq_str("--") { in_opts = false; fwd.push(a.clone()); i += 1u64; continue }
+        let s = a.as_slice()
+        if in_opts && s.len >= 2u64 && s[0] == '-' {
+            let kept = osh.core.ByteStr.empty()
+            kept.push_byte('-')
+            let j: u64 = 1u64
+            let saw_pad = false
+            while j < s.len {
+                let ch = s[j]
+                if ch == 'L' || ch == 'R' || ch == 'Z' {
+                    saw_pad = true
+                    if ch == 'L' { has_l = true } else if ch == 'R' { has_r = true } else { has_z = true }
+                    if j + 1u64 < s.len {
+                        let dstart = j + 1u64
+                        let dend = dstart
+                        while dend < s.len && s[dend] >= '0' && s[dend] <= '9' { dend += 1u64 }
+                        if dend > dstart {
+                            if ztp_parse_uint(s[dstart..dend]) is .Some(w) { pad_width = w }
+                            j = dend
+                            continue
+                        }
+                    } else if i + 1u64 < args.len() {
+                        if ztp_parse_uint(args[i + 1u64].as_slice()) is .Some(w) {
+                            pad_width = w
+                            i += 1u64
+                        }
+                    }
+                    j += 1u64
+                    continue
+                }
+                if ch == 'F' || ch == 'E' {
+                    has_f = true
+                    kept.push_byte(ch)
+                    if j + 1u64 < s.len {
+                        let dstart = j + 1u64
+                        while dstart < s.len { kept.push_byte(s[dstart]); dstart += 1u64 }
+                        j = s.len
+                        break
+                    }
+                    if i + 1u64 < args.len() {
+                        if ztp_parse_uint(args[i + 1u64].as_slice()).is_some() {
+                            fwd.push(move kept)
+                            kept = osh.core.ByteStr.empty()
+                            kept.push_byte('-')
+                            i += 1u64
+                            fwd.push(args[i].clone())
+                            j = s.len
+                            break
+                        }
+                    }
+                    j += 1u64
+                    continue
+                }
+                if ch == 'g' { has_g = true }
+                if ch == 'i' && j + 1u64 == s.len && i + 1u64 < args.len() && ztp_parse_uint(args[i + 1u64].as_slice()).is_some() {
+                    i += 1u64
+                    kept.push_byte('i')
+                    j = s.len
+                    break
+                }
+                kept.push_byte(ch)
+                j += 1u64
+            }
+            if kept.len() > 1u64 {
+                if saw_pad { fwd.push(move kept) } else { fwd.push(move kept) }
+            }
+        } else {
+            in_opts = false
+            fwd.push(a.clone())
+            let nm = if a.find_byte('=', 0) is .Some(eq) { a.slice(0u64, eq) } else { a.clone() }
+            if osh.core.is_valid_name(nm.as_slice()) { names.push(move nm) }
+        }
+        i += 1u64
+    }
+    if !has_l && !has_r && !has_z { return .None }
+    let pad_mode: u8 = if has_l && has_z { 2u8 }
+        else if has_l { 1u8 }
+        else if has_r { 3u8 }
+        else { 4u8 }
+    let rc = if has_f {
+        builtin_float(fwd, mut st)
+    } else if is_local {
+        builtin_local(fwd, mut st)
+    } else if is_int_cmd {
+        builtin_integer(fwd, mut st)
+    } else {
+        builtin_declare(fwd, mut st)
+    }
+    if rc == 0u8 {
+        let cur_f = st.core.scopes.frames.len() - 1u64
+        let ni: u64 = 0u64
+        while ni < names.len() {
+            let nm = names[ni]
+            let target_f = if has_g { 0u64 } else {
+                if is_local || st.core.scopes.frames[cur_f].vars.get_view(nm).is_some() { cur_f }
+                else { find_var_frame(st, nm) }
+            }
+            if st.core.scopes.frames[target_f].vars.index_of_opt(nm) is .Some(slot) {
+                st.core.scopes.frames[target_f].vars.with_value_mut(slot) { mut cell =>
+                    cell.attrs.pad_mode = pad_mode
+                    cell.attrs.pad_width = pad_width
+                    if cell.attrs.is_set && !cell.attrs.indexed && !cell.attrs.assoc && pad_width > 0u32 {
+                        cell.value = osh.state.format_padded_scalar(cell.value.as_slice(), pad_mode, pad_width)
+                    }
+                }
+            } else {
+                st.core.scopes.frames[target_f].vars.insert(nm.clone(), osh.state.VarCell {
+                    value: osh.core.ByteStr.empty(),
+                    attrs: osh.state.VarAttrs { is_set: false, pad_mode, pad_width },
+                    indexed_elems: .None,
+                    assoc_elems: .None,
+                })
+            }
+            ni += 1u64
+        }
+    }
+    .Some(rc)
+}

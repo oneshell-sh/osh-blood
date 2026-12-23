@@ -14,8 +14,8 @@ pub enum ViPendingState {
     None
     Operator(ViOperator)
     OpTextObj(ViOperator, bool)
-    OpFind(ViOperator, bool)
-    MotionFind(bool)
+    OpFind(ViOperator, bool, bool)
+    MotionFind(bool, bool)
 }
 
 /// Result of feeding one key to the vi-mode operator/motion handler.
@@ -28,10 +28,14 @@ pub struct ViKeyResult {
 /// Pure non-FFI state for Zsh vi-mode text objects and motion operators.
 pub struct ViOpState {
     pub pending: ViPendingState
+    pub find_state: ViFindState
 }
 
 pub fn ViOpState.new() -> ViOpState {
-    ViOpState { pending: .None }
+    ViOpState {
+        pending: .None,
+        find_state: ViFindState.new(),
+    }
 }
 
 pub fn ViOpState.reset(mut s: ViOpState) {
@@ -151,7 +155,7 @@ priv fn vi_motion_caret(bytes: Vec<u8>) -> u64 {
     if p >= len { 0u64 } else { p }
 }
 
-priv fn decode_utf8_at(bytes: Vec<u8>, pos: u64) -> u32 {
+pub fn decode_utf8_at(bytes: Vec<u8>, pos: u64) -> u32 {
     let len = bytes.len()
     if pos >= len { return 0u32 }
     let b0 = bytes[pos].to_u32()
@@ -175,19 +179,7 @@ priv fn decode_utf8_at(bytes: Vec<u8>, pos: u64) -> u32 {
 }
 
 priv fn vi_find_forward(bytes: Vec<u8>, cur: u64, target_cp: u32, till: bool) -> Option<u64> {
-    let len = bytes.len()
-    if cur >= len { return .None }
-    let p = next_char_boundary(bytes, cur)
-    while p < len {
-        if decode_utf8_at(bytes, p) == target_cp {
-            if till {
-                return .Some(prev_char_boundary(bytes, p))
-            }
-            return .Some(p)
-        }
-        p = next_char_boundary(bytes, p)
-    }
-    .None
+    vi_find_char_pos(bytes, cur, target_cp, true, till)
 }
 
 priv fn vi_text_obj_word(bytes: Vec<u8>, cur: u64, inner: bool, big: bool) -> Option<(u64, u64)> {
@@ -368,8 +360,29 @@ priv fn handle_op_motion_key(op: ViOperator, mut s: ViOpState, mut buf: LineBuff
         .Char('y') => if op == .Yank { apply_vi_line_op(op, mut buf) } else { ViKeyResult { handled: true, mutated: false } },
         .Char('i') => { s.pending = .OpTextObj(op, true); ViKeyResult { handled: true, mutated: false } },
         .Char('a') => { s.pending = .OpTextObj(op, false); ViKeyResult { handled: true, mutated: false } },
-        .Char('f') => { s.pending = .OpFind(op, false); ViKeyResult { handled: true, mutated: false } },
-        .Char('t') => { s.pending = .OpFind(op, true); ViKeyResult { handled: true, mutated: false } },
+        .Char('f') => { s.pending = .OpFind(op, true, false); ViKeyResult { handled: true, mutated: false } },
+        .Char('F') => { s.pending = .OpFind(op, false, false); ViKeyResult { handled: true, mutated: false } },
+        .Char('t') => { s.pending = .OpFind(op, true, true); ViKeyResult { handled: true, mutated: false } },
+        .Char('T') => { s.pending = .OpFind(op, false, true); ViKeyResult { handled: true, mutated: false } },
+        .Char(';') => {
+            if s.find_state.last is .Some(rec) {
+                if vi_find_repeat(s.find_state, buf.bytes, cur, false) is .Some(pos) {
+                    let range = if rec.forward { (cur, next_char_boundary(buf.bytes, pos)) } else { (pos, cur) }
+                    return apply_vi_operator(op, mut buf, range.0, range.1)
+                }
+            }
+            ViKeyResult { handled: true, mutated: false }
+        },
+        .Char(',') => {
+            if s.find_state.last is .Some(rec) {
+                if vi_find_repeat(s.find_state, buf.bytes, cur, true) is .Some(pos) {
+                    let forward = !rec.forward
+                    let range = if forward { (cur, next_char_boundary(buf.bytes, pos)) } else { (pos, cur) }
+                    return apply_vi_operator(op, mut buf, range.0, range.1)
+                }
+            }
+            ViKeyResult { handled: true, mutated: false }
+        },
         .Char('w') => {
             let end = vi_motion_w_end(buf.bytes, cur, false, is_change)
             apply_vi_operator(op, mut buf, cur, end)
@@ -423,20 +436,21 @@ pub fn handle_vi_op_key(mut s: ViOpState, mut buf: LineBuffer, key: Key) -> ViKe
             s.pending = .None
             return handle_op_textobj_key(op, inner, mut buf, key)
         },
-        .OpFind(op, till) => {
+        .OpFind(op, forward, till) => {
             s.pending = .None
             if key is .Char(cp) {
-                if vi_find_forward(buf.bytes, buf.cursor, cp, till) is .Some(pos) {
-                    let end = next_char_boundary(buf.bytes, pos)
-                    return apply_vi_operator(op, mut buf, buf.cursor, end)
+                s.find_state.record(cp, forward, till)
+                if vi_find_op_range(buf.bytes, buf.cursor, cp, forward, till) is .Some((st, en)) {
+                    return apply_vi_operator(op, mut buf, st, en)
                 }
             }
             return ViKeyResult { handled: true, mutated: false }
         },
-        .MotionFind(till) => {
+        .MotionFind(forward, till) => {
             s.pending = .None
             if key is .Char(cp) {
-                if vi_find_forward(buf.bytes, buf.cursor, cp, till) is .Some(pos) {
+                s.find_state.record(cp, forward, till)
+                if vi_find_char_pos(buf.bytes, buf.cursor, cp, forward, till) is .Some(pos) {
                     buf.cursor = pos
                 }
             }
@@ -448,8 +462,22 @@ pub fn handle_vi_op_key(mut s: ViOpState, mut buf: LineBuffer, key: Key) -> ViKe
         .Char('d') => { s.pending = .Operator(.Delete); ViKeyResult { handled: true, mutated: false } },
         .Char('c') => { s.pending = .Operator(.Change); ViKeyResult { handled: true, mutated: false } },
         .Char('y') => { s.pending = .Operator(.Yank); ViKeyResult { handled: true, mutated: false } },
-        .Char('f') => { s.pending = .MotionFind(false); ViKeyResult { handled: true, mutated: false } },
-        .Char('t') => { s.pending = .MotionFind(true); ViKeyResult { handled: true, mutated: false } },
+        .Char('f') => { s.pending = .MotionFind(true, false); ViKeyResult { handled: true, mutated: false } },
+        .Char('F') => { s.pending = .MotionFind(false, false); ViKeyResult { handled: true, mutated: false } },
+        .Char('t') => { s.pending = .MotionFind(true, true); ViKeyResult { handled: true, mutated: false } },
+        .Char('T') => { s.pending = .MotionFind(false, true); ViKeyResult { handled: true, mutated: false } },
+        .Char(';') => {
+            if vi_find_repeat(s.find_state, buf.bytes, buf.cursor, false) is .Some(pos) {
+                buf.cursor = pos
+            }
+            ViKeyResult { handled: true, mutated: false }
+        },
+        .Char(',') => {
+            if vi_find_repeat(s.find_state, buf.bytes, buf.cursor, true) is .Some(pos) {
+                buf.cursor = pos
+            }
+            ViKeyResult { handled: true, mutated: false }
+        },
         .Char('W') => {
             let p = vi_motion_w_end(buf.bytes, buf.cursor, true, false)
             if p >= buf.bytes.len() && buf.bytes.len() > 0u64 {
