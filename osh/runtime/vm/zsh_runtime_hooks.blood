@@ -1,0 +1,387 @@
+namespace osh.vm
+
+/// Evaluates `zstyle -e` code strings (`reply=(...)`) when querying via `-s`/`-a`/`-b`/`-m`/`-t`/`-T`.
+pub fn try_run_zstyle_eval(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.BuiltinOutcome> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if args.len() < 3u64 { return .None }
+    let f = args[0]
+    if !(f.eq_str("-s") || f.eq_str("-a") || f.eq_str("-b") || f.eq_str("-m") || f.eq_str("-t") || f.eq_str("-T")) {
+        return .None
+    }
+    let .Some(code) = osh.builtins.zstyle_eval_code(st, args[1].as_slice(), args[2].as_slice()) else {
+        return .None
+    }
+    let rk = osh.core.ByteStr.from_str("reply")
+    let saved_cell: Option<osh.state.VarCell> = match st.core.scopes.lookup_cell(rk) {
+        .Some(c) => .Some(c.to_owned()),
+        .None => .None,
+    }
+    let _ = try { st.core.scopes.set_indexed_array(rk.clone(), [], false, false)? } catch { _ => () }
+    let _ = eval_script_cf(mut st, code.as_slice())
+    let reply_vals: Vec<osh.core.ByteStr> = []
+    if st.core.scopes.lookup_cell(rk) is .Some(rc) {
+        if rc.attrs.indexed {
+            let max_idx: i64 = -1i64
+            for k in st.core.scopes.array_keys(rk) {
+                if (try { std.num.parse_i64(k.to_str_lossy())? }).ok() is .Some(kv) && kv > max_idx { max_idx = kv }
+            }
+            if max_idx >= 0i64 {
+                for idx in 0i64..=max_idx {
+                    reply_vals.push(st.core.scopes.get_indexed_elem(rk, idx) ?? osh.core.ByteStr.empty())
+                }
+            }
+        } else if rc.attrs.is_set {
+            reply_vals.push(rc.value.clone())
+        }
+    }
+    match saved_cell {
+        .Some(old) => {
+            let fi = st.core.scopes.frames.len()
+            if fi > 0u64 { st.core.scopes.frames[fi - 1u64].vars.insert(rk, move old) }
+        },
+        .None => { let _ = try { st.core.scopes.unset_var(rk)? } catch { _ => () } },
+    }
+    .Some(.Done(osh.builtins.builtin_zstyle_eval_apply(args, mut st, reply_vals)))
+}
+
+/// Runs `$HOME/.bash_logout` and exits for Bash login shells invoked with `--login` / `-l`.
+pub fn try_run_bash_logout(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.BuiltinOutcome> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Bash) || (st.core.shopt.extra_bits & (1u64 << 37u64)) == 0u64 {
+        return .None
+    }
+    let exit_code: u8 = if args.len() > 0u64 {
+        let idx: u64 = if args[0].eq_str("--") { 1u64 } else { 0u64 }
+        if idx < args.len() {
+            let .Some(v) = (try { std.num.parse_i64(args[idx].to_str_lossy().trim())? }).ok() else {
+                return .None
+            }
+            (v & 255i64).to_u8()
+        } else {
+            st.core.last_status
+        }
+    } else {
+        st.core.last_status
+    }
+    if st.core.scopes.get_str("HOME") is .Some(home) {
+        let p = home.clone()
+        p.push_str("/.bash_logout")
+        if (try { osh.sys.FdIo.open(p.as_slice(), osh.sys.O_RDONLY, 0u32)? }).ok() is .Some(fd) {
+            let content = try { osh.sys.read_all(fd)? } catch { _ => osh.core.ByteStr.empty() }
+            let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+            if !content.is_empty() {
+                let _ = eval_script_cf(mut st, content.as_slice())
+            }
+        }
+    }
+    st.core.last_status = exit_code
+    st.core.exit_requested = .Some(exit_code)
+    .Some(.Control(.Exit(exit_code)))
+}
+
+/// When `wait` returns `127` due to a trapped signal (`EINTR`), consumes pending signals,
+/// dispatches their trap actions, and returns `128 + sig` (or `.None` if no signal was pending).
+pub fn try_dispatch_wait_interrupt_trap(
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.BuiltinOutcome> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let mask = osh.sys.SignalOps.take_pending()
+    if mask == 0u64 { return .None }
+    let wait_status: u8 = 127u8
+    let out_cf: Option<osh.builtins.ControlFlow> = .None
+    for sig in 1..=63 {
+        let bit = 1u64 << (sig - 1)
+        if (mask & bit) != 0u64 {
+            wait_status = (128 + sig).to_u8()
+            st.core.last_status = wait_status
+            let act_opt: Option<osh.core.ByteStr> = match st.core.traps.get_view(sig.to_i32()) {
+                .Some(a) if !a.is_empty() => .Some(osh.core.ByteStr.from_bytes(a.as_slice())),
+                _ => .None,
+            }
+            if act_opt is .Some(action) {
+                let saved_trapsig = st.core.scopes.get_str("BASH_TRAPSIG")
+                let sig_bs = osh.core.ByteStr.empty()
+                sig_bs.push_i64(sig.to_i64())
+                let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("BASH_TRAPSIG"), move sig_bs, false)? } catch { _ => () }
+                let cf = eval_script_cf(mut st, action.as_slice())
+                match saved_trapsig {
+                    .Some(prev) => {
+                        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("BASH_TRAPSIG"), move prev, false)? } catch { _ => () }
+                    },
+                    .None => {
+                        let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("BASH_TRAPSIG"))? } catch { _ => () }
+                    },
+                }
+                if cf is .Some(_) {
+                    out_cf = cf
+                    break
+                }
+            }
+        }
+    }
+    match out_cf {
+        .Some(cf) => .Some(.Control(cf)),
+        .None => {
+            st.core.last_status = wait_status
+            .Some(.Done(wait_status))
+        },
+    }
+}
+
+/// Returns `true` when `raw` contains an exponent float literal without a decimal point (`1e5`, `1e500`, `2E-3`).
+pub fn zsh_arith_has_sci_lit(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i + 2u64 < raw.len {
+        let c = raw[i]
+        if c >= '0' && c <= '9' {
+            let is_hex = (i > 0u64 && (raw[i - 1u64] == 'x' || raw[i - 1u64] == 'X'))
+            let j = i + 1u64
+            while j < raw.len && raw[j] >= '0' && raw[j] <= '9' { j += 1u64 }
+            if !is_hex && j + 1u64 < raw.len && (raw[j] == 'e' || raw[j] == 'E') {
+                let k = j + 1u64
+                if raw[k] == '+' || raw[k] == '-' { k += 1u64 }
+                if k < raw.len && raw[k] >= '0' && raw[k] <= '9' { return true }
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `raw` trap action text ends with a bare `return` (no argument)
+/// at top-level so POSIX interp 1602 uses the pre-trap exit status.
+pub fn trap_action_has_bare_return(u: osh.hir.HirUnit, sid: osh.hir.StmtId) -> bool {
+    match u.stmts[sid.idx()] {
+        .Simple { words, .. } if words.len() == 1u64 => {
+            if u.words[words[0].idx()].parts.len() == 1u64 {
+                match u.words[words[0].idx()].parts[0] {
+                    .Literal(bs) => bs.eq_str("return"),
+                    _ => false,
+                }
+            } else { false }
+        },
+        .List { items } if items.len() > 0u64 => {
+            trap_action_has_bare_return(u, items[items.len() - 1u64].stmt)
+        },
+        .AndOr { rhs, .. } => trap_action_has_bare_return(u, rhs),
+        _ => false,
+    }
+}
+
+/// Returns `+Inf` or `NaN` when `nm` is ASCII case-insensitive `"inf"` or `"nan"` (Zsh math).
+pub fn zsh_arith_is_inf_or_nan(nm: [u8]) -> Option<f64> {
+    if nm.len != 3u64 { return .None }
+    let a = if nm[0] >= 'A' && nm[0] <= 'Z' { nm[0] + 32u8 } else { nm[0] }
+    let b = if nm[1] >= 'A' && nm[1] <= 'Z' { nm[1] + 32u8 } else { nm[1] }
+    let c = if nm[2] >= 'A' && nm[2] <= 'Z' { nm[2] + 32u8 } else { nm[2] }
+    if a == 'i' && b == 'n' && c == 'f' { return .Some(1.0 / 0.0) }
+    if a == 'n' && b == 'a' && c == 'n' { return .Some(0.0 / 0.0) }
+    .None
+}
+
+/// Handles bare Zsh input redirections with no command (`<<<"..."`, `<file`),
+/// honoring `cshnullcmd` and defaulting `READNULLCMD` to `cat` (fixes `=(<<<"...")`).
+pub fn try_exec_zsh_nullcmd_in(
+    u: osh.hir.HirUnit,
+    redirs: Vec<osh.hir.RedirId>,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) || redirs.len() == 0u64 { return false }
+    let has_in = false
+    let has_out = false
+    for rid in redirs {
+        match u.redirs[rid.idx()].op {
+            .Read | .HereDoc { .. } | .HereString => has_in = true,
+            .Write | .Clobber | .Append | .WriteBoth | .AppendBoth => has_out = true,
+            _ => (),
+        }
+    }
+    if !has_in && !has_out { return false }
+    if has_out && !has_in {
+        match st.core.scopes.get_str("NULLCMD") {
+            .None => {
+                osh.sys.write_stderr("${diag_line_prefix(st)}redirection with no command\n")
+                st.core.last_status = 1u8
+                return true
+            },
+            .Some(nc) if nc.is_empty() => {
+                osh.sys.write_stderr("${diag_line_prefix(st)}redirection with no command\n")
+                st.core.last_status = 1u8
+                return true
+            },
+            .Some(nc) if nc.eq_str(":") => {
+                let (rok, fopt) = apply_redirs(u, redirs, mut st, .Some(SavedFdFrame.new()))
+                if fopt is .Some(fr) { fr.restore(mut st) }
+                st.core.last_status = if rok { 0u8 } else { 1u8 }
+                return true
+            },
+            _ => return false,
+        }
+    }
+    if has_in && !has_out && st.core.scopes.get_str("NULLCMD") is .None {
+        osh.sys.write_stderr("${diag_line_prefix(st)}redirection with no command\n")
+        st.core.last_status = 1u8
+        return true
+    }
+    if !has_in || has_out { return false }
+    if st.session.zsh.get_opt("cshnullcmd") {
+        osh.sys.write_stderr("${diag_line_prefix(st)}redirection with no command\n")
+        st.core.last_status = 1u8
+        return true
+    }
+    let (rok, fopt) = apply_redirs(u, redirs, mut st, .Some(SavedFdFrame.new()))
+    if !rok {
+        if fopt is .Some(fr) { fr.restore(mut st) }
+        st.core.last_status = 1u8
+        return true
+    }
+    let data = try { osh.sys.read_all(0)? } catch { _ => osh.core.ByteStr.empty() }
+    let bs = data.as_slice()
+    if bs.len > 0u64 {
+        let _ = try { osh.sys.write_all(1, bs)? } catch { _ => () }
+    }
+    if fopt is .Some(fr) { fr.restore(mut st) }
+    st.core.last_status = 0u8
+    true
+}
+
+/// Resolves one bound of a Zsh array slice assignment (`array[lo,hi]=(...)`),
+/// supporting `(r)`/`(R)`/`(i)`/`(I)` pattern subscripts (miss yields `len+1` / `0`).
+pub fn resolve_zsh_splice_bound(
+    part: [u8],
+    old: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> i64 {
+    if part.len >= 3u64 && part[0] == '(' && part[2] == ')' {
+        let fc = part[1]
+        if fc == 'r' || fc == 'R' || fc == 'i' || fc == 'I' {
+            let pat = part[3u64..part.len]
+            let is_rev = fc == 'R' || fc == 'I'
+            let n = old.len()
+            if n == 0u64 { return if is_rev { 0i64 } else { 1i64 } }
+            let matcher = osh.pattern.compile_raw(pat)
+            if is_rev {
+                let k = n
+                while k > 0u64 {
+                    k -= 1u64
+                    if osh.pattern.glob_match(matcher, old[k].as_slice()) { return (k + 1u64).to_i64() }
+                }
+                return 0i64
+            } else {
+                for k in 0u64..n {
+                    if osh.pattern.glob_match(matcher, old[k].as_slice()) { return (k + 1u64).to_i64() }
+                }
+                return (n + 1u64).to_i64()
+            }
+        }
+    }
+    eval_cond_int(part, mut st)
+}
+
+/// Formats elapsed `real_us` according to Zsh `TIMEFMT` (`%E`, `%mE`, `%uE`, `%*E`, `%%`).
+pub fn format_zsh_timefmt(real_us: i64, bs: [u8]) -> osh.core.ByteStr {
+    let eff_us = if real_us < 0i64 { 0i64 } else { real_us }
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == '%' && i + 1u64 < bs.len {
+            let nxt = bs[i + 1u64]
+            if nxt == '%' {
+                out.push_byte('%'); i += 2u64; continue
+            }
+            if nxt == 'E' {
+                push_elapsed_2dp(mut out, eff_us, 2); out.push_byte('s'); i += 2u64; continue
+            }
+            if nxt == 'm' && i + 2u64 < bs.len && bs[i + 2u64] == 'E' {
+                out.push_i64(eff_us / 1000i64); out.push_str("ms"); i += 3u64; continue
+            }
+            if nxt == 'u' && i + 2u64 < bs.len && bs[i + 2u64] == 'E' {
+                out.push_i64(eff_us); out.push_str("us"); i += 3u64; continue
+            }
+            if nxt == '*' && i + 2u64 < bs.len && bs[i + 2u64] == 'E' {
+                push_elapsed_2dp(mut out, eff_us, 3); i += 3u64; continue
+            }
+            out.push_byte('%'); out.push_byte(nxt); i += 2u64; continue
+        }
+        out.push_byte(bs[i])
+        i += 1u64
+    }
+    if !out.is_empty() { out.push_byte('\n') }
+    move out
+}
+
+/// Inserts `_` digit-group separators into integer digits (right-to-left) after an optional sign/prefix.
+pub fn zsh_insert_group_underscores(raw: [u8], group: u64) -> osh.core.ByteStr {
+    if group == 0u64 { return osh.core.ByteStr.from_bytes(raw) }
+    let pfx_end: u64 = 0u64
+    if pfx_end < raw.len && raw[pfx_end] == '-' { pfx_end += 1u64 }
+    if pfx_end + 1u64 < raw.len && raw[pfx_end] == '0' && (raw[pfx_end + 1u64] == 'x' || raw[pfx_end + 1u64] == 'X') {
+        pfx_end += 2u64
+    } else {
+        let h = pfx_end
+        while h < raw.len && raw[h] >= '0' && raw[h] <= '9' { h += 1u64 }
+        if h < raw.len && raw[h] == '#' { pfx_end = h + 1u64 }
+    }
+    let digits = raw[pfx_end..raw.len]
+    if digits.len <= group { return osh.core.ByteStr.from_bytes(raw) }
+    let out = osh.core.ByteStr.from_bytes(raw[0u64..pfx_end])
+    for i in 0u64..digits.len {
+        let rem = digits.len - i
+        if i > 0u64 && (rem % group) == 0u64 { out.push_byte('_') }
+        out.push_byte(digits[i])
+    }
+    move out
+}
+
+/// Formats a float with `_` grouping in both integer (right-to-left) and fractional (left-to-right) parts.
+pub fn zsh_format_grouped_float(v: f64, group: u64) -> osh.core.ByteStr {
+    let base = format_zsh_f64_for_var(v, false)
+    let bs = base.as_slice()
+    if group == 0u64 || v != v || (v - v) != 0.0 { return move base }
+    match base.find_byte('.', 0u64) {
+        .None => zsh_insert_group_underscores(bs, group),
+        .Some(dot) => {
+            let out = zsh_insert_group_underscores(bs[0u64..dot], group)
+            out.push_byte('.')
+            let frac = bs[dot + 1u64..bs.len]
+            for i in 0u64..frac.len {
+                if i > 0u64 && (i % group) == 0u64 { out.push_byte('_') }
+                out.push_byte(frac[i])
+            }
+            move out
+        },
+    }
+}
+
+/// Rewrites integer octal literals (`077`) to decimal (`63`) under Zsh `OCTAL_ZEROES` for `f64` eval.
+pub fn zsh_rewrite_octal_lits(raw: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == '0' && (i == 0u64 || !osh.core.is_name_cont(raw[i - 1u64])) {
+            let j = i + 1u64
+            let is_oct = j < raw.len && raw[j] >= '0' && raw[j] <= '7'
+            if is_oct {
+                let acc: i64 = 0i64
+                while j < raw.len && raw[j] >= '0' && raw[j] <= '7' {
+                    acc = acc * 8i64 + (raw[j] - '0').to_i64()
+                    j += 1u64
+                }
+                let ok_end = j >= raw.len || (raw[j] != '.' && raw[j] != 'e' && raw[j] != 'E' && raw[j] != '8' && raw[j] != '9' && !osh.core.is_name_cont(raw[j]))
+                if ok_end {
+                    out.push_i64(acc)
+                    i = j
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    move out
+}
