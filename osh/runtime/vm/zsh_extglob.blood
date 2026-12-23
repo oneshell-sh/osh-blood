@@ -26,6 +26,7 @@ priv enum ZAtomKind {
     Group(u64),
     StartAnchor,
     EndAnchor,
+    NumRange(u64, u64, bool, bool),
 }
 
 priv struct ZAtom {
@@ -45,8 +46,37 @@ priv struct ZPatProg {
     nocase: bool
 }
 
+/// Parses Zsh `<n-m>`, `<n->`, `<-m>`, or `<->` numeric range glob starting at `pat[i] == '<'`.
+priv fn z_parse_numglob(pat: [u8], q: [bool], i: u64, end: u64) -> Option<(u64, u64, bool, bool, u64)> {
+    if i + 2u64 >= end || pat[i] != '<' || z_is_q(q, i) { return .None }
+    let j = i + 1u64
+    let lo: u64 = 0u64; let has_lo = false
+    while j < end && pat[j] >= '0' && pat[j] <= '9' && !z_is_q(q, j) {
+        lo = lo * 10u64 + (pat[j] - '0').to_u64(); has_lo = true; j += 1u64
+    }
+    if j >= end || pat[j] != '-' || z_is_q(q, j) { return .None }
+    j += 1u64
+    let hi: u64 = 0u64; let has_hi = false
+    while j < end && pat[j] >= '0' && pat[j] <= '9' && !z_is_q(q, j) {
+        hi = hi * 10u64 + (pat[j] - '0').to_u64(); has_hi = true; j += 1u64
+    }
+    if j >= end || pat[j] != '>' || z_is_q(q, j) { return .None }
+    .Some((lo, hi, has_lo, has_hi, j + 1u64))
+}
+
+/// Returns `true` if `pat` contains an unquoted Zsh numeric range glob `<n-m>` / `<->`.
+pub fn has_zsh_numglob(pat: [u8], q: [bool]) -> bool {
+    let i: u64 = 0u64
+    while i < pat.len {
+        if !z_is_q(q, i) && pat[i] == '\\' { i += 2u64; continue }
+        if !z_is_q(q, i) && pat[i] == '<' && z_parse_numglob(pat, q, i, pat.len).is_some() { return true }
+        i += 1u64
+    }
+    false
+}
+
 /// Returns `true` if `pat` contains any unquoted Zsh `EXTENDED_GLOB` metacharacter
-/// (`#`, `~`, `^`, or `(#...)` flag group).
+/// (`#`, `~`, `^`, `<n-m>`, or `(#...)` flag group).
 pub fn has_zsh_extglob_syntax(pat: [u8], q: [bool]) -> bool {
     let i: u64 = 0u64
     let in_br = false
@@ -58,6 +88,7 @@ pub fn has_zsh_extglob_syntax(pat: [u8], q: [bool]) -> bool {
         if !iq && b == ']' && in_br { in_br = false; i += 1u64; continue }
         if !iq && !in_br {
             if b == '#' || b == '~' || b == '^' { return true }
+            if b == '<' && z_parse_numglob(pat, q, i, pat.len).is_some() { return true }
             if b == '(' && i + 1u64 < pat.len && pat[i + 1u64] == '#' && !z_is_q(q, i + 1u64) {
                 return true
             }
@@ -204,6 +235,13 @@ priv fn z_compile_atoms(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, en
             atoms.push(ZAtom { kind: .Any, quant: qt, nocase: prog.nocase })
             i = ni
             continue
+        }
+        if !iq && b == '<' {
+            if z_parse_numglob(pat, q, i, end) is .Some((lo, hi, has_lo, has_hi, after)) {
+                atoms.push(ZAtom { kind: .NumRange(lo, hi, has_lo, has_hi), quant: .Once, nocase: false })
+                i = after
+                continue
+            }
         }
         if !iq && b == '[' {
             if z_parse_class(mut prog, pat, q, i + 1u64) is .Some((cid, after)) {
@@ -412,6 +450,18 @@ priv fn zm_match_atoms(mut m: ZMatcher, seq_id: u64, ai: u64, ti: u64, stop_ti: 
         .EndAnchor => {
             if ti == m.text.len() { ok = zm_match_atoms(mut m, seq_id, ai + 1u64, ti, stop_ti) }
         },
+        .NumRange(lo, hi, has_lo, has_hi) => {
+            let p = ti
+            while p < stop_ti && m.text[p] >= '0' && m.text[p] <= '9' { p += 1u64 }
+            while p > ti {
+                let v: u64 = 0u64
+                for d in ti..p { v = v * 10u64 + (m.text[d] - '0').to_u64() }
+                if (!has_lo || v >= lo) && (!has_hi || v <= hi) {
+                    if zm_match_atoms(mut m, seq_id, ai + 1u64, p, stop_ti) { ok = true; break }
+                }
+                p -= 1u64
+            }
+        },
         .WildStar => {
             let p = stop_ti
             while true {
@@ -475,7 +525,7 @@ pub fn zsh_glob_match_ext_full(
     text: [u8],
     extglob: bool,
 ) -> (bool, bool, bool, Vec<(osh.core.ByteStr, u64, u64)>) {
-    if !extglob || !has_zsh_extglob_syntax(pat, q) {
+    if !(extglob || has_zsh_numglob(pat, q)) || !has_zsh_extglob_syntax(pat, q) {
         return (zsh_glob_match_ext(pat, q, text), false, false, [])
     }
     let prog = ZPatProg {
@@ -557,7 +607,7 @@ priv fn walk_zsh_extglob_path(
     }
     let (sb, sq) = segs[idx]
     let is_last = idx + 1u64 == segs.len()
-    let has_m = has_glob_meta(sb.as_slice(), sq.view_of()) || has_zsh_extglob_syntax(sb.as_slice(), sq.view_of())
+    let has_m = has_glob_meta(sb.as_slice(), sq.view_of()) || has_zsh_extglob_syntax(sb.as_slice(), sq.view_of()) || has_zsh_numglob(sb.as_slice(), sq.view_of())
     if !has_m {
         let child = join_glob_path(prefix, is_abs, sb.as_slice())
         if is_last {

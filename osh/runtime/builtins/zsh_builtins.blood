@@ -161,6 +161,7 @@ pub fn builtin_emulate(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
     if has_mode {
         let prev_bang = st.session.zsh.get_opt("banghist")
         st.session.zsh.reset_for_emulate(mode)
+        if mode == "csh" { st.session.zsh.set_opt("cshnullglob", true) }
         if !reset_all && prev_bang { st.session.zsh.set_opt("banghist", true) }
         if reset_all { st.session.zsh.set_opt("banghist", false) }
         if local_opts { st.session.zsh.set_opt("localoptions", true); st.session.zsh.set_opt("localtraps", true) }
@@ -584,7 +585,12 @@ pub fn builtin_zle(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) ->
     let first = args[0]
     if first.eq_str("-N") && args.len() >= 2u64 {
         let wname = args[1].clone()
-        let fname = if args.len() >= 3u64 { args[2].clone() } else { args[1].clone() }
+        let raw_fn = if args.len() >= 3u64 { args[2].clone() } else { args[1].clone() }
+        let fname = if raw_fn.find_byte(':', 0).is_some() { move raw_fn } else {
+            let u = osh.core.ByteStr.from_str("user:")
+            u.push_other(raw_fn)
+            move u
+        }
         st.session.zsh.widgets.insert(move wname, move fname)
         return 0u8
     }
@@ -605,9 +611,9 @@ pub fn builtin_zle(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) ->
             if first.eq_str("-L") {
                 out.push_str("zle -N ")
                 out.push_other(k)
-                if st.session.zsh.widgets.get_view(k) is .Some(v) && !osh.core.bytes_eq(k.as_slice(), v.as_slice()) {
-                    out.push_byte(' ')
-                    out.push_other(v)
+                if st.session.zsh.widgets.get_view(k) is .Some(v) {
+                    let vn = if v.starts_with_bytes("user:") { v.slice(5u64, v.len()) } else { v.to_owned() }
+                    if !osh.core.bytes_eq(k.as_slice(), vn.as_slice()) { out.push_byte(' '); out.push_other(vn) }
                 }
             } else {
                 out.push_other(k)
@@ -653,4 +659,87 @@ pub fn builtin_compadd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
     let _ = args
     let _ = st
     0u8
+}
+
+priv fn which_expand_tabs(src: [u8], width: u64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    let at_indent = true
+    while i < src.len {
+        let b = src[i]
+        if at_indent && b == '\t' {
+            let k: u64 = 0u64
+            while k < width { out.push_byte(' '); k += 1u64 }
+        } else {
+            if b == '\n' { at_indent = true }
+            else if b != ' ' { at_indent = false }
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    move out
+}
+
+/// Zsh `which` builtin (`whence -c`, printing full function bodies with optional `-x N`).
+pub fn builtin_which(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let all_hits = false
+    let tab_width: Option<u64> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            let ch = s[j]
+            if ch == 'a' { all_hits = true }
+            else if ch == 'x' {
+                let w: u64 = 0u64
+                if j + 1u64 < s.len {
+                    let p: Option<u64> = try { std.num.parse_u64(std.text.from_utf8_lossy(s[j + 1u64..s.len]))? }
+                    if p is .Some(v) { w = v }
+                } else if idx + 1u64 < args.len() {
+                    idx += 1u64
+                    let p: Option<u64> = try { std.num.parse_u64(args[idx].to_str_lossy())? }
+                    if p is .Some(v) { w = v }
+                }
+                tab_width = .Some(w)
+                break
+            } else if ch == 'f' || ch == 'p' || ch == 's' || ch == 'm' || ch == 'w' || ch == 'c' || ch == 'v' {
+                ()
+            } else {
+                osh.sys.write_stderr("${zsh_err_pfx(st)}which: bad option: -${zsh_byte_str(ch)}\n")
+                return 1u8
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let name = args[idx]
+        if st.core.aliases.get_view(name).is_none() && st.core.functions.get_view(name) is .Some(fe) {
+            let out = osh.core.ByteStr.empty()
+            out.push_other(name)
+            out.push_str(" () ")
+            if !fe.body_src.is_empty() {
+                if tab_width is .Some(w) { out.push_other(which_expand_tabs(fe.body_src.as_slice(), w)) }
+                else { out.push_other(fe.body_src) }
+                if fe.body_src.byte_at(fe.body_src.len() - 1u64) != '\n' { out.push_byte('\n') }
+            } else {
+                out.push_str("{\n}\n")
+            }
+            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+            if all_hits {
+                let wargs: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("-ca"), osh.core.ByteStr.from_str("--"), name.clone()]
+                let _ = builtin_whence(wargs, st)
+            }
+        } else {
+            let wargs: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str(if all_hits { "-ca" } else { "-c" }), osh.core.ByteStr.from_str("--"), name.clone()]
+            if builtin_whence(wargs, st) != 0u8 { rc = 1u8 }
+        }
+        idx += 1u64
+    }
+    rc
 }

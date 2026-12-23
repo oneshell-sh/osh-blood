@@ -20,21 +20,46 @@ pub fn opts_maps_equal(a: Map<osh.core.ByteStr, bool>, b: Map<osh.core.ByteStr, 
     true
 }
 
+/// Saved state for sticky function emulation save/restore (`B07emulate #8`).
+pub struct SavedStickyOpts {
+    pub prev_opts: Map<osh.core.ByteStr, bool>
+    pub prev_active: Option<Map<osh.core.ByteStr, bool>>
+}
+
 /// Applies sticky function emulation options when entering a function.
-/// Skips save/restore if the active options already match `sticky_func_opts[fn_name]`.
+/// Compares against `active_sticky_opts` (not live `zsh_opts`) so calling a function
+/// with identical sticky emulation does not re-override local `setopt`/`unsetopt` changes.
 pub fn apply_sticky_func_opts(
     fn_name: osh.core.ByteStr,
     mut st: osh.state.ShellState,
-) -> Option<Map<osh.core.ByteStr, bool>> {
+) -> Option<SavedStickyOpts> {
     if !(st.core.options.dialect is .Zsh) { return .None }
     match st.session.zsh.sticky_func_opts.get_view(fn_name) {
         .Some(sopts) => {
-            if opts_maps_equal(st.session.zsh.zsh_opts, sopts) { return .None }
-            let prev = clone_zsh_opts_map(st.session.zsh.zsh_opts)
+            if st.session.zsh.active_sticky_opts is .Some(act) && opts_maps_equal(act, sopts) {
+                return .None
+            }
+            let prev_opts = clone_zsh_opts_map(st.session.zsh.zsh_opts)
+            let prev_active: Option<Map<osh.core.ByteStr, bool>> = match st.session.zsh.active_sticky_opts {
+                .Some(a) => .Some(clone_zsh_opts_map(a)),
+                .None => .None,
+            }
             st.session.zsh.zsh_opts = clone_zsh_opts_map(sopts)
-            .Some(move prev)
+            st.session.zsh.active_sticky_opts = .Some(clone_zsh_opts_map(sopts))
+            .Some(SavedStickyOpts { prev_opts, prev_active })
         },
         .None => .None,
+    }
+}
+
+/// Restores `zsh_opts` and `active_sticky_opts` after exiting a sticky function.
+pub fn restore_sticky_func_opts(saved: Option<SavedStickyOpts>, mut st: osh.state.ShellState) {
+    if saved is .Some(s) {
+        st.session.zsh.zsh_opts = clone_zsh_opts_map(s.prev_opts)
+        st.session.zsh.active_sticky_opts = match s.prev_active {
+            .Some(a) => .Some(clone_zsh_opts_map(a)),
+            .None => .None,
+        }
     }
 }
 
@@ -295,6 +320,11 @@ pub fn try_apply_zsh_scalar_sub_assign(
         j_raw = eval_array_index_checked(ss[cu + 1u64..ss.len], mut st) ?? return false
     } else {
         i_raw = eval_array_index_checked(ss, mut st) ?? return false
+        if !is_append && i_raw == 0i64 && !is_zsh_dynamic_assoc(name) && !st.session.zsh.get_opt("kshzerosubscript") && !st.session.zsh.get_opt("ksharrays") {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${name.to_str_lossy()}: assignment to invalid subscript range\n")
+            st.core.last_status = 1u8
+            return false
+        }
         j_raw = i_raw
     }
     let i1 = if i_raw < 0i64 { clen + 1i64 + i_raw } else { i_raw }
@@ -582,6 +612,43 @@ priv fn last_stmt_line_inner(u: osh.hir.HirUnit, sid: osh.hir.StmtId) -> u32 {
         .Case { arms, .. } if arms.len() > 0 => last_stmt_line_inner(u, u.case_arms[arms[arms.len() - 1u64].idx()].body),
         _ => 0u32,
     }
+}
+
+/// Resolves an executable relative to physical `$PWD` when `PATH` is unset in non-POSIX Bash.
+pub fn resolve_type_unset_path(cmd: [u8]) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    if cmd.len == 0u64 { return .None }
+    let cwd = try { osh.sys.FsOps.getcwd()? } catch { _ => return .None }
+    let cand = cwd
+    if cand.len() > 0u64 && cand.byte_at(cand.len() - 1u64) != '/' {
+        cand.push_byte('/')
+    }
+    cand.push_slice(cmd)
+    if osh.sys.FsOps.access(cand.as_slice(), osh.sys.X_OK) {
+        .Some(move cand)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` for Zsh dynamic associative parameters backed by runtime tables.
+pub fn is_zsh_dynamic_assoc(name: osh.core.ByteStr) -> bool {
+    name.eq_str("aliases") || name.eq_str("galiases") || name.eq_str("saliases")
+        || name.eq_str("dis_aliases") || name.eq_str("functions") || name.eq_str("dis_functions")
+        || name.eq_str("options") || name.eq_str("commands") || name.eq_str("parameters")
+        || name.eq_str("widgets") || name.eq_str("nameddirs") || name.eq_str("reswords")
+        || name.eq_str("builtins") || name.eq_str("userdirs") || name.eq_str("modules")
+        || name.eq_str("history") || name.eq_str("historywords") || name.eq_str("jobstates")
+        || name.eq_str("jobtexts") || name.eq_str("jobdirs") || name.eq_str("signals")
+}
+
+/// Rejects writing element `[0]` in Zsh when neither `kshzerosubscript` nor `ksharrays` is set.
+pub fn check_zsh_zero_sub_write(name: osh.core.ByteStr, iv: i64, is_append: bool, mut st: osh.state.ShellState) -> bool needs { osh.sys.FdIo } {
+    if !(st.core.options.dialect is .Zsh) || is_append || iv != 0i64 { return true }
+    if is_zsh_dynamic_assoc(name) { return true }
+    if st.session.zsh.get_opt("kshzerosubscript") || st.session.zsh.get_opt("ksharrays") { return true }
+    osh.sys.write_stderr("${diag_line_prefix(st)}${name.to_str_lossy()}: assignment to invalid subscript range\n")
+    st.core.last_status = 1u8
+    false
 }
 
 /// Returns the diagnostic line number for a compound-statement redirection failure.
