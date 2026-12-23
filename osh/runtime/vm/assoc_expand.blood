@@ -279,6 +279,7 @@ pub fn try_eval_zsh_assign_flag(
 /// Returns element count for Zsh arrays or dynamic associative params (`$#aliases`,
 /// `$#functions`, `$#commands`, `$#options`, `$#parameters`, `$#path`, `$#fpath`).
 pub fn zsh_dyn_or_array_len(st: osh.state.ShellState, name: osh.core.ByteStr) -> Option<u64> {
+    if zsh_is_argv_alias(st, name) { return .Some(st.core.scopes.current_pos_params().len()) }
     if zsh_is_dyn_assoc_name(name) && st.core.scopes.lookup_cell(name).is_none() {
         let m = zsh_dyn_assoc_map(st, name)?
         return .Some(m.len())
@@ -530,19 +531,79 @@ pub fn split_zsh_name_sub(raw: [u8]) -> Option<(osh.core.ByteStr, Option<osh.cor
     .Some((move name, .Some(osh.core.ByteStr.from_bytes(raw[i + 1u64..raw.len - 1u64]))))
 }
 
+/// Evaluates Zsh `${~foo+"$foo"}` / `${~foo:+"$foo"}` returning an unquoted value for globbing.
+pub fn eval_zsh_tilde_alt(body: [u8], mut st: osh.state.ShellState) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    if body.len < 4u64 || body[0] != '~' { return .None }
+    let i: u64 = 1u64
+    while i < body.len && osh.core.is_name_cont(body[i]) { i += 1u64 }
+    if i <= 1u64 || i >= body.len { return .None }
+    let colon = body[i] == ':'
+    let op_i = if colon { i + 1u64 } else { i }
+    if op_i >= body.len || body[op_i] != '+' { return .None }
+    let name = osh.core.ByteStr.from_bytes(body[1..i])
+    let val = lookup_param(mut st, name)
+    let ok = match val { .Some(v) => !colon || !v.is_empty(), .None => false }
+    if !ok { return .Some(osh.core.ByteStr.empty()) }
+    let rhs = body[op_i + 1u64..body.len]
+    let unq = if rhs.len >= 2u64 && ((rhs[0] == '"' && rhs[rhs.len - 1u64] == '"') || (rhs[0] == '\'' && rhs[rhs.len - 1u64] == '\'')) {
+        rhs[1..rhs.len - 1u64]
+    } else { rhs }
+    .Some(zsh_expand_vars_simple(unq, st))
+}
+
+/// Evaluates Zsh `${arr:|mod}` / `${arr:*mod}` honoring double-quote array joining (`D04parameter #24`).
+pub fn eval_zsh_filter_dquote(raw_body: [u8], in_dquote: bool, st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> {
+    let flags = ZshParamFlags {}
+    let idx: u64 = 0u64
+    if raw_body.len > 0u64 && raw_body[0] == '(' {
+        let (pf, used) = parse_zsh_param_flags(raw_body)?
+        flags = pf
+        idx = used
+    }
+    let rest = raw_body[idx..raw_body.len]
+    let (lhs, op_ch, rhs) = find_zsh_filter_op(rest)?
+    if op_ch == '#' { return .None }
+    let (name, _) = split_zsh_name_sub(lhs)?
+    let (ename, _) = split_zsh_name_sub(rhs)?
+    let base_vals = zsh_bare_array_values(st, name) ?? st.core.scopes.array_values(name)
+    if base_vals.len() == 0u64 {
+        if st.core.scopes.get_value(name) is .Some(sv) { base_vals = [move sv] }
+    }
+    if in_dquote && !flags.keep_array && base_vals.len() > 1u64 {
+        let joined = osh.core.ByteStr.empty()
+        let ifs = st.get_ifs()
+        for k in 0..base_vals.len() {
+            if k > 0u64 && !ifs.is_empty() { push_ifs_first_char(mut joined, ifs, is_utf8_locale(st)) }
+            joined.push_other(base_vals[k])
+        }
+        base_vals = [move joined]
+    }
+    let ev = zsh_bare_array_values(st, ename) ?? st.core.scopes.array_values(ename)
+    if ev.len() == 0u64 {
+        if st.core.scopes.get_value(ename) is .Some(sv) { ev = [move sv] }
+    }
+    let filtered = zsh_filter_array_exclude(base_vals, ev, op_ch == '*')
+    .Some(apply_zsh_param_flags_to_list(move filtered, flags, st))
+}
+
 /// Evaluates a raw Zsh `${...}` body directly into `segs`, honoring `(=)` splitting and array element boundaries.
 pub fn eval_zsh_raw_param_to_segs(
     raw_body: [u8],
     in_dquote: bool,
     mut st: osh.state.ShellState,
     mut segs: Vec<ExpSeg>,
-) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
-    let body = if raw_body.len > 4u64 && raw_body[0] == '$' && raw_body[1] == '{' && (raw_body[2] == '^' || raw_body[2] == '=' || raw_body[2] == '~') && raw_body[raw_body.len - 1u64] == '}' {
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let body = if raw_body.len > 4u64 && raw_body[0] == '$' && raw_body[1] == '{' && raw_body[raw_body.len - 1u64] == '}' {
         raw_body[2..raw_body.len - 1u64]
     } else { raw_body }
+    if try_eval_zsh_cmd_subst_segs(body, in_dquote, mut st, mut segs) { return true }
+    if eval_zsh_tilde_alt(body, mut st) is .Some(tv) {
+        if !tv.is_empty() { segs.push(ExpSeg { bytes: move tv, quoted: false, split: false, field_break: false, star_break: false }) }
+        return true
+    }
     let has_eq = body.len > 0u64 && body[0] == '='
     let has_tilde = body.len > 0u64 && body[0] == '~'
-    let vals = eval_zsh_raw_param(body, mut st) ?? return false
+    let vals = eval_zsh_filter_dquote(body, in_dquote, st) ?? (eval_zsh_raw_param(body, mut st) ?? return false)
     if has_eq {
         let ifs = st.get_ifs()
         let out_v: Vec<osh.core.ByteStr> = []

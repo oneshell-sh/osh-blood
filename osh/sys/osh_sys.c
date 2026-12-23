@@ -1239,3 +1239,51 @@ int32_t osh_sys_rename(
     free(cold);
     return err;
 }
+
+/* Queries supplementary group IDs and packs them as little-endian u32 values.
+ * If `out_cap_bytes < needed * 4`, writes `*out_needed_count` and returns ERANGE. */
+int32_t osh_sys_getgroups(
+    uint8_t *out_gids_le, uint64_t out_cap_bytes,
+    uint64_t *out_count, uint64_t *out_needed_count
+) {
+    if (out_count == NULL || out_needed_count == NULL) return EINVAL;
+    *out_count = 0;
+    *out_needed_count = 0;
+
+    int needed = getgroups(0, NULL);
+    if (needed < 0) return errno;
+    *out_needed_count = (uint64_t)needed;
+    if (needed == 0) return 0;
+
+    uint64_t need_bytes = (uint64_t)needed * 4;
+    if (out_gids_le == NULL || out_cap_bytes < need_bytes) {
+        return ERANGE;
+    }
+
+    gid_t stack_gids[64];
+    gid_t *gids = stack_gids;
+    int heap_alloc = 0;
+    if (needed > 64) {
+        gids = (gid_t *)calloc((size_t)needed, sizeof(gid_t));
+        if (gids == NULL) return ENOMEM;
+        heap_alloc = 1;
+    }
+
+    int got = getgroups(needed, gids);
+    if (got < 0) {
+        int err = errno;
+        if (heap_alloc) free(gids);
+        return err;
+    }
+
+    for (int i = 0; i < got; ++i) {
+        uint32_t g = (uint32_t)gids[i];
+        out_gids_le[(size_t)i * 4]     = (uint8_t)(g & 0xffu);
+        out_gids_le[(size_t)i * 4 + 1] = (uint8_t)((g >> 8) & 0xffu);
+        out_gids_le[(size_t)i * 4 + 2] = (uint8_t)((g >> 16) & 0xffu);
+        out_gids_le[(size_t)i * 4 + 3] = (uint8_t)((g >> 24) & 0xffu);
+    }
+    *out_count = (uint64_t)got;
+    if (heap_alloc) free(gids);
+    return 0;
+}

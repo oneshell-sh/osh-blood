@@ -114,14 +114,36 @@ def run_pty_zle_check(shell_path: str, mode: str) -> tuple[bool, str]:
             if b"after" not in out2:
                 return False, f"backspace/Ctrl-U/Ctrl-L edit failed: got {out2!r}"
 
-            # 3. Ctrl-A + Ctrl-E + Tab completion menu trigger (must not clear screen)
-            os.write(master, b"echo al\t\x1b[B\r")
-            out3 = read_until_quiet(master, timeout=1.0, quiet=0.2)
-            transcript.extend(out3)
-            # Send Enter to execute if menu accepted, then test Ctrl-A/Ctrl-E line check.
-            os.write(master, b"\x01\x05\r")
-            out3b = read_until_quiet(master, timeout=0.6, quiet=0.15)
+            # 3. Live multi-column Tab completion menu: LCP -> highlight -> Right -> accept -> execute
+            os.write(master, b"echo al\t")
+            out3a = wait_for_bytes(master, b"alpha_two", timeout=2.0)
+            transcript.extend(out3a)
+            if b"alpha_" not in out3a or b"alpha_one" not in out3a or b"alpha_two" not in out3a:
+                return False, f"Tab completion menu failed to render candidates: got {out3a!r}"
+
+            os.write(master, b"\t")
+            out3b = wait_for_bytes(master, b"\x1b[7malpha_one\x1b[0m", timeout=2.0)
             transcript.extend(out3b)
+            if b"\x1b[7malpha_one\x1b[0m" not in out3b:
+                return False, f"Tab menu did not highlight first candidate: got {out3b!r}"
+
+            os.write(master, b"\x1b[C")
+            out3c = wait_for_bytes(master, b"\x1b[7malpha_two\x1b[0m", timeout=2.0)
+            transcript.extend(out3c)
+            if b"\x1b[7malpha_two\x1b[0m" not in out3c:
+                return False, f"Right arrow did not move menu highlight: got {out3c!r}"
+
+            os.write(master, b"\r")
+            out3d = read_until_quiet(master, timeout=0.6, quiet=0.15)
+            transcript.extend(out3d)
+            if b"echo alpha_two" not in out3d:
+                return False, f"Enter did not accept selected candidate: got {out3d!r}"
+
+            os.write(master, b"\r")
+            out3e = wait_for_bytes(master, b"alpha_two\r\n", timeout=2.0)
+            transcript.extend(out3e)
+            if b"alpha_two" not in out3e:
+                return False, f"second Enter did not execute accepted line: got {out3e!r}"
 
             # 4. Also verify explicit inline redisplay via Ctrl-L keeps prompt alive.
             os.write(master, b"echo redisplay_ok\x0c\r")
@@ -144,7 +166,7 @@ def run_pty_zle_check(shell_path: str, mode: str) -> tuple[bool, str]:
             raw = bytes(transcript)
             if b"\x1b[2J" in raw or b"\x1b[H" in raw:
                 return False, "inline redisplay emitted forbidden clear-screen ESC[2J/ESC[H"
-            return True, "ok (prompt, arrows, ctrl-a/e/u/l, backspace, tab, inline no-clear)"
+            return True, "ok (prompt, arrows, ctrl-a/e/u/l, backspace, live tab menu nav+accept, inline no-clear)"
         finally:
             try:
                 os.close(master)
