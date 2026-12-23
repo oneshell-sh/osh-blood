@@ -183,31 +183,39 @@ priv fn zpty_do_read(
     let acc = osh.core.ByteStr.empty()
     let saw_eof = false
     let saw_timeout = false
+    let pat_matched = true
     if pat_opt is .Some(pat) {
+        pat_matched = false
         let attempts: u32 = 0u32
-        let max_attempts: u32 = if nonblock_test { 1u32 } else { 10u32 }
-        let wait_ms: i32 = if nonblock_test { 0 } else { 500 }
+        let idle_timeouts: u32 = 0u32
+        let max_attempts: u32 = if nonblock_test { 1u32 } else { 5u32 }
+        let wait_ms: i32 = if nonblock_test { 0 } else { 120 }
         while attempts < max_attempts && acc.len() < 65536u64 {
             let res = try { osh.sys.ShellExtOps.zpty_read_timeout(fd, 4096u64, wait_ms)? } catch { _ => osh.sys.ZptyReadResult.Eof }
             match res {
                 .Data(chunk) => {
+                    idle_timeouts = 0u32
                     acc.push_other(chunk)
-                    if zp_glob_match(pat.as_slice(), acc.as_slice(), false) { break }
+                    if zp_glob_match(pat.as_slice(), acc.as_slice(), false) { pat_matched = true; break }
                 },
                 .Eof => { saw_eof = true; break },
-                .Timeout => { saw_timeout = true },
+                .Timeout => {
+                    saw_timeout = true
+                    idle_timeouts += 1u32
+                    if idle_timeouts >= 2u32 { break }
+                },
             }
             attempts += 1u32
         }
     } else {
-        let first_ms: i32 = if nonblock_test { 0 } else { 2000 }
+        let first_ms: i32 = if nonblock_test { 0 } else { 500 }
         let first = try { osh.sys.ShellExtOps.zpty_read_timeout(fd, 4096u64, first_ms)? } catch { _ => osh.sys.ZptyReadResult.Eof }
         match first {
             .Data(chunk) => {
                 acc.push_other(chunk)
                 let drains: u32 = 0u32
-                while drains < 16u32 && acc.len() < 65536u64 {
-                    let more = try { osh.sys.ShellExtOps.zpty_read_timeout(fd, 4096u64, 40)? } catch { _ => osh.sys.ZptyReadResult.Eof }
+                while drains < 8u32 && acc.len() < 65536u64 {
+                    let more = try { osh.sys.ShellExtOps.zpty_read_timeout(fd, 4096u64, 20)? } catch { _ => osh.sys.ZptyReadResult.Eof }
                     match more {
                         .Data(c2) => acc.push_other(c2),
                         .Eof => { saw_eof = true; break },
@@ -225,11 +233,30 @@ priv fn zpty_do_read(
         if saw_timeout { return 2u8 }
         return 1u8
     }
+    if !pat_matched {
+        if param_opt is .Some(pv) { let _ = zsh_set_scalar_var(mut st, pv, move acc) }
+        return 1u8
+    }
     if param_opt is .Some(pv) {
         return zsh_set_scalar_var(mut st, pv, move acc)
     }
     let _ = try { osh.sys.write_all(1, acc.as_slice())? } catch { _ => return 1u8 }
     0u8
+}
+
+/// Returns `true` when a single `zpty` command string needs `/bin/sh -c` evaluation.
+fn zpty_needs_shell(s: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == ';' || b == '|' || b == '&' ||
+           b == '>' || b == '<' || b == '$' || b == '`' || b == '\'' || b == '"' ||
+           b == '\\' || b == '(' || b == ')' {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 /// Zsh `zsh/zpty` builtin backed by `osh.sys.ShellExtOps`.
@@ -302,15 +329,28 @@ pub fn builtin_zpty(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
     let argv: Vec<osh.core.ByteStr> = []
     let ai: u64 = 1u64
     while ai < rest.len() { argv.push(rest[ai].clone()); ai += 1u64 }
+    let cmd_str = zpty_join_cmd(argv)
     let path_val = st.core.scopes.get_str("PATH") ?? osh.core.ByteStr.empty()
-    if !argv[0].contains_byte('/') {
-        if zsh_find_in_path(path_val.as_slice(), argv[0].as_slice()).is_none() {
-            osh.sys.write_stderr("${zpty_err_pfx(st)}command not found: ${argv[0].to_str_lossy()}\n")
-            return 1u8
+    let spawn_argv: Vec<osh.core.ByteStr> = if argv.len() == 1u64 && zpty_needs_shell(argv[0].as_slice()) {
+        [osh.core.ByteStr.from_str("/bin/sh"), osh.core.ByteStr.from_str("-c"), argv[0].clone()]
+    } else if !argv[0].contains_byte('/') {
+        match zsh_find_in_path(path_val.as_slice(), argv[0].as_slice()) {
+            .Some(resolved) => {
+                let sa: Vec<osh.core.ByteStr> = [resolved]
+                let si: u64 = 1u64
+                while si < argv.len() { sa.push(argv[si].clone()); si += 1u64 }
+                move sa
+            },
+            .None => {
+                osh.sys.write_stderr("${zpty_err_pfx(st)}command not found: ${argv[0].to_str_lossy()}\n")
+                return 1u8
+            },
         }
+    } else {
+        argv
     }
     let sp = try {
-        osh.sys.ShellExtOps.zpty_spawn(argv)?
+        osh.sys.ShellExtOps.zpty_spawn(spawn_argv)?
     } catch {
         e => {
             osh.sys.write_stderr("${zpty_err_pfx(st)}can't open pseudo terminal: ${e.detail}\n")
@@ -319,7 +359,6 @@ pub fn builtin_zpty(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
     }
     let _ = try { osh.sys.ShellExtOps.zpty_set_echo(sp.master_fd, opt_echo)? } catch { _ => false }
     let _ = try { osh.sys.ShellExtOps.zpty_set_blocking(sp.master_fd, opt_blocking)? } catch { _ => false }
-    let cmd_str = zpty_join_cmd(argv)
     st.session.zsh.zptys.push(osh.state.ZptyEntry {
         name: move name,
         master_fd: sp.master_fd,

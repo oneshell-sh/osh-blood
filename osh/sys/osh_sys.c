@@ -1250,7 +1250,16 @@ int32_t osh_sys_zpty_spawn(
         }
         if (c_err == 0) {
             (void)osh_sys_sig_reset_child();
-            execvp(argv[0], argv);
+            if (argv[1] == NULL && strpbrk(argv[0], " \t\n;|&<>()$`\"'\\") != NULL && access(argv[0], X_OK) != 0) {
+                char *sh_argv[4];
+                sh_argv[0] = (char *)"/bin/sh";
+                sh_argv[1] = (char *)"-c";
+                sh_argv[2] = argv[0];
+                sh_argv[3] = NULL;
+                execv("/bin/sh", sh_argv);
+            } else {
+                execvp(argv[0], argv);
+            }
             c_err = errno;
         }
         ssize_t wr = write(erp_w, &c_err, sizeof(c_err));
