@@ -40,6 +40,19 @@ priv fn exec_simple_inner(
     exec_direct: bool,
 ) -> (Option<osh.builtins.ControlFlow>, bool) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     let .Simple { assigns, words, redirs, line } = u.stmts[sid.idx()] else { return (.None, false) }
+    exec_simple_parts(u, assigns, words, redirs, line, mut st, exec_direct)
+}
+
+/// Runs a simple command from explicit HIR parts (allowing pipeline multios to filter consumed redirs).
+pub fn exec_simple_parts(
+    u: osh.hir.HirUnit,
+    assigns: Vec<osh.hir.Assign>,
+    words: Vec<osh.hir.WordId>,
+    redirs: Vec<osh.hir.RedirId>,
+    line: u32,
+    mut st: osh.state.ShellState,
+    exec_direct: bool,
+) -> (Option<osh.builtins.ControlFlow>, bool) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     if line > 0u32 { st.core.cur_line = line }
     if !st.core.in_debug_trap {
         if u.uses_bash_command || st.core.traps.len() > 0u64 {
@@ -175,7 +188,11 @@ priv fn exec_simple_inner(
         }
     }
     // 2. Check shell functions (incl. lazy Zsh fpath autoload)
-    if st.core.options.dialect is .Zsh && !st.core.functions.contains(argv[0]) { let _ = try_load_zsh_autoload(argv[0], mut st) }
+    if st.core.options.dialect is .Zsh && !st.core.functions.contains(argv[0]) {
+        if try_load_zsh_autoload_checked(argv[0], mut st) == -1 {
+            return (.None, false)
+        }
+    }
     if st.core.functions.contains(argv[0]) {
         return (run_function_with_redirs(u, argv, extra_env, redirs, mut st), false)
     }
@@ -284,12 +301,27 @@ pub fn run_builtin_with_redirs(
         match st.core.traps.get_view(0) { .Some(v) => .Some(v.to_owned()), .None => .None }
     } else { .None }
     let is_bash_fn_trap = (bk is .Trap) && !(st.core.options.dialect is .Zsh) && st.core.func_depth > 0u32 && st.core.func_stack.len() > 0u64
+    let wait_chld_snap: Option<(u64, u64)> = if (bk is .Wait) && (st.core.options.dialect is .Bash) && has_active_chld_trap(st) {
+        .Some((st.session.bg_pids.len(), st.session.jobs.len()))
+    } else {
+        .None
+    }
     let outcome = if bk is .Zstyle {
         try_run_zstyle_eval(args, mut st) ?? run_builtin_or_sys_hook(bk, args, mut st)
     } else if bk is .Logout {
         try_run_bash_logout(args, mut st) ?? run_builtin_or_sys_hook(bk, args, mut st)
     } else {
         run_builtin_or_sys_hook(bk, args, mut st)
+    }
+    if wait_chld_snap is .Some((bg0, j0)) {
+        let bg1 = st.session.bg_pids.len()
+        let j1 = st.session.jobs.len()
+        let bg_d = if bg0 > bg1 { bg0 - bg1 } else { 0u64 }
+        let j_d = if j0 > j1 { j0 - j1 } else { 0u64 }
+        let reaped = if bg_d > j_d { bg_d } else { j_d }
+        let wcode: u8 = match outcome { .Done(c) => c, _ => st.core.last_status }
+        st.core.last_status = wcode
+        let _ = dispatch_pending_traps_with_chld(mut st, .Some(reaped))
     }
     if is_bash_fn_trap && (outcome is .Done(0u8)) {
         mark_bash_fn_traced_if_debug_trap(args, mut st)

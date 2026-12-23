@@ -123,11 +123,21 @@ pub fn spawn_and_wait_fg_ext(
         osh.sys.ProcessOps.exit_raw(code.to_i32())
     }
     let took_tty = handover_fg_tty(st, pid)
-    let wres = try { osh.sys.ProcessOps.waitpid(pid, false)? } catch {
-        _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
+    let wres = osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
+    loop {
+        match try { osh.sys.ProcessOps.waitpid(pid, false)? } {
+            .Ok(r) => { wres = r; break },
+            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+            .Err(_) => break,
+        }
     }
     if took_tty { reclaim_fg_tty(st) }
-    wait_status_code(wres.status)
+    let fg_code = wait_status_code(wres.status)
+    if wres.pid > 0 && (st.core.options.dialect is .Bash) && has_active_chld_trap(st) {
+        st.core.last_status = fg_code
+        let _ = dispatch_pending_traps_with_chld(mut st, .Some(1u64))
+    }
+    fg_code
 }
 
 pub fn exec_background(
@@ -139,6 +149,50 @@ pub fn exec_background(
 }
 
 /// Spawns a background command, preserving stdin when enclosed in an explicit fd-0 redirection.
+/// Resets OS signal dispositions for caught traps (`1..=63`, non-empty) and clears pending
+/// signal / `SIGCHLD` counters in forked subshells and pipelines while keeping trap table
+/// entries intact for `( trap )` inspection (`execscript`). Removes `SIGCHLD` from the table
+/// so child subshells never spuriously dispatch the parent's `CHLD` trap.
+pub fn reset_os_traps_for_subshell(mut st: osh.state.ShellState) needs { osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    let chld_sig = osh.sys.SignalOps.sig_num_by_name("CHLD")
+    let to_reset: Vec<i32> = []
+    for sig in st.core.traps.keys() {
+        if sig >= 1 && sig <= 63 {
+            if st.core.traps.get_view(sig) is .Some(act) && !act.is_empty() {
+                to_reset.push(sig)
+            }
+        }
+    }
+    for sig in to_reset {
+        let _ = try { osh.sys.SignalOps.set_action(sig, osh.sys.SIG_ACTION_DEFAULT)? } catch { _ => () }
+        if chld_sig is .Some(cs) && sig == cs {
+            let _ = st.core.traps.remove(sig)
+        }
+    }
+    osh.sys.SignalOps.clear_pending()
+    osh.sys.ShellExtOps.clear_sigchld_count()
+}
+
+/// Resets caught signal traps (`1..=63`, non-empty actions) to `SIG_DFL` and drains pending
+/// signal / `SIGCHLD` counters in forked subshells and background commands, keeping ignored
+/// (`""`) traps intact per POSIX / Bash 5.3.
+pub fn reset_caught_traps_for_subshell(mut st: osh.state.ShellState) needs { osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    let to_reset: Vec<i32> = []
+    for sig in st.core.traps.keys() {
+        if sig >= 1 && sig <= 63 {
+            if st.core.traps.get_view(sig) is .Some(act) && !act.is_empty() {
+                to_reset.push(sig)
+            }
+        }
+    }
+    for sig in to_reset {
+        let _ = st.core.traps.remove(sig)
+        let _ = try { osh.sys.SignalOps.set_action(sig, osh.sys.SIG_ACTION_DEFAULT)? } catch { _ => () }
+    }
+    osh.sys.SignalOps.clear_pending()
+    osh.sys.ShellExtOps.clear_sigchld_count()
+}
+
 pub fn exec_background_ex(
     u: osh.hir.HirUnit,
     sid: osh.hir.StmtId,
@@ -149,6 +203,7 @@ pub fn exec_background_ex(
         _ => { st.core.last_status = 1u8; return },
     }
     if pid == 0 {
+        reset_caught_traps_for_subshell(mut st)
         if !st.core.options.interactive {
             if !inherit_stdin {
                 let _ = open_and_dup(0, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_RDONLY)
@@ -344,8 +399,15 @@ pub fn zsh_pop_func_exit_trap_cf(
         for fpair in saved.saved_trap_fns { st.core.functions.insert(fpair.0.clone(), fpair.1.clone()) }
     }
     if saved.saved_opts is .Some(opts_snap) && st.session.zsh.get_opt("localoptions") {
+        let restore_patchars = st.session.zsh.get_opt("localpatterns")
         st.session.zsh.zsh_opts = Map.new()
         for op in opts_snap { st.session.zsh.zsh_opts.insert(op.0.clone(), op.1) }
+        if restore_patchars && saved.saved_patchars is .Some(pcs) {
+            st.session.zsh.disabled_patchars = Set.new()
+            for pc_item in pcs {
+                let _ = st.session.zsh.disabled_patchars.insert(pc_item.clone())
+            }
+        }
     }
     if saved.saved_private.len() > 0u64 && st.core.scopes.frames.len() >= 2u64 {
         let caller_idx = st.core.scopes.frames.len() - 2u64

@@ -150,3 +150,162 @@ pub fn try_apply_zsh_multios(
     }
     (false, true, frame_opt)
 }
+
+/// Applies Zsh pipe+file multios for a `.Simple` pipeline stage (`>foo | cmd` and `cmd | sed <file`).
+/// Returns `true` when the stage was handled (with consumed redirs filtered out).
+pub fn try_exec_zsh_pipe_multio_stage(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    has_pipe_in: bool,
+    has_pipe_out: bool,
+    mut st: osh.state.ShellState,
+) -> (bool, Option<osh.builtins.ControlFlow>) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if !zsh_multios_enabled(st) || (!has_pipe_in && !has_pipe_out) { return (false, .None) }
+    let .Simple { assigns, words, redirs, line } = u.stmts[sid.idx()] else { return (false, .None) }
+    if redirs.len() == 0u64 { return (false, .None) }
+    let need_out = false
+    let need_in = false
+    for rid in redirs {
+        let r = u.redirs[rid.idx()]
+        if r.var_name.is_some() { continue }
+        let tfd = match r.fd {
+            .Some(f) => f,
+            .None => if redir_is_multio_in(r.op) { 0 } else { 1 },
+        }
+        if has_pipe_out && tfd == 1 && redir_is_multio_out(r.op) { need_out = true }
+        if has_pipe_in && tfd == 0 && redir_is_multio_in(r.op) { need_in = true }
+    }
+    if !need_out && !need_in { return (false, .None) }
+    let kept_redirs: Vec<osh.hir.RedirId> = []
+    let out_targets: Vec<(osh.hir.RedirOp, osh.core.ByteStr)> = []
+    let in_targets: Vec<osh.core.ByteStr> = []
+    for rid in redirs {
+        let r = u.redirs[rid.idx()]
+        let tfd = match r.fd {
+            .Some(f) => f,
+            .None => if redir_is_multio_in(r.op) { 0 } else { 1 },
+        }
+        if need_out && r.var_name.is_none() && tfd == 1 && redir_is_multio_out(r.op) {
+            let flds = expand_word_to_fields(u, r.target, mut st) ?? { st.core.last_status = 1u8; return (true, .None) }
+            if flds.len() == 0u64 {
+                let lbl = format_redir_target_label(u, r.target, osh.core.ByteStr.empty())
+                osh.sys.write_stderr("${diag_line_prefix(st)}redirection failed (no match): ${lbl.to_str_lossy()}\n")
+                st.core.last_status = 1u8
+                return (true, .None)
+            }
+            for f in flds { out_targets.push((r.op, f.clone())) }
+        } else if need_in && r.var_name.is_none() && tfd == 0 && redir_is_multio_in(r.op) {
+            let flds = expand_word_to_fields(u, r.target, mut st) ?? { st.core.last_status = 1u8; return (true, .None) }
+            if flds.len() == 0u64 {
+                let lbl = format_redir_target_label(u, r.target, osh.core.ByteStr.empty())
+                osh.sys.write_stderr("${diag_line_prefix(st)}redirection failed (no match): ${lbl.to_str_lossy()}\n")
+                st.core.last_status = 1u8
+                return (true, .None)
+            }
+            for f in flds { in_targets.push(f.clone()) }
+        } else {
+            kept_redirs.push(rid)
+        }
+    }
+    let frame = SavedFdFrame.new()
+    if need_out && out_targets.len() > 0u64 {
+        let fds: Vec<i32> = []
+        let min_fd = st.core.private_fds.next_min_fd()
+        if (try { osh.sys.FdIo.dup_above(1, min_fd, false)? }).ok() is .Some(orig_out) {
+            fds.push(orig_out)
+        }
+        for (op, path) in out_targets {
+            let fl = match op {
+                .Append => osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_APPEND,
+                .Write if st.core.options.noclobber => osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_EXCL,
+                _ => osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC,
+            }
+            let fd = try { osh.sys.FdIo.open(path.as_slice(), fl, 0o666u32)? } catch {
+                osh.sys.SysError { kind, .. } => {
+                    for ofd in fds { let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () } }
+                    osh.sys.write_stderr("${diag_line_prefix(st)}${path.to_str_lossy()}: ${kind.message()}\n")
+                    st.core.last_status = 1u8
+                    return (true, .None)
+                },
+            }
+            fds.push(fd)
+        }
+        let p = try { osh.sys.FdIo.pipe(false)? } catch {
+            _ => {
+                for ofd in fds { let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () } }
+                st.core.last_status = 1u8
+                return (true, .None)
+            },
+        }
+        let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
+        if pid == 0 {
+            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+            let data = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
+            let bs = data.as_slice()
+            for ofd in fds {
+                if bs.len > 0u64 { let _ = try { osh.sys.write_all(ofd, bs)? } catch { _ => () } }
+                let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () }
+            }
+            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+            osh.sys.ProcessOps.exit_raw(0)
+        }
+        for ofd in fds { let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () } }
+        let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+        let _ = try { save_target_fd(mut frame, 1, mut st)? } catch { _ => () }
+        if pid > 0 { frame.multio_pids.push(pid) }
+        let _ = try { osh.sys.FdIo.dup2(p.write_fd, 1)? } catch { _ => () }
+        if p.write_fd != 1 { let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () } }
+    }
+    if need_in && in_targets.len() > 0u64 {
+        let fds: Vec<i32> = []
+        let min_fd = st.core.private_fds.next_min_fd()
+        if (try { osh.sys.FdIo.dup_above(0, min_fd, false)? }).ok() is .Some(orig_in) {
+            fds.push(orig_in)
+        }
+        for path in in_targets {
+            let fd = try { osh.sys.FdIo.open(path.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
+                osh.sys.SysError { kind, .. } => {
+                    for ifd in fds { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } }
+                    frame.restore(mut st)
+                    osh.sys.write_stderr("${diag_line_prefix(st)}${path.to_str_lossy()}: ${kind.message()}\n")
+                    st.core.last_status = 1u8
+                    return (true, .None)
+                },
+            }
+            fds.push(fd)
+        }
+        let p = try { osh.sys.FdIo.pipe(false)? } catch {
+            _ => {
+                for ifd in fds { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } }
+                frame.restore(mut st)
+                st.core.last_status = 1u8
+                return (true, .None)
+            },
+        }
+        let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
+        if pid == 0 {
+            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+            for ifd in fds {
+                let data = try { osh.sys.read_all(ifd)? } catch { _ => osh.core.ByteStr.empty() }
+                let bs = data.as_slice()
+                if bs.len > 0u64 { let _ = try { osh.sys.write_all(p.write_fd, bs)? } catch { _ => () } }
+                let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () }
+            }
+            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+            osh.sys.ProcessOps.exit_raw(0)
+        }
+        for ifd in fds { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } }
+        let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+        let _ = try { save_target_fd(mut frame, 0, mut st)? } catch { _ => () }
+        if pid > 0 { frame.multio_pids.push(pid) }
+        let _ = try { osh.sys.FdIo.dup2(p.read_fd, 0)? } catch { _ => () }
+        if p.read_fd != 0 { let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () } }
+    }
+    let ps_mark = st.session.procsub_fds.len()
+    let (cf, keep_procsub) = exec_simple_parts(u, assigns, words, kept_redirs, line, mut st, false)
+    if !keep_procsub && st.session.procsub_fds.len() > ps_mark {
+        close_procsub_since(mut st, ps_mark, .None)
+    }
+    frame.restore(mut st)
+    (true, cf)
+}
