@@ -438,6 +438,7 @@ pub fn run_return_trap(
     ret_line: u32,
 ) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     if st.core.traps.len() == 0u64 || st.core.in_debug_trap { return }
+    if st.core.func_depth > 0u32 && !st.core.options.functrace { return }
     let handler: osh.core.ByteStr = match st.core.traps.get_view(1003) {
         .Some(h) if !h.is_empty() => osh.core.ByteStr.from_bytes(h.as_slice()),
         _ => return,
@@ -478,15 +479,12 @@ pub fn exec_sourced_script_at(
         st.core.scopes.set_pos_params(sargs.clone())
     }
     let caller_line = st.core.cur_line
-    let saved_in_dbg = st.core.in_debug_trap
     st.core.func_stack.push(osh.core.ByteStr.from_str("source"))
     let pushed_src = !source_path.is_empty()
     if pushed_src { st.core.source_stack.push(source_path.clone()) }
     st.core.call_lines.push(caller_line)
     st.core.func_depth += 1
-    if !st.core.options.functrace { st.core.in_debug_trap = true }
     let rc = eval_script(mut st, content)
-    st.core.in_debug_trap = saved_in_dbg
     st.core.func_depth -= 1
     if pushed_src && st.core.source_stack.len() > 0 { let _ = try { st.core.source_stack.pop()? } }
     if st.core.func_stack.len() > 0 { let _ = try { st.core.func_stack.pop()? } }
@@ -500,4 +498,73 @@ pub fn exec_sourced_script_at(
         run_return_trap(mut st, caller_line)
     }
     rc
+}
+
+/// Fires the `ERR` pseudo-signal trap (ID 1002) when a command fails outside suppressed context.
+pub fn run_err_trap(
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if st.core.traps.len() == 0u64 || st.core.in_debug_trap || st.core.suppress_errexit { return }
+    if st.core.func_depth > 0u32 && !st.core.options.errtrace { return }
+    let handler: osh.core.ByteStr = match st.core.traps.get_view(1002) {
+        .Some(h) if !h.is_empty() => osh.core.ByteStr.from_bytes(h.as_slice()),
+        _ => return,
+    }
+    let saved_status = st.core.last_status
+    let saved_line = st.core.cur_line
+    let saved_cmd = st.core.cur_command.clone()
+    st.core.in_debug_trap = true
+    let _ = eval_debug_trap_script(mut st, handler.as_slice(), saved_line)
+    st.core.in_debug_trap = false
+    st.core.cur_line = saved_line
+    st.core.cur_command = move saved_cmd
+    st.core.last_status = saved_status
+}
+
+/// Returns the PC immediately after the matching `.PopRedirFrame` for a failed `.PushRedirFrame`.
+pub fn find_matching_pop_redir_pc(ops: Vec<Op>, start_pc: u64) -> u64 {
+    let depth: u32 = 1u32
+    let p = start_pc
+    while p < ops.len() {
+        match ops[p] {
+            .PushRedirFrame { .. } => depth += 1u32,
+            .PopRedirFrame => {
+                depth -= 1u32
+                if depth == 0u32 { return p + 1u64 }
+            },
+            _ => (),
+        }
+        p += 1u64
+    }
+    ops.len()
+}
+
+/// Formats an `eval` syntax error in Bash 5.3 style outside POSIX/interactive mode.
+pub fn format_eval_syntax_error_ex(
+    st: osh.state.ShellState,
+    src: [u8],
+    diag: osh.core.Diag,
+    line_src: str,
+) -> str {
+    let _ = src
+    if st.core.options.interactive || st.core.options.posix {
+        return "osh: syntax error: ${diag.format()}\n"
+    }
+    let pfx = "${st.core.arg0.to_str_lossy()}: eval: line ${st.core.cur_line}"
+    if osh.core.bytes_eq(diag.msg, "unterminated parameter expansion") {
+        return "${pfx}: unexpected EOF while looking for matching `}'\n"
+    }
+    if osh.core.bytes_eq(diag.msg, "expected '}' to close brace group") {
+        let open_line = st.core.cur_line
+        let end_line = open_line + (if diag.span.line > 1u32 { diag.span.line - 1u32 } else { 0u32 })
+        return "${st.core.arg0.to_str_lossy()}: eval: line ${end_line}: syntax error: unexpected end of file from `{' command on line ${open_line}\n"
+    }
+    let mb = osh.core.ByteStr.from_str(diag.msg)
+    let ms = mb.as_slice()
+    let pbs = osh.core.ByteStr.from_str("unexpected token '").as_slice()
+    if ms.len > pbs.len + 1u64 && osh.core.bytes_eq(ms[0..pbs.len], pbs) && ms[ms.len - 1u64] == '\'' {
+        let tok = std.text.from_utf8_lossy(ms[pbs.len..ms.len - 1u64])
+        return "${pfx}: syntax error near unexpected token `${tok}'\n${pfx}: `${line_src}'\n"
+    }
+    "${pfx}: syntax error: ${diag.msg}\n${pfx}: `${line_src}'\n"
 }

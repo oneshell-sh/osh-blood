@@ -1,0 +1,602 @@
+namespace osh.parse
+
+/// Result of Bash history expansion (`set -H` / `histexpand`).
+pub struct HistExpandResult {
+    pub expanded: osh.core.ByteStr
+    pub changed: bool
+    pub print_only: bool
+    pub error: Option<osh.core.ByteStr>
+}
+
+/// Stateless entry point for Bash history expansion on a single line.
+pub fn expand_history_line(
+    line: [u8],
+    history: Vec<osh.core.ByteStr>,
+    hist_base: u64,
+    enabled: bool,
+) -> HistExpandResult {
+    let ls = osh.core.ByteStr.empty()
+    let lo = osh.core.ByteStr.empty()
+    let ln = osh.core.ByteStr.empty()
+    expand_history_line_ex(line, history, hist_base, enabled, mut ls, mut lo, mut ln)
+}
+
+/// Splits a history event into Bash history words, keeping `$(...)`, `<(...)`,
+/// `>(...)`, `$((...))`, `${...}`, quotes, and extglobs `?(...)`/`*(...)`/`+(...)`/
+/// `@(...)`/`!(...)` intact as single tokens.
+pub fn split_history_words(ev: [u8]) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    let i: u64 = 0
+    while i < ev.len {
+        while i < ev.len && (ev[i] == ' ' || ev[i] == '\t' || ev[i] == '\r' || ev[i] == '\n') { i += 1 }
+        if i >= ev.len { break }
+        let start = i
+        // Single-char / two-char operator tokens (match Bash 5.2+ tokenization)
+        let ch = ev[i]
+        if ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')' || ch == '<' || ch == '>' {
+            if i + 1 < ev.len && ((ch == '<' && ev[i + 1] == '(') || (ch == '>' && ev[i + 1] == '(')) {
+                let (_, _) = extract_balanced_cmdsubst_res(ev, mut i)
+            } else if i + 1 < ev.len && ((ch == '&' && ev[i + 1] == '&') || (ch == '|' && ev[i + 1] == '|') || (ch == ';' && ev[i + 1] == ';') || (ch == '<' && ev[i + 1] == '<') || (ch == '>' && ev[i + 1] == '>')) {
+                i += 2
+                if i < ev.len && ((ev[i - 1] == '<' && ev[i] == '<') || (ev[i - 1] == '<' && ev[i] == '-') || (ev[i - 1] == ';' && ev[i] == '&')) { i += 1 }
+            } else {
+                i += 1
+            }
+            if ch != '<' && ch != '>' {
+                out.push(osh.core.ByteStr.from_bytes(ev[start..i]))
+                continue
+            }
+            let is_ps = i - start >= 2 && ev[start + 1] == '('
+            if !is_ps {
+                out.push(osh.core.ByteStr.from_bytes(ev[start..i]))
+                continue
+            }
+        }
+        while i < ev.len {
+            let c = ev[i]
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' { break }
+            if c == '\\' && i + 1 < ev.len { i += 2 }
+            else if c == '\'' {
+                i += 1; while i < ev.len && ev[i] != '\'' { i += 1 }
+                if i < ev.len { i += 1 }
+            } else if c == '"' {
+                i += 1
+                while i < ev.len && ev[i] != '"' {
+                    if ev[i] == '\\' && i + 1 < ev.len { i += 2 } else { i += 1 }
+                }
+                if i < ev.len { i += 1 }
+            } else if c == '`' {
+                i += 1
+                while i < ev.len && ev[i] != '`' {
+                    if ev[i] == '\\' && i + 1 < ev.len { i += 2 } else { i += 1 }
+                }
+                if i < ev.len { i += 1 }
+            } else if c == '$' && i + 1 < ev.len && ev[i + 1] == '(' {
+                if i + 2 < ev.len && ev[i + 2] == '(' && !is_cmdsubst_subshell(ev, i) {
+                    let _ = extract_balanced_arith(ev, mut i)
+                } else {
+                    let (_, _) = extract_balanced_cmdsubst_res(ev, mut i)
+                }
+            } else if c == '$' && i + 1 < ev.len && ev[i + 1] == '{' {
+                skip_braced_in_cmdsubst(ev, mut i, false)
+            } else if (c == '<' || c == '>') && i + 1 < ev.len && ev[i + 1] == '(' {
+                let (_, _) = extract_balanced_cmdsubst_res(ev, mut i)
+            } else if is_extglob_prefix(c) && i + 1 < ev.len && ev[i + 1] == '(' {
+                let (_, _) = extract_balanced_cmdsubst_res(ev, mut i)
+            } else if c == ';' || c == '|' || c == '&' || c == '(' || c == ')' || c == '<' || c == '>' {
+                break
+            } else {
+                i += 1
+            }
+        }
+        if i > start {
+            out.push(osh.core.ByteStr.from_bytes(ev[start..i]))
+        }
+    }
+    move out
+}
+
+priv fn is_hist_stop_char(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '=' || c == '(' ||
+    c == ';' || c == '&' || c == '|' || c == '<' || c == '>' || c == ')'
+}
+
+priv fn is_hist_word_sep(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '&' ||
+    c == '|' || c == '(' || c == ')' || c == '<' || c == '>' || c == ':' ||
+    c == '^' || c == '$' || c == '*' || c == '-' || c == '%' || c == '?' ||
+    c == '\'' || c == '"' || c == '`' || c == '\\' || c == '/'
+}
+
+priv fn find_word_with_substr(words: Vec<osh.core.ByteStr>, needle: [u8]) -> Option<u64> {
+    let i = words.len()
+    while i > 0 {
+        i -= 1
+        if bytes_contains(words[i].as_slice(), needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_hist_uint(s: [u8], mut i: u64) -> Option<u64> {
+    let start = i
+    let val: u64 = 0
+    while i < s.len && s[i] >= '0' && s[i] <= '9' {
+        val = val * 10 + (s[i] - '0').to_u64()
+        i += 1
+    }
+    if i == start { .None } else { .Some(val) }
+}
+
+priv fn find_event_by_prefix(history: Vec<osh.core.ByteStr>, pfx: [u8]) -> Option<u64> {
+    let i = history.len()
+    while i > 0 {
+        i -= 1
+        if bytes_starts_with(history[i].as_slice(), pfx) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_event_by_substr(history: Vec<osh.core.ByteStr>, needle: [u8]) -> Option<(u64, u64)> {
+    let i = history.len()
+    while i > 0 {
+        i -= 1
+        let ws = split_history_words(history[i].as_slice())
+        if find_word_with_substr(ws, needle) is .Some(wi) { return .Some((i, wi)) }
+    }
+    .None
+}
+
+priv fn hist_head(s: [u8]) -> osh.core.ByteStr {
+    let i = s.len
+    while i > 0 {
+        i -= 1
+        if s[i] == '/' {
+            if i == 0 { return osh.core.ByteStr.from_str("/") }
+            return osh.core.ByteStr.from_bytes(s[0..i])
+        }
+    }
+    osh.core.ByteStr.from_bytes(s)
+}
+
+priv fn hist_tail(s: [u8]) -> osh.core.ByteStr {
+    let i = s.len
+    while i > 0 {
+        i -= 1
+        if s[i] == '/' { return osh.core.ByteStr.from_bytes(s[i + 1..s.len]) }
+    }
+    osh.core.ByteStr.from_bytes(s)
+}
+
+priv fn hist_root(s: [u8]) -> osh.core.ByteStr {
+    let i = s.len
+    while i > 0 {
+        i -= 1
+        if s[i] == '.' { return osh.core.ByteStr.from_bytes(s[0..i]) }
+        if s[i] == '/' { break }
+    }
+    osh.core.ByteStr.from_bytes(s)
+}
+
+priv fn hist_ext(s: [u8]) -> osh.core.ByteStr {
+    let i = s.len
+    while i > 0 {
+        i -= 1
+        if s[i] == '.' { return osh.core.ByteStr.from_bytes(s[i..s.len]) }
+        if s[i] == '/' { break }
+    }
+    osh.core.ByteStr.empty()
+}
+
+priv fn hist_quote_single(s: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.from_str("'")
+    for b in s {
+        if b == '\'' { out.push_str("'\\''") } else { out.push_byte(b) }
+    }
+    out.push_byte('\'')
+    move out
+}
+
+priv fn hist_quote_words(s: [u8]) -> osh.core.ByteStr {
+    let ws = split_history_words(s)
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0
+    while i < ws.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_other(hist_quote_single(ws[i].as_slice()))
+        i += 1
+    }
+    move out
+}
+
+priv fn hist_subst_replace(s: [u8], old: [u8], new_s: [u8], global: bool) -> Option<osh.core.ByteStr> {
+    if old.len == 0 { return .None }
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0
+    let replaced = false
+    while i < s.len {
+        if (!replaced || global) && i + old.len <= s.len && osh.core.bytes_eq(s[i..i + old.len], old) {
+            let j: u64 = 0
+            while j < new_s.len {
+                if new_s[j] == '\\' && j + 1 < new_s.len && (new_s[j + 1] == '&' || new_s[j + 1] == '\\') {
+                    out.push_byte(new_s[j + 1]); j += 2
+                } else if new_s[j] == '&' {
+                    out.push_slice(old); j += 1
+                } else {
+                    out.push_byte(new_s[j]); j += 1
+                }
+            }
+            i += old.len
+            replaced = true
+            if !global { out.push_slice(s[i..s.len]); return .Some(move out) }
+        } else {
+            out.push_byte(s[i]); i += 1
+        }
+    }
+    if replaced { .Some(move out) } else { .None }
+}
+
+priv fn join_words_range(words: Vec<osh.core.ByteStr>, lo: u64, hi: u64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i = lo
+    while i <= hi && i < words.len() {
+        if i > lo { out.push_byte(' ') }
+        out.push_other(words[i].clone())
+        i += 1
+    }
+    move out
+}
+
+priv fn parse_word_idx(s: [u8], mut i: u64, nwords: u64, match_wi: u64) -> Option<u64> {
+    if i >= s.len || nwords == 0 { return .None }
+    let c = s[i]
+    if c == '^' { i += 1; return .Some(if nwords > 1 { 1 } else { 0 }) }
+    if c == '$' { i += 1; return .Some(nwords - 1) }
+    if c == '%' { i += 1; return .Some(match_wi) }
+    if c >= '0' && c <= '9' {
+        if parse_hist_uint(s, mut i) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn parse_quick_subst(line: [u8], history: Vec<osh.core.ByteStr>, mut last_old: osh.core.ByteStr, mut last_new: osh.core.ByteStr) -> HistExpandResult {
+    // Strip trailing newline for quick-subst match so `^2^8\n` doesn't split the replaced line
+    let trimmed_line = if line.len > 0 && line[line.len - 1] == '\n' { line[0..line.len - 1] } else { line }
+    let i: u64 = 1
+    let ostart = i
+    while i < trimmed_line.len && trimmed_line[i] != '^' {
+        if trimmed_line[i] == '\\' && i + 1 < trimmed_line.len && trimmed_line[i + 1] == '^' { i += 2 } else { i += 1 }
+    }
+    let old_s = trimmed_line[ostart..i]
+    let new_s: [u8] = ""
+    if i < trimmed_line.len && trimmed_line[i] == '^' {
+        i += 1
+        let nstart = i
+        while i < trimmed_line.len && trimmed_line[i] != '^' {
+            if trimmed_line[i] == '\\' && i + 1 < trimmed_line.len && trimmed_line[i + 1] == '^' { i += 2 } else { i += 1 }
+        }
+        new_s = trimmed_line[nstart..i]
+        if i < trimmed_line.len && trimmed_line[i] == '^' { i += 1 }
+    }
+    if history.len() == 0 {
+        return HistExpandResult { expanded: osh.core.ByteStr.empty(), changed: false, print_only: false, error: .Some(osh.core.ByteStr.from_str(":s${std.text.from_utf8_lossy(trimmed_line)}: substitution failed")) }
+    }
+    last_old = osh.core.ByteStr.from_bytes(old_s)
+    last_new = osh.core.ByteStr.from_bytes(new_s)
+    let prev = history[history.len() - 1].as_slice()
+    match hist_subst_replace(prev, old_s, new_s, false) {
+        .Some(res) => {
+            let print_only = false
+            let (out, po, err) = apply_hist_mods(trimmed_line, mut i, move res, mut last_old, mut last_new, false)
+            if po { print_only = true }
+            if err is .Some(em) { return HistExpandResult { expanded: osh.core.ByteStr.empty(), changed: false, print_only: false, error: .Some(move em) } }
+            if i < trimmed_line.len { out.push_slice(trimmed_line[i..trimmed_line.len]) }
+            if line.len > 0 && line[line.len - 1] == '\n' { out.push_byte('\n') }
+            HistExpandResult { expanded: move out, changed: true, print_only, error: .None }
+        },
+        .None => {
+            let tok = std.text.from_utf8_lossy(old_s)
+            HistExpandResult { expanded: osh.core.ByteStr.empty(), changed: false, print_only: false, error: .Some(osh.core.ByteStr.from_str(":s^${tok}^${std.text.from_utf8_lossy(new_s)}^: substitution failed")) }
+        },
+    }
+}
+
+priv fn apply_hist_mods(
+    line: [u8],
+    mut i: u64,
+    move val: osh.core.ByteStr,
+    mut last_old: osh.core.ByteStr,
+    mut last_new: osh.core.ByteStr,
+    init_print: bool,
+) -> (osh.core.ByteStr, bool, Option<osh.core.ByteStr>) {
+    let print_only = init_print
+    while i < line.len && line[i] == ':' {
+        if i + 1 >= line.len { break }
+        let mod_ch = line[i + 1]
+        let global = false
+        let mpos = i + 2
+        if mod_ch == 'g' && mpos < line.len && (line[mpos] == 's' || line[mpos] == '&') {
+            global = true
+            mod_ch = line[mpos]
+            mpos += 1
+        }
+        if mod_ch == 'h' { val = hist_head(val.as_slice()); i = mpos }
+        else if mod_ch == 't' { val = hist_tail(val.as_slice()); i = mpos }
+        else if mod_ch == 'r' { val = hist_root(val.as_slice()); i = mpos }
+        else if mod_ch == 'e' { val = hist_ext(val.as_slice()); i = mpos }
+        else if mod_ch == 'p' { print_only = true; i = mpos }
+        else if mod_ch == 'q' { val = hist_quote_single(val.as_slice()); i = mpos }
+        else if mod_ch == 'x' { val = hist_quote_words(val.as_slice()); i = mpos }
+        else if mod_ch == '&' {
+            i = mpos
+            match hist_subst_replace(val.as_slice(), last_old.as_slice(), last_new.as_slice(), global) {
+                .Some(nv) => val = move nv,
+                .None => return (move val, print_only, .Some(osh.core.ByteStr.from_str(":&: substitution failed"))),
+            }
+        } else if mod_ch == 's' && mpos < line.len {
+            let delim = line[mpos]
+            mpos += 1
+            let ostart = mpos
+            while mpos < line.len && line[mpos] != delim { mpos += 1 }
+            let old_s = line[ostart..mpos]
+            if mpos < line.len { mpos += 1 }
+            let nstart = mpos
+            while mpos < line.len && line[mpos] != delim && line[mpos] != '\n' { mpos += 1 }
+            let new_s = line[nstart..mpos]
+            if mpos < line.len && line[mpos] == delim { mpos += 1 }
+            i = mpos
+            last_old = osh.core.ByteStr.from_bytes(old_s)
+            last_new = osh.core.ByteStr.from_bytes(new_s)
+            match hist_subst_replace(val.as_slice(), old_s, new_s, global) {
+                .Some(nv) => val = move nv,
+                .None => {
+                    let msg = osh.core.ByteStr.from_str(":s")
+                    msg.push_byte(delim); msg.push_slice(old_s); msg.push_byte(delim); msg.push_slice(new_s); msg.push_byte(delim)
+                    msg.push_str(": substitution failed")
+                    return (move val, print_only, .Some(move msg))
+                },
+            }
+        } else if mod_ch == 'a' || mod_ch == 'g' || mod_ch == 'G' || mod_ch == 'u' || mod_ch == 'l' {
+            i = mpos
+        } else {
+            let msg = osh.core.ByteStr.from_str(":${std.text.from_utf8_lossy(line[i + 1..i + 2])}: unrecognized history modifier")
+            return (move val, print_only, .Some(move msg))
+        }
+    }
+    (move val, print_only, .None)
+}
+
+priv fn expand_bang_at(
+    line: [u8],
+    mut i: u64,
+    history: Vec<osh.core.ByteStr>,
+    hist_base: u64,
+    mut last_search: osh.core.ByteStr,
+    mut last_old: osh.core.ByteStr,
+    mut last_new: osh.core.ByteStr,
+) -> (osh.core.ByteStr, bool, Option<osh.core.ByteStr>) {
+    let bang_start = i
+    let n = history.len()
+    i += 1 // skip `!`
+    let ev_idx: Option<u64> = .None
+    let match_wi: u64 = 0
+    if i >= line.len { return (osh.core.ByteStr.from_str("!"), false, .None) }
+    let c = line[i]
+    if c == '!' {
+        i += 1
+        if n > 0 { ev_idx = .Some(n - 1) }
+    } else if c == '#' {
+        // Current line so far (caller handles or leaves minimal)
+        i += 1
+        return (osh.core.ByteStr.empty(), false, .None)
+    } else if c == '-' && i + 1 < line.len && line[i + 1] >= '0' && line[i + 1] <= '9' {
+        i += 1
+        let num = parse_hist_uint(line, mut i) ?? 0
+        if num >= 1 && num <= n { ev_idx = .Some(n - num) }
+    } else if c >= '0' && c <= '9' {
+        let num = parse_hist_uint(line, mut i) ?? 0
+        if num >= hist_base && num - hist_base < n { ev_idx = .Some(num - hist_base) }
+    } else if c == '?' {
+        i += 1
+        let qs = i
+        while i < line.len && line[i] != '?' && line[i] != '\n' { i += 1 }
+        let pat = line[qs..i]
+        if i < line.len && line[i] == '?' { i += 1 }
+        if pat.len > 0 { last_search = osh.core.ByteStr.from_bytes(pat) }
+        if find_event_by_substr(history, last_search.as_slice()) is .Some((ei, wi)) {
+            ev_idx = .Some(ei); match_wi = wi
+        }
+    } else if c == ':' || c == '^' || c == '$' || c == '*' || c == '%' {
+        // Implicit `!!` event
+        if n > 0 { ev_idx = .Some(n - 1) }
+    } else {
+        let ws = i
+        while i < line.len && !is_hist_word_sep(line[i]) { i += 1 }
+        if i == ws { return (osh.core.ByteStr.from_bytes(line[bang_start..i]), false, .None) }
+        let pfx = line[ws..i]
+        ev_idx = find_event_by_prefix(history, pfx)
+    }
+    let designator_end = i
+    let ei = match ev_idx {
+        .Some(idx) => idx,
+        .None => {
+            let msg = osh.core.ByteStr.from_bytes(line[bang_start..designator_end])
+            msg.push_str(": event not found")
+            return (osh.core.ByteStr.empty(), false, .Some(move msg))
+        },
+    }
+    let ev = history[ei].as_slice()
+    let val = osh.core.ByteStr.from_bytes(ev)
+    // Optional word designator
+    let has_word = false
+    if i < line.len && (line[i] == '^' || line[i] == '$' || line[i] == '*' || line[i] == '%') {
+        has_word = true
+    } else if i + 1 < line.len && line[i] == '-' && line[i + 1] >= '0' && line[i + 1] <= '9' {
+        has_word = true
+    } else if i + 1 < line.len && line[i] == ':' {
+        let nc = line[i + 1]
+        if nc == '^' || nc == '$' || nc == '*' || nc == '%' || nc == '-' || (nc >= '0' && nc <= '9') {
+            i += 1
+            has_word = true
+        }
+    }
+    if has_word {
+        let ws = split_history_words(ev)
+        let wn = ws.len()
+        let wd_start = i
+        let c0 = line[i]
+        if c0 == '*' {
+            i += 1
+            val = if wn > 1 { join_words_range(ws, 1, wn - 1) } else { osh.core.ByteStr.empty() }
+        } else if c0 == '-' {
+            i += 1
+            let hi = match parse_word_idx(line, mut i, wn, match_wi) {
+                .Some(h) => h,
+                .None => if wn > 1 { wn - 2 } else { 0 },
+            }
+            if wn == 0 || hi >= wn {
+                let msg = osh.core.ByteStr.from_bytes(line[bang_start..i])
+                msg.push_str(": bad word specifier")
+                return (osh.core.ByteStr.empty(), false, .Some(move msg))
+            }
+            val = join_words_range(ws, 0, hi)
+        } else {
+            let lo_opt = parse_word_idx(line, mut i, wn, match_wi)
+            let lo = match lo_opt {
+                .Some(l) => l,
+                .None => {
+                    let msg = osh.core.ByteStr.from_bytes(line[bang_start..wd_start + 1])
+                    msg.push_str(": bad word specifier")
+                    return (osh.core.ByteStr.empty(), false, .Some(move msg))
+                },
+            }
+            if i < line.len && line[i] == '*' {
+                i += 1
+                val = if lo < wn { join_words_range(ws, lo, wn - 1) } else { osh.core.ByteStr.empty() }
+            } else if i < line.len && line[i] == '-' {
+                i += 1
+                let hi = match parse_word_idx(line, mut i, wn, match_wi) {
+                    .Some(h) => h,
+                    .None => if wn > 1 { wn - 2 } else { 0 },
+                }
+                if lo >= wn || hi >= wn || lo > hi {
+                    let msg = osh.core.ByteStr.from_bytes(line[bang_start..i])
+                    msg.push_str(": bad word specifier")
+                    return (osh.core.ByteStr.empty(), false, .Some(move msg))
+                }
+                val = join_words_range(ws, lo, hi)
+            } else {
+                if lo >= wn {
+                    let msg = osh.core.ByteStr.from_bytes(line[bang_start..i])
+                    msg.push_str(": bad word specifier")
+                    return (osh.core.ByteStr.empty(), false, .Some(move msg))
+                }
+                val = ws[lo].clone()
+            }
+        }
+    }
+    let (res, po, err) = apply_hist_mods(line, mut i, move val, mut last_old, mut last_new, false)
+    if err is .Some(em) {
+        let full = osh.core.ByteStr.from_bytes(line[bang_start..i])
+        if em.len() > 0 && em.as_slice()[0] == ':' {
+            full = osh.core.ByteStr.from_bytes(line[bang_start..designator_end])
+            full.push_other(em)
+        } else {
+            full = move em
+        }
+        return (osh.core.ByteStr.empty(), po, .Some(move full))
+    }
+    (move res, po, .None)
+}
+
+/// Stateful entry point for Bash history expansion on a single line.
+pub fn expand_history_line_ex(
+    line: [u8],
+    history: Vec<osh.core.ByteStr>,
+    hist_base: u64,
+    enabled: bool,
+    mut last_search: osh.core.ByteStr,
+    mut last_old: osh.core.ByteStr,
+    mut last_new: osh.core.ByteStr,
+) -> HistExpandResult {
+    if !enabled || line.len == 0 {
+        return HistExpandResult { expanded: osh.core.ByteStr.from_bytes(line), changed: false, print_only: false, error: .None }
+    }
+    if line[0] == '^' {
+        return parse_quick_subst(line, history, mut last_old, mut last_new)
+    }
+    let out = osh.core.ByteStr.empty()
+    let changed = false
+    let print_only = false
+    let in_sq = false
+    let in_ansic = false
+    let in_dq = false
+    let i: u64 = 0
+    while i < line.len {
+        let c = line[i]
+        if in_sq {
+            if in_ansic && c == '\\' && i + 1 < line.len {
+                out.push_byte(c); out.push_byte(line[i + 1]); i += 2; continue
+            }
+            out.push_byte(c)
+            if c == '\'' { in_sq = false; in_ansic = false }
+            i += 1; continue
+        }
+        if c == '\\' && i + 1 < line.len {
+            if line[i + 1] == '!' {
+                out.push_str("\\!")
+                i += 2; continue
+            }
+            out.push_byte(c); out.push_byte(line[i + 1]); i += 2; continue
+        }
+        if c == '$' && i + 1 < line.len && line[i + 1] == '\'' && !in_dq {
+            in_sq = true; in_ansic = true; out.push_str("$$'"); i += 2; continue
+        }
+        if c == '\'' && !in_dq { in_sq = true; out.push_byte(c); i += 1; continue }
+        if c == '"' { in_dq = !in_dq; out.push_byte(c); i += 1; continue }
+        if c == '#' && !in_dq && is_comment_start(line, i, 0) {
+            out.push_slice(line[i..line.len]); break
+        }
+        // Handle single-quoted `!` inside `"$( ... )"` (`echo "$( echo '!' )"`)
+        if c == '$' && i + 1 < line.len && line[i + 1] == '(' && (i + 2 >= line.len || line[i + 2] != '(') {
+            let (inner, closed) = extract_balanced_cmdsubst_res(line, mut i)
+            let sub = expand_history_line_ex(inner.as_slice(), history, hist_base, true, mut last_search, mut last_old, mut last_new)
+            if sub.error is .Some(em) {
+                return HistExpandResult { expanded: osh.core.ByteStr.empty(), changed: false, print_only: false, error: .Some(move em) }
+            }
+            out.push_str("$$(")
+            out.push_other(sub.expanded)
+            if closed { out.push_byte(')') }
+            if sub.changed { changed = true }
+            if sub.print_only { print_only = true }
+            continue
+        }
+        if c == '$' && i + 1 < line.len && line[i + 1] == '{' {
+            // `${!var}` indirect expansion / `${!arr[@]}` keys — do NOT history expand!
+            out.push_str("$${"); i += 2
+            if i < line.len && line[i] == '!' { out.push_byte('!'); i += 1 }
+            continue
+        }
+        if c == '[' && i + 1 < line.len && line[i + 1] == '!' {
+            // Bracket glob negation `[!A-Z]` — do NOT history expand!
+            out.push_str("[!"); i += 2; continue
+        }
+        if c == '!' {
+            if i + 1 >= line.len || is_hist_stop_char(line[i + 1]) {
+                out.push_byte('!'); i += 1; continue
+            }
+            if in_dq && line[i + 1] == '\"' {
+                out.push_byte('!'); i += 1; continue
+            }
+            let (rep, po, err) = expand_bang_at(line, mut i, history, hist_base, mut last_search, mut last_old, mut last_new)
+            if err is .Some(em) {
+                return HistExpandResult { expanded: osh.core.ByteStr.empty(), changed: false, print_only: false, error: .Some(move em) }
+            }
+            out.push_other(rep)
+            changed = true
+            if po { print_only = true }
+            continue
+        }
+        out.push_byte(c); i += 1
+    }
+    HistExpandResult { expanded: move out, changed, print_only, error: .None }
+}

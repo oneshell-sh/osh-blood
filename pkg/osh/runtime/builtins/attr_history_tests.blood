@@ -1,0 +1,197 @@
+namespace osh.builtins
+
+priv fn ah_bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv fn ah_state(arg0: str, line: u32) -> osh.state.ShellState {
+    let st = osh.state.ShellState.new(.Bash, ah_bs(arg0), 999, ah_bs("/tmp"))
+    st.core.options.posix = false
+    st.core.options.interactive = false
+    st.core.cur_line = line
+    st
+}
+
+struct AhCap {
+    out: osh.core.ByteStr
+    err: osh.core.ByteStr
+}
+
+priv fn AhCap.new() -> AhCap {
+    AhCap { out: osh.core.ByteStr.empty(), err: osh.core.ByteStr.empty() }
+}
+
+priv fn ah_clear(inner: std.sync.Mutex<AhCap>) {
+    inner.with { mut b =>
+        b.out = osh.core.ByteStr.empty()
+        b.err = osh.core.ByteStr.empty()
+    }
+}
+
+priv fn ah_out(inner: std.sync.Mutex<AhCap>) -> str {
+    let s = ""
+    inner.with { b => s = b.out.to_str_lossy() }
+    s
+}
+
+priv fn ah_err(inner: std.sync.Mutex<AhCap>) -> str {
+    let s = ""
+    inner.with { b => s = b.err.to_str_lossy() }
+    s
+}
+
+priv fn ah_write(inner: std.sync.Mutex<AhCap>, fd: i32, buf: [u8]) {
+    inner.with { mut b =>
+        if fd == 1 { b.out.push_slice(buf) }
+        else if fd == 2 { b.err.push_slice(buf) }
+    }
+}
+
+priv layer AhCapFdIo(state: Shared<std.sync.Mutex<AhCap>>): osh.sys.FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { 3 }
+    fn close(_fd: i32) fails { osh.sys.SysError } {}
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0 }
+    fn write(fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        state.with { inner => ah_write(inner, fd, buf) }
+        buf.len
+    }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 2 }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 3, write_fd: 4 } }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+priv layer AhSignalOps: osh.sys.SignalOps {
+    fn set_action(_sig: i32, _action: i32) fails { osh.sys.SysError } {}
+    fn take_pending() -> u64 { 0u64 }
+    fn clear_pending() {}
+    fn pending_flag_addr() -> u64 { 0u64 }
+    fn sig_num_by_name(name: [u8]) -> Option<i32> {
+        let s = std.text.from_utf8_lossy(name)
+        match s {
+            "INT" | "SIGINT" => .Some(2),
+            "TERM" | "SIGTERM" => .Some(15),
+            "CHLD" | "SIGCHLD" => .Some(17),
+            _ => .None,
+        }
+    }
+}
+
+test "attr_history declare -t, trap pseudo-signals case-insensitive, -P, and SIG names" {
+    let m = Shared.new(std.sync.Mutex.new(AhCap.new()))
+    provide { AhCapFdIo(m), AhSignalOps } {
+        let st = ah_state("./trap.tests", 46u32)
+
+        assert builtin_declare([ah_bs("-t"), ah_bs("v=1")], mut st) == 0u8
+        assert st.core.scopes.get_str("v") is .Some(vv) && vv.eq_str("1")
+
+        assert builtin_trap([ah_bs("echo d"), ah_bs("debug")], mut st) == 0u8
+        assert builtin_trap([ah_bs("echo r"), ah_bs("SiGrEtUrN")], mut st) == 0u8
+        assert builtin_trap([ah_bs("echo e"), ah_bs("err")], mut st) == 0u8
+        assert builtin_trap([ah_bs("echo x"), ah_bs("exit")], mut st) == 0u8
+        assert builtin_trap([ah_bs("echo i"), ah_bs("SIGINT")], mut st) == 0u8
+        assert builtin_trap([ah_bs("echo c"), ah_bs("CHLD")], mut st) == 0u8
+
+        m.with { inner => ah_clear(inner) }
+        assert builtin_trap([ah_bs("-p"), ah_bs("DEBUG")], mut st) == 0u8
+        let out = ""; m.with { inner => out = ah_out(inner); ah_clear(inner) }
+        assert out == "trap -- 'echo d' DEBUG\n"
+
+        assert builtin_trap([ah_bs("-p"), ah_bs("SIGINT")], mut st) == 0u8
+        m.with { inner => out = ah_out(inner); ah_clear(inner) }
+        assert out == "trap -- 'echo i' SIGINT\n"
+
+        assert builtin_trap([ah_bs("-P"), ah_bs("CHLD")], mut st) == 0u8
+        m.with { inner => out = ah_out(inner); ah_clear(inner) }
+        assert out == "echo c\n"
+
+        assert builtin_trap([ah_bs("-"), ah_bs("debug")], mut st) == 0u8
+        assert st.core.traps.get_view(1001).is_none()
+
+        assert builtin_trap([ah_bs("-p"), ah_bs("-P")], mut st) == 2u8
+        let err = ""; m.with { inner => err = ah_err(inner); ah_clear(inner) }
+        assert err == "./trap.tests: line 46: trap: cannot specify both -p and -P\n"
+
+        assert builtin_trap([ah_bs("-P")], mut st) == 2u8
+        m.with { inner => err = ah_err(inner); ah_clear(inner) }
+        assert err == "./trap.tests: line 46: trap: -P requires at least one signal name\ntrap: usage: trap [-Plp] [[action] signal_spec ...]\n"
+
+        assert builtin_trap([ah_bs("")], mut st) == 2u8
+        m.with { inner => err = ah_err(inner); ah_clear(inner) }
+        assert err == "trap: usage: trap [-Plp] [[action] signal_spec ...]\n"
+    }
+    std.sync.Shared.release_mutex(move m)
+}
+
+test "attr_history declare and local follow nameref targets and reject array namerefs" {
+    let m = Shared.new(std.sync.Mutex.new(AhCap.new()))
+    provide { AhCapFdIo(m) } {
+        let st = ah_state("./nameref10.sub", 52u32)
+
+        assert builtin_declare([ah_bs("-n"), ah_bs("foo=somevariable")], mut st) == 0u8
+        assert builtin_declare([ah_bs("-A"), ah_bs("foo")], mut st) == 0u8
+        assert st.core.scopes.lookup_cell_raw(ah_bs("foo")) is .Some(fc) && fc.attrs.nameref && !fc.attrs.assoc
+        assert st.core.scopes.lookup_cell_raw(ah_bs("somevariable")) is .Some(sc) && sc.attrs.assoc
+
+        assert builtin_declare([ah_bs("-n"), ah_bs("ref=var")], mut st) == 0u8
+        assert builtin_declare([ah_bs("-a"), ah_bs("ref")], mut st) == 0u8
+        assert builtin_declare([ah_bs("ref=(X)")], mut st) == 0u8
+        assert st.core.scopes.lookup_cell_raw(ah_bs("var")) is .Some(vc) && vc.attrs.indexed
+        assert st.core.scopes.get_indexed_elem(ah_bs("var"), 0i64) is .Some(v0) && v0.eq_str("X")
+
+        // Reject compound array literal assigned to nameref declaration.
+        assert builtin_declare([ah_bs("-n"), ah_bs("bad=(one two)")], mut st) == 1u8
+        let err = ""; m.with { inner => err = ah_err(inner); ah_clear(inner) }
+        assert err == "./nameref10.sub: line 52: declare: bad: reference variable cannot be an array\n"
+
+        // local -n + local -A follows local nameref target.
+        st.core.scopes.push_frame([])
+        assert builtin_local([ah_bs("-n"), ah_bs("lref=lvar")], mut st) == 0u8
+        assert builtin_local([ah_bs("-A"), ah_bs("lref=([1]=hi)")], mut st) == 0u8
+        assert st.core.scopes.get_assoc_elem(ah_bs("lvar"), ah_bs("1")) is .Some(lv) && lv.eq_str("hi")
+        st.core.scopes.pop_frame()
+    }
+    std.sync.Shared.release_mutex(move m)
+}
+
+test "attr_history fc -s clamps out-of-range numeric specs" {
+    let m = Shared.new(std.sync.Mutex.new(AhCap.new()))
+    provide { AhCapFdIo(m), osh.sys.FsOps.Null } {
+        let st = ah_state("./history5.sub", 65u32)
+        st.session.history = [ah_bs("echo a"), ah_bs("echo b"), ah_bs("echo c")]
+
+        match builtin_fc([ah_bs("-e"), ah_bs("-"), ah_bs("48")], mut st) {
+            .NeedEval(cmd) => assert cmd.eq_str("echo c"),
+            _ => assert false,
+        }
+        match builtin_fc([ah_bs("-s"), ah_bs("--"), ah_bs("-42")], mut st) {
+            .NeedEval(cmd) => assert cmd.eq_str("echo a"),
+            _ => assert false,
+        }
+        m.with { inner => ah_clear(inner) }
+        assert builtin_fc([ah_bs("-s"), ah_bs("nonexistent")], mut st) is .Done(1u8)
+    }
+    std.sync.Shared.release_mutex(move m)
+}
+
+test "attr_history readonly array destroy and unset bad subscript diagnostics" {
+    let m = Shared.new(std.sync.Mutex.new(AhCap.new()))
+    provide { AhCapFdIo(m) } {
+        let st = ah_state("./array.tests", 147u32)
+        assert builtin_declare([ah_bs("-ra"), ah_bs("c=(one two)")], mut st) == 0u8
+        assert builtin_declare([ah_bs("+a"), ah_bs("c")], mut st) == 1u8
+        let err = ""; m.with { inner => err = ah_err(inner); ah_clear(inner) }
+        assert err == "./array.tests: line 147: declare: c: readonly variable\n"
+
+        st.core.cur_line = 24u32
+        assert builtin_declare([ah_bs("-a"), ah_bs("x=(a b)")], mut st) == 0u8
+        assert builtin_unset([ah_bs("x[-10]")], mut st) == 1u8
+        m.with { inner => err = ah_err(inner); ah_clear(inner) }
+        assert err == "./array.tests: line 24: unset: [-10]: bad array subscript\n"
+    }
+    std.sync.Shared.release_mutex(move m)
+}

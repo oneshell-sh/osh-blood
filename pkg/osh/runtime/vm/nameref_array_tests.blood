@@ -1,0 +1,119 @@
+namespace osh.vm
+
+priv fn na_bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv fn na_state() -> osh.state.ShellState {
+    let st = osh.state.ShellState.new(.Bash, na_bs("./na.tests"), 6161, na_bs("/tmp"))
+    st.core.options.braceexpand = true
+    st.core.options.interactive = false
+    st
+}
+
+struct NaBuf {
+    err: osh.core.ByteStr
+}
+
+priv fn na_push_err(inner: std.sync.Mutex<NaBuf>, data: [u8]) {
+    inner.with { mut b => b.err.push_slice(data) }
+}
+
+priv fn na_err_str(inner: std.sync.Mutex<NaBuf>) -> str {
+    inner.with { b => b.err.to_str_lossy() }
+}
+
+priv layer NaFd(buf: Shared<std.sync.Mutex<NaBuf>>): osh.sys.FdIo {
+    fn open(_p: [u8], _f: i32, _m: u32) -> i32 fails { osh.sys.SysError } { 5 }
+    fn close(_fd: i32) fails { osh.sys.SysError } { () }
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0u64 }
+    fn write(fd: i32, data: [u8]) -> u64 fails { osh.sys.SysError } {
+        if fd == 2 { buf.with { inner => na_push_err(inner, data) } }
+        data.len
+    }
+    fn dup2(_old: i32, _new: i32) fails { osh.sys.SysError } { () }
+    fn dup_above(_old: i32, min_fd: i32, _ce: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn pipe(_ce: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 8, write_fd: 9 } }
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _ce: bool) fails { osh.sys.SysError } { () }
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 120 }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+test "nameref_array assoc @K quotes special keys with double quotes" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = na_state()
+        let rc = eval_script(mut st, r#"
+declare -A foo
+foo=('a b' 1 '@' 3 a=b 4 \\ 5)
+out=${foo[@]@K}
+"#)
+        assert rc == 0u8
+        assert st.core.scopes.get_str("out") is .Some(v) && v.eq_str("\"@\" \"3\" \"\\\\\" \"5\" \"a b\" \"1\" a=b \"4\" ")
+    }
+}
+
+test "nameref_array indexed negative length subscript out of range errors rc 1" {
+    let buf: Shared<std.sync.Mutex<NaBuf>> = Shared.new(std.sync.Mutex.new(NaBuf { err: osh.core.ByteStr.empty() }))
+    provide { NaFd(buf), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = na_state()
+        let rc1 = eval_script(mut st, r#"a=(one two); ok_len=${#a[-1]}; bad_len=${#a[-10]}"#)
+        assert rc1 == 1u8
+        assert st.core.scopes.get_str("ok_len") is .Some(v) && v.eq_str("3")
+        assert st.core.scopes.get_str("bad_len") is .None
+        let err = buf.with { inner => na_err_str(inner) }
+        assert err.contains("[-10]: bad array subscript")
+
+        let st2 = na_state()
+        let rc2 = eval_script(mut st2, r#"e=(); x=${#e[-10]}"#)
+        assert rc2 == 1u8
+    }
+    std.sync.Shared.release_mutex(move buf)
+}
+
+test "nameref_array nounset reports a[k], r, and k accurately" {
+    let buf: Shared<std.sync.Mutex<NaBuf>> = Shared.new(std.sync.Mutex.new(NaBuf { err: osh.core.ByteStr.empty() }))
+    provide { NaFd(buf), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st1 = na_state()
+        st1.core.options.nounset = true
+        let rc1 = eval_script(mut st1, r#"a=() k=; : "${a[k]}""#)
+        assert rc1 == 127u8
+
+        let st2 = na_state()
+        st2.core.options.nounset = true
+        let rc2 = eval_script(mut st2, r#"a=() k=; declare -n r='a[k]'; : "$r""#)
+        assert rc2 == 127u8
+
+        let st3 = na_state()
+        st3.core.options.nounset = true
+        let rc3 = eval_script(mut st3, r#"declare -n r='a[k]'; : "$r""#)
+        assert rc3 == 127u8
+
+        let st4 = na_state()
+        st4.core.options.nounset = true
+        let rc4 = eval_script(mut st4, r#"a=() k=; declare -n r='a[@]'; : "$r""#)
+        assert rc4 == 0u8
+
+        let err = buf.with { inner => na_err_str(inner) }
+        assert err.contains("a[k]: unbound variable")
+        assert err.contains("r: unbound variable")
+        assert err.contains("k: unbound variable")
+    }
+    std.sync.Shared.release_mutex(move buf)
+}
+
+test "nameref_array indirect expansion with default on unset var errors" {
+    let buf: Shared<std.sync.Mutex<NaBuf>> = Shared.new(std.sync.Mutex.new(NaBuf { err: osh.core.ByteStr.empty() }))
+    provide { NaFd(buf), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = na_state()
+        let rc1 = eval_script(mut st, r#"unset foo; x="${!foo-unset}""#)
+        assert rc1 == 1u8
+        let rc2 = eval_script(mut st, r#"foo=bar; unset bar; y="${!foo-unset}""#)
+        assert rc2 == 0u8
+        assert st.core.scopes.get_str("y") is .Some(v) && v.eq_str("unset")
+        let err = buf.with { inner => na_err_str(inner) }
+        assert err.contains("foo: invalid indirect expansion")
+    }
+    std.sync.Shared.release_mutex(move buf)
+}

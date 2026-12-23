@@ -1,0 +1,138 @@
+namespace osh.vm
+
+/// Returns `false` (emitting `[<idx>]: bad array subscript`, rc 1) when `${#arr[idx]}`
+/// uses a negative index out of range for indexed array `name`.
+pub fn check_indexed_neg_length_sub(
+    name: osh.core.ByteStr,
+    idx: i64,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo } {
+    if idx >= 0i64 { return true }
+    let keys = st.core.scopes.array_keys(name)
+    let out_of_range = if keys.len() == 0u64 {
+        true
+    } else {
+        let last_k = eval_cond_int(keys[keys.len() - 1u64].as_slice(), mut st)
+        (last_k + 1i64 + idx) < 0i64
+    }
+    if out_of_range {
+        osh.sys.write_stderr("${diag_line_prefix(st)}[${idx}]: bad array subscript\n")
+        st.core.last_status = 1u8
+        return false
+    }
+    true
+}
+
+/// Reports `nounset` for an unset subscripted array element (`name[sub]: unbound variable`).
+pub fn report_array_elem_nounset(
+    u: osh.hir.HirUnit,
+    name: osh.core.ByteStr,
+    sub_wid: Option<osh.hir.WordId>,
+    sub: osh.core.ByteStr,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo } {
+    let lbl = match sub_wid {
+        .Some(wid) => format_raw_sub_label(u, wid),
+        .None => sub.clone(),
+    }
+    let full = name.clone()
+    full.push_byte('[')
+    full.push_other(lbl)
+    full.push_byte(']')
+    report_nounset(full, mut st)
+}
+
+/// Handles `${!name}` / `${!name-def}` when `name` is unset or an empty nameref (Bash 5.3).
+pub fn report_invalid_indirect(name: osh.core.ByteStr, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    osh.sys.write_stderr("${diag_line_prefix(st)}${name.to_str_lossy()}: invalid indirect expansion\n")
+    st.core.last_status = 1u8
+}
+
+/// Resolves a nameref targeting `aname[raw_sub]` with Bash 5.3 `nounset` diagnostics:
+/// reports `<var>: unbound variable` if `raw_sub` names an unset variable, and
+/// `<orig_name>: unbound variable` if the resolved element itself is unset.
+pub fn expand_nameref_elem_checked(
+    u: osh.hir.HirUnit,
+    orig_name: osh.core.ByteStr,
+    aname: osh.core.ByteStr,
+    raw_sub: [u8],
+    pe: osh.hir.ParamExpand,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if st.core.options.nounset && pe.op is .Plain && osh.core.is_valid_name(raw_sub) {
+        let kname = osh.core.ByteStr.from_bytes(raw_sub)
+        let is_assoc = match st.core.scopes.lookup_cell(aname) {
+            .Some(c) => c.attrs.assoc,
+            .None => false,
+        }
+        if !is_assoc && st.core.scopes.get_value(kname).is_none() {
+            report_nounset(kname, mut st)
+            return false
+        }
+    }
+    let sub = match expand_raw_subscript(raw_sub, mut st) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let is_all = sub.eq_str("@") || sub.eq_str("*")
+    if st.core.options.nounset && pe.op is .Plain && !is_all {
+        let is_assoc = match st.core.scopes.lookup_cell(aname) {
+            .Some(c) => c.attrs.assoc,
+            .None => false,
+        }
+        let elem = if is_assoc {
+            st.core.scopes.get_assoc_elem(aname, sub)
+        } else {
+            let idx = eval_cond_int(sub.as_slice(), mut st)
+            st.core.scopes.get_indexed_elem(aname, idx)
+        }
+        if elem.is_none() {
+            report_nounset(orig_name, mut st)
+            return false
+        }
+    }
+    let rpe = osh.hir.ParamExpand {
+        name: aname.clone(),
+        op: pe.op,
+        arg: pe.arg,
+        subscript: .None,
+        extra_arg: pe.extra_arg,
+        braced: pe.braced,
+        indirect: false,
+    }
+    expand_array_subscript_resolved(u, rpe, sub, in_dquote, mut st, mut segs)
+}
+
+/// Evaluates `${#arr[sub]}` length for indexed/associative arrays with Bash 5.3 error checks.
+pub fn expand_array_length_sub(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    sub_wid: Option<osh.hir.WordId>,
+    sub: osh.core.ByteStr,
+    is_all: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let bs = osh.core.ByteStr.empty()
+    if is_all {
+        bs.push_u64(st.core.scopes.array_len(pe.name))
+    } else {
+        let is_assoc = match st.core.scopes.lookup_cell(pe.name) {
+            .Some(cell) => cell.attrs.assoc,
+            .None => false,
+        }
+        let ev = if is_assoc {
+            if !check_assoc_empty_length_sub(u, pe.name, sub_wid, sub, mut st) { return false }
+            st.core.scopes.get_assoc_elem(pe.name, sub)
+        } else {
+            let idx = eval_cond_int(sub.as_slice(), mut st)
+            if !check_indexed_neg_length_sub(pe.name, idx, mut st) { return false }
+            st.core.scopes.get_indexed_elem(pe.name, idx)
+        }
+        bs.push_u64(match ev { .Some(v) => param_str_len(v.as_slice(), st), .None => 0u64 })
+    }
+    push_seg(mut segs, move bs, true)
+    true
+}
