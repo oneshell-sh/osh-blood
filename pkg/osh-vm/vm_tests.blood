@@ -1,0 +1,181 @@
+namespace osh.vm
+
+priv fn make_test_state() -> osh.state.ShellState {
+    let st = osh.state.ShellState.new(
+        .Posix,
+        osh.core.ByteStr.from_str("osh"),
+        1234,
+        osh.core.ByteStr.from_str("/"),
+    )
+    st
+}
+
+test "vm evaluates variables arithmetic and control flow" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_test_state()
+        let rc = eval_script(mut st, """
+x=1
+y=0
+while [ "$$x" -le 5 ]; do
+    y=$$((y + x))
+    x=$$((x + 1))
+done
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("y").unwrap_or(osh.core.ByteStr.empty()).eq_str("15")
+    }
+}
+
+test "vm handles functions recursion return and local" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_test_state()
+        let rc = eval_script(mut st, """
+fact() {
+    if [ "$$1" -le 1 ]; then
+        res=1
+        return 0
+    fi
+    local n="$$1"
+    fact $$((n - 1))
+    res=$$((res * n))
+}
+fact 5
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("res").unwrap_or(osh.core.ByteStr.empty()).eq_str("120")
+    }
+}
+
+test "vm handles param expansions and case" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_test_state()
+        let script = "a=$${unset_var:-fallback}\np=/usr/local/bin/osh\nbase=$${p##*/}\ndir=$${p%/*}\ncase \"$$base\" in\n o*) hit=yes ;;\n *) hit=no ;;\nesac\n"
+        let rc = eval_script(mut st, script)
+        assert rc == 0u8
+        assert st.core.scopes.get_str("a").unwrap_or(osh.core.ByteStr.empty()).eq_str("fallback")
+        assert st.core.scopes.get_str("base").unwrap_or(osh.core.ByteStr.empty()).eq_str("osh")
+        assert st.core.scopes.get_str("dir").unwrap_or(osh.core.ByteStr.empty()).eq_str("/usr/local/bin")
+        assert st.core.scopes.get_str("hit").unwrap_or(osh.core.ByteStr.empty()).eq_str("yes")
+    }
+}
+
+test "compact_func_unit verifies and runs nested funcs case arith and heredoc" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let script = """
+x=10
+y=20
+z=30
+unused_a=1
+unused_b=2
+outer() {
+    inner() {
+        local v="$$1"
+        case "$$v" in
+            a*) inner_res=$$((2 + 3 * 4)) ;;
+            *) inner_res=0 ;;
+        esac
+    }
+    inner alpha
+    local k=$$((inner_res + 1))
+    cat <<EOF >/dev/null
+hello $$k
+EOF
+    out="$$k"
+}
+outer
+"""
+        let unit = match try { osh.parse.parse_script(script)? } {
+            .Ok(u) => u,
+            .Err(_) => {
+                assert false
+                osh.hir.HirUnit.new()
+            },
+        }
+        let st = make_test_state()
+        let chunk = compile_hir(unit, unit.root)
+        let _ = exec_bytecode(unit, chunk, mut st)
+        assert st.core.scopes.get_str("inner_res").unwrap_or(osh.core.ByteStr.empty()).eq_str("14")
+        assert st.core.scopes.get_str("out").unwrap_or(osh.core.ByteStr.empty()).eq_str("15")
+        let outer_name = osh.core.ByteStr.from_str("outer")
+        let has_outer = st.core.functions.contains(outer_name)
+        assert has_outer
+        let fe_unit = match st.core.functions.get_view(outer_name) {
+            .Some(fe) => fe.unit.clone(),
+            .None => osh.hir.HirUnit.new(),
+        }
+        let verified = try {
+            osh.hir.verify_unit(fe_unit)?
+            true
+        } catch {
+            osh.hir.VerifyError { .. } => false,
+        }
+        assert verified
+        assert fe_unit.stmts.len() < unit.stmts.len()
+        assert fe_unit.words.len() < unit.words.len()
+    }
+}
+
+test "expand_assign_value handles POSIX colon-tilde expansion" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_test_state()
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("HOME"), osh.core.ByteStr.from_str("/home/alice"), false)? } catch { _ => () }
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("PWD"), osh.core.ByteStr.from_str("/work"), false)? } catch { _ => () }
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("OLDPWD"), osh.core.ByteStr.from_str("/prev"), false)? } catch { _ => () }
+        let rc = eval_script(mut st, """
+p1=~/bin:~/tmp/bin
+p2=bar:~
+p3=~+
+p4=~-
+p5=a:~+/x:~-/y
+p6=a:~:b
+p7=":"'~'
+p8=":"~/bin
+p9='~'
+p10="~"
+p11=a:'~'
+sep=:
+t='~'
+p12=a$${sep}~
+p13=a:"$$t"
+p14=a:~"x"
+p15=a::~
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("p1").unwrap_or(osh.core.ByteStr.empty()).eq_str("/home/alice/bin:/home/alice/tmp/bin")
+        assert st.core.scopes.get_str("p2").unwrap_or(osh.core.ByteStr.empty()).eq_str("bar:/home/alice")
+        assert st.core.scopes.get_str("p3").unwrap_or(osh.core.ByteStr.empty()).eq_str("/work")
+        assert st.core.scopes.get_str("p4").unwrap_or(osh.core.ByteStr.empty()).eq_str("/prev")
+        assert st.core.scopes.get_str("p5").unwrap_or(osh.core.ByteStr.empty()).eq_str("a:/work/x:/prev/y")
+        assert st.core.scopes.get_str("p6").unwrap_or(osh.core.ByteStr.empty()).eq_str("a:/home/alice:b")
+        assert st.core.scopes.get_str("p7").unwrap_or(osh.core.ByteStr.empty()).eq_str(":~")
+        assert st.core.scopes.get_str("p8").unwrap_or(osh.core.ByteStr.empty()).eq_str(":~/bin")
+        assert st.core.scopes.get_str("p9").unwrap_or(osh.core.ByteStr.empty()).eq_str("~")
+        assert st.core.scopes.get_str("p10").unwrap_or(osh.core.ByteStr.empty()).eq_str("~")
+        assert st.core.scopes.get_str("p11").unwrap_or(osh.core.ByteStr.empty()).eq_str("a:~")
+        assert st.core.scopes.get_str("p12").unwrap_or(osh.core.ByteStr.empty()).eq_str("a:~")
+        assert st.core.scopes.get_str("p13").unwrap_or(osh.core.ByteStr.empty()).eq_str("a:~")
+        assert st.core.scopes.get_str("p14").unwrap_or(osh.core.ByteStr.empty()).eq_str("a:~x")
+        assert st.core.scopes.get_str("p15").unwrap_or(osh.core.ByteStr.empty()).eq_str("a::/home/alice")
+    }
+}
+
+test "expand_assign_value keeps tilde literal when HOME is unset" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_test_state()
+        let rc = eval_script(mut st, "p=~/bin:bar:~")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("p").unwrap_or(osh.core.ByteStr.empty()).eq_str("~/bin:bar:~")
+    }
+}
+
+test "pattern fast path keeps quoted metacharacters literal" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_test_state()
+        let script = "s='a*b'\nr1=$${s#'a*'}\nr2=$${s#'a?'}\ncase \"$$s\" in\n 'a*b') c=lit ;;\n *) c=no ;;\nesac\n"
+        let rc = eval_script(mut st, script)
+        assert rc == 0u8
+        assert st.core.scopes.get_str("r1").unwrap_or(osh.core.ByteStr.empty()).eq_str("b")
+        assert st.core.scopes.get_str("r2").unwrap_or(osh.core.ByteStr.empty()).eq_str("a*b")
+        assert st.core.scopes.get_str("c").unwrap_or(osh.core.ByteStr.empty()).eq_str("lit")
+    }
+}

@@ -1,0 +1,121 @@
+namespace osh.jit
+
+/// Result of running `eval_mir_ref` over a `MirFunc`.
+@derive(Eq, Show)
+pub struct MirEvalResult {
+    pub exit: JitExitCode
+    pub dirty_mask: u64
+    pub slots: Vec<i64>
+}
+
+@overflow(wrap)
+priv fn eval_bin_ref(op: MirBinOp, a: i64, b: i64) -> i64 {
+    match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => a * b,
+        .BitAnd => a & b,
+        .BitOr => a | b,
+        .BitXor => a ^ b,
+        .Shl => a << (b & 63i64),
+        .Shr => a >> (b & 63i64),
+        .CmpEq => if a == b { 1i64 } else { 0i64 },
+        .CmpNe => if a != b { 1i64 } else { 0i64 },
+        .CmpLt => if a < b { 1i64 } else { 0i64 },
+        .CmpLe => if a <= b { 1i64 } else { 0i64 },
+        .CmpGt => if a > b { 1i64 } else { 0i64 },
+        .CmpGe => if a >= b { 1i64 } else { 0i64 },
+    }
+}
+
+@overflow(wrap)
+priv fn eval_unary_ref(op: MirUnaryOp, a: i64) -> i64 {
+    match op {
+        .Neg => 0i64 - a,
+        .BitNot => a ^ -1i64,
+        .LogNot => if a == 0i64 { 1i64 } else { 0i64 },
+    }
+}
+
+/// Pure-Blood reference interpreter for `MirFunc`.
+///
+/// Matches `codegen_x64.blood` semantics bit-for-bit:
+/// - wrapping 64-bit two's-complement arithmetic
+/// - shift counts masked by `63` (`Shl` logical left, `Shr` arithmetic right)
+/// - signed `DivMod`: returns `.DeoptDivZero` on divisor `== 0`; for
+///   `i64.MIN` and `-1`, division yields `i64.MIN` and modulo yields `0`
+/// - `StoreSlot` writes `slots[slot]` and sets bit `1u64 << slot` in
+///   `dirty_mask` when `slot < 64`
+/// - `LoadSlot` reads `slots[slot]` without modifying `dirty_mask`
+/// - `step_limit` guards against non-termination by returning `.DeoptOther(-2)`
+pub fn eval_mir_ref(f: MirFunc, mut slots: Vec<i64>, mut dirty_mask: u64, step_limit: u64) -> JitExitCode {
+    if f.blocks.len() == 0u64 { return .Ok }
+    let vregs: Vec<i64> = []
+    for _ in 0..f.num_vregs.to_u64() { vregs.push(0i64) }
+    let bi: u64 = 0u64
+    let steps: u64 = 0u64
+    while bi < f.blocks.len() {
+        let blk = f.blocks[bi]
+        for inst in blk.insts {
+            if steps >= step_limit { return .DeoptOther(-2) }
+            steps += 1u64
+            match inst {
+                .ConstI64 { dst, val } => vregs[dst.idx()] = val,
+                .Copy { dst, src } => vregs[dst.idx()] = vregs[src.idx()],
+                .LoadSlot { dst, slot } => vregs[dst.idx()] = slots[slot.to_u64()],
+                .StoreSlot { slot, src } => {
+                    let si = slot.to_u64()
+                    slots[si] = vregs[src.idx()]
+                    if si < 64u64 {
+                        dirty_mask = dirty_mask | (1u64 << si)
+                    }
+                },
+                .BinOp { dst, op, lhs, rhs } => {
+                    vregs[dst.idx()] = eval_bin_ref(op, vregs[lhs.idx()], vregs[rhs.idx()])
+                },
+                .DivMod { dst, is_mod, lhs, rhs } => {
+                    let a = vregs[lhs.idx()]
+                    let b = vregs[rhs.idx()]
+                    if b == 0i64 { return .DeoptDivZero }
+                    let res = if a == std.i64.MIN && b == -1i64 {
+                        if is_mod { 0i64 } else { std.i64.MIN }
+                    } else if is_mod {
+                        a % b
+                    } else {
+                        a / b
+                    }
+                    vregs[dst.idx()] = res
+                },
+                .UnaryOp { dst, op, src } => {
+                    vregs[dst.idx()] = eval_unary_ref(op, vregs[src.idx()])
+                },
+                .Safepoint => (),
+            }
+        }
+        if steps >= step_limit { return .DeoptOther(-2) }
+        steps += 1u64
+        match blk.term {
+            .Br { target } => bi = target.idx(),
+            .CondBr { cond, then_bb, else_bb } => {
+                bi = if vregs[cond.idx()] != 0i64 { then_bb.idx() } else { else_bb.idx() }
+            },
+            .RetOk => return .Ok,
+            .Deopt { code } => {
+                return match code {
+                    1 => .DeoptDivZero,
+                    2 => .DeoptSignal,
+                    other => .DeoptOther(other),
+                }
+            },
+        }
+    }
+    .Ok
+}
+
+/// Convenience wrapper returning exit code, final `dirty_mask`, and final `slots`.
+pub fn run_mir_ref(f: MirFunc, init_slots: Vec<i64>, step_limit: u64) -> MirEvalResult {
+    let slots = init_slots.clone()
+    let dirty: u64 = 0u64
+    let exit = eval_mir_ref(f, mut slots, mut dirty, step_limit)
+    MirEvalResult { exit, dirty_mask: dirty, slots }
+}

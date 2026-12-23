@@ -1,0 +1,418 @@
+namespace osh.jit
+
+// =========================================================================
+// Model 1: JitCodeArenaLifecycle (translated from osh/docs/tla/)
+// =========================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ChunkPhase {
+    Unallocated
+    InitStubRW
+    SealedRX
+    PatchingTailRW
+    Flushing
+    Unmapped
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ArenaState {
+    phase: ChunkPhase
+    stub_writable: bool
+    stub_sealed: bool
+    tail_writable: bool
+    executable: bool
+    active_frames: u8
+    used_slots: u8
+    mapped_bytes: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ArenaAct {
+    Alloc
+    SealStub
+    BeginPatch
+    FinishPatch
+    EnterFrame
+    ExitFrame
+    BeginFlush
+    Unmap
+}
+
+@derive(Copy, Eq)
+pub struct ArenaModel {
+    allow_wx_overlap: bool
+    unmap_active_frame: bool
+}
+
+impl verify.Model<ArenaState, ArenaAct> for ArenaModel {
+    fn init(_m: Self, mut out: Vec<ArenaState>) {
+        out.push(ArenaState {
+            phase: .Unallocated,
+            stub_writable: false,
+            stub_sealed: false,
+            tail_writable: false,
+            executable: false,
+            active_frames: 0u8,
+            used_slots: 0u8,
+            mapped_bytes: 0u8,
+        })
+    }
+
+    fn actions(m: Self, s: ArenaState, mut out: Vec<ArenaAct>) {
+        match s.phase {
+            .Unallocated | .Unmapped => out.push(.Alloc),
+            .InitStubRW => out.push(.SealStub),
+            .SealedRX => {
+                if s.used_slots < 2u8 && s.active_frames == 0u8 {
+                    out.push(.BeginPatch)
+                }
+                if s.used_slots > 0u8 && s.active_frames < 2u8 {
+                    out.push(.EnterFrame)
+                }
+                out.push(.BeginFlush)
+            },
+            .PatchingTailRW => out.push(.FinishPatch),
+            .Flushing => {
+                if s.active_frames == 0u8 || m.unmap_active_frame {
+                    out.push(.Unmap)
+                }
+            },
+        }
+        if s.active_frames > 0u8 {
+            out.push(.ExitFrame)
+        }
+    }
+
+    fn step(m: Self, s: ArenaState, a: ArenaAct) -> Option<ArenaState> {
+        match a {
+            .Alloc => {
+                if !(s.phase is .Unallocated | .Unmapped) { return .None }
+                .Some(ArenaState {
+                    phase: .InitStubRW,
+                    stub_writable: true,
+                    stub_sealed: false,
+                    tail_writable: false,
+                    executable: false,
+                    active_frames: s.active_frames,
+                    used_slots: 0u8,
+                    mapped_bytes: s.mapped_bytes + 1u8,
+                })
+            },
+            .SealStub => {
+                if !(s.phase is .InitStubRW) { return .None }
+                .Some(ArenaState {
+                    phase: .SealedRX,
+                    stub_writable: false,
+                    stub_sealed: true,
+                    executable: true,
+                    ..s
+                })
+            },
+            .BeginPatch => {
+                if !(s.phase is .SealedRX) || s.active_frames != 0u8 { return .None }
+                .Some(ArenaState {
+                    phase: .PatchingTailRW,
+                    tail_writable: true,
+                    executable: if m.allow_wx_overlap { s.executable } else { false },
+                    ..s
+                })
+            },
+            .FinishPatch => {
+                if !(s.phase is .PatchingTailRW) { return .None }
+                .Some(ArenaState {
+                    phase: .SealedRX,
+                    tail_writable: false,
+                    executable: true,
+                    used_slots: s.used_slots + 1u8,
+                    ..s
+                })
+            },
+            .EnterFrame => {
+                if !(s.phase is .SealedRX) || s.used_slots == 0u8 || s.active_frames >= 2u8 { return .None }
+                .Some(ArenaState { active_frames: s.active_frames + 1u8, ..s })
+            },
+            .ExitFrame => {
+                if s.active_frames == 0u8 { return .None }
+                .Some(ArenaState { active_frames: s.active_frames - 1u8, ..s })
+            },
+            .BeginFlush => {
+                if !(s.phase is .SealedRX) { return .None }
+                .Some(ArenaState { phase: .Flushing, ..s })
+            },
+            .Unmap => {
+                if !(s.phase is .Flushing) { return .None }
+                if s.active_frames > 0u8 && !m.unmap_active_frame { return .None }
+                .Some(ArenaState {
+                    phase: .Unmapped,
+                    stub_writable: false,
+                    stub_sealed: false,
+                    tail_writable: false,
+                    executable: false,
+                    active_frames: s.active_frames,
+                    used_slots: 0u8,
+                    mapped_bytes: s.mapped_bytes - 1u8,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: ArenaState, mut broken: Vec<verify.FailureId>) {
+        if (s.stub_writable || s.tail_writable) && s.executable {
+            broken.push(verify.FailureId.invariant("wx_strict", .Custom("wx-overlap")))
+        }
+        if s.stub_sealed && s.stub_writable {
+            broken.push(verify.FailureId.invariant("stub_sealed_ro", .Custom("stub-rewritable")))
+        }
+        if s.mapped_bytes > 1u8 {
+            broken.push(verify.FailureId.invariant("budget_bound", .Custom("budget-overflow")))
+        }
+        if s.phase is .Unmapped && s.active_frames > 0u8 {
+            broken.push(verify.FailureId.invariant("no_unmap_active", .Custom("uaf-active-frame")))
+        }
+    }
+}
+
+impl verify.Named<ArenaAct> for ArenaModel {
+    fn action_name(_m: Self, a: ArenaAct) -> str {
+        match a {
+            .Alloc => "alloc",
+            .SealStub => "seal_stub",
+            .BeginPatch => "begin_patch",
+            .FinishPatch => "finish_patch",
+            .EnterFrame => "enter_frame",
+            .ExitFrame => "exit_frame",
+            .BeginFlush => "begin_flush",
+            .Unmap => "unmap",
+        }
+    }
+}
+
+test "JitCodeArenaLifecycle proved exhaustive" {
+    let m = ArenaModel { allow_wx_overlap: false, unmap_active_frame: false }
+    let sp = verify.spec<ArenaModel, ArenaState, ArenaAct>(m)
+    let res = sp.try_explore(verify.ExploreOptions { name: "jit_arena", deadlock: false })
+    res.verdict.assert_proved()
+}
+
+test "JitCodeArenaLifecycle mutants caught" {
+    let m1 = ArenaModel { allow_wx_overlap: true, unmap_active_frame: false }
+    let sp1 = verify.spec<ArenaModel, ArenaState, ArenaAct>(m1)
+    let r1 = sp1.try_explore(verify.ExploreOptions { name: "mut_wx" })
+    verify.breaks("allow_wx_overlap", r1.verdict, verify.BreakOptions {
+        op: .Some("wx_strict"),
+    }).assert_caught()
+
+    let m2 = ArenaModel { allow_wx_overlap: false, unmap_active_frame: true }
+    let sp2 = verify.spec<ArenaModel, ArenaState, ArenaAct>(m2)
+    let r2 = sp2.try_explore(verify.ExploreOptions { name: "mut_uaf" })
+    verify.breaks("unmap_active_frame", r2.verdict, verify.BreakOptions {
+        op: .Some("no_unmap_active"),
+    }).assert_caught()
+}
+
+// =========================================================================
+// Model 2: OsrDeoptBridge (translated from osh/docs/tla/)
+// =========================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OsrPhase {
+    Idle
+    PreCheck
+    EntryEpoch
+    LoopHeader
+    LoopBody
+    Done
+    Deopt
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct OsrState {
+    phase: OsrPhase
+    iter: u8
+    shell_cond_set: bool
+    slot_uncond: u8
+    dirty_cond: bool
+    body_ran: bool
+    entry_deopt_wrote: bool
+    cond_ever_written: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OsrAct {
+    Start
+    Reject
+    PassPre
+    FailEpoch
+    PassEpoch
+    SignalDeopt
+    EnterBody
+    StepNoCond
+    StepWithCond
+    FinishLoop
+}
+
+@derive(Copy, Eq)
+pub struct OsrModel {
+    writeback_unwritten_cond: bool
+    writeback_on_entry_deopt: bool
+}
+
+impl verify.Model<OsrState, OsrAct> for OsrModel {
+    fn init(_m: Self, mut out: Vec<OsrState>) {
+        out.push(OsrState {
+            phase: .Idle,
+            iter: 0u8,
+            shell_cond_set: false,
+            slot_uncond: 0u8,
+            dirty_cond: false,
+            body_ran: false,
+            entry_deopt_wrote: false,
+            cond_ever_written: false,
+        })
+    }
+
+    fn actions(_m: Self, s: OsrState, mut out: Vec<OsrAct>) {
+        match s.phase {
+            .Idle => out.push(.Start),
+            .PreCheck => { out.push(.Reject); out.push(.PassPre) },
+            .EntryEpoch => { out.push(.FailEpoch); out.push(.PassEpoch) },
+            .LoopHeader => {
+                out.push(.SignalDeopt)
+                if s.iter < 2u8 { out.push(.EnterBody) } else { out.push(.FinishLoop) }
+            },
+            .LoopBody => { out.push(.StepNoCond); out.push(.StepWithCond) },
+            .Done | .Deopt => (),
+        }
+    }
+
+    fn step(m: Self, s: OsrState, a: OsrAct) -> Option<OsrState> {
+        match a {
+            .Start => {
+                if !(s.phase is .Idle) { return .None }
+                .Some(OsrState { phase: .PreCheck, dirty_cond: false, body_ran: false, ..s })
+            },
+            .Reject => {
+                if !(s.phase is .PreCheck) { return .None }
+                .Some(OsrState { phase: .Idle, ..s })
+            },
+            .PassPre => {
+                if !(s.phase is .PreCheck) { return .None }
+                .Some(OsrState { phase: .EntryEpoch, ..s })
+            },
+            .FailEpoch => {
+                if !(s.phase is .EntryEpoch) { return .None }
+                .Some(OsrState {
+                    phase: .Deopt,
+                    entry_deopt_wrote: m.writeback_on_entry_deopt,
+                    ..s
+                })
+            },
+            .PassEpoch => {
+                if !(s.phase is .EntryEpoch) { return .None }
+                .Some(OsrState { phase: .LoopHeader, ..s })
+            },
+            .SignalDeopt => {
+                if !(s.phase is .LoopHeader) { return .None }
+                if !s.body_ran {
+                    .Some(OsrState {
+                        phase: .Deopt,
+                        entry_deopt_wrote: m.writeback_on_entry_deopt,
+                        ..s
+                    })
+                } else {
+                    .Some(OsrState {
+                        phase: .Deopt,
+                        shell_cond_set: s.shell_cond_set || s.dirty_cond || m.writeback_unwritten_cond,
+                        ..s
+                    })
+                }
+            },
+            .EnterBody => {
+                if !(s.phase is .LoopHeader) || s.iter >= 2u8 { return .None }
+                .Some(OsrState { phase: .LoopBody, ..s })
+            },
+            .StepNoCond => {
+                if !(s.phase is .LoopBody) { return .None }
+                .Some(OsrState {
+                    phase: .LoopHeader,
+                    iter: s.iter + 1u8,
+                    slot_uncond: s.slot_uncond + 1u8,
+                    body_ran: true,
+                    ..s
+                })
+            },
+            .StepWithCond => {
+                if !(s.phase is .LoopBody) { return .None }
+                .Some(OsrState {
+                    phase: .LoopHeader,
+                    iter: s.iter + 1u8,
+                    slot_uncond: s.slot_uncond + 1u8,
+                    dirty_cond: true,
+                    body_ran: true,
+                    cond_ever_written: true,
+                    ..s
+                })
+            },
+            .FinishLoop => {
+                if !(s.phase is .LoopHeader) { return .None }
+                .Some(OsrState {
+                    phase: .Done,
+                    shell_cond_set: s.shell_cond_set || s.dirty_cond || m.writeback_unwritten_cond,
+                    ..s
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: OsrState, mut broken: Vec<verify.FailureId>) {
+        if s.entry_deopt_wrote {
+            broken.push(verify.FailureId.invariant("entry_deopt_pure", .Custom("entry-deopt-wrote")))
+        }
+        if !s.cond_ever_written && s.shell_cond_set {
+            broken.push(verify.FailureId.invariant("no_ghost_cond_write", .Custom("ghost-cond-write")))
+        }
+        if s.slot_uncond != s.iter {
+            broken.push(verify.FailureId.invariant("slot_matches_tier1", .Custom("slot-drift")))
+        }
+    }
+}
+
+impl verify.Named<OsrAct> for OsrModel {
+    fn action_name(_m: Self, a: OsrAct) -> str {
+        match a {
+            .Start => "start",
+            .Reject => "reject",
+            .PassPre => "pass_pre",
+            .FailEpoch => "fail_epoch",
+            .PassEpoch => "pass_epoch",
+            .SignalDeopt => "signal_deopt",
+            .EnterBody => "enter_body",
+            .StepNoCond => "step_no_cond",
+            .StepWithCond => "step_with_cond",
+            .FinishLoop => "finish_loop",
+        }
+    }
+}
+
+test "OsrDeoptBridge proved exhaustive" {
+    let m = OsrModel { writeback_unwritten_cond: false, writeback_on_entry_deopt: false }
+    let sp = verify.spec<OsrModel, OsrState, OsrAct>(m)
+    let res = sp.try_explore(verify.ExploreOptions { name: "osr_bridge", deadlock: false })
+    res.verdict.assert_proved()
+}
+
+test "OsrDeoptBridge mutants caught" {
+    let m1 = OsrModel { writeback_unwritten_cond: true, writeback_on_entry_deopt: false }
+    let sp1 = verify.spec<OsrModel, OsrState, OsrAct>(m1)
+    let r1 = sp1.try_explore(verify.ExploreOptions { name: "mut_cond" })
+    verify.breaks("writeback_unwritten_cond", r1.verdict, verify.BreakOptions {
+        op: .Some("no_ghost_cond_write"),
+    }).assert_caught()
+
+    let m2 = OsrModel { writeback_unwritten_cond: false, writeback_on_entry_deopt: true }
+    let sp2 = verify.spec<OsrModel, OsrState, OsrAct>(m2)
+    let r2 = sp2.try_explore(verify.ExploreOptions { name: "mut_entry" })
+    verify.breaks("writeback_on_entry_deopt", r2.verdict, verify.BreakOptions {
+        op: .Some("entry_deopt_pure"),
+    }).assert_caught()
+}

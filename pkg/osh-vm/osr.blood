@@ -1,0 +1,160 @@
+namespace osh.vm
+
+pub const OSR_THRESHOLD: u32 = 32u32
+
+@derive(Copy, Eq, Show)
+pub enum OsrOutcome {
+    NotRun
+    Completed
+    Deopt
+}
+
+/// Cached OSR loop compilation entry (`None` = permanently ineligible).
+pub struct CompiledLoop {
+    pub plan: osh.jit.OsrPlan
+    pub entry_addr: u64
+}
+
+pub struct OsrCache {
+    pub arena: osh.jit.CodeArena
+    pub entries: Map<u32, Option<CompiledLoop>>
+}
+
+pub fn OsrCache.new() -> OsrCache needs { osh.jit.JitRuntime } {
+    OsrCache {
+        arena: osh.jit.CodeArena.new(osh.jit.DEFAULT_BUDGET_BYTES),
+        entries: Map.new(),
+    }
+}
+
+pub fn OsrCache.release(mut cache: OsrCache) needs { osh.jit.JitRuntime } {
+    cache.arena.release_all()
+    cache.entries = Map.new()
+}
+
+priv fn jit_env_disabled(st: osh.state.ShellState) -> bool {
+    match st.core.scopes.get_str("OSH_NO_JIT") {
+        .Some(v) => v.eq_str("1"),
+        .None => false,
+    }
+}
+
+priv fn parse_strict_i64(bs: [u8]) -> Option<i64> {
+    let s = std.text.from_utf8_lossy(bs).trim()
+    if s.is_empty() { return .None }
+    let sb: [u8] = s
+    let i: u64 = 0
+    if sb[0] == '-' || sb[0] == '+' { i = 1 }
+    if i >= sb.len { return .None }
+    for j in i..sb.len {
+        if sb[j] < '0' || sb[j] > '9' { return .None }
+    }
+    try { std.num.parse_i64(s)? }
+}
+
+/// Attempts to compile (once) and execute a hot `Stmt.While` via the Tier-2 x86-64 JIT.
+/// Guarantees zero side effects on `ShellState` when declining or hitting an entry deopt.
+pub fn try_osr_while(
+    u: osh.hir.HirUnit,
+    while_sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+    mut cache: OsrCache,
+) -> OsrOutcome needs { osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if !osh.jit.JitRuntime.arch_supported() { return .NotRun }
+    if st.core.options.no_jit || jit_env_disabled(st) { return .NotRun }
+    if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.options.allexport {
+        return .NotRun
+    }
+    if st.core.traps.len() > 0 { return .NotRun }
+
+    let key = while_sid.idx().to_u32()
+    if !cache.entries.contains(key) {
+        let funcs: Vec<osh.jit.InlineFuncDef> = []
+        let fkeys = st.core.functions.keys_view()
+        for fk in fkeys {
+            if st.core.functions.get_view(fk) is .Some(fe) {
+                funcs.push(osh.jit.InlineFuncDef {
+                    name: fe.name.clone(),
+                    unit: fe.unit.clone(),
+                    body: fe.body,
+                })
+            }
+        }
+        let compiled_opt: Option<CompiledLoop> = match osh.jit.analyze_while_loop_with_funcs(u, while_sid, funcs) {
+            .None => .None,
+            .Some(plan) => {
+                let code = osh.jit.compile_x64(plan.mir)
+                match try { cache.arena.publish(code.view_of())? } {
+                    .Ok(addr) => .Some(CompiledLoop { plan: move plan, entry_addr: addr }),
+                    .Err(_) => .None,
+                }
+            },
+        }
+        cache.entries.insert(key, move compiled_opt)
+    }
+
+    // Read plan metadata without holding a long view into `cache.entries`.
+    let var_names: Vec<osh.core.ByteStr> = []
+    let entry_addr: u64 = 0u64
+    let read_mask: u64 = 0u64
+    let write_mask: u64 = 0u64
+    match cache.entries.get_view(key) {
+        .Some(.Some(cl)) => {
+            entry_addr = cl.entry_addr
+            read_mask = cl.plan.read_mask
+            write_mask = cl.plan.write_mask
+            for i in 0..cl.plan.var_names.len() {
+                var_names.push(cl.plan.var_names[i].clone())
+            }
+        },
+        _ => return .NotRun,
+    }
+
+    // Pre-check & snapshot integer slots.
+    let n = var_names.len()
+    let slots: Vec<i64> = []
+    for k in 0..n {
+        let bit = 1u64 << k
+        if (write_mask & bit) != 0u64 && st.core.scopes.is_readonly(var_names[k]) {
+            return .NotRun
+        }
+        match st.core.scopes.get_value(var_names[k]) {
+            .None => {
+                if st.core.options.nounset && (read_mask & bit) != 0u64 {
+                    return .NotRun
+                }
+                slots.push(0i64)
+            },
+            .Some(val) => {
+                let .Some(num) = parse_strict_i64(val.as_slice()) else { return .NotRun }
+                slots.push(num)
+            },
+        }
+    }
+
+    let dirty_mask: u64 = 0u64
+    let sig_addr = osh.sys.SignalOps.pending_flag_addr()
+    let exit_rc = if n > 0 {
+        osh.jit.JitRuntime.invoke_i64(entry_addr, mut slots.slice_mut(0, n), mut dirty_mask, sig_addr)
+    } else {
+        let dummy: Vec<i64> = [0i64]
+        osh.jit.JitRuntime.invoke_i64(entry_addr, mut dummy.slice_mut(0, 0), mut dirty_mask, sig_addr)
+    }
+
+    // Commit ONLY slots marked dirty by the compiled code.
+    if dirty_mask != 0u64 {
+        for k in 0..n {
+            let bit = 1u64 << k
+            if (dirty_mask & bit) != 0u64 {
+                let bs = osh.core.ByteStr.empty()
+                bs.push_i64(slots[k])
+                let _ = try { st.core.scopes.set_var(var_names[k].clone(), move bs, false)? } catch { _ => () }
+            }
+        }
+    }
+
+    match exit_rc {
+        .Ok => .Completed,
+        .DeoptDivZero | .DeoptSignal | .DeoptOther(_) => .Deopt,
+    }
+}

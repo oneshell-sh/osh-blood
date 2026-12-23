@@ -1,0 +1,343 @@
+namespace osh.jit
+
+/// Generated differential test case for `MirFunc` optimizer and x86-64 JIT.
+pub struct MirDiffCase {
+    pub func: MirFunc
+    pub init_slots: Vec<i64>
+    pub cond_write_slot: Option<u16>
+}
+
+impl std.Show for MirDiffCase {
+    fn show(c: MirDiffCase, mut out: str) {
+        out.push("MirDiffCase(slots=${c.func.num_slots}, vregs=${c.func.num_vregs}, blocks=${c.func.blocks.len()}, init=${c.init_slots}, cond_slot=${c.cond_write_slot})")
+    }
+}
+
+priv const DIFF_STEP_LIMIT: u64 = 20_000u64
+
+priv fn draw_interesting_i64(mut t: std.Tape) -> i64 {
+    match t.pick(5u64) {
+        0u64 => t.int_span(-8i64, 8i64),
+        1u64 => t.int_span(-200i64, 200i64),
+        2u64 => {
+            let edges: [i64; 10] = [
+                0i64, 1i64, 2i64, -1i64, 63i64,
+                64i64, 65i64, std.i64.MAX, std.i64.MIN, std.i64.MIN + 1i64,
+            ]
+            edges[t.pick(10u64)]
+        },
+        3u64 => 0i64,
+        _ => t.int_span(-10_000i64, 10_000i64),
+    }
+}
+
+priv fn draw_binop(mut t: std.Tape) -> MirBinOp {
+    match t.pick(14u64) {
+        0u64 => .Add,
+        1u64 => .Sub,
+        2u64 => .Mul,
+        3u64 => .BitAnd,
+        4u64 => .BitOr,
+        5u64 => .BitXor,
+        6u64 => .Shl,
+        7u64 => .Shr,
+        8u64 => .CmpEq,
+        9u64 => .CmpNe,
+        10u64 => .CmpLt,
+        11u64 => .CmpLe,
+        12u64 => .CmpGt,
+        _ => .CmpGe,
+    }
+}
+
+priv fn draw_unaryop(mut t: std.Tape) -> MirUnaryOp {
+    match t.pick(3u64) {
+        0u64 => .Neg,
+        1u64 => .BitNot,
+        _ => .LogNot,
+    }
+}
+
+priv fn recompute_masks(mut f: MirFunc) {
+    let r: u64 = 0u64
+    let w: u64 = 0u64
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .LoadSlot { slot, .. } => {
+                    let si = slot.to_u64()
+                    if si < 64u64 { r = r | (1u64 << si) }
+                },
+                .StoreSlot { slot, .. } => {
+                    let si = slot.to_u64()
+                    if si < 64u64 { w = w | (1u64 << si) }
+                },
+                _ => (),
+            }
+        }
+    }
+    f.read_mask = r
+    f.write_mask = w
+}
+
+/// Emits `count` random SSA arithmetic/load/store/divmod instructions into `bb`.
+/// Returns the last defined VReg (always valid when `count >= 1`).
+/// Any slot matching `protected_slot` is never written (keeps counters / invariant slots intact).
+priv fn emit_random_body(
+    mut t: std.Tape,
+    mut f: MirFunc,
+    bb: BlockId,
+    num_slots: u64,
+    count: u64,
+    protected_a: u64,
+    protected_b: u64,
+    allow_divmod: bool,
+) -> VReg {
+    let defs: Vec<VReg> = []
+    let seed_v = f.new_vreg()
+    let seed_slot = t.pick(num_slots).to_u16()
+    f.emit(bb, .LoadSlot { dst: seed_v, slot: seed_slot })
+    defs.push(seed_v)
+
+    let c0 = f.new_vreg()
+    f.emit(bb, .ConstI64 { dst: c0, val: draw_interesting_i64(mut t) })
+    defs.push(c0)
+
+    for _ in 0..count {
+        let choice = t.pick(7u64)
+        if choice == 0u64 {
+            let v = f.new_vreg()
+            f.emit(bb, .ConstI64 { dst: v, val: draw_interesting_i64(mut t) })
+            defs.push(v)
+        } else if choice == 1u64 {
+            let v = f.new_vreg()
+            let slot = t.pick(num_slots).to_u16()
+            f.emit(bb, .LoadSlot { dst: v, slot })
+            defs.push(v)
+        } else if choice == 2u64 {
+            let src = defs[t.pick(defs.len())]
+            let v = f.new_vreg()
+            f.emit(bb, .Copy { dst: v, src })
+            defs.push(v)
+        } else if choice == 3u64 {
+            let lhs = defs[t.pick(defs.len())]
+            let rhs = defs[t.pick(defs.len())]
+            let v = f.new_vreg()
+            f.emit(bb, .BinOp { dst: v, op: draw_binop(mut t), lhs, rhs })
+            defs.push(v)
+        } else if choice == 4u64 {
+            let src = defs[t.pick(defs.len())]
+            let v = f.new_vreg()
+            f.emit(bb, .UnaryOp { dst: v, op: draw_unaryop(mut t), src })
+            defs.push(v)
+        } else if choice == 5u64 && allow_divmod {
+            let lhs = defs[t.pick(defs.len())]
+            let rhs = defs[t.pick(defs.len())]
+            let is_mod = t.bool()
+            let v = f.new_vreg()
+            f.emit(bb, .DivMod { dst: v, is_mod, lhs, rhs })
+            defs.push(v)
+        } else {
+            let target = t.pick(num_slots)
+            if target != protected_a && target != protected_b {
+                let src = defs[t.pick(defs.len())]
+                f.emit(bb, .StoreSlot { slot: target.to_u16(), src })
+            }
+        }
+    }
+    defs[defs.len() - 1u64]
+}
+
+/// Generates a structured, terminating `MirFunc` with `1..=10` slots.
+/// Covers three program shapes:
+/// 0: straight-line + conditional diamond (exercises untaken branch clean dirty bit)
+/// 1: bounded countdown loop with invariant read-only slot and optional inner branch
+/// 2: div/mod-heavy straight-line sequence (exercises `.DeoptDivZero` and `i64.MIN / -1`)
+pub fn gen_mir_case(mut t: std.Tape) -> MirDiffCase {
+    let num_slots = t.uint_span(1u64, 10u64)
+    let init_slots: Vec<i64> = []
+    for _ in 0..num_slots {
+        init_slots.push(draw_interesting_i64(mut t))
+    }
+
+    let f = MirFunc.new()
+    f.num_slots = num_slots.to_u16()
+    let cond_write_slot: Option<u16> = .None
+    let shape = t.pick(3u64)
+
+    if shape == 0u64 {
+        // Straight-line + conditional diamond with optional dedicated conditional slot.
+        let b_entry = f.new_block()
+        let b_then = f.new_block()
+        let b_else = f.new_block()
+        let b_exit = f.new_block()
+
+        let cond_slot = if num_slots >= 2u64 { num_slots - 1u64 } else { 99u64 }
+        let n_entry = t.uint_span(1u64, 6u64)
+        let cond_v = emit_random_body(mut t, mut f, b_entry, num_slots, n_entry, cond_slot, 99u64, true)
+        f.set_term(b_entry, .CondBr { cond: cond_v, then_bb: b_then, else_bb: b_else })
+
+        let n_then = t.uint_span(1u64, 4u64)
+        let _tv = emit_random_body(mut t, mut f, b_then, num_slots, n_then, 99u64, 99u64, true)
+        if cond_slot < num_slots {
+            let cv = f.new_vreg()
+            f.emit(b_then, .ConstI64 { dst: cv, val: draw_interesting_i64(mut t) })
+            f.emit(b_then, .StoreSlot { slot: cond_slot.to_u16(), src: cv })
+            cond_write_slot = .Some(cond_slot.to_u16())
+            f.cond_write_mask = 1u64 << cond_slot
+        }
+        f.set_term(b_then, .Br { target: b_exit })
+
+        let n_else = t.uint_span(1u64, 4u64)
+        let _ev = emit_random_body(mut t, mut f, b_else, num_slots, n_else, cond_slot, 99u64, true)
+        f.set_term(b_else, .Br { target: b_exit })
+
+        let n_exit = t.uint_span(0u64, 3u64)
+        if n_exit > 0u64 {
+            let _xv = emit_random_body(mut t, mut f, b_exit, num_slots, n_exit, cond_slot, 99u64, true)
+        }
+        f.set_term(b_exit, .RetOk)
+    } else if shape == 1u64 {
+        // Bounded countdown loop: slot 0 is counter (clamped 0..=12), last slot read-only invariant if >= 2 slots.
+        init_slots[0] = t.int_span(0i64, 12i64)
+        let inv_slot = if num_slots >= 2u64 { num_slots - 1u64 } else { 99u64 }
+        let b_entry = f.new_block()
+        let b_hdr = f.new_block()
+        let b_body = f.new_block()
+        let b_then = f.new_block()
+        let b_latch = f.new_block()
+        let b_exit = f.new_block()
+
+        f.set_term(b_entry, .Br { target: b_hdr })
+
+        f.emit(b_hdr, .Safepoint)
+        let vi = f.new_vreg()
+        let vzero = f.new_vreg()
+        let vcmp = f.new_vreg()
+        f.emit(b_hdr, .LoadSlot { dst: vi, slot: 0u16 })
+        f.emit(b_hdr, .ConstI64 { dst: vzero, val: 0i64 })
+        f.emit(b_hdr, .BinOp { dst: vcmp, op: .CmpGt, lhs: vi, rhs: vzero })
+        f.set_term(b_hdr, .CondBr { cond: vcmp, then_bb: b_body, else_bb: b_exit })
+
+        let n_body = t.uint_span(1u64, 5u64)
+        let bv = emit_random_body(mut t, mut f, b_body, num_slots, n_body, 0u64, inv_slot, true)
+        if num_slots >= 3u64 {
+            let cs = num_slots - 2u64
+            let cthresh = f.new_vreg()
+            let ccond = f.new_vreg()
+            f.emit(b_body, .ConstI64 { dst: cthresh, val: 100i64 })
+            f.emit(b_body, .BinOp { dst: ccond, op: .CmpGt, lhs: bv, rhs: cthresh })
+            f.set_term(b_body, .CondBr { cond: ccond, then_bb: b_then, else_bb: b_latch })
+            let wv = f.new_vreg()
+            f.emit(b_then, .ConstI64 { dst: wv, val: 42i64 })
+            f.emit(b_then, .StoreSlot { slot: cs.to_u16(), src: wv })
+            cond_write_slot = .Some(cs.to_u16())
+            f.cond_write_mask = 1u64 << cs
+            f.set_term(b_then, .Br { target: b_latch })
+        } else {
+            f.set_term(b_body, .Br { target: b_latch })
+        }
+
+        let li = f.new_vreg()
+        let lone = f.new_vreg()
+        let lnext = f.new_vreg()
+        f.emit(b_latch, .LoadSlot { dst: li, slot: 0u16 })
+        f.emit(b_latch, .ConstI64 { dst: lone, val: 1i64 })
+        f.emit(b_latch, .BinOp { dst: lnext, op: .Sub, lhs: li, rhs: lone })
+        f.emit(b_latch, .StoreSlot { slot: 0u16, src: lnext })
+        f.set_term(b_latch, .Br { target: b_hdr })
+
+        f.set_term(b_exit, .RetOk)
+    } else {
+        // DivMod-focused straight-line block with pre/post stores.
+        let bb = f.new_block()
+        let va = f.new_vreg()
+        let vb = f.new_vreg()
+        let vq = f.new_vreg()
+        let slot_a = t.pick(num_slots).to_u16()
+        let slot_b = t.pick(num_slots).to_u16()
+        let pre_val = f.new_vreg()
+        f.emit(bb, .ConstI64 { dst: pre_val, val: draw_interesting_i64(mut t) })
+        f.emit(bb, .StoreSlot { slot: 0u16, src: pre_val })
+        f.emit(bb, .LoadSlot { dst: va, slot: slot_a })
+        if t.bool() {
+            f.emit(bb, .LoadSlot { dst: vb, slot: slot_b })
+        } else {
+            let div_choices: [i64; 4] = [0i64, -1i64, 1i64, 7i64]
+            f.emit(bb, .ConstI64 { dst: vb, val: div_choices[t.pick(4u64)] })
+        }
+        let is_mod = t.bool()
+        f.emit(bb, .DivMod { dst: vq, is_mod, lhs: va, rhs: vb })
+        f.emit(bb, .StoreSlot { slot: slot_a, src: vq })
+        f.set_term(bb, .RetOk)
+    }
+
+    recompute_masks(mut f)
+    MirDiffCase { func: f, init_slots, cond_write_slot }
+}
+
+test "differential: optimize_mir preserves eval_mir_ref semantics" {
+    verify.compare<MirDiffCase, MirEvalResult>(
+        verify.TrialOptions { trials: 200u64, name: "mir_opt_equiv" },
+        |mut t: std.Tape| -> MirDiffCase { gen_mir_case(mut t) },
+        |c: MirDiffCase| -> MirEvalResult {
+            let opt_f = c.func.clone()
+            optimize_mir(mut opt_f)
+            run_mir_ref(opt_f, c.init_slots.clone(), DIFF_STEP_LIMIT)
+        },
+        |c: MirDiffCase| -> MirEvalResult {
+            run_mir_ref(c.func, c.init_slots.clone(), DIFF_STEP_LIMIT)
+        },
+    )
+}
+
+test "differential: raw MIR == opt MIR == native x86-64 JIT" {
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        let tracker = verify.ReachTracker.new()
+        tracker.expect(.Sometimes, "ok_exit")
+        tracker.expect(.Sometimes, "deopt_div_zero")
+        tracker.expect(.Sometimes, "spilled_slots_gt_6")
+        tracker.expect(.Sometimes, "untaken_branch_clean_dirty_bit")
+
+        verify.property(verify.TrialOptions { trials: 150u64, name: "mir_jit_3way" }) { mut t =>
+            let c = gen_mir_case(mut t)
+            let raw_res = run_mir_ref(c.func, c.init_slots.clone(), DIFF_STEP_LIMIT)
+            let opt_f = c.func.clone()
+            optimize_mir(mut opt_f)
+            let opt_res = run_mir_ref(opt_f, c.init_slots.clone(), DIFF_STEP_LIMIT)
+            if raw_res != opt_res { return false }
+
+            let code = compile_x64(opt_f)
+            let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+            let addr = try { arena.publish(code.view_of())? } catch {
+                JitError { .. } => {
+                    arena.release_all()
+                    return false
+                },
+            }
+            let nat_slots = c.init_slots.clone()
+            let nat_dirty: u64 = 0u64
+            let nlen = nat_slots.len()
+            let nat_exit = JitRuntime.invoke_i64(addr, mut nat_slots.slice_mut(0u64, nlen), mut nat_dirty, 0u64)
+            arena.release_all()
+
+            let _ = tracker.sometimes("ok_exit", nat_exit is .Ok)
+            let _ = tracker.sometimes("deopt_div_zero", nat_exit is .DeoptDivZero)
+            let _ = tracker.sometimes("spilled_slots_gt_6", c.func.num_slots > 6u16)
+            if c.cond_write_slot is .Some(cs) {
+                let bit = 1u64 << cs.to_u64()
+                let cond_unwritten = (nat_exit is .Ok) && ((c.func.write_mask & bit) != 0u64) && ((nat_dirty & bit) == 0u64)
+                let _ = tracker.sometimes("untaken_branch_clean_dirty_bit", cond_unwritten)
+            }
+
+            if nat_exit != opt_res.exit { return false }
+            match nat_exit {
+                .Ok => nat_slots == opt_res.slots && nat_dirty == opt_res.dirty_mask,
+                .DeoptDivZero => true,
+                _ => false,
+            }
+        }
+        tracker.assert_all()
+    }
+}

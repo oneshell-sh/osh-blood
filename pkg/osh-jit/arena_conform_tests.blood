@@ -1,0 +1,273 @@
+namespace osh.jit
+
+/// Pure Blood mock runtime for hermetic `CodeArena` conformance tests (zero FFI).
+pub layer JitRuntime.Mock: JitRuntime {
+    fn arch_supported() -> bool { true }
+    fn page_size() -> u64 { 4096 }
+    fn alloc_chunk(_size: u64) -> u64 fails { JitError } {
+        0x1000_0000u64
+    }
+    fn publish_page(_base: u64, _page_off: u64, _page_span: u64, _code: [u8]) fails { JitError } {}
+    fn unmap_chunk(_base: u64, _size: u64) {}
+    fn invoke_i64(_entry_addr: u64, mut _slots: [i64], mut _dirty_mask: u64, _pending_sig_addr: u64) -> JitExitCode {
+        .Ok
+    }
+}
+
+priv const CA_PAGE_SIZE: u64 = 4096
+priv const CA_BUDGET_BYTES: u64 = 2 * CHUNK_SIZE
+
+/// Observable state projection of `osh.jit.CodeArena` for bounded exploration
+/// and edge-for-edge `verify.Spec.conform` verification against the real implementation.
+@derive(Copy, Eq, Hash, Show)
+pub struct CodeArenaObs {
+    page_size: u64
+    budget_bytes: u64
+    mapped_bytes: u64
+    chunk_count: u8
+    c0_size: u64
+    c0_cursor: u64
+    c1_size: u64
+    c1_cursor: u64
+    bad_invariant: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CodeArenaAct {
+    PublishEmpty
+    PublishSmall
+    PublishPage
+    PublishHalfChunk
+    PublishFullChunk
+    PublishOversized
+    ReleaseAll
+}
+
+@derive(Copy, Eq)
+pub struct CodeArenaModel {
+    page_size: u64
+    budget_bytes: u64
+}
+
+priv fn ca_align_up(val: u64, align: u64) -> u64 {
+    if align <= 1 { return val }
+    let rem = val % align
+    if rem == 0 { val } else { val + (align - rem) }
+}
+
+priv fn ca_empty_obs(m: CodeArenaModel) -> CodeArenaObs {
+    CodeArenaObs {
+        page_size: m.page_size,
+        budget_bytes: m.budget_bytes,
+        mapped_bytes: 0,
+        chunk_count: 0u8,
+        c0_size: 0,
+        c0_cursor: 0,
+        c1_size: 0,
+        c1_cursor: 0,
+        bad_invariant: false,
+    }
+}
+
+priv fn ca_act_len(a: CodeArenaAct) -> Option<u64> {
+    match a {
+        .PublishEmpty => .Some(0),
+        .PublishSmall => .Some(100),
+        .PublishPage => .Some(CA_PAGE_SIZE),
+        .PublishHalfChunk => .Some(CHUNK_SIZE / 2),
+        .PublishFullChunk => .Some(CHUNK_SIZE),
+        .PublishOversized => .Some(MAX_FUNC_BYTES + 1),
+        .ReleaseAll => .None,
+    }
+}
+
+priv fn ca_step_publish(m: CodeArenaModel, s: CodeArenaObs, len: u64) -> Option<CodeArenaObs> {
+    if len == 0 || len > MAX_FUNC_BYTES {
+        return .None
+    }
+    let span = ca_align_up(len, m.page_size)
+    // First-fit scan across existing chunks (max 2 chunks for budget = 2 * CHUNK_SIZE).
+    if s.chunk_count >= 1u8 && s.c0_cursor + span <= s.c0_size {
+        return .Some(CodeArenaObs { c0_cursor: s.c0_cursor + span, ..s })
+    }
+    if s.chunk_count >= 2u8 && s.c1_cursor + span <= s.c1_size {
+        return .Some(CodeArenaObs { c1_cursor: s.c1_cursor + span, ..s })
+    }
+    let chunk_size = if span > CHUNK_SIZE { span } else { CHUNK_SIZE }
+    if s.mapped_bytes + chunk_size > m.budget_bytes {
+        return .None
+    }
+    if s.chunk_count == 0u8 {
+        .Some(CodeArenaObs {
+            mapped_bytes: s.mapped_bytes + chunk_size,
+            chunk_count: 1u8,
+            c0_size: chunk_size,
+            c0_cursor: span,
+            ..s
+        })
+    } else if s.chunk_count == 1u8 {
+        .Some(CodeArenaObs {
+            mapped_bytes: s.mapped_bytes + chunk_size,
+            chunk_count: 2u8,
+            c1_size: chunk_size,
+            c1_cursor: span,
+            ..s
+        })
+    } else {
+        .None
+    }
+}
+
+impl verify.Model<CodeArenaObs, CodeArenaAct> for CodeArenaModel {
+    fn init(m: Self, mut out: Vec<CodeArenaObs>) {
+        out.push(ca_empty_obs(m))
+    }
+
+    fn actions(_m: Self, _s: CodeArenaObs, mut out: Vec<CodeArenaAct>) {
+        out.push(.PublishEmpty)
+        out.push(.PublishSmall)
+        out.push(.PublishPage)
+        out.push(.PublishHalfChunk)
+        out.push(.PublishFullChunk)
+        out.push(.PublishOversized)
+        out.push(.ReleaseAll)
+    }
+
+    fn step(m: Self, s: CodeArenaObs, a: CodeArenaAct) -> Option<CodeArenaObs> {
+        match ca_act_len(a) {
+            .Some(len) => ca_step_publish(m, s, len),
+            .None => .Some(ca_empty_obs(m)),
+        }
+    }
+
+    fn check(m: Self, s: CodeArenaObs, mut broken: Vec<verify.FailureId>) {
+        if s.mapped_bytes > m.budget_bytes {
+            broken.push(verify.FailureId.invariant("budget_bound", .Custom("budget-overflow")))
+        }
+        if s.chunk_count >= 1u8 {
+            if s.c0_cursor > s.c0_size || (s.c0_cursor % m.page_size) != 0 {
+                broken.push(verify.FailureId.invariant("chunk0_bounds", .Custom("bad-chunk0")))
+            }
+        }
+        if s.chunk_count >= 2u8 {
+            if s.c1_cursor > s.c1_size || (s.c1_cursor % m.page_size) != 0 {
+                broken.push(verify.FailureId.invariant("chunk1_bounds", .Custom("bad-chunk1")))
+            }
+        }
+        if s.bad_invariant {
+            broken.push(verify.FailureId.invariant("arena_layout", .Custom("bad-layout")))
+        }
+    }
+}
+
+impl verify.Named<CodeArenaAct> for CodeArenaModel {
+    fn action_name(_m: Self, a: CodeArenaAct) -> str {
+        match a {
+            .PublishEmpty => "publish_empty",
+            .PublishSmall => "publish_small",
+            .PublishPage => "publish_page",
+            .PublishHalfChunk => "publish_half_chunk",
+            .PublishFullChunk => "publish_full_chunk",
+            .PublishOversized => "publish_oversized",
+            .ReleaseAll => "release_all",
+        }
+    }
+}
+
+/// Real `CodeArena` system under test driven via `JitRuntime.Mock`.
+pub struct CodeArenaSut {
+    arena: CodeArena
+    budget_bytes: u64
+    scratch: buf<u8>
+}
+
+priv fn ca_new_arena(budget_bytes: u64) -> CodeArena {
+    provide { JitRuntime.Mock } {
+        CodeArena.new(budget_bytes)
+    }
+}
+
+impl verify.Sut<CodeArenaObs, CodeArenaAct> for CodeArenaSut {
+    fn reset(mut sut: Self) {
+        provide { JitRuntime.Mock } {
+            CodeArena.release_all(mut sut.arena)
+        }
+        sut.arena = ca_new_arena(sut.budget_bytes)
+    }
+
+    fn apply(mut sut: Self, a: CodeArenaAct) fails { verify.Refused } {
+        match ca_act_len(a) {
+            .Some(len) => {
+                let code: [u8] = sut.scratch.view_of()[0..len]
+                let addr: u64 = provide { JitRuntime.Mock } {
+                    try { CodeArena.publish(mut sut.arena, code)? } catch {
+                        JitError { .. } => fail verify.Refused {},
+                    }
+                }
+                if addr == 0u64 || (addr % sut.arena.page_size) != 0u64 {
+                    fail verify.Refused {}
+                }
+            },
+            .None => {
+                provide { JitRuntime.Mock } {
+                    CodeArena.release_all(mut sut.arena)
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> CodeArenaObs {
+        let n = sut.arena.chunks.len()
+        let ps = sut.arena.page_size
+        let c0_size: u64 = if n >= 1 { sut.arena.chunks[0].size } else { 0 }
+        let c0_cursor: u64 = if n >= 1 { sut.arena.chunks[0].cursor } else { 0 }
+        let c1_size: u64 = if n >= 2 { sut.arena.chunks[1].size } else { 0 }
+        let c1_cursor: u64 = if n >= 2 { sut.arena.chunks[1].cursor } else { 0 }
+        let sum_sizes: u64 = 0
+        let bad = n > 2 || ps == 0
+        for ch in sut.arena.chunks {
+            sum_sizes += ch.size
+            if ch.size == 0 || ch.cursor > ch.size || (ch.cursor % ps) != 0 {
+                bad = true
+            }
+        }
+        if sum_sizes != sut.arena.mapped_bytes {
+            bad = true
+        }
+        CodeArenaObs {
+            page_size: ps,
+            budget_bytes: sut.arena.budget_bytes,
+            mapped_bytes: sut.arena.mapped_bytes,
+            chunk_count: n.to_u8(),
+            c0_size,
+            c0_cursor,
+            c1_size,
+            c1_cursor,
+            bad_invariant: bad,
+        }
+    }
+}
+
+test "CodeArena real implementation conforms to bounded model" {
+    let model = CodeArenaModel {
+        page_size: CA_PAGE_SIZE,
+        budget_bytes: CA_BUDGET_BYTES,
+    }
+    let sp = verify.spec<CodeArenaModel, CodeArenaObs, CodeArenaAct>(model)
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "code_arena_model",
+        deadlock: false,
+    })
+    explored.verdict.assert_proved()
+    assert explored.verdict is verify.Proof.Proved {
+        stats: verify.ProofStats.Graph { states: 55u64, edges: 220u64, depth: 10u32, .. },
+    }
+    let sut = CodeArenaSut {
+        arena: ca_new_arena(CA_BUDGET_BYTES),
+        budget_bytes: CA_BUDGET_BYTES,
+        scratch: std.buf.filled<u8>(MAX_FUNC_BYTES + 1, 0u8),
+    }
+    sp.conform(explored.space, mut sut, verify.ConformOptions {
+        name: "code_arena_conform",
+    })
+}

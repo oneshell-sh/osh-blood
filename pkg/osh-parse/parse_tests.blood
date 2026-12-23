@@ -1,0 +1,227 @@
+namespace osh.parse
+
+test "parse simple command pipeline and list" {
+    let u = parse_script("a=1 echo hello | cat && true")?
+    osh.hir.verify_unit(u)?
+    assert u.stmts[u.root.idx()] is .AndOr { is_and: true, .. }
+}
+
+test "parse if for while case and funcdef" {
+    let script = """
+f() {
+    for x in 1 2 3; do
+        if [ "$$x" = 2 ]; then
+            echo two
+        fi
+    done
+    case "$$1" in
+        a|b) echo ab ;;
+        *) echo other ;;
+    esac
+}
+"""
+    let u = parse_script(script)?
+    osh.hir.verify_unit(u)?
+    assert u.stmts[u.root.idx()] is .FuncDef { .. }
+}
+
+test "parse heredoc quoted unquoted and tab-stripped" {
+    let script = """
+cat <<EOF
+hello $$USER
+EOF
+cat <<'RAW'
+literal $$USER
+RAW
+cat <<-IND
+	tabbed
+IND
+"""
+    let u = parse_script(script)?
+    osh.hir.verify_unit(u)?
+    assert u.redirs.len() == 3
+}
+
+test "parse arithmetic precedence and assignment" {
+    let u = parse_script("echo $((a = 1 + 2 * 3))")?
+    osh.hir.verify_unit(u)?
+    assert u.ariths.len() > 0
+}
+
+test "parse nested command substitution and param ops" {
+    let u = parse_script(r"x=$(echo $(echo hi)) y=${foo:-bar} z=${#x}")?
+    osh.hir.verify_unit(u)?
+}
+
+test "parse rejects unterminated quote" {
+    let ok = try { let _ = parse_script("echo 'oops")?; true } catch { ParseError { .. } => false }
+    assert !ok
+}
+
+test "parse strips backslash-newline inside dquote backtick and brace param" {
+    let u1 = parse_script("echo \"foo\\\nbar\"")?
+    osh.hir.verify_unit(u1)?
+    match u1.stmts[u1.root.idx()] {
+        .Simple { words, .. } => {
+            assert words.len() == 2
+            match u1.words[words[1].idx()].parts[0] {
+                .DoubleQuoted(inner) => {
+                    assert inner.len() == 1
+                    match inner[0] {
+                        .Quoted(b) => assert b.eq_str("foobar"),
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let u2 = parse_script("echo `echo 'foo\\\nbar'`")?
+    osh.hir.verify_unit(u2)?
+    match u2.stmts[u2.root.idx()] {
+        .Simple { words, .. } => {
+            assert words.len() == 2
+            match u2.words[words[1].idx()].parts[0] {
+                .CmdSubst(cmd) => assert cmd.eq_str("echo 'foobar'"),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let u3 = parse_script("echo \"`echo 'foo\\\nbar'`\"")?
+    osh.hir.verify_unit(u3)?
+    match u3.stmts[u3.root.idx()] {
+        .Simple { words, .. } => {
+            assert words.len() == 2
+            match u3.words[words[1].idx()].parts[0] {
+                .DoubleQuoted(inner) => {
+                    assert inner.len() == 1
+                    match inner[0] {
+                        .CmdSubst(cmd) => assert cmd.eq_str("echo 'foobar'"),
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let u4 = parse_script("echo \"$${IFS+foo 'b\\\nar' baz}\"")?
+    osh.hir.verify_unit(u4)?
+}
+
+test "parse brace param inside double quotes and bare braces" {
+    let s1 = "echo \"$${x:-\"a}b\"}\""
+    let u1 = parse_script(s1)?
+    osh.hir.verify_unit(u1)?
+
+    let s2 = "echo \"$${x:-'a}b'}\""
+    let u2 = parse_script(s2)?
+    osh.hir.verify_unit(u2)?
+    match u2.stmts[u2.root.idx()] {
+        .Simple { words, .. } => {
+            assert words.len() == 2
+            match u2.words[words[1].idx()].parts[0] {
+                .DoubleQuoted(inner) => {
+                    // Param `$${x:-'a}` followed by literal `b'}`
+                    assert inner.len() == 2
+                    match inner[0] {
+                        .Param(p) => {
+                            assert p.name.eq_str("x")
+                            match p.arg {
+                                .Some(wid) => {
+                                    match u2.words[wid.idx()].parts[0] {
+                                        .Quoted(b) => assert b.eq_str("'a"),
+                                        _ => assert false,
+                                    }
+                                },
+                                .None => assert false,
+                            }
+                        },
+                        _ => assert false,
+                    }
+                    match inner[1] {
+                        .Quoted(b) => assert b.eq_str("b'}"),
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let s3 = "echo \"$${x:-a\\\"b}\""
+    let u3 = parse_script(s3)?
+    osh.hir.verify_unit(u3)?
+
+    let s4 = "echo \"foo $${IFS+'bar} baz\""
+    let u4 = parse_script(s4)?
+    osh.hir.verify_unit(u4)?
+
+    // Bare `{` inside parameter expansion must not bump brace depth (posixexp2 line 46).
+    let s5 = "u=x; printf '<%s> ' foo $${IFS+a\"b$$u{ {\"{ {\\}b} c $${IFS+d{}} bar $${IFS-e{}} baz"
+    let u5 = parse_script(s5)?
+    osh.hir.verify_unit(u5)?
+
+    // posixexp2 line 45: unescaped `'` inside "$${...}" is literal.
+    let s6 = "printf '%s\\n' \"$${IFS+\"'\"x ~ x'}'x\"'}\"x}\" #'"
+    let u6 = parse_script(s6)?
+    osh.hir.verify_unit(u6)?
+}
+
+test "parse tilde rejects quoted or escaped prefix" {
+    let u1 = parse_script("echo ~ch\\et")?
+    osh.hir.verify_unit(u1)?
+    match u1.stmts[u1.root.idx()] {
+        .Simple { words, .. } => {
+            assert words.len() == 2
+            let parts = u1.words[words[1].idx()].parts
+            assert !(parts[0] is .Tilde(_))
+            let combined = osh.core.ByteStr.empty()
+            for p in parts {
+                match p {
+                    .Literal(b) => combined.push_other(b),
+                    .Quoted(b) => combined.push_other(b),
+                    _ => assert false,
+                }
+            }
+            assert combined.eq_str("~chet")
+        },
+        _ => assert false,
+    }
+
+    let u2 = parse_script("echo ~chet\"\"/bar")?
+    osh.hir.verify_unit(u2)?
+    match u2.stmts[u2.root.idx()] {
+        .Simple { words, .. } => {
+            let parts = u2.words[words[1].idx()].parts
+            assert !(parts[0] is .Tilde(_))
+        },
+        _ => assert false,
+    }
+
+    let u3 = parse_script("echo ~/\"foo\"")?
+    osh.hir.verify_unit(u3)?
+    match u3.stmts[u3.root.idx()] {
+        .Simple { words, .. } => {
+            let parts = u3.words[words[1].idx()].parts
+            assert parts[0] is .Tilde(_)
+        },
+        _ => assert false,
+    }
+
+    let u4 = parse_script("echo ~$$USER")?
+    osh.hir.verify_unit(u4)?
+    match u4.stmts[u4.root.idx()] {
+        .Simple { words, .. } => {
+            let parts = u4.words[words[1].idx()].parts
+            assert !(parts[0] is .Tilde(_))
+        },
+        _ => assert false,
+    }
+}

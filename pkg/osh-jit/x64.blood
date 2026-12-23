@@ -1,0 +1,308 @@
+namespace osh.jit
+
+/// x86-64 general-purpose 64-bit registers.
+@derive(Copy, Eq, Hash, Show)
+pub enum Reg64 {
+    Rax
+    Rcx
+    Rdx
+    Rbx
+    Rsp
+    Rbp
+    Rsi
+    Rdi
+    R8
+    R9
+    R10
+    R11
+    R12
+    R13
+    R14
+    R15
+}
+
+pub fn Reg64.code(r: Reg64) -> u8 {
+    match r {
+        .Rax => 0, .Rcx => 1, .Rdx => 2, .Rbx => 3,
+        .Rsp => 4, .Rbp => 5, .Rsi => 6, .Rdi => 7,
+        .R8 => 8, .R9 => 9, .R10 => 10, .R11 => 11,
+        .R12 => 12, .R13 => 13, .R14 => 14, .R15 => 15,
+    }
+}
+
+priv fn Reg64.lo(r: Reg64) -> u8 requires r.code() < 16u8 { r.code() & 7u8 }
+priv fn Reg64.hi(r: Reg64) -> u8 requires r.code() < 16u8 { (r.code() >> 3u8) & 1u8 }
+
+/// x86-64 condition codes for `jcc` and `setcc`.
+@derive(Copy, Eq, Show)
+pub enum Cond {
+    B
+    Ae
+    E
+    Ne
+    Be
+    A
+    L
+    Ge
+    Le
+    G
+}
+
+priv fn Cond.code(c: Cond) -> u8 {
+    match c {
+        .B => 2, .Ae => 3, .E => 4, .Ne => 5,
+        .Be => 6, .A => 7, .L => 12, .Ge => 13,
+        .Le => 14, .G => 15,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Label {
+    pub id: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct Fixup {
+    at: u64
+    label: Label
+}
+
+/// Pure-Blood x86-64 machine-code emitter with label backpatching.
+/// Modeled on MIT-licensed `anomalyco/blood/compiler/asm/x64.blood`.
+pub struct X64Asm {
+    pub buf: std.bytes.Bytes
+    labels: Vec<Option<u64>>
+    fixups: Vec<Fixup>
+}
+
+pub fn X64Asm.new() -> X64Asm {
+    X64Asm {
+        buf: std.bytes.Bytes.with_capacity(256),
+        labels: [],
+        fixups: [],
+    }
+}
+
+pub fn X64Asm.len(a: X64Asm) -> u64 { a.buf.len() }
+
+pub fn X64Asm.new_label(mut a: X64Asm) -> Label {
+    let id = a.labels.len().to_u32()
+    a.labels.push(.None)
+    Label { id }
+}
+
+pub fn X64Asm.bind(mut a: X64Asm, lbl: Label) requires lbl.id.to_u64() < a.labels.len() {
+    a.labels[lbl.id.to_u64()] = .Some(a.buf.len())
+}
+
+priv fn emit_rex(mut a: X64Asm, w: u8, r: u8, x: u8, b: u8) requires w <= 1u8 && r <= 1u8 && x <= 1u8 && b <= 1u8 {
+    let byte = 0x40u8 | (w << 3u8) | (r << 2u8) | (x << 1u8) | b
+    if byte != 0x40u8 {
+        a.buf.push_byte(byte)
+    }
+}
+
+priv fn emit_modrm(mut a: X64Asm, mod_bits: u8, reg: u8, rm: u8) requires mod_bits <= 3u8 && reg < 8u8 && rm < 8u8 {
+    a.buf.push_byte((mod_bits << 6u8) | ((reg & 7u8) << 3u8) | (rm & 7u8))
+}
+
+priv fn emit_mem(mut a: X64Asm, reg_bits: u8, base: Reg64, disp: i32) requires reg_bits < 8u8 && base.code() < 16u8 {
+    let blo = base.lo()
+    if disp == 0 && blo != 5u8 {
+        emit_modrm(mut a, 0u8, reg_bits, blo)
+        if blo == 4u8 { a.buf.push_byte(0x24u8) }
+    } else if disp >= -128 && disp <= 127 {
+        emit_modrm(mut a, 1u8, reg_bits, blo)
+        if blo == 4u8 { a.buf.push_byte(0x24u8) }
+        a.buf.push_byte((disp & 0xffi32).to_u8())
+    } else {
+        emit_modrm(mut a, 2u8, reg_bits, blo)
+        if blo == 4u8 { a.buf.push_byte(0x24u8) }
+        a.buf.push_u32_le(disp.to_u32())
+    }
+}
+
+pub fn X64Asm.push_r(mut a: X64Asm, r: Reg64) requires r.code() < 16u8 {
+    if r.hi() != 0u8 { a.buf.push_byte(0x41u8) }
+    a.buf.push_byte(0x50u8 | r.lo())
+}
+
+pub fn X64Asm.pop_r(mut a: X64Asm, r: Reg64) requires r.code() < 16u8 {
+    if r.hi() != 0u8 { a.buf.push_byte(0x41u8) }
+    a.buf.push_byte(0x58u8 | r.lo())
+}
+
+pub fn X64Asm.ret(mut a: X64Asm) { a.buf.push_byte(0xC3u8) }
+pub fn X64Asm.int3(mut a: X64Asm) { a.buf.push_byte(0xCCu8) }
+
+pub fn X64Asm.cqo(mut a: X64Asm) {
+    a.buf.push_byte(0x48u8)
+    a.buf.push_byte(0x99u8)
+}
+
+pub fn X64Asm.mov_rr(mut a: X64Asm, dst: Reg64, src: Reg64) {
+    if dst == src { return }
+    emit_rex(mut a, 1u8, src.hi(), 0u8, dst.hi())
+    a.buf.push_byte(0x89u8)
+    emit_modrm(mut a, 3u8, src.lo(), dst.lo())
+}
+
+pub fn X64Asm.mov_ri64(mut a: X64Asm, dst: Reg64, imm: i64) {
+    if imm == 0 {
+        // xor r32, r32 zero-extends to 64 bits
+        emit_rex(mut a, 0u8, dst.hi(), 0u8, dst.hi())
+        a.buf.push_byte(0x31u8)
+        emit_modrm(mut a, 3u8, dst.lo(), dst.lo())
+        return
+    }
+    if imm >= -2_147_483_648i64 && imm <= 2_147_483_647i64 {
+        emit_rex(mut a, 1u8, 0u8, 0u8, dst.hi())
+        a.buf.push_byte(0xC7u8)
+        emit_modrm(mut a, 3u8, 0u8, dst.lo())
+        a.buf.push_u32_le((imm.to_i32()).to_u32())
+        return
+    }
+    emit_rex(mut a, 1u8, 0u8, 0u8, dst.hi())
+    a.buf.push_byte(0xB8u8 | dst.lo())
+    a.buf.push_u64_le(imm.to_u64())
+}
+
+pub fn X64Asm.mov_rm(mut a: X64Asm, dst: Reg64, base: Reg64, disp: i32) {
+    emit_rex(mut a, 1u8, dst.hi(), 0u8, base.hi())
+    a.buf.push_byte(0x8Bu8)
+    emit_mem(mut a, dst.lo(), base, disp)
+}
+
+pub fn X64Asm.mov_mr(mut a: X64Asm, base: Reg64, disp: i32, src: Reg64) {
+    emit_rex(mut a, 1u8, src.hi(), 0u8, base.hi())
+    a.buf.push_byte(0x89u8)
+    emit_mem(mut a, src.lo(), base, disp)
+}
+
+priv fn alu_rr(mut a: X64Asm, op: u8, dst: Reg64, src: Reg64) {
+    emit_rex(mut a, 1u8, src.hi(), 0u8, dst.hi())
+    a.buf.push_byte(op)
+    emit_modrm(mut a, 3u8, src.lo(), dst.lo())
+}
+
+priv fn alu_ri32(mut a: X64Asm, ext: u8, dst: Reg64, imm: i32) requires ext < 8u8 && dst.code() < 16u8 {
+    emit_rex(mut a, 1u8, 0u8, 0u8, dst.hi())
+    if imm >= -128 && imm <= 127 {
+        a.buf.push_byte(0x83u8)
+        emit_modrm(mut a, 3u8, ext, dst.lo())
+        a.buf.push_byte((imm & 0xffi32).to_u8())
+    } else {
+        a.buf.push_byte(0x81u8)
+        emit_modrm(mut a, 3u8, ext, dst.lo())
+        a.buf.push_u32_le(imm.to_u32())
+    }
+}
+
+pub fn X64Asm.add_rr(mut a: X64Asm, dst: Reg64, src: Reg64) { alu_rr(mut a, 0x01u8, dst, src) }
+pub fn X64Asm.or_rr(mut a: X64Asm, dst: Reg64, src: Reg64) { alu_rr(mut a, 0x09u8, dst, src) }
+pub fn X64Asm.and_rr(mut a: X64Asm, dst: Reg64, src: Reg64) { alu_rr(mut a, 0x21u8, dst, src) }
+pub fn X64Asm.sub_rr(mut a: X64Asm, dst: Reg64, src: Reg64) { alu_rr(mut a, 0x29u8, dst, src) }
+pub fn X64Asm.xor_rr(mut a: X64Asm, dst: Reg64, src: Reg64) { alu_rr(mut a, 0x31u8, dst, src) }
+pub fn X64Asm.cmp_rr(mut a: X64Asm, lhs: Reg64, rhs: Reg64) { alu_rr(mut a, 0x39u8, lhs, rhs) }
+pub fn X64Asm.test_rr(mut a: X64Asm, lhs: Reg64, rhs: Reg64) { alu_rr(mut a, 0x85u8, lhs, rhs) }
+
+pub fn X64Asm.add_ri32(mut a: X64Asm, dst: Reg64, imm: i32) { alu_ri32(mut a, 0u8, dst, imm) }
+pub fn X64Asm.or_ri32(mut a: X64Asm, dst: Reg64, imm: i32) { alu_ri32(mut a, 1u8, dst, imm) }
+pub fn X64Asm.sub_ri32(mut a: X64Asm, dst: Reg64, imm: i32) { alu_ri32(mut a, 5u8, dst, imm) }
+pub fn X64Asm.cmp_ri32(mut a: X64Asm, dst: Reg64, imm: i32) { alu_ri32(mut a, 7u8, dst, imm) }
+
+pub fn X64Asm.cmp_mi8(mut a: X64Asm, base: Reg64, disp: i32, imm: i8) {
+    emit_rex(mut a, 1u8, 0u8, 0u8, base.hi())
+    a.buf.push_byte(0x83u8)
+    emit_mem(mut a, 7u8, base, disp)
+    a.buf.push_byte(imm.to_u8())
+}
+
+pub fn X64Asm.imul_rr(mut a: X64Asm, dst: Reg64, src: Reg64) {
+    emit_rex(mut a, 1u8, dst.hi(), 0u8, src.hi())
+    a.buf.push_byte(0x0Fu8)
+    a.buf.push_byte(0xAFu8)
+    emit_modrm(mut a, 3u8, dst.lo(), src.lo())
+}
+
+pub fn X64Asm.idiv_r(mut a: X64Asm, divisor: Reg64) {
+    emit_rex(mut a, 1u8, 0u8, 0u8, divisor.hi())
+    a.buf.push_byte(0xF7u8)
+    emit_modrm(mut a, 3u8, 7u8, divisor.lo())
+}
+
+pub fn X64Asm.neg_r(mut a: X64Asm, r: Reg64) {
+    emit_rex(mut a, 1u8, 0u8, 0u8, r.hi())
+    a.buf.push_byte(0xF7u8)
+    emit_modrm(mut a, 3u8, 3u8, r.lo())
+}
+
+pub fn X64Asm.not_r(mut a: X64Asm, r: Reg64) {
+    emit_rex(mut a, 1u8, 0u8, 0u8, r.hi())
+    a.buf.push_byte(0xF7u8)
+    emit_modrm(mut a, 3u8, 2u8, r.lo())
+}
+
+pub fn X64Asm.shl_cl(mut a: X64Asm, r: Reg64) {
+    emit_rex(mut a, 1u8, 0u8, 0u8, r.hi())
+    a.buf.push_byte(0xD3u8)
+    emit_modrm(mut a, 3u8, 4u8, r.lo())
+}
+
+pub fn X64Asm.sar_cl(mut a: X64Asm, r: Reg64) {
+    emit_rex(mut a, 1u8, 0u8, 0u8, r.hi())
+    a.buf.push_byte(0xD3u8)
+    emit_modrm(mut a, 3u8, 7u8, r.lo())
+}
+
+pub fn X64Asm.setcc_r8(mut a: X64Asm, cc: Cond, dst: Reg64) {
+    if dst.code() >= 4u8 {
+        a.buf.push_byte(0x40u8 | dst.hi())
+    }
+    a.buf.push_byte(0x0Fu8)
+    a.buf.push_byte(0x90u8 + cc.code())
+    emit_modrm(mut a, 3u8, 0u8, dst.lo())
+}
+
+pub fn X64Asm.movzx_r64_r8(mut a: X64Asm, dst: Reg64, src: Reg64) {
+    emit_rex(mut a, 1u8, dst.hi(), 0u8, src.hi())
+    a.buf.push_byte(0x0Fu8)
+    a.buf.push_byte(0xB6u8)
+    emit_modrm(mut a, 3u8, dst.lo(), src.lo())
+}
+
+pub fn X64Asm.jmp(mut a: X64Asm, lbl: Label) {
+    a.buf.push_byte(0xE9u8)
+    let at = a.buf.len()
+    a.buf.push_u32_le(0u32)
+    a.fixups.push(Fixup { at, label: lbl })
+}
+
+pub fn X64Asm.jcc(mut a: X64Asm, cc: Cond, lbl: Label) {
+    a.buf.push_byte(0x0Fu8)
+    a.buf.push_byte(0x80u8 + cc.code())
+    let at = a.buf.len()
+    a.buf.push_u32_le(0u32)
+    a.fixups.push(Fixup { at, label: lbl })
+}
+
+/// Finalizes all `rel32` fixups and returns the emitted machine-code bytes.
+@overflow(wrap)
+pub fn X64Asm.finish(mut a: X64Asm) -> std.bytes.Bytes {
+    for fx in a.fixups {
+        let lid = fx.label.id.to_u64()
+        if lid < a.labels.len() && a.labels[lid] is .Some(target) {
+            if a.buf.len() >= 4u64 && fx.at <= a.buf.len() - 4u64 {
+                let next_ip = fx.at + 4u64
+                let rel: i32 = (target.to_i64() - next_ip.to_i64()).to_i32()
+                let urel = rel.to_u32()
+                let patch = a.buf.slice_mut(fx.at, next_ip)
+                patch[0] = (urel & 0xffu32).to_u8()
+                patch[1] = ((urel >> 8u32) & 0xffu32).to_u8()
+                patch[2] = ((urel >> 16u32) & 0xffu32).to_u8()
+                patch[3] = ((urel >> 24u32) & 0xffu32).to_u8()
+            }
+        }
+    }
+    std.mem.replace(mut a.buf, std.bytes.Bytes.new())
+}

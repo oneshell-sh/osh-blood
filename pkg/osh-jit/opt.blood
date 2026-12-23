@@ -1,0 +1,225 @@
+namespace osh.jit
+
+/// Runs 4 lightweight optimization passes over `MirFunc`:
+/// 1. Constant folding & algebraic simplification (`@overflow(wrap)`).
+/// 2. Copy propagation & intra-block redundant `LoadSlot` elimination.
+/// 3. Read-only loop-invariant slot hoisting into block 0.
+/// 4. Dead-code elimination (preserving `StoreSlot`, `DivMod`, `Safepoint`).
+pub fn optimize_mir(mut f: MirFunc) {
+    hoist_invariant_slots(mut f)
+    pass_fold_and_cse(mut f)
+    pass_dce(mut f)
+}
+
+@overflow(wrap)
+priv fn eval_bin_const(op: MirBinOp, a: i64, b: i64) -> i64 {
+    match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => a * b,
+        .BitAnd => a & b,
+        .BitOr => a | b,
+        .BitXor => a ^ b,
+        .Shl => a << (b & 63i64),
+        .Shr => a >> (b & 63i64),
+        .CmpEq => if a == b { 1 } else { 0 },
+        .CmpNe => if a != b { 1 } else { 0 },
+        .CmpLt => if a < b { 1 } else { 0 },
+        .CmpLe => if a <= b { 1 } else { 0 },
+        .CmpGt => if a > b { 1 } else { 0 },
+        .CmpGe => if a >= b { 1 } else { 0 },
+    }
+}
+
+@overflow(wrap)
+priv fn eval_unary_const(op: MirUnaryOp, a: i64) -> i64 {
+    match op {
+        .Neg => 0 - a,
+        .BitNot => a ^ -1i64,
+        .LogNot => if a == 0 { 1 } else { 0 },
+    }
+}
+
+/// Hoists read-only loop-invariant slots (`read_mask & ~write_mask`) into block 0.
+priv fn hoist_invariant_slots(mut f: MirFunc) {
+    if f.blocks.len() == 0 { return }
+    let inv_mask = f.read_mask & (0xffff_ffff_ffff_ffffu64 ^ f.write_mask)
+    if inv_mask == 0u64 { return }
+    let hoisted: Vec<Option<VReg>> = []
+    for _ in 0..f.num_slots.to_u64() { hoisted.push(.None) }
+    let prefix: Vec<MirInst> = []
+    for s in 0..f.num_slots.to_u64() {
+        let bit = 1u64 << s
+        if (inv_mask & bit) != 0u64 {
+            let vr = f.new_vreg()
+            prefix.push(.LoadSlot { dst: vr, slot: s.to_u16() })
+            hoisted[s] = .Some(vr)
+        }
+    }
+    // Prepend hoisted loads to block 0 (entry preheader).
+    let old0 = std.mem.take(mut f.blocks[0].insts)
+    for pi in prefix { f.blocks[0].insts.push(pi) }
+    for oi in old0 { f.blocks[0].insts.push(oi) }
+
+    // Replace inner LoadSlot of invariant slots with Copy from hoisted VReg.
+    for bi in 0..f.blocks.len() {
+        let skip = if bi == 0 { prefix.len() } else { 0 }
+        for ii in skip..f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii] is .LoadSlot { dst, slot } {
+                if hoisted[slot.to_u64()] is .Some(hv) {
+                    f.blocks[bi].insts[ii] = .Copy { dst, src: hv }
+                }
+            }
+        }
+    }
+}
+
+priv fn pass_fold_and_cse(mut f: MirFunc) {
+    let nv = f.num_vregs.to_u64()
+    let ns = f.num_slots.to_u64()
+    let consts: Vec<Option<i64>> = []
+    let alias: Vec<VReg> = []
+    for i in 0..nv {
+        consts.push(.None)
+        alias.push(VReg.new(i.to_u32()))
+    }
+    for bi in 0..f.blocks.len() {
+        let slot_val: Vec<Option<VReg>> = []
+        for _ in 0..ns { slot_val.push(.None) }
+        // Reset per-block consts/aliases for soundness across merge edges.
+        for i in 0..nv {
+            consts[i] = .None
+            alias[i] = VReg.new(i.to_u32())
+        }
+        let new_insts: Vec<MirInst> = []
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .ConstI64 { dst, val } => {
+                    consts[dst.idx()] = .Some(val)
+                    new_insts.push(.ConstI64 { dst, val })
+                },
+                .Copy { dst, src } => {
+                    let rs = alias[src.idx()]
+                    alias[dst.idx()] = rs
+                    if consts[rs.idx()] is .Some(cv) {
+                        consts[dst.idx()] = .Some(cv)
+                        new_insts.push(.ConstI64 { dst, val: cv })
+                    } else {
+                        new_insts.push(.Copy { dst, src: rs })
+                    }
+                },
+                .LoadSlot { dst, slot } => {
+                    if slot_val[slot.to_u64()] is .Some(known) {
+                        alias[dst.idx()] = known
+                        if consts[known.idx()] is .Some(cv) {
+                            consts[dst.idx()] = .Some(cv)
+                        }
+                        new_insts.push(.Copy { dst, src: known })
+                    } else {
+                        slot_val[slot.to_u64()] = .Some(dst)
+                        new_insts.push(.LoadSlot { dst, slot })
+                    }
+                },
+                .StoreSlot { slot, src } => {
+                    let rs = alias[src.idx()]
+                    slot_val[slot.to_u64()] = .Some(rs)
+                    new_insts.push(.StoreSlot { slot, src: rs })
+                },
+                .BinOp { dst, op, lhs, rhs } => {
+                    let rl = alias[lhs.idx()]
+                    let rr = alias[rhs.idx()]
+                    let cl = consts[rl.idx()]
+                    let cr = consts[rr.idx()]
+                    if cl is .Some(a) && cr is .Some(b) {
+                        let v = eval_bin_const(op, a, b)
+                        consts[dst.idx()] = .Some(v)
+                        new_insts.push(.ConstI64 { dst, val: v })
+                    } else if op is .Add && cr is .Some(0) {
+                        alias[dst.idx()] = rl
+                        new_insts.push(.Copy { dst, src: rl })
+                    } else if op is .Add && cl is .Some(0) {
+                        alias[dst.idx()] = rr
+                        new_insts.push(.Copy { dst, src: rr })
+                    } else if op is .Sub && cr is .Some(0) {
+                        alias[dst.idx()] = rl
+                        new_insts.push(.Copy { dst, src: rl })
+                    } else if op is .Mul && cr is .Some(1) {
+                        alias[dst.idx()] = rl
+                        new_insts.push(.Copy { dst, src: rl })
+                    } else if op is .Mul && cl is .Some(1) {
+                        alias[dst.idx()] = rr
+                        new_insts.push(.Copy { dst, src: rr })
+                    } else if op is .Mul && (cr is .Some(0) || cl is .Some(0)) {
+                        consts[dst.idx()] = .Some(0)
+                        new_insts.push(.ConstI64 { dst, val: 0 })
+                    } else if op is .Mul && cr is .Some(2) {
+                        let one = f.new_vreg()
+                        new_insts.push(.ConstI64 { dst: one, val: 1 })
+                        new_insts.push(.BinOp { dst, op: .Shl, lhs: rl, rhs: one })
+                    } else {
+                        new_insts.push(.BinOp { dst, op, lhs: rl, rhs: rr })
+                    }
+                },
+                .DivMod { dst, is_mod, lhs, rhs } => {
+                    let rl = alias[lhs.idx()]
+                    let rr = alias[rhs.idx()]
+                    if consts[rl.idx()] is .Some(a) && consts[rr.idx()] is .Some(b) && b != 0 && !(a == std.i64.MIN && b == -1) {
+                        let v = if is_mod { a % b } else { a / b }
+                        consts[dst.idx()] = .Some(v)
+                        new_insts.push(.ConstI64 { dst, val: v })
+                    } else {
+                        new_insts.push(.DivMod { dst, is_mod, lhs: rl, rhs: rr })
+                    }
+                },
+                .UnaryOp { dst, op, src } => {
+                    let rs = alias[src.idx()]
+                    if consts[rs.idx()] is .Some(a) {
+                        let v = eval_unary_const(op, a)
+                        consts[dst.idx()] = .Some(v)
+                        new_insts.push(.ConstI64 { dst, val: v })
+                    } else {
+                        new_insts.push(.UnaryOp { dst, op, src: rs })
+                    }
+                },
+                .Safepoint => new_insts.push(.Safepoint),
+            }
+        }
+        f.blocks[bi].insts = move new_insts
+        // Fold constant CondBr and propagate aliases into CondBr.
+        if f.blocks[bi].term is .CondBr { cond, then_bb, else_bb } {
+            let rc = alias[cond.idx()]
+            match consts[rc.idx()] {
+                .Some(0) => f.blocks[bi].term = .Br { target: else_bb },
+                .Some(_) => f.blocks[bi].term = .Br { target: then_bb },
+                .None => f.blocks[bi].term = .CondBr { cond: rc, then_bb, else_bb },
+            }
+        }
+    }
+}
+
+priv fn pass_dce(mut f: MirFunc) {
+    let changed = true
+    while changed {
+        changed = false
+        let uses = compute_vreg_uses(f)
+        for bi in 0..f.blocks.len() {
+            let kept: Vec<MirInst> = []
+            for inst in f.blocks[bi].insts {
+                let keep = match inst {
+                    .ConstI64 { dst, .. } => uses[dst.idx()] > 0,
+                    .Copy { dst, .. } => uses[dst.idx()] > 0,
+                    .LoadSlot { dst, .. } => uses[dst.idx()] > 0,
+                    .BinOp { dst, .. } => uses[dst.idx()] > 0,
+                    .UnaryOp { dst, .. } => uses[dst.idx()] > 0,
+                    .StoreSlot { .. } | .DivMod { .. } | .Safepoint => true,
+                }
+                if keep {
+                    kept.push(inst)
+                } else {
+                    changed = true
+                }
+            }
+            f.blocks[bi].insts = move kept
+        }
+    }
+}

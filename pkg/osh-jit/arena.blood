@@ -1,0 +1,166 @@
+namespace osh.jit
+
+pub const DEFAULT_BUDGET_BYTES: u64 = 8_388_608
+pub const CHUNK_SIZE: u64 = 65_536
+pub const MAX_FUNC_BYTES: u64 = 65_536
+
+@derive(Copy, Eq, Show)
+pub enum JitExitCode {
+    Ok
+    DeoptDivZero
+    DeoptSignal
+    DeoptOther(i32)
+}
+
+@derive(Eq, Show)
+pub struct JitError {
+    pub msg: str
+    pub code: i32
+}
+
+@target(os: "linux", os: "macos")
+pub shareable extern service JitSysRaw {
+    priv fn arch_supported() -> i32 = "osh_jit_arch_supported";
+    priv fn page_size() -> u64 = "osh_jit_page_size";
+    priv fn alloc_chunk(size: u64, mut out_base: u64) -> i32 = "osh_jit_alloc_chunk";
+    priv fn publish_page(base: u64, page_off: u64, page_span: u64, code: [u8]) -> i32 = "osh_jit_publish_page";
+    priv fn unmap_chunk(base: u64, size: u64) -> i32 = "osh_jit_unmap_chunk";
+    priv fn invoke_i64(entry_addr: u64, mut slots: [i64], mut dirty_mask: u64, pending_sig_addr: u64) -> i32 = "osh_jit_invoke_i64";
+}
+
+/// Typed effect boundary for native code memory and execution.
+/// `JitRuntime.Live` binds to `osh_jit.c`; `JitRuntime.Disabled` is pure Blood.
+pub service JitRuntime default JitRuntime.Live {
+    fn arch_supported() -> bool;
+    fn page_size() -> u64;
+    fn alloc_chunk(size: u64) -> u64 fails { JitError };
+    fn publish_page(base: u64, page_off: u64, page_span: u64, code: [u8]) fails { JitError };
+    fn unmap_chunk(base: u64, size: u64);
+    fn invoke_i64(entry_addr: u64, mut slots: [i64], mut dirty_mask: u64, pending_sig_addr: u64) -> JitExitCode;
+}
+
+pub layer JitRuntime.Live: JitRuntime needs { JitSysRaw } {
+    fn arch_supported() -> bool {
+        JitSysRaw.arch_supported() != 0
+    }
+    fn page_size() -> u64 {
+        let ps = JitSysRaw.page_size()
+        if ps == 0 { 4096 } else { ps }
+    }
+    fn alloc_chunk(size: u64) -> u64 fails { JitError } {
+        let base: u64 = 0
+        let rc = JitSysRaw.alloc_chunk(size, mut base)
+        if rc != 0 { fail JitError { msg: "mmap chunk failed", code: rc } }
+        base
+    }
+    fn publish_page(base: u64, page_off: u64, page_span: u64, code: [u8]) fails { JitError } {
+        let rc = JitSysRaw.publish_page(base, page_off, page_span, code)
+        if rc != 0 { fail JitError { msg: "publish page failed", code: rc } }
+    }
+    fn unmap_chunk(base: u64, size: u64) {
+        let _ = JitSysRaw.unmap_chunk(base, size)
+    }
+    fn invoke_i64(entry_addr: u64, mut slots: [i64], mut dirty_mask: u64, pending_sig_addr: u64) -> JitExitCode {
+        let rc = JitSysRaw.invoke_i64(entry_addr, mut slots, mut dirty_mask, pending_sig_addr)
+        match rc {
+            0 => .Ok,
+            1 => .DeoptDivZero,
+            2 => .DeoptSignal,
+            other => .DeoptOther(other),
+        }
+    }
+}
+
+/// Pure Blood no-op runtime for hermetic unit tests (zero FFI required).
+pub layer JitRuntime.Disabled: JitRuntime {
+    fn arch_supported() -> bool { false }
+    fn page_size() -> u64 { 4096 }
+    fn alloc_chunk(_size: u64) -> u64 fails { JitError } {
+        fail JitError { msg: "jit disabled", code: 38 }
+    }
+    fn publish_page(_base: u64, _page_off: u64, _page_span: u64, _code: [u8]) fails { JitError } {
+        fail JitError { msg: "jit disabled", code: 38 }
+    }
+    fn unmap_chunk(_base: u64, _size: u64) {}
+    fn invoke_i64(_entry_addr: u64, mut _slots: [i64], mut _dirty_mask: u64, _pending_sig_addr: u64) -> JitExitCode {
+        .DeoptOther(-1)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CodeChunk {
+    pub base: u64
+    pub size: u64
+    pub cursor: u64
+}
+
+/// Page-aligned W^X executable code arena.
+/// Each publish transitions fresh untouched pages from PROT_NONE -> RW -> RX and never
+/// remaps a previously published page back to writable.
+pub struct CodeArena {
+    pub page_size: u64
+    pub budget_bytes: u64
+    pub mapped_bytes: u64
+    pub chunks: Vec<CodeChunk>
+}
+
+pub fn CodeArena.new(budget_bytes: u64) -> CodeArena needs { JitRuntime } {
+    let ps = JitRuntime.page_size()
+    CodeArena {
+        page_size: if ps == 0 { 4096 } else { ps },
+        budget_bytes,
+        mapped_bytes: 0,
+        chunks: [],
+    }
+}
+
+priv fn align_up_u64(val: u64, align: u64) -> u64 {
+    if align <= 1 { return val }
+    let rem = val % align
+    if rem == 0 { val } else { val + (align - rem) }
+}
+
+pub fn CodeArena.publish(mut arena: CodeArena, code: [u8]) -> u64 needs { JitRuntime } fails { JitError } {
+    if code.len == 0 {
+        fail JitError { msg: "empty code buffer", code: 22 }
+    }
+    if code.len > MAX_FUNC_BYTES {
+        fail JitError { msg: "compiled code exceeds per-function cap", code: 12 }
+    }
+    let span = align_up_u64(code.len, arena.page_size)
+    // Try active chunk tail first.
+    let target_idx: Option<u64> = .None
+    for i in 0..arena.chunks.len() {
+        if arena.chunks[i].cursor + span <= arena.chunks[i].size {
+            target_idx = .Some(i)
+            break
+        }
+    }
+    let idx = match target_idx {
+        .Some(i) => i,
+        .None => {
+            let chunk_size = if span > CHUNK_SIZE { span } else { CHUNK_SIZE }
+            if arena.mapped_bytes + chunk_size > arena.budget_bytes {
+                fail JitError { msg: "JIT code budget exceeded", code: 12 }
+            }
+            let base = JitRuntime.alloc_chunk(chunk_size)?
+            arena.mapped_bytes += chunk_size
+            let ni = arena.chunks.len()
+            arena.chunks.push(CodeChunk { base, size: chunk_size, cursor: 0 })
+            ni
+        },
+    }
+    let off = arena.chunks[idx].cursor
+    let base = arena.chunks[idx].base
+    JitRuntime.publish_page(base, off, span, code)?
+    arena.chunks[idx].cursor = off + span
+    base + off
+}
+
+pub fn CodeArena.release_all(mut arena: CodeArena) needs { JitRuntime } {
+    for ch in arena.chunks {
+        JitRuntime.unmap_chunk(ch.base, ch.size)
+    }
+    arena.chunks.clear()
+    arena.mapped_bytes = 0
+}

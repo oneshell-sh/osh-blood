@@ -1,0 +1,634 @@
+namespace osh.jit
+
+/// Pure-arithmetic shell function definition eligible for OSR inlining.
+pub struct InlineFuncDef {
+    pub name: osh.core.ByteStr
+    pub unit: osh.hir.HirUnit
+    pub body: osh.hir.StmtId
+}
+
+/// Analyzed OSR loop compilation plan binding shell variable names to flat `i64` slots.
+pub struct OsrPlan {
+    pub var_names: Vec<osh.core.ByteStr>
+    pub read_mask: u64
+    pub write_mask: u64
+    pub cond_write_mask: u64
+    pub mir: MirFunc
+    pub inlined_funcs: Vec<osh.core.ByteStr>
+}
+
+priv const MAX_INLINE_DEPTH: u32 = 4u32
+
+priv struct LowerCtx {
+    var_names: Vec<osh.core.ByteStr>
+    var_map: Map<osh.core.ByteStr, u16>
+    mir: MirFunc
+    header_bb: BlockId
+    exit_bb: BlockId
+    in_cond: bool
+    inline_depth: u32
+    active_funcs: Vec<osh.core.ByteStr>
+    inlined_funcs: Vec<osh.core.ByteStr>
+    arg_vregs: Vec<VReg>
+    in_callee: bool
+    callee_return_bb: Option<BlockId>
+}
+
+priv fn intern_slot(mut ctx: LowerCtx, name: osh.core.ByteStr, is_write: bool) -> Option<u16> {
+    let slot: u16 = match ctx.var_map.get_view(name) {
+        .Some(existing) => existing.to_owned(),
+        .None => {
+            if ctx.var_names.len() >= 64 { return .None }
+            let id = ctx.var_names.len().to_u16()
+            ctx.var_names.push(name.clone())
+            ctx.var_map.insert(name.clone(), id)
+            id
+        },
+    }
+    let bit = 1u64 << slot.to_u64()
+    if is_write {
+        ctx.mir.write_mask |= bit
+        if ctx.in_cond {
+            ctx.mir.cond_write_mask |= bit
+        }
+    } else {
+        ctx.mir.read_mask |= bit
+    }
+    .Some(slot)
+}
+
+/// Attempts to analyze a `Stmt.While` into an optimized pure-integer `OsrPlan`
+/// without any function inlining.
+/// Returns `.None` conservatively for any unsupported construct.
+pub fn analyze_while_loop(u: osh.hir.HirUnit, while_sid: osh.hir.StmtId) -> Option<OsrPlan> {
+    let empty_funcs: Vec<InlineFuncDef> = []
+    analyze_while_loop_with_funcs(u, while_sid, empty_funcs)
+}
+
+/// Attempts to analyze a `Stmt.While` into an optimized pure-integer `OsrPlan`,
+/// inlining pure-arithmetic shell functions supplied in `funcs`.
+/// Returns `.None` conservatively for any unsupported construct, recursion, or depth overflow.
+pub fn analyze_while_loop_with_funcs(
+    u: osh.hir.HirUnit,
+    while_sid: osh.hir.StmtId,
+    funcs: Vec<InlineFuncDef>,
+) -> Option<OsrPlan> {
+    let .While { cond, body, is_until, redirs } = u.stmts[while_sid.idx()] else { return .None }
+    if redirs.len() > 0 { return .None }
+
+    let mir = MirFunc.new()
+    let entry_bb = mir.new_block()
+    let header_bb = mir.new_block()
+    let body_bb = mir.new_block()
+    let exit_bb = mir.new_block()
+    mir.set_term(entry_bb, .Br { target: header_bb })
+    mir.set_term(exit_bb, .RetOk)
+    mir.emit(header_bb, .Safepoint)
+
+    let ctx = LowerCtx {
+        var_names: [],
+        var_map: Map.new(),
+        mir: move mir,
+        header_bb,
+        exit_bb,
+        in_cond: false,
+        inline_depth: 0u32,
+        active_funcs: [],
+        inlined_funcs: [],
+        arg_vregs: [],
+        in_callee: false,
+        callee_return_bb: .None,
+    }
+
+    let cond_vr_opt = lower_cond_stmt(u, cond, header_bb, mut ctx, funcs)?
+    match cond_vr_opt {
+        .Some(cv) => {
+            if is_until {
+                ctx.mir.set_term(header_bb, .CondBr { cond: cv, then_bb: exit_bb, else_bb: body_bb })
+            } else {
+                ctx.mir.set_term(header_bb, .CondBr { cond: cv, then_bb: body_bb, else_bb: exit_bb })
+            }
+        },
+        .None => {
+            // Unconditional `while true` / `while :` (or `until false`).
+            if is_until {
+                ctx.mir.set_term(header_bb, .Br { target: exit_bb })
+            } else {
+                ctx.mir.set_term(header_bb, .Br { target: body_bb })
+            }
+        },
+    }
+
+    let cur_bb_opt = lower_body_stmt(u, body, body_bb, mut ctx, funcs)?
+    if cur_bb_opt is .Some(end_bb) {
+        ctx.mir.set_term(end_bb, .Br { target: header_bb })
+    }
+
+    ctx.mir.num_slots = ctx.var_names.len().to_u16()
+    let read_mask = ctx.mir.read_mask
+    let write_mask = ctx.mir.write_mask
+    let cond_write_mask = ctx.mir.cond_write_mask
+    optimize_mir(mut ctx.mir)
+    .Some(OsrPlan {
+        var_names: move ctx.var_names,
+        read_mask,
+        write_mask,
+        cond_write_mask,
+        mir: move ctx.mir,
+        inlined_funcs: move ctx.inlined_funcs,
+    })
+}
+
+priv fn word_exact_str(u: osh.hir.HirUnit, wid: osh.hir.WordId, target: str) -> bool {
+    let w = u.words[wid.idx()]
+    if w.parts.len() != 1 { return false }
+    match w.parts[0] {
+        .Literal(b) | .Quoted(b) => b.eq_str(target),
+        _ => false,
+    }
+}
+
+priv fn parse_dec_i64_strict(bytes: [u8]) -> Option<i64> {
+    if bytes.len == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if bytes[0] == '-' { neg = true; i = 1 }
+    else if bytes[0] == '+' { i = 1 }
+    if i >= bytes.len { return .None }
+    let s = std.text.from_utf8_lossy(bytes)
+    let _ = neg
+    try { std.num.parse_i64(s)? }
+}
+
+priv fn resolve_param_var(name: osh.core.ByteStr, bb: BlockId, mut ctx: LowerCtx) -> Option<VReg> {
+    let bs = name.as_slice()
+    if bs.len == 1 {
+        let c = bs[0]
+        if c >= '1' && c <= '9' {
+            if !ctx.in_callee { return .None }
+            let idx = (c - '1').to_u64()
+            if idx < ctx.arg_vregs.len() {
+                return .Some(ctx.arg_vregs[idx])
+            }
+            let dst = ctx.mir.new_vreg()
+            ctx.mir.emit(bb, .ConstI64 { dst, val: 0 })
+            return .Some(dst)
+        }
+        if c == '#' {
+            if !ctx.in_callee { return .None }
+            let dst = ctx.mir.new_vreg()
+            ctx.mir.emit(bb, .ConstI64 { dst, val: ctx.arg_vregs.len().to_i64() })
+            return .Some(dst)
+        }
+    }
+    if osh.core.is_valid_name(bs) {
+        let slot = intern_slot(mut ctx, name, false)?
+        let dst = ctx.mir.new_vreg()
+        ctx.mir.emit(bb, .LoadSlot { dst, slot })
+        return .Some(dst)
+    }
+    .None
+}
+
+/// Lowers a single word operand representing an integer (`123`, `$x`, `"$x"`, `$1`, `$#`, `$((...))`).
+priv fn lower_int_word(
+    u: osh.hir.HirUnit,
+    wid: osh.hir.WordId,
+    bb: BlockId,
+    mut ctx: LowerCtx,
+    funcs: Vec<InlineFuncDef>,
+) -> Option<VReg> {
+    let w = u.words[wid.idx()]
+    if w.parts.len() != 1 { return .None }
+    match w.parts[0] {
+        .Literal(b) | .Quoted(b) => {
+            let v = parse_dec_i64_strict(b.as_slice())?
+            let dst = ctx.mir.new_vreg()
+            ctx.mir.emit(bb, .ConstI64 { dst, val: v })
+            .Some(dst)
+        },
+        .DoubleQuoted(inner) => {
+            if inner.len() != 1 { return .None }
+            match inner[0] {
+                .Literal(b) | .Quoted(b) => {
+                    let v = parse_dec_i64_strict(b.as_slice())?
+                    let dst = ctx.mir.new_vreg()
+                    ctx.mir.emit(bb, .ConstI64 { dst, val: v })
+                    .Some(dst)
+                },
+                .Param(pe) if pe.op is .Plain => resolve_param_var(pe.name, bb, mut ctx),
+                .Arith(aid) => lower_arith(u, aid, bb, mut ctx),
+                _ => .None,
+            }
+        },
+        .Param(pe) if pe.op is .Plain => resolve_param_var(pe.name, bb, mut ctx),
+        .Arith(aid) => lower_arith(u, aid, bb, mut ctx),
+        _ => .None,
+    }
+}
+
+priv fn lower_cmp_op(op_bytes: [u8]) -> Option<MirBinOp> {
+    let s = std.text.from_utf8_lossy(op_bytes)
+    match s {
+        "-eq" => .Some(.CmpEq),
+        "-ne" => .Some(.CmpNe),
+        "-lt" => .Some(.CmpLt),
+        "-le" => .Some(.CmpLe),
+        "-gt" => .Some(.CmpGt),
+        "-ge" => .Some(.CmpGe),
+        _ => .None,
+    }
+}
+
+priv fn word_to_bytes_exact(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> Option<osh.core.ByteStr> {
+    let w = u.words[wid.idx()]
+    if w.parts.len() != 1 { return .None }
+    match w.parts[0] {
+        .Literal(b) | .Quoted(b) => .Some(b.clone()),
+        _ => .None,
+    }
+}
+
+priv fn is_declined_builtin(name: osh.core.ByteStr) -> bool {
+    let s = name.to_str_lossy()
+    match s {
+        "local" | "shift" | "set" | "export" | "readonly" | "unset"
+        | "eval" | "exec" | "source" | "." | "exit" | "trap" => true,
+        _ => false,
+    }
+}
+
+priv fn find_inline_func(funcs: Vec<InlineFuncDef>, name: osh.core.ByteStr) -> Option<u64> {
+    for i in 0..funcs.len() {
+        if funcs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_active_func(active: Vec<osh.core.ByteStr>, name: osh.core.ByteStr) -> bool {
+    for i in 0..active.len() {
+        if active[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_inlined_func(mut inlined: Vec<osh.core.ByteStr>, name: osh.core.ByteStr) {
+    for i in 0..inlined.len() {
+        if inlined[i] == name { return }
+    }
+    inlined.push(name.clone())
+}
+
+priv fn try_inline_call(
+    u: osh.hir.HirUnit,
+    words: Vec<osh.hir.WordId>,
+    fidx: u64,
+    fname: osh.core.ByteStr,
+    bb: BlockId,
+    mut ctx: LowerCtx,
+    funcs: Vec<InlineFuncDef>,
+) -> Option<Option<BlockId>> {
+    if ctx.inline_depth >= MAX_INLINE_DEPTH { return .None }
+    if is_active_func(ctx.active_funcs, fname) { return .None }
+
+    // Evaluate call arguments in the caller's scope before entering the callee.
+    let new_args: Vec<VReg> = []
+    for i in 1..words.len() {
+        let av = lower_int_word(u, words[i], bb, mut ctx, funcs)?
+        new_args.push(av)
+    }
+
+    let saved_args = std.mem.take(mut ctx.arg_vregs)
+    let saved_in_callee = ctx.in_callee
+    let saved_ret_bb = ctx.callee_return_bb
+    let saved_depth = ctx.inline_depth
+    let saved_cond = ctx.in_cond
+    ctx.arg_vregs = move new_args
+    ctx.in_callee = true
+    ctx.callee_return_bb = .None
+    ctx.inline_depth = saved_depth + 1u32
+    ctx.active_funcs.push(fname.clone())
+    record_inlined_func(mut ctx.inlined_funcs, fname)
+
+    let callee_res = lower_body_stmt(funcs[fidx].unit, funcs[fidx].body, bb, mut ctx, funcs)
+
+    let _ = try { ctx.active_funcs.pop()? }
+    let ret_bb_opt = ctx.callee_return_bb
+    ctx.callee_return_bb = saved_ret_bb
+    ctx.arg_vregs = move saved_args
+    ctx.in_callee = saved_in_callee
+    ctx.inline_depth = saved_depth
+    ctx.in_cond = saved_cond
+
+    let end_bb_opt = callee_res?
+    match ret_bb_opt {
+        .None => .Some(end_bb_opt),
+        .Some(rbb) => {
+            if end_bb_opt is .Some(ebb) {
+                ctx.mir.set_term(ebb, .Br { target: rbb })
+            }
+            .Some(.Some(rbb))
+        },
+    }
+}
+
+/// Lowers `[ "$a" -op "$b" ]`, `test ...`, `! ...`, `true`, `:`.
+/// Returns `.Some(.Some(vreg))` for a boolean VReg, `.Some(.None)` for always-true, `.None` if ineligible.
+priv fn lower_cond_stmt(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    bb: BlockId,
+    mut ctx: LowerCtx,
+    funcs: Vec<InlineFuncDef>,
+) -> Option<Option<VReg>> {
+    match u.stmts[sid.idx()] {
+        .Pipeline { stages, negated } if stages.len() == 1 => {
+            let inner = lower_cond_stmt(u, stages[0], bb, mut ctx, funcs)?
+            if !negated { return .Some(inner) }
+            match inner {
+                .Some(vr) => {
+                    let dst = ctx.mir.new_vreg()
+                    ctx.mir.emit(bb, .UnaryOp { dst, op: .LogNot, src: vr })
+                    .Some(.Some(dst))
+                },
+                .None => {
+                    let dst = ctx.mir.new_vreg()
+                    ctx.mir.emit(bb, .ConstI64 { dst, val: 0 })
+                    .Some(.Some(dst))
+                },
+            }
+        },
+        .Simple { assigns, words, redirs, .. } if assigns.len() == 0 && redirs.len() == 0 => {
+            if words.len() == 1 && (word_exact_str(u, words[0], "true") || word_exact_str(u, words[0], ":")) {
+                return .Some(.None)
+            }
+            if words.len() == 5 && word_exact_str(u, words[0], "[") && word_exact_str(u, words[4], "]") {
+                let op_b = word_to_bytes_exact(u, words[2])?
+                let mop = lower_cmp_op(op_b.as_slice())?
+                let lhs = lower_int_word(u, words[1], bb, mut ctx, funcs)?
+                let rhs = lower_int_word(u, words[3], bb, mut ctx, funcs)?
+                let dst = ctx.mir.new_vreg()
+                ctx.mir.emit(bb, .BinOp { dst, op: mop, lhs, rhs })
+                return .Some(.Some(dst))
+            }
+            if words.len() == 4 && word_exact_str(u, words[0], "test") {
+                let op_b = word_to_bytes_exact(u, words[2])?
+                let mop = lower_cmp_op(op_b.as_slice())?
+                let lhs = lower_int_word(u, words[1], bb, mut ctx, funcs)?
+                let rhs = lower_int_word(u, words[3], bb, mut ctx, funcs)?
+                let dst = ctx.mir.new_vreg()
+                ctx.mir.emit(bb, .BinOp { dst, op: mop, lhs, rhs })
+                return .Some(.Some(dst))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Lowers a loop body statement. Returns `.Some(.Some(next_bb))` if control falls through,
+/// `.Some(.None)` if terminated by `break`/`continue`/`return`, or `.None` if ineligible.
+priv fn lower_body_stmt(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    bb: BlockId,
+    mut ctx: LowerCtx,
+    funcs: Vec<InlineFuncDef>,
+) -> Option<Option<BlockId>> {
+    match u.stmts[sid.idx()] {
+        .Empty => .Some(.Some(bb)),
+        .BraceGroup { body, redirs } if redirs.len() == 0 => lower_body_stmt(u, body, bb, mut ctx, funcs),
+        .List { items } => {
+            let cur: Option<BlockId> = .Some(bb)
+            let saved_cond = ctx.in_cond
+            for it in items {
+                if it.background { return .None }
+                if cur is .Some(cbb) {
+                    if ctx.callee_return_bb is .Some(_) {
+                        ctx.in_cond = true
+                    }
+                    cur = lower_body_stmt(u, it.stmt, cbb, mut ctx, funcs)?
+                }
+            }
+            ctx.in_cond = saved_cond
+            .Some(cur)
+        },
+        .Simple { assigns, words, redirs, .. } if redirs.len() == 0 => {
+            if words.len() == 0 {
+                for a in assigns {
+                    let val_vr = lower_int_word(u, a.value, bb, mut ctx, funcs)?
+                    let slot = intern_slot(mut ctx, a.name, true)?
+                    ctx.mir.emit(bb, .StoreSlot { slot, src: val_vr })
+                }
+                return .Some(.Some(bb))
+            }
+            if assigns.len() > 0 { return .None }
+            if words.len() == 1 && (word_exact_str(u, words[0], ":") || word_exact_str(u, words[0], "true")) {
+                return .Some(.Some(bb))
+            }
+            if words.len() == 1 && word_exact_str(u, words[0], "break") {
+                if ctx.in_callee { return .None }
+                ctx.mir.set_term(bb, .Br { target: ctx.exit_bb })
+                return .Some(.None)
+            }
+            if words.len() == 1 && word_exact_str(u, words[0], "continue") {
+                if ctx.in_callee { return .None }
+                ctx.mir.set_term(bb, .Br { target: ctx.header_bb })
+                return .Some(.None)
+            }
+            if word_exact_str(u, words[0], "return") {
+                if !ctx.in_callee { return .None }
+                let ok_ret = words.len() == 1 || (words.len() == 2 && word_exact_str(u, words[1], "0"))
+                if !ok_ret { return .None }
+                let rbb = match ctx.callee_return_bb {
+                    .Some(existing) => existing,
+                    .None => {
+                        let nb = ctx.mir.new_block()
+                        ctx.callee_return_bb = .Some(nb)
+                        nb
+                    },
+                }
+                ctx.mir.set_term(bb, .Br { target: rbb })
+                return .Some(.None)
+            }
+            let fname_opt = word_to_bytes_exact(u, words[0])
+            if fname_opt is .Some(fname) {
+                if !is_declined_builtin(fname) {
+                    if find_inline_func(funcs, fname) is .Some(fidx) {
+                        return try_inline_call(u, words, fidx, fname, bb, mut ctx, funcs)
+                    }
+                }
+            }
+            .None
+        },
+        .AndOr { lhs, rhs, is_and } => {
+            let cv_opt = lower_cond_stmt(u, lhs, bb, mut ctx, funcs)?
+            let .Some(cv) = cv_opt else { return .None }
+            let run_bb = ctx.mir.new_block()
+            let cont_bb = ctx.mir.new_block()
+            if is_and {
+                ctx.mir.set_term(bb, .CondBr { cond: cv, then_bb: run_bb, else_bb: cont_bb })
+            } else {
+                ctx.mir.set_term(bb, .CondBr { cond: cv, then_bb: cont_bb, else_bb: run_bb })
+            }
+            let saved_cond = ctx.in_cond
+            ctx.in_cond = true
+            let after_rhs = lower_body_stmt(u, rhs, run_bb, mut ctx, funcs)?
+            ctx.in_cond = saved_cond
+            if after_rhs is .Some(ebb) {
+                ctx.mir.set_term(ebb, .Br { target: cont_bb })
+            }
+            .Some(.Some(cont_bb))
+        },
+        .If { branches, else_body, redirs } if redirs.len() == 0 => {
+            let merge_bb = ctx.mir.new_block()
+            let any_fall = false
+            let cur_bb = bb
+            let saved_cond = ctx.in_cond
+            for br in branches {
+                let cv_opt = lower_cond_stmt(u, br.cond, cur_bb, mut ctx, funcs)?
+                let .Some(cv) = cv_opt else { return .None }
+                let then_bb = ctx.mir.new_block()
+                let next_bb = ctx.mir.new_block()
+                ctx.mir.set_term(cur_bb, .CondBr { cond: cv, then_bb, else_bb: next_bb })
+                ctx.in_cond = true
+                let after_then = lower_body_stmt(u, br.body, then_bb, mut ctx, funcs)?
+                ctx.in_cond = saved_cond
+                if after_then is .Some(tbb) {
+                    ctx.mir.set_term(tbb, .Br { target: merge_bb })
+                    any_fall = true
+                }
+                cur_bb = next_bb
+            }
+            match else_body {
+                .Some(eb) => {
+                    ctx.in_cond = true
+                    let after_else = lower_body_stmt(u, eb, cur_bb, mut ctx, funcs)?
+                    ctx.in_cond = saved_cond
+                    if after_else is .Some(ebb) {
+                        ctx.mir.set_term(ebb, .Br { target: merge_bb })
+                        any_fall = true
+                    }
+                },
+                .None => {
+                    ctx.mir.set_term(cur_bb, .Br { target: merge_bb })
+                    any_fall = true
+                },
+            }
+            if any_fall { .Some(.Some(merge_bb)) } else { .Some(.None) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn lower_arith_bin_op(op: osh.hir.ArithBinOp) -> Option<MirBinOp> {
+    match op {
+        .Add => .Some(.Add),
+        .Sub => .Some(.Sub),
+        .Mul => .Some(.Mul),
+        .BitAnd => .Some(.BitAnd),
+        .BitOr => .Some(.BitOr),
+        .BitXor => .Some(.BitXor),
+        .Shl => .Some(.Shl),
+        .Shr => .Some(.Shr),
+        .Eq => .Some(.CmpEq),
+        .Ne => .Some(.CmpNe),
+        .Lt => .Some(.CmpLt),
+        .Le => .Some(.CmpLe),
+        .Gt => .Some(.CmpGt),
+        .Ge => .Some(.CmpGe),
+        _ => .None,
+    }
+}
+
+priv fn lower_arith(u: osh.hir.HirUnit, aid: osh.hir.ArithId, bb: BlockId, mut ctx: LowerCtx) -> Option<VReg> {
+    match u.ariths[aid.idx()] {
+        .Num(v) => {
+            let dst = ctx.mir.new_vreg()
+            ctx.mir.emit(bb, .ConstI64 { dst, val: v })
+            .Some(dst)
+        },
+        .Var(name) => resolve_param_var(name, bb, mut ctx),
+        .Unary { op, operand } => {
+            let src = lower_arith(u, operand, bb, mut ctx)?
+            match op {
+                .Plus => .Some(src),
+                .Minus => {
+                    let dst = ctx.mir.new_vreg()
+                    ctx.mir.emit(bb, .UnaryOp { dst, op: .Neg, src })
+                    .Some(dst)
+                },
+                .BitNot => {
+                    let dst = ctx.mir.new_vreg()
+                    ctx.mir.emit(bb, .UnaryOp { dst, op: .BitNot, src })
+                    .Some(dst)
+                },
+                .LogNot => {
+                    let dst = ctx.mir.new_vreg()
+                    ctx.mir.emit(bb, .UnaryOp { dst, op: .LogNot, src })
+                    .Some(dst)
+                },
+            }
+        },
+        .Binary { op, lhs, rhs } => {
+            match op {
+                .Div => {
+                    let lv = lower_arith(u, lhs, bb, mut ctx)?
+                    let rv = lower_arith(u, rhs, bb, mut ctx)?
+                    let dst = ctx.mir.new_vreg()
+                    ctx.mir.emit(bb, .DivMod { dst, is_mod: false, lhs: lv, rhs: rv })
+                    .Some(dst)
+                },
+                .Mod => {
+                    let lv = lower_arith(u, lhs, bb, mut ctx)?
+                    let rv = lower_arith(u, rhs, bb, mut ctx)?
+                    let dst = ctx.mir.new_vreg()
+                    ctx.mir.emit(bb, .DivMod { dst, is_mod: true, lhs: lv, rhs: rv })
+                    .Some(dst)
+                },
+                .Comma => {
+                    let _ = lower_arith(u, lhs, bb, mut ctx)?
+                    lower_arith(u, rhs, bb, mut ctx)
+                },
+                _ => {
+                    let mop = lower_arith_bin_op(op)?
+                    let lv = lower_arith(u, lhs, bb, mut ctx)?
+                    let rv = lower_arith(u, rhs, bb, mut ctx)?
+                    let dst = ctx.mir.new_vreg()
+                    ctx.mir.emit(bb, .BinOp { dst, op: mop, lhs: lv, rhs: rv })
+                    .Some(dst)
+                },
+            }
+        },
+        .Assign { name, op, rhs } => {
+            if !osh.core.is_valid_name(name.as_slice()) { return .None }
+            let rv = lower_arith(u, rhs, bb, mut ctx)?
+            let next_vr = match op {
+                .None => rv,
+                .Some(bop) => {
+                    let rslot = intern_slot(mut ctx, name, false)?
+                    let cur = ctx.mir.new_vreg()
+                    ctx.mir.emit(bb, .LoadSlot { dst: cur, slot: rslot })
+                    let dst = ctx.mir.new_vreg()
+                    match bop {
+                        .Div => ctx.mir.emit(bb, .DivMod { dst, is_mod: false, lhs: cur, rhs: rv }),
+                        .Mod => ctx.mir.emit(bb, .DivMod { dst, is_mod: true, lhs: cur, rhs: rv }),
+                        _ => {
+                            let mop = lower_arith_bin_op(bop)?
+                            ctx.mir.emit(bb, .BinOp { dst, op: mop, lhs: cur, rhs: rv })
+                        },
+                    }
+                    dst
+                },
+            }
+            let wslot = intern_slot(mut ctx, name, true)?
+            ctx.mir.emit(bb, .StoreSlot { slot: wslot, src: next_vr })
+            .Some(next_vr)
+        },
+        _ => .None,
+    }
+}

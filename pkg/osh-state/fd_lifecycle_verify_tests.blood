@@ -1,0 +1,291 @@
+namespace osh.state
+
+/// Bounded formal model of `FdTableLifecycle` translated from
+/// `osh/docs/tla/FdTableLifecycle.tla` using Blood's built-in `pkg/verify`.
+@derive(Copy, Eq, Hash, Show)
+pub struct FdState {
+    // Bitmask of open FDs in 0..=5
+    open_mask: u8
+    // Bitmask of FDs with FD_CLOEXEC set
+    cloexec_mask: u8
+    // Live private backup FD (-1 if none)
+    backup_fd: i8
+    // Bitmask of active SavedFdFrame restore targets
+    reserved_mask: u8
+    // Bitmask of pre-expansion pending redirect targets
+    pending_mask: u8
+    // Active SavedFdFrame target (-1 if none), original open/cloexec flags
+    frame_target: i8
+    frame_orig_open: bool
+    frame_orig_cloexec: bool
+    // Violation latches caught by `check`
+    alloc_in_pending: bool
+    cloexec_mismatch: bool
+    user_saw_private: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FdAct {
+    EnterPending(i8)
+    LeavePending(i8)
+    SaveFrame(i8)
+    RestoreFrame
+    ProbeUser(i8)
+}
+
+@derive(Copy, Eq)
+pub struct FdLifecycleModel {
+    allow_private_in_reserved: bool
+    allow_private_in_pending: bool
+    drop_orig_cloexec_on_restore: bool
+    skip_private_visibility_guard: bool
+}
+
+priv fn bit(fd: i8) -> u8 {
+    1u8 << fd.to_u8()
+}
+
+priv fn has_bit(mask: u8, fd: i8) -> bool {
+    (mask & bit(fd)) != 0u8
+}
+
+priv fn lowest_eligible(m: FdLifecycleModel, s: FdState) -> Option<i8> {
+    let f: i8 = 3i8
+    while f <= 5i8 {
+        let free = !has_bit(s.open_mask, f)
+        let res_ok = m.allow_private_in_reserved || !has_bit(s.reserved_mask, f)
+        let pend_ok = m.allow_private_in_pending || !has_bit(s.pending_mask, f)
+        if free && res_ok && pend_ok {
+            return .Some(f)
+        }
+        f += 1i8
+    }
+    .None
+}
+
+impl verify.Model<FdState, FdAct> for FdLifecycleModel {
+    fn init(_m: Self, mut out: Vec<FdState>) {
+        // Stdio 0,1,2 open; test both with and without fd 0 cloexec.
+        out.push(FdState {
+            open_mask: 0b000111u8,
+            cloexec_mask: 0u8,
+            backup_fd: -1i8,
+            reserved_mask: 0u8,
+            pending_mask: 0u8,
+            frame_target: -1i8,
+            frame_orig_open: false,
+            frame_orig_cloexec: false,
+            alloc_in_pending: false,
+            cloexec_mismatch: false,
+            user_saw_private: false,
+        })
+        out.push(FdState {
+            open_mask: 0b001111u8,
+            cloexec_mask: 0b001000u8,
+            backup_fd: -1i8,
+            reserved_mask: 0u8,
+            pending_mask: 0u8,
+            frame_target: -1i8,
+            frame_orig_open: false,
+            frame_orig_cloexec: false,
+            alloc_in_pending: false,
+            cloexec_mismatch: false,
+            user_saw_private: false,
+        })
+    }
+
+    fn actions(m: Self, s: FdState, mut out: Vec<FdAct>) {
+        // Pending targets in {3, 4}
+        if !has_bit(s.pending_mask, 3i8) { out.push(.EnterPending(3i8)) }
+        if !has_bit(s.pending_mask, 4i8) { out.push(.EnterPending(4i8)) }
+        if has_bit(s.pending_mask, 3i8) { out.push(.LeavePending(3i8)) }
+        if has_bit(s.pending_mask, 4i8) { out.push(.LeavePending(4i8)) }
+        // Transactional save/restore on targets {1, 3}
+        if s.frame_target < 0i8 {
+            if lowest_eligible(m, s).is_some() {
+                out.push(.SaveFrame(1i8))
+                out.push(.SaveFrame(3i8))
+            }
+        } else {
+            out.push(.RestoreFrame)
+        }
+        // User redirect FD probes
+        if s.backup_fd >= 0i8 {
+            out.push(.ProbeUser(s.backup_fd))
+        }
+        out.push(.ProbeUser(1i8))
+    }
+
+    fn step(m: Self, s: FdState, a: FdAct) -> Option<FdState> {
+        match a {
+            .EnterPending(t) => {
+                if has_bit(s.pending_mask, t) { return .None }
+                .Some(FdState { pending_mask: s.pending_mask | bit(t), ..s })
+            },
+            .LeavePending(t) => {
+                if !has_bit(s.pending_mask, t) { return .None }
+                .Some(FdState { pending_mask: s.pending_mask & (0xffu8 ^ bit(t)), ..s })
+            },
+            .SaveFrame(target) => {
+                if s.frame_target >= 0i8 { return .None }
+                let orig_open = has_bit(s.open_mask, target)
+                let orig_clo = has_bit(s.cloexec_mask, target)
+                let next_res = s.reserved_mask | bit(target)
+                let tmp = FdState { reserved_mask: next_res, ..s }
+                let .Some(bkp) = lowest_eligible(m, tmp) else { return .None }
+                let open2 = s.open_mask | bit(bkp) | bit(target)
+                let clo2 = (s.cloexec_mask | bit(bkp)) & (0xffu8 ^ bit(target))
+                let bad_pend = s.alloc_in_pending || has_bit(s.pending_mask, bkp)
+                .Some(FdState {
+                    open_mask: open2,
+                    cloexec_mask: clo2,
+                    backup_fd: bkp,
+                    reserved_mask: next_res,
+                    pending_mask: s.pending_mask,
+                    frame_target: target,
+                    frame_orig_open: orig_open,
+                    frame_orig_cloexec: orig_clo,
+                    alloc_in_pending: bad_pend,
+                    cloexec_mismatch: s.cloexec_mismatch,
+                    user_saw_private: s.user_saw_private,
+                })
+            },
+            .RestoreFrame => {
+                if s.frame_target < 0i8 { return .None }
+                let t = s.frame_target
+                let bkp = s.backup_fd
+                let open2 = if s.frame_orig_open {
+                    s.open_mask | bit(t)
+                } else {
+                    s.open_mask & (0xffu8 ^ bit(t))
+                }
+                let open3 = if bkp >= 0i8 { open2 & (0xffu8 ^ bit(bkp)) } else { open2 }
+                let want_clo = s.frame_orig_open && s.frame_orig_cloexec && !m.drop_orig_cloexec_on_restore
+                let clo2 = if want_clo {
+                    s.cloexec_mask | bit(t)
+                } else {
+                    s.cloexec_mask & (0xffu8 ^ bit(t))
+                }
+                let clo3 = if bkp >= 0i8 { clo2 & (0xffu8 ^ bit(bkp)) } else { clo2 }
+                let mismatch = s.cloexec_mismatch || (s.frame_orig_open && (has_bit(clo3, t) != s.frame_orig_cloexec))
+                .Some(FdState {
+                    open_mask: open3,
+                    cloexec_mask: clo3,
+                    backup_fd: -1i8,
+                    reserved_mask: s.reserved_mask & (0xffu8 ^ bit(t)),
+                    pending_mask: s.pending_mask,
+                    frame_target: -1i8,
+                    frame_orig_open: false,
+                    frame_orig_cloexec: false,
+                    alloc_in_pending: s.alloc_in_pending,
+                    cloexec_mismatch: mismatch,
+                    user_saw_private: s.user_saw_private,
+                })
+            },
+            .ProbeUser(fd) => {
+                let is_priv = s.backup_fd >= 0i8 && fd == s.backup_fd
+                let saw = is_priv && m.skip_private_visibility_guard
+                .Some(FdState { user_saw_private: s.user_saw_private || saw, ..s })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: FdState, mut broken: Vec<verify.FailureId>) {
+        if s.backup_fd >= 0i8 {
+            // 1. Restore reservations must be strictly disjoint from live private FDs.
+            if has_bit(s.reserved_mask, s.backup_fd) {
+                broken.push(verify.FailureId.invariant("disjoint_reserved", .Custom("private-in-reserved")))
+            }
+            // 2. Live private FD must be >= 3, open, and FD_CLOEXEC.
+            if s.backup_fd < 3i8 || !has_bit(s.open_mask, s.backup_fd) || !has_bit(s.cloexec_mask, s.backup_fd) {
+                broken.push(verify.FailureId.invariant("private_fd_cloexec", .Custom("bad-private-fd")))
+            }
+        }
+        // 3. New private allocations must never land in pending targets.
+        if s.alloc_in_pending {
+            broken.push(verify.FailureId.invariant("avoid_pending", .Custom("alloc-in-pending")))
+        }
+        // 4. Restore must preserve exact original FD_CLOEXEC.
+        if s.cloexec_mismatch {
+            broken.push(verify.FailureId.invariant("preserve_cloexec", .Custom("cloexec-mismatch")))
+        }
+        // 5. User FD probes must never observe live private FDs.
+        if s.user_saw_private {
+            broken.push(verify.FailureId.invariant("hide_private", .Custom("user-saw-private")))
+        }
+    }
+}
+
+impl verify.Named<FdAct> for FdLifecycleModel {
+    fn action_name(_m: Self, a: FdAct) -> str {
+        match a {
+            .EnterPending(_) => "enter_pending",
+            .LeavePending(_) => "leave_pending",
+            .SaveFrame(_) => "save_frame",
+            .RestoreFrame => "restore_frame",
+            .ProbeUser(_) => "probe_user",
+        }
+    }
+}
+
+test "FdTableLifecycle model proved exhaustive" {
+    let model = FdLifecycleModel {
+        allow_private_in_reserved: false,
+        allow_private_in_pending: false,
+        drop_orig_cloexec_on_restore: false,
+        skip_private_visibility_guard: false,
+    }
+    let sp = verify.spec<FdLifecycleModel, FdState, FdAct>(model)
+    let res = sp.try_explore(verify.ExploreOptions { name: "fd_lifecycle", deadlock: false })
+    res.verdict.assert_proved()
+}
+
+test "FdTableLifecycle negative-control mutants are caught" {
+    let m1 = FdLifecycleModel {
+        allow_private_in_reserved: true,
+        allow_private_in_pending: false,
+        drop_orig_cloexec_on_restore: false,
+        skip_private_visibility_guard: false,
+    }
+    let sp1 = verify.spec<FdLifecycleModel, FdState, FdAct>(m1)
+    let r1 = sp1.try_explore(verify.ExploreOptions { name: "mut_reserved" })
+    verify.breaks("allow_private_in_reserved", r1.verdict, verify.BreakOptions {
+        op: .Some("disjoint_reserved"),
+    }).assert_caught()
+
+    let m2 = FdLifecycleModel {
+        allow_private_in_reserved: false,
+        allow_private_in_pending: true,
+        drop_orig_cloexec_on_restore: false,
+        skip_private_visibility_guard: false,
+    }
+    let sp2 = verify.spec<FdLifecycleModel, FdState, FdAct>(m2)
+    let r2 = sp2.try_explore(verify.ExploreOptions { name: "mut_pending" })
+    verify.breaks("allow_private_in_pending", r2.verdict, verify.BreakOptions {
+        op: .Some("avoid_pending"),
+    }).assert_caught()
+
+    let m3 = FdLifecycleModel {
+        allow_private_in_reserved: false,
+        allow_private_in_pending: false,
+        drop_orig_cloexec_on_restore: true,
+        skip_private_visibility_guard: false,
+    }
+    let sp3 = verify.spec<FdLifecycleModel, FdState, FdAct>(m3)
+    let r3 = sp3.try_explore(verify.ExploreOptions { name: "mut_cloexec" })
+    verify.breaks("drop_orig_cloexec_on_restore", r3.verdict, verify.BreakOptions {
+        op: .Some("preserve_cloexec"),
+    }).assert_caught()
+
+    let m4 = FdLifecycleModel {
+        allow_private_in_reserved: false,
+        allow_private_in_pending: false,
+        drop_orig_cloexec_on_restore: false,
+        skip_private_visibility_guard: true,
+    }
+    let sp4 = verify.spec<FdLifecycleModel, FdState, FdAct>(m4)
+    let r4 = sp4.try_explore(verify.ExploreOptions { name: "mut_visibility" })
+    verify.breaks("skip_private_visibility_guard", r4.verdict, verify.BreakOptions {
+        op: .Some("hide_private"),
+    }).assert_caught()
+}

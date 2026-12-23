@@ -1,0 +1,545 @@
+namespace osh.vm
+
+@derive(Copy)
+priv struct LoopFrame {
+    break_pc: u32
+    cont_pc: u32
+    last_body_status: u8
+    iters: u32
+}
+
+priv struct ForState {
+    var_name: osh.core.ByteStr
+    items: Vec<osh.core.ByteStr>
+    idx: u64
+}
+
+/// Executes a compiled Tier-1 bytecode chunk iteratively.
+pub fn exec_bytecode(
+    u: osh.hir.HirUnit,
+    chunk: BytecodeChunk,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let osr_cache: Option<OsrCache> = .None
+    defer {
+        let taken_cache = std.mem.replace(mut osr_cache, .None)
+        if taken_cache is .Some(c) {
+            c.release()
+        }
+    }
+    let loops: Vec<LoopFrame> = []
+    let fors: Vec<ForState> = []
+    let redir_frames: Vec<SavedFdFrame> = []
+    let errexit_stack: Vec<bool> = []
+    let pc: u64 = 0
+    let ops_len = chunk.ops.len()
+
+    while pc < ops_len {
+        dispatch_pending_traps(mut st)
+        let op = chunk.ops[pc]
+        pc += 1
+        match op {
+            .Nop => (),
+            .Halt => break,
+            .SetStatus { code } => st.core.last_status = code,
+            .NegateStatus => {
+                st.core.last_status = if st.core.last_status == 0u8 { 1u8 } else { 0u8 }
+            },
+            .Jump { target } => pc = target.to_u64(),
+            .JumpIfZero { target } => {
+                if st.core.last_status == 0u8 { pc = target.to_u64() }
+            },
+            .JumpIfNonZero { target } => {
+                if st.core.last_status != 0u8 { pc = target.to_u64() }
+            },
+            .PushErrexitSuppress => {
+                errexit_stack.push(st.core.suppress_errexit)
+                st.core.suppress_errexit = true
+            },
+            .PopErrexitSuppress => {
+                if errexit_stack.len() > 0 {
+                    st.core.suppress_errexit = try { errexit_stack.pop()? } catch { _ => false }
+                }
+            },
+            .CheckErrexit => {
+                if st.core.options.errexit && !st.core.suppress_errexit && st.core.last_status != 0u8 {
+                    restore_all_frames(mut redir_frames, mut st)
+                    return .Some(.Exit(st.core.last_status))
+                }
+            },
+            .PushRedirFrame { stmt } => {
+                let redirs: Vec<osh.hir.RedirId> = match u.stmts[stmt.idx()] {
+                    .BraceGroup { redirs, .. } => redirs,
+                    .If { redirs, .. } => redirs,
+                    .While { redirs, .. } => redirs,
+                    .For { redirs, .. } => redirs,
+                    .Case { redirs, .. } => redirs,
+                    _ => [],
+                }
+                let (rok, fopt) = apply_redirs(u, redirs, mut st, .Some(SavedFdFrame.new()))
+                match fopt {
+                    .Some(fr) => redir_frames.push(move fr),
+                    .None => redir_frames.push(SavedFdFrame.new()),
+                }
+                if !rok {
+                    st.core.last_status = 1u8
+                    restore_all_frames(mut redir_frames, mut st)
+                    return .None
+                }
+            },
+            .PopRedirFrame => {
+                if redir_frames.len() > 0 {
+                    if (try { redir_frames.pop()? }).ok() is .Some(fr) {
+                        fr.restore(mut st)
+                    }
+                }
+            },
+            .ExecStmt { stmt } => {
+                if exec_simple(u, stmt, mut st) is .Some(cf) {
+                    match handle_control_flow(cf, mut loops, mut redir_frames, mut st) {
+                        .JumpTo(next_pc) => pc = next_pc,
+                        .ReturnUp(out_cf) => return .Some(out_cf),
+                    }
+                }
+            },
+            .ExecPipeline { stmt } => exec_pipeline(u, stmt, mut st),
+            .ExecSubshell { stmt } => exec_subshell(u, stmt, mut st),
+            .SpawnBg { stmt } => exec_background(u, stmt, mut st),
+            .DefFunc { stmt } => {
+                if u.stmts[stmt.idx()] is .FuncDef { name, body } {
+                    let (fn_unit, fn_body) = compact_func_unit(u, body)
+                    st.define_func(name.clone(), move fn_unit, fn_body)
+                    if osr_cache is .Some(oc) {
+                        oc.entries.clear()
+                    }
+                    st.core.last_status = 0u8
+                }
+            },
+            .PushLoop { break_pc, cont_pc } => {
+                loops.push(LoopFrame { break_pc, cont_pc, last_body_status: 0u8, iters: 0u32 })
+                st.core.loop_depth += 1
+            },
+            .OsrWhileHeader { stmt, after_pc } => {
+                if loops.len() > 0 {
+                    let top_i = loops.len() - 1
+                    let cnt = loops[top_i].iters + 1u32
+                    loops[top_i].iters = cnt
+                    if cnt >= OSR_THRESHOLD && !st.core.options.no_jit && osh.jit.JitRuntime.arch_supported() {
+                        let cache = match std.mem.replace(mut osr_cache, .None) {
+                            .Some(c) => c,
+                            .None => OsrCache.new(),
+                        }
+                        let outcome = try_osr_while(u, stmt, mut st, mut cache)
+                        osr_cache = .Some(move cache)
+                        match outcome {
+                            .Completed => {
+                                loops[top_i].last_body_status = 0u8
+                                pc = after_pc.to_u64()
+                            },
+                            .Deopt | .NotRun => (),
+                        }
+                    }
+                }
+            },
+            .PopLoop => {
+                if loops.len() > 0 {
+                    let _ = try { loops.pop()? }
+                    if st.core.loop_depth > 0 { st.core.loop_depth -= 1 }
+                }
+            },
+            .SaveLoopBodyStatus => {
+                if loops.len() > 0 {
+                    let top_i = loops.len() - 1
+                    loops[top_i].last_body_status = st.core.last_status
+                }
+            },
+            .RestoreLoopBodyStatus => {
+                if loops.len() > 0 {
+                    st.core.last_status = loops[loops.len() - 1].last_body_status
+                }
+            },
+            .ForInit { stmt } => {
+                if u.stmts[stmt.idx()] is .For { var, words, .. } {
+                    let items: Vec<osh.core.ByteStr> = []
+                    match words {
+                        .None => {
+                            let params = st.core.scopes.current_pos_params()
+                            for i in 0..params.len() { items.push(params[i].clone()) }
+                        },
+                        .Some(ws) => {
+                            for wid in ws {
+                                if expand_word_to_fields(u, wid, mut st) is .Some(fields) {
+                                    for f in fields { items.push(f.clone()) }
+                                }
+                            }
+                        },
+                    }
+                    fors.push(ForState { var_name: var.clone(), items: move items, idx: 0 })
+                }
+            },
+            .ForNext { done_pc, .. } => {
+                if fors.len() > 0 {
+                    let top_i = fors.len() - 1
+                    let idx = fors[top_i].idx
+                    if idx < fors[top_i].items.len() {
+                        let name = fors[top_i].var_name.clone()
+                        let val = fors[top_i].items[idx].clone()
+                        fors[top_i].idx = idx + 1
+                        let _ = try { st.core.scopes.set_var(name, move val, st.core.options.allexport)? } catch { _ => () }
+                    } else {
+                        let _ = try { fors.pop()? }
+                        pc = done_pc.to_u64()
+                    }
+                } else {
+                    pc = done_pc.to_u64()
+                }
+            },
+            .CaseMatch { stmt } => {
+                if u.stmts[stmt.idx()] is .Case { subject, arms, .. } {
+                    let subj = expand_word_scalar(u, subject, mut st) ?? osh.core.ByteStr.empty()
+                    let matched = false
+                    for aid in arms {
+                        let arm = u.case_arms[aid.idx()]
+                        for pwid in arm.patterns {
+                            let pat = compile_pattern_word(u, pwid, mut st) ?? osh.pattern.compile_masked([], [])
+                            if osh.pattern.glob_match(pat, subj.as_slice()) {
+                                matched = true
+                                let sub_chunk = compile_hir(u, arm.body)
+                                if exec_bytecode(u, sub_chunk, mut st) is .Some(cf) {
+                                    match handle_control_flow(cf, mut loops, mut redir_frames, mut st) {
+                                        .JumpTo(next_pc) => { pc = next_pc; break },
+                                        .ReturnUp(out_cf) => return .Some(out_cf),
+                                    }
+                                }
+                                break
+                            }
+                        }
+                        if matched { break }
+                    }
+                    if !matched { st.core.last_status = 0u8 }
+                }
+            },
+        }
+    }
+    restore_all_frames(mut redir_frames, mut st)
+    .None
+}
+
+@derive(Copy)
+priv enum CfAction {
+    JumpTo(u64)
+    ReturnUp(osh.builtins.ControlFlow)
+}
+
+priv fn handle_control_flow(
+    cf: osh.builtins.ControlFlow,
+    mut loops: Vec<LoopFrame>,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> CfAction needs { osh.sys.FdIo } {
+    match cf {
+        .Break(levels) => {
+            if loops.len() == 0 {
+                restore_all_frames(mut redir_frames, mut st)
+                return .ReturnUp(.Break(levels))
+            }
+            let rem = levels
+            let target: u64 = 0
+            while rem > 0 && loops.len() > 0 {
+                let fr = try { loops.pop()? } catch { _ => break }
+                if st.core.loop_depth > 0 { st.core.loop_depth -= 1 }
+                target = fr.break_pc.to_u64()
+                rem -= 1
+            }
+            if rem > 0 {
+                restore_all_frames(mut redir_frames, mut st)
+                return .ReturnUp(.Break(rem))
+            }
+            .JumpTo(target)
+        },
+        .Continue(levels) => {
+            if loops.len() == 0 {
+                restore_all_frames(mut redir_frames, mut st)
+                return .ReturnUp(.Continue(levels))
+            }
+            let rem = levels
+            let target: u64 = 0
+            while rem > 1 && loops.len() > 0 {
+                let _ = try { loops.pop()? }
+                if st.core.loop_depth > 0 { st.core.loop_depth -= 1 }
+                rem -= 1
+            }
+            if loops.len() == 0 {
+                restore_all_frames(mut redir_frames, mut st)
+                return .ReturnUp(.Continue(rem))
+            }
+            target = loops[loops.len() - 1].cont_pc.to_u64()
+            .JumpTo(target)
+        },
+        other => {
+            restore_all_frames(mut redir_frames, mut st)
+            .ReturnUp(other)
+        },
+    }
+}
+
+priv fn restore_all_frames(mut frames: Vec<SavedFdFrame>, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    while frames.len() > 0 {
+        if (try { frames.pop()? }).ok() is .Some(fr) {
+            fr.restore(mut st)
+        }
+    }
+}
+
+/// Extracts the subgraph of `src` reachable from `root` into a compact `HirUnit`,
+/// remapping every `StmtId`, `WordId`, `RedirId`, `ArithId`, and `CaseArmId`.
+pub fn compact_func_unit(src: osh.hir.HirUnit, root: osh.hir.StmtId) -> (osh.hir.HirUnit, osh.hir.StmtId) {
+    let ctx = CompactCtx {
+        dst: osh.hir.HirUnit.new(),
+        stmts: Map.new(),
+        words: Map.new(),
+        redirs: Map.new(),
+        ariths: Map.new(),
+        case_arms: Map.new(),
+    }
+    let new_root = compact_stmt(src, mut ctx, root)
+    ctx.dst.root = new_root
+    (move ctx.dst, new_root)
+}
+
+priv struct CompactCtx {
+    dst: osh.hir.HirUnit
+    stmts: Map<u32, u32>
+    words: Map<u32, u32>
+    redirs: Map<u32, u32>
+    ariths: Map<u32, u32>
+    case_arms: Map<u32, u32>
+}
+
+priv fn compact_word_vec(src: osh.hir.HirUnit, mut ctx: CompactCtx, ws: Vec<osh.hir.WordId>) -> Vec<osh.hir.WordId> {
+    let out: Vec<osh.hir.WordId> = []
+    for wid in ws { out.push(compact_word(src, mut ctx, wid)) }
+    out
+}
+
+priv fn compact_redir_vec(src: osh.hir.HirUnit, mut ctx: CompactCtx, rs: Vec<osh.hir.RedirId>) -> Vec<osh.hir.RedirId> {
+    let out: Vec<osh.hir.RedirId> = []
+    for rid in rs { out.push(compact_redir(src, mut ctx, rid)) }
+    out
+}
+
+priv fn compact_stmt(src: osh.hir.HirUnit, mut ctx: CompactCtx, sid: osh.hir.StmtId) -> osh.hir.StmtId {
+    let old_k = sid.idx().to_u32()
+    if ctx.stmts.get_view(old_k) is .Some(existing) {
+        return osh.hir.StmtId.new(existing.to_owned())
+    }
+    let new_id = ctx.dst.push_stmt(.Empty)
+    ctx.stmts.insert(old_k, new_id.idx().to_u32())
+    let remapped: osh.hir.Stmt = match src.stmts[sid.idx()] {
+        .Empty => .Empty,
+        .Simple { assigns, words, redirs, line } => {
+            let na: Vec<osh.hir.Assign> = []
+            for a in assigns {
+                na.push(osh.hir.Assign { name: a.name.clone(), value: compact_word(src, mut ctx, a.value) })
+            }
+            let nw = compact_word_vec(src, mut ctx, words)
+            let nr = compact_redir_vec(src, mut ctx, redirs)
+            .Simple { assigns: move na, words: move nw, redirs: move nr, line }
+        },
+        .Pipeline { stages, negated } => {
+            let ns: Vec<osh.hir.StmtId> = []
+            for st_id in stages { ns.push(compact_stmt(src, mut ctx, st_id)) }
+            .Pipeline { stages: move ns, negated }
+        },
+        .AndOr { lhs, rhs, is_and } => {
+            let nl = compact_stmt(src, mut ctx, lhs)
+            let nr = compact_stmt(src, mut ctx, rhs)
+            .AndOr { lhs: nl, rhs: nr, is_and }
+        },
+        .List { items } => {
+            let ni: Vec<osh.hir.ListItem> = []
+            for it in items {
+                ni.push(osh.hir.ListItem { stmt: compact_stmt(src, mut ctx, it.stmt), background: it.background })
+            }
+            .List { items: move ni }
+        },
+        .Subshell { body, redirs } => {
+            let nb = compact_stmt(src, mut ctx, body)
+            let nr = compact_redir_vec(src, mut ctx, redirs)
+            .Subshell { body: nb, redirs: move nr }
+        },
+        .BraceGroup { body, redirs } => {
+            let nb = compact_stmt(src, mut ctx, body)
+            let nr = compact_redir_vec(src, mut ctx, redirs)
+            .BraceGroup { body: nb, redirs: move nr }
+        },
+        .If { branches, else_body, redirs } => {
+            let nbs: Vec<osh.hir.IfBranch> = []
+            for br in branches {
+                nbs.push(osh.hir.IfBranch {
+                    cond: compact_stmt(src, mut ctx, br.cond),
+                    body: compact_stmt(src, mut ctx, br.body),
+                })
+            }
+            let neb: Option<osh.hir.StmtId> = match else_body {
+                .Some(eb) => .Some(compact_stmt(src, mut ctx, eb)),
+                .None => .None,
+            }
+            let nr = compact_redir_vec(src, mut ctx, redirs)
+            .If { branches: move nbs, else_body: neb, redirs: move nr }
+        },
+        .While { cond, body, is_until, redirs } => {
+            let nc = compact_stmt(src, mut ctx, cond)
+            let nb = compact_stmt(src, mut ctx, body)
+            let nr = compact_redir_vec(src, mut ctx, redirs)
+            .While { cond: nc, body: nb, is_until, redirs: move nr }
+        },
+        .For { var, words, body, redirs } => {
+            let nw: Option<Vec<osh.hir.WordId>> = match words {
+                .Some(ws) => .Some(compact_word_vec(src, mut ctx, ws)),
+                .None => .None,
+            }
+            let nb = compact_stmt(src, mut ctx, body)
+            let nr = compact_redir_vec(src, mut ctx, redirs)
+            .For { var: var.clone(), words: move nw, body: nb, redirs: move nr }
+        },
+        .Case { subject, arms, redirs } => {
+            let nsubj = compact_word(src, mut ctx, subject)
+            let narms: Vec<osh.hir.CaseArmId> = []
+            for aid in arms { narms.push(compact_case_arm(src, mut ctx, aid)) }
+            let nr = compact_redir_vec(src, mut ctx, redirs)
+            .Case { subject: nsubj, arms: move narms, redirs: move nr }
+        },
+        .FuncDef { name, body } => {
+            let nb = compact_stmt(src, mut ctx, body)
+            .FuncDef { name: name.clone(), body: nb }
+        },
+    }
+    ctx.dst.stmts[new_id.idx()] = move remapped
+    new_id
+}
+
+priv fn compact_word(src: osh.hir.HirUnit, mut ctx: CompactCtx, wid: osh.hir.WordId) -> osh.hir.WordId {
+    let old_k = wid.idx().to_u32()
+    if ctx.words.get_view(old_k) is .Some(existing) {
+        return osh.hir.WordId.new(existing.to_owned())
+    }
+    let new_id = ctx.dst.push_word(osh.hir.WordExpr.empty())
+    ctx.words.insert(old_k, new_id.idx().to_u32())
+    let nparts = compact_word_parts(src, mut ctx, src.words[wid.idx()].parts)
+    ctx.dst.words[new_id.idx()] = osh.hir.WordExpr { parts: move nparts }
+    new_id
+}
+
+priv fn compact_word_parts(src: osh.hir.HirUnit, mut ctx: CompactCtx, parts: Vec<osh.hir.WordPart>) -> Vec<osh.hir.WordPart> {
+    let out: Vec<osh.hir.WordPart> = []
+    for p in parts {
+        let np: osh.hir.WordPart = match p {
+            .Literal(b) => .Literal(b.clone()),
+            .Quoted(b) => .Quoted(b.clone()),
+            .DoubleQuoted(inner) => .DoubleQuoted(compact_word_parts(src, mut ctx, inner)),
+            .Tilde(b) => .Tilde(b.clone()),
+            .Param(pe) => {
+                let narg: Option<osh.hir.WordId> = match pe.arg {
+                    .Some(aw) => .Some(compact_word(src, mut ctx, aw)),
+                    .None => .None,
+                }
+                .Param(osh.hir.ParamExpand { name: pe.name.clone(), op: pe.op, arg: narg })
+            },
+            .CmdSubst(b) => .CmdSubst(b.clone()),
+            .Arith(aid) => .Arith(compact_arith(src, mut ctx, aid)),
+        }
+        out.push(move np)
+    }
+    out
+}
+
+priv fn compact_redir(src: osh.hir.HirUnit, mut ctx: CompactCtx, rid: osh.hir.RedirId) -> osh.hir.RedirId {
+    let old_k = rid.idx().to_u32()
+    if ctx.redirs.get_view(old_k) is .Some(existing) {
+        return osh.hir.RedirId.new(existing.to_owned())
+    }
+    let r = src.redirs[rid.idx()]
+    let new_target = compact_word(src, mut ctx, r.target)
+    let new_id = ctx.dst.push_redir(osh.hir.Redir { fd: r.fd, op: r.op, target: new_target })
+    ctx.redirs.insert(old_k, new_id.idx().to_u32())
+    new_id
+}
+
+priv fn compact_case_arm(src: osh.hir.HirUnit, mut ctx: CompactCtx, cid: osh.hir.CaseArmId) -> osh.hir.CaseArmId {
+    let old_k = cid.idx().to_u32()
+    if ctx.case_arms.get_view(old_k) is .Some(existing) {
+        return osh.hir.CaseArmId.new(existing.to_owned())
+    }
+    let c = src.case_arms[cid.idx()]
+    let npats = compact_word_vec(src, mut ctx, c.patterns)
+    let nbody = compact_stmt(src, mut ctx, c.body)
+    let new_id = ctx.dst.push_case_arm(osh.hir.CaseArm { patterns: move npats, body: nbody })
+    ctx.case_arms.insert(old_k, new_id.idx().to_u32())
+    new_id
+}
+
+priv fn compact_arith(src: osh.hir.HirUnit, mut ctx: CompactCtx, aid: osh.hir.ArithId) -> osh.hir.ArithId {
+    let old_k = aid.idx().to_u32()
+    if ctx.ariths.get_view(old_k) is .Some(existing) {
+        return osh.hir.ArithId.new(existing.to_owned())
+    }
+    let new_id = ctx.dst.push_arith(.Num(0))
+    ctx.ariths.insert(old_k, new_id.idx().to_u32())
+    let remapped: osh.hir.ArithExpr = match src.ariths[aid.idx()] {
+        .Num(v) => .Num(v),
+        .Var(n) => .Var(n.clone()),
+        .Unary { op, operand } => .Unary { op, operand: compact_arith(src, mut ctx, operand) },
+        .Binary { op, lhs, rhs } => {
+            let nl = compact_arith(src, mut ctx, lhs)
+            let nr = compact_arith(src, mut ctx, rhs)
+            .Binary { op, lhs: nl, rhs: nr }
+        },
+        .Ternary { cond, then_val, else_val } => {
+            let nc = compact_arith(src, mut ctx, cond)
+            let nt = compact_arith(src, mut ctx, then_val)
+            let ne = compact_arith(src, mut ctx, else_val)
+            .Ternary { cond: nc, then_val: nt, else_val: ne }
+        },
+        .Assign { name, op, rhs } => {
+            let nr = compact_arith(src, mut ctx, rhs)
+            .Assign { name: name.clone(), op, rhs: nr }
+        },
+        .PreInc { name, inc } => .PreInc { name: name.clone(), inc },
+        .PostInc { name, inc } => .PostInc { name: name.clone(), inc },
+    }
+    ctx.dst.ariths[new_id.idx()] = move remapped
+    new_id
+}
+
+/// Parses and executes a POSIX `sh` script string against `st`.
+pub fn eval_script(
+    mut st: osh.state.ShellState,
+    src: [u8],
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let unit = try {
+        osh.parse.parse_script(src)?
+    } catch {
+        osh.parse.ParseError { diag } => {
+            osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
+            st.core.last_status = 2u8
+            return 2u8
+        },
+    }
+    if st.core.options.noexec {
+        return 0u8
+    }
+    let chunk = compile_hir(unit, unit.root)
+    match exec_bytecode(unit, chunk, mut st) {
+        .Some(.Exit(code)) => {
+            st.core.exit_requested = .Some(code)
+            st.core.last_status = code
+            code
+        },
+        .Some(.Return(code)) => {
+            st.core.last_status = code
+            code
+        },
+        _ => st.core.last_status,
+    }
+}

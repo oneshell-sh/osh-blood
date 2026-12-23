@@ -1,0 +1,278 @@
+namespace osh.jit
+
+priv fn bstr(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv fn mk_lit_word(mut u: osh.hir.HirUnit, s: str) -> osh.hir.WordId {
+    u.push_word(osh.hir.WordExpr.literal(bstr(s)))
+}
+
+priv fn mk_dq_param_word(mut u: osh.hir.HirUnit, name: str) -> osh.hir.WordId {
+    let inner: Vec<osh.hir.WordPart> = [
+        .Param(osh.hir.ParamExpand { name: bstr(name), op: .Plain, arg: .None }),
+    ]
+    let parts: Vec<osh.hir.WordPart> = [.DoubleQuoted(move inner)]
+    u.push_word(osh.hir.WordExpr { parts })
+}
+
+priv fn mk_arith_word(mut u: osh.hir.HirUnit, aid: osh.hir.ArithId) -> osh.hir.WordId {
+    let parts: Vec<osh.hir.WordPart> = [.Arith(aid)]
+    u.push_word(osh.hir.WordExpr { parts })
+}
+
+priv fn mk_assign_stmt(mut u: osh.hir.HirUnit, name: str, val_wid: osh.hir.WordId) -> osh.hir.StmtId {
+    let assigns: Vec<osh.hir.Assign> = [osh.hir.Assign { name: bstr(name), value: val_wid }]
+    u.push_stmt(.Simple { assigns: move assigns, words: [], redirs: [], line: 1u32 })
+}
+
+priv fn mk_call_stmt(mut u: osh.hir.HirUnit, name: str, args: Vec<osh.hir.WordId>) -> osh.hir.StmtId {
+    let words: Vec<osh.hir.WordId> = [mk_lit_word(mut u, name)]
+    for a in args { words.push(a) }
+    u.push_stmt(.Simple { assigns: [], words: move words, redirs: [], line: 1u32 })
+}
+
+priv fn mk_lt_cond(mut u: osh.hir.HirUnit, lhs_var: str, limit: str) -> osh.hir.StmtId {
+    let words: Vec<osh.hir.WordId> = [
+        mk_lit_word(mut u, "["),
+        mk_dq_param_word(mut u, lhs_var),
+        mk_lit_word(mut u, "-lt"),
+        mk_lit_word(mut u, limit),
+        mk_lit_word(mut u, "]"),
+    ]
+    u.push_stmt(.Simple { assigns: [], words: move words, redirs: [], line: 1u32 })
+}
+
+priv fn slot_idx(plan: OsrPlan, name: str) -> u64 {
+    for i in 0..plan.var_names.len() {
+        if plan.var_names[i].eq_str(name) { return i }
+    }
+    assert false
+    0u64
+}
+
+priv fn init_slots_for(plan: OsrPlan, lim_name: str, lim_val: i64) -> Vec<i64> {
+    let slots: Vec<i64> = []
+    for i in 0..plan.var_names.len() {
+        if plan.var_names[i].eq_str(lim_name) {
+            slots.push(lim_val)
+        } else {
+            slots.push(0i64)
+        }
+    }
+    slots
+}
+
+/// Builds `add() { s=$((s + $1)); }`.
+priv fn mk_add_func() -> InlineFuncDef {
+    let fu = osh.hir.HirUnit.new()
+    let vs = fu.push_arith(.Var(bstr("s")))
+    let v1 = fu.push_arith(.Var(bstr("1")))
+    let sum = fu.push_arith(.Binary { op: .Add, lhs: vs, rhs: v1 })
+    let body = mk_assign_stmt(mut fu, "s", mk_arith_word(mut fu, sum))
+    fu.root = body
+    InlineFuncDef { name: bstr("add"), unit: move fu, body }
+}
+
+/// Builds `while [ "$i" -lt 10000 ]; do add "$i"; i=$((i + 1)); done`.
+priv fn mk_b4_loop(mut u: osh.hir.HirUnit) -> osh.hir.StmtId {
+    let cond = mk_lt_cond(mut u, "i", "10000")
+    let a1: Vec<osh.hir.WordId> = [mk_dq_param_word(mut u, "i")]
+    let call_add = mk_call_stmt(mut u, "add", a1)
+    let vi = u.push_arith(.Var(bstr("i")))
+    let one = u.push_arith(.Num(1i64))
+    let inc_a = u.push_arith(.Binary { op: .Add, lhs: vi, rhs: one })
+    let inc_i = mk_assign_stmt(mut u, "i", mk_arith_word(mut u, inc_a))
+    let items: Vec<osh.hir.ListItem> = [
+        osh.hir.ListItem { stmt: call_add, background: false },
+        osh.hir.ListItem { stmt: inc_i, background: false },
+    ]
+    let body = u.push_stmt(.List { items: move items })
+    let wsid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    u.root = wsid
+    wsid
+}
+
+test "inlines B4 add loop and computes 49995000 in MIR and native x64 JIT" {
+    let u = osh.hir.HirUnit.new()
+    let wsid = mk_b4_loop(mut u)
+    let funcs: Vec<InlineFuncDef> = [mk_add_func()]
+    let .Some(plan) = analyze_while_loop_with_funcs(u, wsid, funcs) else {
+        assert false
+        return
+    }
+    assert plan.inlined_funcs.len() == 1u64
+    assert plan.inlined_funcs[0].eq_str("add")
+
+    let init = init_slots_for(plan, "__none__", 0i64)
+    let mir_res = run_mir_ref(plan.mir, init, 200_000u64)
+    assert mir_res.exit is .Ok
+    let ii = slot_idx(plan, "i")
+    let si = slot_idx(plan, "s")
+    assert mir_res.slots[ii] == 10_000i64
+    assert mir_res.slots[si] == 49_995_000i64
+
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        let code = compile_x64(plan.mir)
+        let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+        defer arena.release_all()
+        let addr = arena.publish(code.view_of())?
+        let n = plan.var_names.len()
+        let slots = init_slots_for(plan, "__none__", 0i64)
+        let dirty: u64 = 0u64
+        let exit_rc = JitRuntime.invoke_i64(addr, mut slots.slice_mut(0, n), mut dirty, 0u64)
+        assert exit_rc is .Ok
+        assert slots[ii] == 10_000i64
+        assert slots[si] == 49_995_000i64
+        assert dirty == mir_res.dirty_mask
+    }
+}
+
+test "inlines multi-arg function f() { a=$((a + $1 * $2)); } matching MIR and x64" {
+    // f() { a=$((a + $1 * $2)); }
+    let fu = osh.hir.HirUnit.new()
+    let va = fu.push_arith(.Var(bstr("a")))
+    let v1 = fu.push_arith(.Var(bstr("1")))
+    let v2 = fu.push_arith(.Var(bstr("2")))
+    let prod = fu.push_arith(.Binary { op: .Mul, lhs: v1, rhs: v2 })
+    let sum = fu.push_arith(.Binary { op: .Add, lhs: va, rhs: prod })
+    let fbody = mk_assign_stmt(mut fu, "a", mk_arith_word(mut fu, sum))
+    fu.root = fbody
+    let funcs: Vec<InlineFuncDef> = [InlineFuncDef { name: bstr("f"), unit: move fu, body: fbody }]
+
+    // while [ "$i" -lt 100 ]; do f "$i" 3; i=$((i + 1)); done
+    let u = osh.hir.HirUnit.new()
+    let cond = mk_lt_cond(mut u, "i", "100")
+    let fargs: Vec<osh.hir.WordId> = [mk_dq_param_word(mut u, "i"), mk_lit_word(mut u, "3")]
+    let call_f = mk_call_stmt(mut u, "f", fargs)
+    let vi = u.push_arith(.Var(bstr("i")))
+    let one = u.push_arith(.Num(1i64))
+    let inc_a = u.push_arith(.Binary { op: .Add, lhs: vi, rhs: one })
+    let inc_i = mk_assign_stmt(mut u, "i", mk_arith_word(mut u, inc_a))
+    let items: Vec<osh.hir.ListItem> = [
+        osh.hir.ListItem { stmt: call_f, background: false },
+        osh.hir.ListItem { stmt: inc_i, background: false },
+    ]
+    let body = u.push_stmt(.List { items: move items })
+    let wsid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    u.root = wsid
+
+    let .Some(plan) = analyze_while_loop_with_funcs(u, wsid, funcs) else {
+        assert false
+        return
+    }
+    let init = init_slots_for(plan, "__none__", 0i64)
+    let mir_res = run_mir_ref(plan.mir, init, 10_000u64)
+    assert mir_res.exit is .Ok
+    let ai = slot_idx(plan, "a")
+    let ii = slot_idx(plan, "i")
+    // 3 * (0 + 1 + ... + 99) = 3 * 4950 = 14850
+    assert mir_res.slots[ai] == 14_850i64
+    assert mir_res.slots[ii] == 100i64
+
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        let code = compile_x64(plan.mir)
+        let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+        defer arena.release_all()
+        let addr = arena.publish(code.view_of())?
+        let n = plan.var_names.len()
+        let slots = init_slots_for(plan, "__none__", 0i64)
+        let dirty: u64 = 0u64
+        let exit_rc = JitRuntime.invoke_i64(addr, mut slots.slice_mut(0, n), mut dirty, 0u64)
+        assert exit_rc is .Ok
+        assert slots[ai] == mir_res.slots[ai]
+        assert slots[ii] == mir_res.slots[ii]
+        assert dirty == mir_res.dirty_mask
+    }
+}
+
+test "inlines callee with return 0, missing arg default 0, and nested non-recursive call" {
+    // leaf() { if [ "$1" -lt 0 ]; then return 0; fi; s=$((s + $1 + $2)); }
+    let lu = osh.hir.HirUnit.new()
+    let cwords: Vec<osh.hir.WordId> = [
+        mk_lit_word(mut lu, "["),
+        mk_dq_param_word(mut lu, "1"),
+        mk_lit_word(mut lu, "-lt"),
+        mk_lit_word(mut lu, "0"),
+        mk_lit_word(mut lu, "]"),
+    ]
+    let icond = lu.push_stmt(.Simple { assigns: [], words: move cwords, redirs: [], line: 1u32 })
+    let rwords: Vec<osh.hir.WordId> = [mk_lit_word(mut lu, "return"), mk_lit_word(mut lu, "0")]
+    let rstmt = lu.push_stmt(.Simple { assigns: [], words: move rwords, redirs: [], line: 1u32 })
+    let branches: Vec<osh.hir.IfBranch> = [osh.hir.IfBranch { cond: icond, body: rstmt }]
+    let if_s = lu.push_stmt(.If { branches: move branches, else_body: .None, redirs: [] })
+    let vs = lu.push_arith(.Var(bstr("s")))
+    let v1 = lu.push_arith(.Var(bstr("1")))
+    let v2 = lu.push_arith(.Var(bstr("2")))
+    let p12 = lu.push_arith(.Binary { op: .Add, lhs: v1, rhs: v2 })
+    let sum = lu.push_arith(.Binary { op: .Add, lhs: vs, rhs: p12 })
+    let upd = mk_assign_stmt(mut lu, "s", mk_arith_word(mut lu, sum))
+    let litems: Vec<osh.hir.ListItem> = [
+        osh.hir.ListItem { stmt: if_s, background: false },
+        osh.hir.ListItem { stmt: upd, background: false },
+    ]
+    let lbody = lu.push_stmt(.List { items: move litems })
+    lu.root = lbody
+
+    // outer() { leaf "$1"; } (second arg missing -> defaults to 0)
+    let ou = osh.hir.HirUnit.new()
+    let oargs: Vec<osh.hir.WordId> = [mk_dq_param_word(mut ou, "1")]
+    let obody = mk_call_stmt(mut ou, "leaf", oargs)
+    ou.root = obody
+
+    let funcs: Vec<InlineFuncDef> = [
+        InlineFuncDef { name: bstr("leaf"), unit: move lu, body: lbody },
+        InlineFuncDef { name: bstr("outer"), unit: move ou, body: obody },
+    ]
+
+    // while [ "$i" -lt 10 ]; do outer "$i"; i=$((i + 1)); done
+    let u = osh.hir.HirUnit.new()
+    let cond = mk_lt_cond(mut u, "i", "10")
+    let wargs: Vec<osh.hir.WordId> = [mk_dq_param_word(mut u, "i")]
+    let call_o = mk_call_stmt(mut u, "outer", wargs)
+    let vi = u.push_arith(.Var(bstr("i")))
+    let one = u.push_arith(.Num(1i64))
+    let inc_a = u.push_arith(.Binary { op: .Add, lhs: vi, rhs: one })
+    let inc_i = mk_assign_stmt(mut u, "i", mk_arith_word(mut u, inc_a))
+    let items: Vec<osh.hir.ListItem> = [
+        osh.hir.ListItem { stmt: call_o, background: false },
+        osh.hir.ListItem { stmt: inc_i, background: false },
+    ]
+    let body = u.push_stmt(.List { items: move items })
+    let wsid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    u.root = wsid
+
+    let .Some(plan) = analyze_while_loop_with_funcs(u, wsid, funcs) else {
+        assert false
+        return
+    }
+    assert plan.inlined_funcs.len() == 2u64
+    let init = init_slots_for(plan, "__none__", 0i64)
+    let mir_res = run_mir_ref(plan.mir, init, 10_000u64)
+    assert mir_res.exit is .Ok
+    assert mir_res.slots[slot_idx(plan, "s")] == 45i64
+}
+
+test "rejects recursive function and empty-funcs analyze_while_loop" {
+    // rec() { rec $1; }
+    let ru = osh.hir.HirUnit.new()
+    let rargs: Vec<osh.hir.WordId> = [mk_dq_param_word(mut ru, "1")]
+    let rbody = mk_call_stmt(mut ru, "rec", rargs)
+    ru.root = rbody
+    let rec_funcs: Vec<InlineFuncDef> = [InlineFuncDef { name: bstr("rec"), unit: move ru, body: rbody }]
+
+    let u_rec = osh.hir.HirUnit.new()
+    let rcond = mk_lt_cond(mut u_rec, "i", "10")
+    let wargs: Vec<osh.hir.WordId> = [mk_dq_param_word(mut u_rec, "i")]
+    let call_rec = mk_call_stmt(mut u_rec, "rec", wargs)
+    let rwsid = u_rec.push_stmt(.While { cond: rcond, body: call_rec, is_until: false, redirs: [] })
+    u_rec.root = rwsid
+    assert analyze_while_loop_with_funcs(u_rec, rwsid, rec_funcs) is .None
+
+    // analyze_while_loop (no funcs) still rejects function calls cleanly.
+    let u_b4 = osh.hir.HirUnit.new()
+    let wsid = mk_b4_loop(mut u_b4)
+    assert analyze_while_loop(u_b4, wsid) is .None
+}

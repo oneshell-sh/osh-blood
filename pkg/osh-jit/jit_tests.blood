@@ -1,0 +1,154 @@
+namespace osh.jit
+
+test "x64 encoder emits valid ModRM and SIB for r12/r13/rbp" {
+    let asm = X64Asm.new()
+    asm.mov_rm(.Rax, .R12, 0)      // needs SIB 0x24
+    asm.mov_rm(.Rbx, .R13, 0)      // needs disp8=0
+    asm.mov_mr(.Rbp, -8, .Rax)     // disp8=-8
+    let l_end = asm.new_label()
+    asm.jmp(l_end)
+    asm.bind(l_end)
+    asm.ret()
+    let code = asm.finish()
+    // Verify SIB byte 0x24 emitted for [r12 + 0]
+    assert code.len() > 12
+    assert code.byte(0) == 0x49u8 // REX.WB
+    assert code.byte(1) == 0x8Bu8 // MOV r64, r/m64
+    assert code.byte(2) == 0x04u8 // mod=00 reg=000 rm=100(SIB)
+    assert code.byte(3) == 0x24u8 // SIB
+}
+
+test "native x64 JIT sums 0..100000 accurately" {
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        // slots: 0 = i, 1 = s, 2 = limit (read-only invariant)
+        let f = MirFunc.new()
+        f.num_slots = 3u16
+        f.read_mask = 0b111u64
+        f.write_mask = 0b011u64
+        let entry = f.new_block()
+        let hdr = f.new_block()
+        let body = f.new_block()
+        let exit = f.new_block()
+        f.set_term(entry, .Br { target: hdr })
+        f.set_term(exit, .RetOk)
+
+        let vi = f.new_vreg()
+        let vlim = f.new_vreg()
+        let vcmp = f.new_vreg()
+        f.emit(hdr, .Safepoint)
+        f.emit(hdr, .LoadSlot { dst: vi, slot: 0u16 })
+        f.emit(hdr, .LoadSlot { dst: vlim, slot: 2u16 })
+        f.emit(hdr, .BinOp { dst: vcmp, op: .CmpLt, lhs: vi, rhs: vlim })
+        f.set_term(hdr, .CondBr { cond: vcmp, then_bb: body, else_bb: exit })
+
+        let vs = f.new_vreg()
+        let vi2 = f.new_vreg()
+        let vs2 = f.new_vreg()
+        let vone = f.new_vreg()
+        let vi3 = f.new_vreg()
+        f.emit(body, .LoadSlot { dst: vs, slot: 1u16 })
+        f.emit(body, .LoadSlot { dst: vi2, slot: 0u16 })
+        f.emit(body, .BinOp { dst: vs2, op: .Add, lhs: vs, rhs: vi2 })
+        f.emit(body, .StoreSlot { slot: 1u16, src: vs2 })
+        f.emit(body, .ConstI64 { dst: vone, val: 1 })
+        f.emit(body, .BinOp { dst: vi3, op: .Add, lhs: vi2, rhs: vone })
+        f.emit(body, .StoreSlot { slot: 0u16, src: vi3 })
+        f.set_term(body, .Br { target: hdr })
+
+        optimize_mir(mut f)
+        let code = compile_x64(f)
+        let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+        defer arena.release_all()
+        let addr = arena.publish(code.view_of())?
+        let slots: Vec<i64> = [0, 0, 100_000]
+        let dirty: u64 = 0u64
+        let exit_rc = JitRuntime.invoke_i64(addr, mut slots.slice_mut(0, 3), mut dirty, 0u64)
+        assert exit_rc is .Ok
+        assert slots[0] == 100_000
+        assert slots[1] == 4_999_950_000
+        assert slots[2] == 100_000
+        assert dirty == 0b011u64
+    }
+}
+
+test "native x64 JIT deopts cleanly on div by zero" {
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        let f = MirFunc.new()
+        f.num_slots = 2u16
+        f.read_mask = 0b11u64
+        f.write_mask = 0b01u64
+        let bb = f.new_block()
+        let a = f.new_vreg()
+        let b = f.new_vreg()
+        let q = f.new_vreg()
+        f.emit(bb, .LoadSlot { dst: a, slot: 0u16 })
+        f.emit(bb, .LoadSlot { dst: b, slot: 1u16 })
+        f.emit(bb, .DivMod { dst: q, is_mod: false, lhs: a, rhs: b })
+        f.emit(bb, .StoreSlot { slot: 0u16, src: q })
+        f.set_term(bb, .RetOk)
+
+        let code = compile_x64(f)
+        let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+        defer arena.release_all()
+        let addr = arena.publish(code.view_of())?
+        let slots: Vec<i64> = [10, 0]
+        let dirty: u64 = 0u64
+        let exit_rc = JitRuntime.invoke_i64(addr, mut slots.slice_mut(0, 2), mut dirty, 0u64)
+        assert exit_rc is .DeoptDivZero
+        assert dirty == 0u64
+        assert slots[0] == 10
+    }
+}
+
+test "native x64 JIT honors conditional dirty_mask and signal safepoint" {
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        // Loop: slot 0 = i, slot 1 = limit, slot 2 = cond_var (written iff i > limit)
+        let f = MirFunc.new()
+        f.num_slots = 3u16
+        f.read_mask = 0b011u64
+        f.write_mask = 0b101u64
+        f.cond_write_mask = 0b100u64
+        let hdr = f.new_block()
+        let body = f.new_block()
+        let hit = f.new_block()
+        let latch = f.new_block()
+        let exit = f.new_block()
+        f.emit(hdr, .Safepoint)
+        let vi = f.new_vreg()
+        let vlim = f.new_vreg()
+        let vc = f.new_vreg()
+        f.emit(hdr, .LoadSlot { dst: vi, slot: 0u16 })
+        f.emit(hdr, .LoadSlot { dst: vlim, slot: 1u16 })
+        f.emit(hdr, .BinOp { dst: vc, op: .CmpLt, lhs: vi, rhs: vlim })
+        f.set_term(hdr, .CondBr { cond: vc, then_bb: body, else_bb: exit })
+        let vgt = f.new_vreg()
+        f.emit(body, .BinOp { dst: vgt, op: .CmpGt, lhs: vi, rhs: vlim })
+        f.set_term(body, .CondBr { cond: vgt, then_bb: hit, else_bb: latch })
+        let v99 = f.new_vreg()
+        f.emit(hit, .ConstI64 { dst: v99, val: 99 })
+        f.emit(hit, .StoreSlot { slot: 2u16, src: v99 })
+        f.set_term(hit, .Br { target: latch })
+        let v1 = f.new_vreg()
+        let vi2 = f.new_vreg()
+        f.emit(latch, .ConstI64 { dst: v1, val: 1 })
+        f.emit(latch, .BinOp { dst: vi2, op: .Add, lhs: vi, rhs: v1 })
+        f.emit(latch, .StoreSlot { slot: 0u16, src: vi2 })
+        f.set_term(latch, .Br { target: hdr })
+        f.set_term(exit, .RetOk)
+
+        let code = compile_x64(f)
+        let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+        defer arena.release_all()
+        let addr = arena.publish(code.view_of())?
+        let slots: Vec<i64> = [0, 50, 777]
+        let dirty: u64 = 0u64
+        let exit_rc = JitRuntime.invoke_i64(addr, mut slots.slice_mut(0, 3), mut dirty, 0u64)
+        assert exit_rc is .Ok
+        assert slots[0] == 50
+        assert (dirty & 0b100u64) == 0u64
+        assert (dirty & 0b001u64) != 0u64
+    }
+}

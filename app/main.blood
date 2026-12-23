@@ -1,0 +1,195 @@
+namespace osh
+
+priv fn detect_dialect(argv0: [u8]) -> osh.core.DialectId {
+    let start: u64 = 0
+    for i in 0..argv0.len {
+        if argv0[i] == '/' { start = i + 1 }
+    }
+    let name = std.text.from_utf8_lossy(argv0[start..argv0.len])
+    match name {
+        "sh" | "dash" => .Posix,
+        "bash" => .Posix,
+        "zsh" => .Posix,
+        _ => .Posix,
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        osh.sys.OshSysRaw,
+        osh.sys.FdIo.Live,
+        osh.sys.ProcessOps.Live,
+        osh.sys.FsOps.Live,
+        osh.sys.SignalOps.Live,
+        osh.jit.JitSysRaw,
+        osh.jit.JitRuntime.Live,
+    } {
+        let argv0_bytes = std.os.argv0_bytes() ?? std.bytes.Bytes.new()
+        let arg0 = osh.core.ByteStr.from_bytes(argv0_bytes.view_of())
+        let dialect = detect_dialect(arg0.as_slice())
+        let pid = osh.sys.ProcessOps.getpid()
+        let cwd = try { osh.sys.FsOps.getcwd()? } catch { _ => osh.core.ByteStr.from_str("/") }
+        let st = osh.state.ShellState.new(dialect, arg0.clone(), pid, cwd.clone())
+        st.import_environ(osh.sys.FsOps.read_environ())
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("PWD"), cwd, true)? } catch { _ => () }
+
+        let raw_args = std.os.args_bytes()
+        let args: Vec<osh.core.ByteStr> = []
+        for ra in raw_args {
+            args.push(osh.core.ByteStr.from_bytes(ra.view_of()))
+        }
+
+        let cmd_str: Option<osh.core.ByteStr> = .None
+        let read_stdin = false
+        let i: u64 = 0
+        while i < args.len() && args[i].eq_str("--no-jit") {
+            st.core.options.no_jit = true
+            i += 1
+        }
+        if i + 1 < args.len() && (args[i].eq_str("sh") || args[i].eq_str("dash")) {
+            let nxt = args[i + 1].as_slice()
+            if nxt.len > 0 && (nxt[0] == '-' || nxt[0] == '+') {
+                st.core.arg0 = args[i].clone()
+                i += 1
+            }
+        }
+        while i < args.len() {
+            let a = args[i]
+            if a.eq_str("--no-jit") {
+                st.core.options.no_jit = true
+                i += 1
+                continue
+            }
+            if a.eq_str("--version") {
+                osh.sys.write_stdout("osh-blood 0.1.0 (POSIX sh + Tier-2 x86-64 OSR JIT, Blood v0.0.19)\n")
+                return 0u8
+            }
+            if a.eq_str("--help") {
+                osh.sys.write_stdout("usage: osh-blood [-c command_string [name [args...]]] [-euxfCna] [-o opt] [file [args...]]\n")
+                return 0u8
+            }
+            if a.eq_str("--") {
+                i += 1
+                break
+            }
+            if a.eq_str("-s") {
+                read_stdin = true
+                i += 1
+                continue
+            }
+            if a.eq_str("-c") {
+                if i + 1 >= args.len() {
+                    osh.sys.write_stderr("osh: -c: option requires an argument\n")
+                    return 2u8
+                }
+                cmd_str = .Some(args[i + 1].clone())
+                i += 2
+                break
+            }
+            let bs = a.as_slice()
+            if bs.len >= 2 && (bs[0] == '-' || bs[0] == '+') {
+                let enable = bs[0] == '-'
+                let j: u64 = 1
+                while j < bs.len {
+                    let ch = bs[j]
+                    if ch == 'c' {
+                        if i + 1 >= args.len() {
+                            osh.sys.write_stderr("osh: -c: option requires an argument\n")
+                            return 2u8
+                        }
+                        cmd_str = .Some(args[i + 1].clone())
+                        i += 2
+                        break
+                    }
+                    if ch == 'o' {
+                        if i + 1 >= args.len() {
+                            osh.sys.write_stderr("osh: -o: option requires an argument\n")
+                            return 2u8
+                        }
+                        i += 1
+                        let oname = args[i].to_str_lossy()
+                        if !st.core.options.set_named_option(oname, enable) {
+                            osh.sys.write_stderr("osh: unknown option '${oname}'\n")
+                            return 2u8
+                        }
+                        break
+                    }
+                    if !st.core.options.set_short_flag(ch, enable) {
+                        osh.sys.write_stderr("osh: unknown flag\n")
+                        return 2u8
+                    }
+                    j += 1
+                }
+                if cmd_str.is_some() { break }
+                i += 1
+            } else {
+                break
+            }
+        }
+
+        let rc: u8 = 0u8
+        match cmd_str {
+            .Some(script) => {
+                if i < args.len() {
+                    st.core.arg0 = args[i].clone()
+                    i += 1
+                }
+                let pos: Vec<osh.core.ByteStr> = []
+                while i < args.len() {
+                    pos.push(args[i].clone())
+                    i += 1
+                }
+                st.core.scopes.set_pos_params(move pos)
+                rc = osh.vm.eval_script(mut st, script.as_slice())
+            },
+            .None => {
+                if !read_stdin && i < args.len() {
+                    let path = args[i].clone()
+                    st.core.arg0 = path.clone()
+                    i += 1
+                    let pos: Vec<osh.core.ByteStr> = []
+                    while i < args.len() {
+                        pos.push(args[i].clone())
+                        i += 1
+                    }
+                    st.core.scopes.set_pos_params(move pos)
+                    let fd = try { osh.sys.FdIo.open(path.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
+                        osh.sys.SysError { kind, .. } => {
+                            osh.sys.write_stderr("osh: ${path.to_str_lossy()}: ${kind.message()}\n")
+                            return 127u8
+                        },
+                    }
+                    let script = try { osh.sys.read_all(fd)? } catch { _ => osh.core.ByteStr.empty() }
+                    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+                    rc = osh.vm.eval_script(mut st, script.as_slice())
+                } else {
+                    if osh.sys.FdIo.isatty(0) {
+                        st.core.options.interactive = true
+                        loop {
+                            let ps1 = st.core.scopes.get_str("PS1") ?? osh.core.ByteStr.from_str("$ ")
+                            let _ = try { osh.sys.write_all(2, ps1.as_slice())? } catch { _ => () }
+                            let line_opt = try { osh.sys.read_line_fd(0)? } catch { _ => .None }
+                            match line_opt {
+                                .None => break,
+                                .Some(line) => {
+                                    if !line.is_empty() {
+                                        rc = osh.vm.eval_script(mut st, line.as_slice())
+                                        if st.core.exit_requested is .Some(ec) {
+                                            rc = ec
+                                            break
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    } else {
+                        let script = try { osh.sys.read_all(0)? } catch { _ => osh.core.ByteStr.empty() }
+                        rc = osh.vm.eval_script(mut st, script.as_slice())
+                    }
+                }
+            },
+        }
+        osh.vm.run_exit_trap(mut st, rc)
+    }
+}

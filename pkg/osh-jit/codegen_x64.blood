@@ -1,0 +1,272 @@
+namespace osh.jit
+
+/// SysV AMD64 lowering for `MirFunc`:
+///   int32_t fn(int64_t *slots, uint64_t num_slots, uint64_t *dirty_mask, const volatile uint64_t *pending_sig)
+///
+/// Register convention inside compiled code:
+///   r12 = slots pointer
+///   r13 = dirty_mask pointer
+///   r14 = pending_sig pointer
+///   rbx = accumulated dirty_mask bits
+///   rax, rcx, rdx, r11 = scratch (idiv / shifts / temps)
+///   r15, r8, r9, r10, rsi, rdi = up to 6 promoted integer loop slots
+///   [rbp - 8*(v+1)] = VReg stack spill slots
+pub fn compile_x64(f: MirFunc) -> std.bytes.Bytes {
+    let asm = X64Asm.new()
+    let promo_regs: Vec<Reg64> = [.R15, .R8, .R9, .R10, .Rsi, .Rdi]
+    let slot_reg: Vec<Option<Reg64>> = []
+    let promo_slots: Vec<u16> = []
+    let max_promo = promo_regs.len()
+    for s in 0..f.num_slots.to_u64() {
+        if promo_slots.len() < max_promo {
+            let r = promo_regs[promo_slots.len()]
+            slot_reg.push(.Some(r))
+            promo_slots.push(s.to_u16())
+        } else {
+            slot_reg.push(.None)
+        }
+    }
+
+    let bb_labels: Vec<Label> = []
+    for _ in 0..f.blocks.len() { bb_labels.push(asm.new_label()) }
+    let ret_ok_lbl = asm.new_label()
+    let deopt_div_lbl = asm.new_label()
+    let deopt_sig_lbl = asm.new_label()
+
+    // Stack frame size: 6 callee-saved pushes = 48B (+ 8B retaddr = 56B).
+    // Subtract (8 + 16*k) so rsp stays 16B aligned.
+    let vreg_bytes = f.num_vregs.to_u64() * 8u64
+    let raw_frame = if vreg_bytes == 0u64 { 8u64 } else { vreg_bytes }
+    let frame_size: u64 = if (raw_frame % 16u64) == 8u64 {
+        raw_frame
+    } else if (raw_frame % 16u64) == 0u64 {
+        raw_frame + 8u64
+    } else {
+        raw_frame + (16u64 - (raw_frame % 16u64)) + 8u64
+    }
+
+    // Prologue
+    asm.push_r(.Rbp)
+    asm.push_r(.Rbx)
+    asm.push_r(.R12)
+    asm.push_r(.R13)
+    asm.push_r(.R14)
+    asm.push_r(.R15)
+    asm.mov_rr(.Rbp, .Rsp)
+    asm.sub_ri32(.Rsp, frame_size.to_i32())
+
+    // Save ABI arguments into callee-saved registers.
+    asm.mov_rr(.R12, .Rdi) // slots ptr
+    asm.mov_rr(.R13, .Rdx) // dirty_mask ptr
+    asm.mov_rr(.R14, .Rcx) // pending_sig ptr
+    asm.mov_ri64(.Rbx, 0)  // dirty bits accumulator
+
+    // Load promoted slots from [r12 + 8*slot].
+    for ps in promo_slots {
+        if slot_reg[ps.to_u64()] is .Some(r) {
+            asm.mov_rm(r, .R12, (ps.to_u64() * 8u64).to_i32())
+        }
+    }
+
+    // Emit basic blocks.
+    for bi in 0..f.blocks.len() {
+        asm.bind(bb_labels[bi])
+        for inst in f.blocks[bi].insts {
+            emit_inst_x64(mut asm, inst, slot_reg, deopt_sig_lbl, deopt_div_lbl)
+        }
+        match f.blocks[bi].term {
+            .Br { target } => {
+                if target.idx() != bi + 1 {
+                    asm.jmp(bb_labels[target.idx()])
+                }
+            },
+            .CondBr { cond, then_bb, else_bb } => {
+                load_vreg(mut asm, .Rax, cond)
+                asm.test_rr(.Rax, .Rax)
+                asm.jcc(.Ne, bb_labels[then_bb.idx()])
+                if else_bb.idx() != bi + 1 {
+                    asm.jmp(bb_labels[else_bb.idx()])
+                }
+            },
+            .RetOk => asm.jmp(ret_ok_lbl),
+            .Deopt { code } => {
+                if code == 1 { asm.jmp(deopt_div_lbl) }
+                else { asm.jmp(deopt_sig_lbl) }
+            },
+        }
+    }
+
+    // Shared epilogues
+    asm.bind(ret_ok_lbl)
+    emit_epilogue(mut asm, f.write_mask, promo_slots, slot_reg, frame_size, 0i64)
+
+    asm.bind(deopt_div_lbl)
+    emit_epilogue(mut asm, f.write_mask, promo_slots, slot_reg, frame_size, 1i64)
+
+    asm.bind(deopt_sig_lbl)
+    emit_epilogue(mut asm, f.write_mask, promo_slots, slot_reg, frame_size, 2i64)
+
+    asm.finish()
+}
+
+priv fn vreg_disp(v: VReg) -> i32 {
+    0i32 - ((v.idx() + 1u64) * 8u64).to_i32()
+}
+
+priv fn load_vreg(mut asm: X64Asm, dst: Reg64, v: VReg) {
+    asm.mov_rm(dst, .Rbp, vreg_disp(v))
+}
+
+priv fn store_vreg(mut asm: X64Asm, v: VReg, src: Reg64) {
+    asm.mov_mr(.Rbp, vreg_disp(v), src)
+}
+
+priv fn emit_epilogue(
+    mut asm: X64Asm,
+    write_mask: u64,
+    promo_slots: Vec<u16>,
+    slot_reg: Vec<Option<Reg64>>,
+    frame_size: u64,
+    exit_code: i64,
+) {
+    // Write back promoted slots that are potentially written (VM gates conditional writes by dirty_mask).
+    for ps in promo_slots {
+        let bit = 1u64 << ps.to_u64()
+        if (write_mask & bit) != 0u64 {
+            if slot_reg[ps.to_u64()] is .Some(r) {
+                asm.mov_mr(.R12, (ps.to_u64() * 8u64).to_i32(), r)
+            }
+        }
+    }
+    // *dirty_mask = rbx
+    asm.mov_mr(.R13, 0, .Rbx)
+    asm.mov_ri64(.Rax, exit_code)
+    asm.add_ri32(.Rsp, frame_size.to_i32())
+    asm.pop_r(.R15)
+    asm.pop_r(.R14)
+    asm.pop_r(.R13)
+    asm.pop_r(.R12)
+    asm.pop_r(.Rbx)
+    asm.pop_r(.Rbp)
+    asm.ret()
+}
+
+priv fn emit_inst_x64(
+    mut asm: X64Asm,
+    inst: MirInst,
+    slot_reg: Vec<Option<Reg64>>,
+    deopt_sig_lbl: Label,
+    deopt_div_lbl: Label,
+) {
+    match inst {
+        .ConstI64 { dst, val } => {
+            asm.mov_ri64(.Rax, val)
+            store_vreg(mut asm, dst, .Rax)
+        },
+        .Copy { dst, src } => {
+            load_vreg(mut asm, .Rax, src)
+            store_vreg(mut asm, dst, .Rax)
+        },
+        .LoadSlot { dst, slot } => {
+            let si = slot.to_u64()
+            match slot_reg[si] {
+                .Some(r) => store_vreg(mut asm, dst, r),
+                .None => {
+                    asm.mov_rm(.Rax, .R12, (si * 8u64).to_i32())
+                    store_vreg(mut asm, dst, .Rax)
+                },
+            }
+        },
+        .StoreSlot { slot, src } => {
+            let si = slot.to_u64()
+            match slot_reg[si] {
+                .Some(r) => load_vreg(mut asm, r, src),
+                .None => {
+                    load_vreg(mut asm, .Rax, src)
+                    asm.mov_mr(.R12, (si * 8u64).to_i32(), .Rax)
+                },
+            }
+            if si < 31u64 {
+                asm.or_ri32(.Rbx, (1u64 << si).to_i32())
+            } else {
+                asm.mov_ri64(.R11, (1u64 << si).to_i64())
+                asm.or_rr(.Rbx, .R11)
+            }
+        },
+        .UnaryOp { dst, op, src } => {
+            load_vreg(mut asm, .Rax, src)
+            match op {
+                .Neg => asm.neg_r(.Rax),
+                .BitNot => asm.not_r(.Rax),
+                .LogNot => {
+                    asm.test_rr(.Rax, .Rax)
+                    asm.setcc_r8(.E, .Rax)
+                    asm.movzx_r64_r8(.Rax, .Rax)
+                },
+            }
+            store_vreg(mut asm, dst, .Rax)
+        },
+        .BinOp { dst, op, lhs, rhs } => {
+            load_vreg(mut asm, .Rax, lhs)
+            load_vreg(mut asm, .Rcx, rhs)
+            match op {
+                .Add => asm.add_rr(.Rax, .Rcx),
+                .Sub => asm.sub_rr(.Rax, .Rcx),
+                .Mul => asm.imul_rr(.Rax, .Rcx),
+                .BitAnd => asm.and_rr(.Rax, .Rcx),
+                .BitOr => asm.or_rr(.Rax, .Rcx),
+                .BitXor => asm.xor_rr(.Rax, .Rcx),
+                .Shl => asm.shl_cl(.Rax),
+                .Shr => asm.sar_cl(.Rax),
+                .CmpEq => emit_cmp_set(mut asm, .E),
+                .CmpNe => emit_cmp_set(mut asm, .Ne),
+                .CmpLt => emit_cmp_set(mut asm, .L),
+                .CmpLe => emit_cmp_set(mut asm, .Le),
+                .CmpGt => emit_cmp_set(mut asm, .G),
+                .CmpGe => emit_cmp_set(mut asm, .Ge),
+            }
+            store_vreg(mut asm, dst, .Rax)
+        },
+        .DivMod { dst, is_mod, lhs, rhs } => {
+            let normal_lbl = asm.new_label()
+            let done_lbl = asm.new_label()
+            load_vreg(mut asm, .Rax, lhs)
+            load_vreg(mut asm, .Rcx, rhs)
+            // Guard rhs == 0 -> deopt_div_zero
+            asm.test_rr(.Rcx, .Rcx)
+            asm.jcc(.E, deopt_div_lbl)
+            // Guard INT64_MIN / -1 (avoids SIGFPE; matches POSIX arith.blood)
+            asm.cmp_ri32(.Rcx, -1)
+            asm.jcc(.Ne, normal_lbl)
+            asm.mov_ri64(.R11, std.i64.MIN)
+            asm.cmp_rr(.Rax, .R11)
+            asm.jcc(.Ne, normal_lbl)
+            if is_mod {
+                asm.mov_ri64(.Rax, 0)
+            }
+            asm.jmp(done_lbl)
+            asm.bind(normal_lbl)
+            asm.cqo()
+            asm.idiv_r(.Rcx)
+            if is_mod {
+                asm.mov_rr(.Rax, .Rdx)
+            }
+            asm.bind(done_lbl)
+            store_vreg(mut asm, dst, .Rax)
+        },
+        .Safepoint => {
+            let ok_lbl = asm.new_label()
+            asm.test_rr(.R14, .R14)
+            asm.jcc(.E, ok_lbl)
+            asm.cmp_mi8(.R14, 0, 0i8)
+            asm.jcc(.Ne, deopt_sig_lbl)
+            asm.bind(ok_lbl)
+        },
+    }
+}
+
+priv fn emit_cmp_set(mut asm: X64Asm, cc: Cond) {
+    asm.cmp_rr(.Rax, .Rcx)
+    asm.setcc_r8(cc, .Rax)
+    asm.movzx_r64_r8(.Rax, .Rax)
+}

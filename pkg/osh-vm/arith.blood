@@ -1,0 +1,156 @@
+namespace osh.vm
+
+/// Runtime arithmetic evaluation error (division by zero, overflow on MIN / -1, readonly).
+@derive(Eq, Show)
+pub struct ArithErr {
+    pub msg: str
+}
+
+/// Evaluates an `ArithExpr` node in `u` with POSIX 64-bit wrapping integer semantics.
+@overflow(wrap)
+pub fn eval_arith(
+    u: osh.hir.HirUnit,
+    id: osh.hir.ArithId,
+    mut st: osh.state.ShellState,
+) -> i64 fails { ArithErr } {
+    let expr = u.ariths[id.idx()]
+    match expr {
+        .Num(v) => v,
+        .Var(name) => lookup_arith_var(st, name)?,
+        .Unary { op, operand } => {
+            let v = eval_arith(u, operand, mut st)?
+            match op {
+                .Plus => v,
+                .Minus => 0 - v,
+                .BitNot => v ^ -1i64,
+                .LogNot => if v == 0 { 1 } else { 0 },
+            }
+        },
+        .Binary { op, lhs, rhs } => {
+            match op {
+                .LogAnd => {
+                    let a = eval_arith(u, lhs, mut st)?
+                    if a == 0 { 0 } else { if eval_arith(u, rhs, mut st)? != 0 { 1 } else { 0 } }
+                },
+                .LogOr => {
+                    let a = eval_arith(u, lhs, mut st)?
+                    if a != 0 { 1 } else { if eval_arith(u, rhs, mut st)? != 0 { 1 } else { 0 } }
+                },
+                .Comma => {
+                    let _ = eval_arith(u, lhs, mut st)?
+                    eval_arith(u, rhs, mut st)?
+                },
+                _ => {
+                    let a = eval_arith(u, lhs, mut st)?
+                    let b = eval_arith(u, rhs, mut st)?
+                    eval_arith_bin(op, a, b)?
+                },
+            }
+        },
+        .Ternary { cond, then_val, else_val } => {
+            let c = eval_arith(u, cond, mut st)?
+            if c != 0 {
+                eval_arith(u, then_val, mut st)?
+            } else {
+                eval_arith(u, else_val, mut st)?
+            }
+        },
+        .Assign { name, op, rhs } => {
+            let rv = eval_arith(u, rhs, mut st)?
+            let next = match op {
+                .None => rv,
+                .Some(bop) => {
+                    let cur = lookup_arith_var(st, name)?
+                    eval_arith_bin(bop, cur, rv)?
+                },
+            }
+            store_arith_var(mut st, name, next)?
+            next
+        },
+        .PreInc { name, inc } => {
+            let cur = lookup_arith_var(st, name)?
+            let next = if inc { cur + 1 } else { cur - 1 }
+            store_arith_var(mut st, name, next)?
+            next
+        },
+        .PostInc { name, inc } => {
+            let cur = lookup_arith_var(st, name)?
+            let next = if inc { cur + 1 } else { cur - 1 }
+            store_arith_var(mut st, name, next)?
+            cur
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn eval_arith_bin(op: osh.hir.ArithBinOp, a: i64, b: i64) -> i64 fails { ArithErr } {
+    match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => a * b,
+        .Div => {
+            if b == 0 { fail ArithErr { msg: "division by 0" } }
+            if a == std.i64.MIN && b == -1i64 { return a }
+            a / b
+        },
+        .Mod => {
+            if b == 0 { fail ArithErr { msg: "division by 0" } }
+            if a == std.i64.MIN && b == -1i64 { return 0 }
+            a % b
+        },
+        .Shl => a << (b & 63i64),
+        .Shr => a >> (b & 63i64),
+        .Lt => if a < b { 1 } else { 0 },
+        .Le => if a <= b { 1 } else { 0 },
+        .Gt => if a > b { 1 } else { 0 },
+        .Ge => if a >= b { 1 } else { 0 },
+        .Eq => if a == b { 1 } else { 0 },
+        .Ne => if a != b { 1 } else { 0 },
+        .BitAnd => a & b,
+        .BitXor => a ^ b,
+        .BitOr => a | b,
+        _ => 0,
+    }
+}
+
+priv fn lookup_arith_var(st: osh.state.ShellState, name: osh.core.ByteStr) -> i64 fails { ArithErr } {
+    if name.eq_str("?") {
+        return st.core.last_status.to_i64()
+    }
+    if name.eq_str("#") {
+        return st.core.scopes.current_pos_params().len().to_i64()
+    }
+    if name.len() == 1 && name.byte_at(0) >= '1' && name.byte_at(0) <= '9' {
+        let idx = (name.byte_at(0) - '0').to_u64()
+        let params = st.core.scopes.current_pos_params()
+        if idx >= 1 && idx <= params.len() {
+            let txt = params[idx - 1].to_str_lossy().trim()
+            if txt.is_empty() { return 0 }
+            return std.num.parse_i64(txt) ?? 0
+        }
+        return 0
+    }
+    match st.core.scopes.get_value(name) {
+        .None => {
+            if st.core.options.nounset {
+                fail ArithErr { msg: "${name.to_str_lossy()}: unbound variable" }
+            }
+            0
+        },
+        .Some(v) => {
+            let txt = v.to_str_lossy().trim()
+            if txt.is_empty() { return 0 }
+            std.num.parse_i64(txt) ?? 0
+        },
+    }
+}
+
+priv fn store_arith_var(mut st: osh.state.ShellState, name: osh.core.ByteStr, v: i64) fails { ArithErr } {
+    let b = osh.core.ByteStr.empty()
+    b.push_i64(v)
+    try {
+        st.core.scopes.set_var(name.clone(), move b, st.core.options.allexport)?
+    } catch {
+        osh.state.VarError { name: n, msg } => fail ArithErr { msg: "${n}: ${msg}" },
+    }
+}
