@@ -9,21 +9,21 @@ osh-blood/
 ├── workspace.blood        # Pins toolchain "0.0.19" and lists the 4+1 packages
 ├── app/                   # Thin multicall CLI (`osh`, `sh`, `dash`, `bash`) wiring Live layers
 │   ├── main.blood
-│   ├── interactive.blood  # Interactive TTY loop driving osh.zle.ZleEditor + Zsh precmd/preexec hooks
+│   ├── interactive.blood  # Interactive TTY loop driving osh.zle.ZleEditor, default system fpath, ~/.zshenv/.zshrc auto-source, and Zsh precmd/preexec hooks
 │   └── cli_args.blood     # GNU long options, -O/+O, SHELLOPTS/BASHOPTS startup helpers
 ├── osh/
 │   ├── package.blood      # Package `osh`: core, hir, pattern, parse, state (pure + pkg/verify)
 │   ├── core/              # Binary-safe ByteStr, Symbol/Interner, ShellOptions, Span/Diag, posix_quote
 │   ├── hir/               # Arena-backed HirUnit, branded IDs, structural verifier
 │   ├── pattern/           # Pure-Blood iterative binary-safe glob, extglob, ERE (pkg/regex), trim
-│   ├── parse/             # Lexer, word/arith/cond/histexpand parsers, func_fmt, zsh_parse/zsh_scan/zsh_ext, POSIX/Bash/Zsh grammar
+│   ├── parse/             # Lexer, word/arith/cond/histexpand parsers, func_fmt, zsh_parse/zsh_scan/zsh_ext/zsh_params, POSIX/Bash/Zsh grammar
 │   ├── state/             # ScopeStack, PrivateFdTable, ShellState, assoc/array/history/comp/zsh_state, FdTableLifecycle model
-│   ├── sys/               # Package `osh.sys` (FFI #1): osh_sys.c + Typed Effects (FdIo/ProcessOps/FsOps/SignalOps/JobCtlOps/TtyOps/FdWatchOps/ZshSysOps) + FgJobControl/PipeAboveStdio/ZleFdWatchFairness/HistFileSync verify models + PTY tests
+│   ├── sys/               # Package `osh.sys` (FFI #1): osh_sys.c + Typed Effects (FdIo/ProcessOps/FsOps/SignalOps/JobCtlOps/TtyOps/FdWatchOps/ZshSysOps/ZselectOps/TerminfoOps) + 4 verify models + PTY tests
 │   ├── jit/               # Package `osh.jit` (FFI #2): MIR, 4 opt passes, HIR OSR lowerer, x64 + ARM64 encoders/codegens, backend.blood dispatch, osh_jit.c W^X CodeArena, 2 verify models
 │   └── runtime/           # Package `osh.runtime`: static DAG-checked builtins + vm
-│       ├── builtins/      # Static enum-dispatched POSIX/Bash/Zsh builtins returning BuiltinOutcome (meta_state.blood, zsh_builtins.blood, zsh_modules.blood; zero osh.vm/osh.jit imports)
+│       ├── builtins/      # Static enum-dispatched POSIX/Bash/Zsh builtins returning BuiltinOutcome (meta_state.blood, zsh_builtins.blood, zsh_modules.blood, zsh_compat.blood; zero osh.vm/osh.jit imports)
 │       └── vm/            # Tier-1 statement bytecode compiler/VM, OSR bridge, jobctl_exec.blood foreground handover/reclaim, zsh_expand.blood 1-indexed/flags, expansion, arith, redir, pipelines, coproc, JobTableLifecycle model
-    └── zle/           # Package `osh.zle` (pure, zero FFI/vm/jit/builtins): VT100/UTF-8 input, LineBuffer (Emacs/Vi), grouped CompMenu + bridge_compinit, highlight.blood, inline never-clear renderer, ZleEditor + FdWatchOps
+    └── zle/           # Package `osh.zle` (pure, zero FFI/vm/jit/builtins): VT100/UTF-8 input, LineBuffer (Emacs/Vi), complete.blood live FS/PATH Tab completion, grouped CompMenu + bridge_compinit, widgets.blood + Ctrl-R search, highlight.blood, inline never-clear renderer, ZleEditor + FdWatchOps
 ├── scripts/
 │   ├── check-parity-gate.sh # 7-step release gate (DAG/FFI/hygiene, check, test, build, smoke, diff-posix, rust-posix, bash focus)
 │   └── diff-posix.sh        # 65-case differential suite comparing ./osh-blood (JIT on & off) vs /bin/sh

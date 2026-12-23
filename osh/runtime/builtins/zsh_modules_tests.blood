@@ -81,6 +81,16 @@ priv layer ZmMockFs: osh.sys.FsOps {
     fn read_environ() -> Vec<osh.core.ByteStr> { [] }
 }
 
+priv layer ZmMockZshSys: osh.sys.ZshSysOps {
+    fn epochtime() -> osh.sys.EpochTime { osh.sys.EpochTime { sec: 1700000000i64, nsec: 123i64 } }
+    fn lstat(_path: [u8]) -> osh.sys.ZstatInfo fails { osh.sys.SysError } {
+        osh.sys.ZstatInfo { mode: 0o100644u32, size: 42i64, uid: 1000u32, gid: 1000u32, nlink: 2u64, dev: 1u64, ino: 99u64, mtime_sec: 1700000000i64, mtime_nsec: 0i64, atime_sec: 1700000000i64, atime_nsec: 0i64, ctime_sec: 1700000005i64, ctime_nsec: 0i64 }
+    }
+    fn sysparams() -> osh.sys.SysParams {
+        osh.sys.SysParams { uid: 1000u32, euid: 1000u32, gid: 1000u32, egid: 1000u32, pid: 4242, ppid: 1 }
+    }
+}
+
 priv fn zm_bs(s: str) -> osh.core.ByteStr { osh.core.ByteStr.from_str(s) }
 
 priv fn zm_state(dialect: osh.core.DialectId) -> osh.state.ShellState {
@@ -107,12 +117,15 @@ test "zsh_modules registry strftime and zstat" {
     assert !zsh_module_known("zsh/nope")
 
     let m = Shared.new(std.sync.Mutex.new(ZmCap.new()))
-    provide { ZmCapFdIo(m), ZmMockFs, osh.sys.ProcessOps.Null } {
+    provide { ZmCapFdIo(m), ZmMockFs, osh.sys.ProcessOps.Null, ZmMockZshSys } {
         let st = zm_state(.Zsh)
-        assert builtin_zmodload([zm_bs("zsh/zle"), zm_bs("zsh/terminfo"), zm_bs("zsh/parameter")], mut st) == 0u8
+        assert builtin_zmodload([zm_bs("zsh/zle"), zm_bs("zsh/terminfo"), zm_bs("zsh/parameter"), zm_bs("zsh/system")], mut st) == 0u8
+        zsh_module_on_load_sys("zsh/system", mut st)
         assert st.session.zsh.keymaps.get_view(zm_bs("viins")).is_some()
         assert st.core.scopes.get_assoc_elem(zm_bs("terminfo"), zm_bs("colors")) is .Some(c) && c.eq_str("256")
         assert st.core.scopes.lookup_cell_raw(zm_bs("parameters")).is_some()
+        assert st.core.scopes.get_assoc_elem(zm_bs("sysparams"), zm_bs("pid")) is .Some(spid) && spid.eq_str("4242")
+        assert st.core.scopes.get_assoc_elem(zm_bs("sysparams"), zm_bs("gid")) is .Some(sgid) && sgid.eq_str("1000")
 
         assert builtin_strftime([zm_bs("-s"), zm_bs("ts"), zm_bs("%Y-%m-%d"), zm_bs("0")], mut st) == 0u8
         assert st.core.scopes.get_str("ts") is .Some(ts) && ts.eq_str("1970-01-01")
@@ -124,6 +137,9 @@ test "zsh_modules registry strftime and zstat" {
         assert builtin_zstat([zm_bs("-s"), zm_bs("-H"), zm_bs("fs"), zm_bs("dummy")], mut st) == 0u8
         assert st.core.scopes.get_assoc_elem(zm_bs("fs"), zm_bs("mode")) is .Some(md) && md.eq_str("-rw-r--r--")
         assert st.core.scopes.get_assoc_elem(zm_bs("fs"), zm_bs("inode")) is .Some(ino) && ino.eq_str("99")
+        assert builtin_strftime_sys([zm_bs("-s"), zm_bs("ts2"), zm_bs("%Y")], mut st) == 0u8
+        assert st.core.scopes.get_str("ts2") is .Some(ts2) && ts2.eq_str("2023")
+        assert zsh_lstat_sys("dummy") is .Ok(zs) && zs.nlink == 2u64 && zs.ctime_sec == 1700000005i64
     }
     std.sync.Shared.release_mutex(move m)
 }
@@ -205,6 +221,46 @@ test "builtins echo reports write error on EBADF" {
         assert builtin_echo([zm_bs("foo")], st) == 1u8
         let e = ""; m.with { inner => e = zm_err(inner) }
         assert e == "./zsh.tests: line 5: echo: write error: Bad file descriptor\n"
+    }
+    std.sync.Shared.release_mutex(move m)
+}
+
+test "zsh_compat unfunction setopt validate sync alias-s hash-d typeset-mp print-p" {
+    assert lookup_builtin("unfunction") is .Some(.Unfunction)
+    let m = Shared.new(std.sync.Mutex.new(ZmCap.new()))
+    provide { ZmCapFdIo(m), ZmMockFs, osh.sys.ProcessOps.Null, ZmMockZshSys } {
+        let st = zm_state(.Zsh)
+        let fu = osh.hir.HirUnit.new()
+        let fb = fu.push_stmt(.Simple { assigns: [], words: [], redirs: [], line: 1u32 })
+        st.core.functions.insert(zm_bs("myfn"), osh.state.FuncEntry { name: zm_bs("myfn"), unit: move fu, body: fb, body_src: zm_bs("{ :; }"), exported: false })
+        assert builtin_unfunction([zm_bs("myfn")], mut st) == 0u8
+        assert st.core.functions.get_view(zm_bs("myfn")).is_none()
+        assert builtin_unfunction([zm_bs("missing")], mut st) == 1u8
+        let e = ""; m.with { inner => e = zm_err(inner); zm_clear(inner) }
+        assert e == "unfunction: no such hash table element: missing\n"
+
+        assert builtin_setopt([zm_bs("not_a_real_option")], true, mut st) == 1u8
+        m.with { inner => e = zm_err(inner); zm_clear(inner) }
+        assert e == "setopt: no such option: not_a_real_option\n"
+        assert builtin_setopt([zm_bs("null_glob"), zm_bs("glob_dots"), zm_bs("extended_glob")], true, mut st) == 0u8
+        assert st.core.shopt.nullglob && st.core.shopt.dotglob && st.core.shopt.extglob
+
+        assert builtin_alias([zm_bs("-s"), zm_bs("md=cat")], mut st) == 0u8
+        assert st.session.zsh.suffix_aliases.get_view(zm_bs("md")) is .Some(sc) && sc.eq_str("cat")
+        assert builtin_hash([zm_bs("-d"), zm_bs("proj=/tmp/proj")], mut st) == 0u8
+        assert st.session.zsh.named_dirs.get_view(zm_bs("proj")) is .Some(pd) && pd.eq_str("/tmp/proj")
+
+        assert builtin_export([zm_bs("outer=outer")], mut st) == 0u8
+        assert builtin_declare([zm_bs("-p"), zm_bs("outer")], mut st) == 0u8
+        let o = ""; m.with { inner => o = zm_out(inner); zm_clear(inner) }
+        assert o == "export outer=outer\n"
+        assert builtin_declare([zm_bs("-m"), zm_bs("out*")], mut st) == 0u8
+        m.with { inner => o = zm_out(inner); zm_clear(inner) }
+        assert o == "outer=outer\n"
+
+        assert builtin_print([zm_bs("-p"), zm_bs("hi")], mut st) == 0u8
+        m.with { inner => o = zm_out(inner); zm_clear(inner) }
+        assert o == "hi\n"
     }
     std.sync.Shared.release_mutex(move m)
 }

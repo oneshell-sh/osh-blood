@@ -14,7 +14,7 @@ pub fn parse_script_for_dialect(
         return parse_script(src)?
     }
     let lowered = desugar_zsh_script(src)?
-    let u = parse_script(lowered.as_slice())?
+    let u = parse_script_zsh(lowered.as_slice())?
     try {
         osh.hir.verify_unit(u)?
     } catch {
@@ -23,6 +23,36 @@ pub fn parse_script_for_dialect(
         },
     }
     move u
+}
+
+priv fn parse_script_zsh(src: [u8]) -> osh.hir.HirUnit fails { ParseError } {
+    let lex = tokenize(src)?
+    let u = osh.hir.HirUnit.new()
+    u.uses_bash_command = bytes_contains(src, "BASH_COMMAND")
+    u.is_zsh = true
+    u.warnings = lex.warnings
+    let p = Parser {
+        src,
+        tokens: lex.tokens,
+        heredocs: lex.heredocs,
+        heredoc_expand: lex.heredoc_expand,
+        pos: 0,
+        is_zsh: true,
+    }
+    let root = try {
+        parse_list_until(mut p, mut u, .None, 0)?
+    } catch {
+        ParseError { diag, warnings } => {
+            let ws = if warnings.len() > 0u64 { warnings } else { clone_warnings(u.warnings) }
+            fail ParseError { diag, warnings: ws }
+        },
+    }
+    if peek_kind(p) is .Eof {
+        u.root = root
+        return move u
+    }
+    let tok = peek_tok(p)
+    fail parse_err_w(tok.span, "unexpected token '${tok.text.to_str_lossy()}'", u.warnings)
 }
 
 /// Lowers Zsh 5.9.3 surface constructs into POSIX/Bash-compatible source
@@ -239,11 +269,20 @@ priv fn try_rewrite_short_for(
             .None => fail parse_err(osh.core.Span.zero(), "zsh: parse error: unmatched '(' in 'for'"),
         }
         let words = trim_ascii_ws(s[k + 1u64..close])
-        let bstart = zsh_skip_hws(s, close + 1u64)
+        let bstart = zsh_skip_ws(s, close + 1u64)
+        if bstart < s.len && s[bstart] == ';' {
+            bstart = zsh_skip_ws(s, bstart + 1u64)
+        }
         let body_s: u64 = 0u64
         let body_e: u64 = 0u64
         let next_pos: u64 = 0u64
-        if bstart < s.len && s[bstart] == '{' {
+        if bstart < s.len && zsh_match_kw(s, bstart, "do") {
+            let pair = match zsh_find_matching_done(s, bstart + 2u64) {
+                .Some(p) => p,
+                .None => fail parse_err(osh.core.Span.zero(), "zsh: parse error: missing 'done' in 'for'"),
+            }
+            body_s = bstart + 2u64; body_e = pair.0; next_pos = pair.1
+        } else if bstart < s.len && s[bstart] == '{' {
             let bc = match zsh_find_close_balanced(s, bstart, '{', '}') {
                 .Some(c) => c,
                 .None => fail parse_err(osh.core.Span.zero(), "zsh: parse error: unmatched '{' in 'for'"),
@@ -289,8 +328,19 @@ priv fn try_rewrite_short_for(
     }
     if s[p] == ';' {
         let after = zsh_skip_ws(s, p + 1u64)
-        if after >= s.len || zsh_match_kw(s, after, "do") || s[after] == '{' {
+        if after >= s.len || zsh_match_kw(s, after, "do") {
             return .None
+        }
+        if s[after] == '{' {
+            let bc = match zsh_find_close_balanced(s, after, '{', '}') {
+                .Some(c) => c,
+                .None => return .None,
+            }
+            out.push_str("for "); out.push_slice(var); out.push_str(" in ")
+            out.push_slice(words); out.push_str("; do ")
+            push_lowered_body(s[after + 1u64..bc], mut st, mut out, depth)?
+            out.push_str("; done")
+            return .Some(bc + 1u64)
         }
         let be = zsh_scan_inline_cmd_end(s, after)
         if be <= after { return .None }
@@ -357,6 +407,56 @@ priv fn try_rewrite_short_cond_stmt(
     }
     out.push_str("; ${mid_kw} ")
     push_lowered_body(s[body_s..body_e], mut st, mut out, depth)?
+    if kw_len == 2u64 {
+        loop {
+            let look = zsh_skip_hws(s, next_pos)
+            if look < s.len && s[look] == ';' {
+                look = zsh_skip_hws(s, look + 1u64)
+            }
+            if zsh_match_kw(s, look, "elif") {
+                let ec_s = zsh_skip_hws(s, look + 4u64)
+                let ec_e = match zsh_scan_short_cond_end(s, ec_s) {
+                    .Some(c) => c,
+                    .None => break,
+                }
+                let eb_s = zsh_skip_hws(s, ec_e)
+                if eb_s >= s.len || s[eb_s] == ';' || s[eb_s] == '\n' || zsh_match_kw(s, eb_s, "then") { break }
+                let econd = s[ec_s..ec_e]
+                let ebs: u64 = 0u64; let ebe: u64 = 0u64; let enext: u64 = 0u64
+                if s[eb_s] == '{' {
+                    let ebc = match zsh_find_close_balanced(s, eb_s, '{', '}') { .Some(c) => c, .None => break }
+                    ebs = eb_s + 1u64; ebe = ebc; enext = ebc + 1u64
+                } else {
+                    let ebe2 = zsh_scan_inline_cmd_end(s, eb_s)
+                    if ebe2 <= eb_s { break }
+                    ebs = eb_s; ebe = ebe2; enext = ebe2
+                }
+                out.push_str("; elif ")
+                if try_rewrite_zsh_cond_block(econd, 0u64, mut out) is .None { out.push_slice(econd) }
+                out.push_str("; then ")
+                push_lowered_body(s[ebs..ebe], mut st, mut out, depth)?
+                next_pos = enext
+                continue
+            }
+            if zsh_match_kw(s, look, "else") {
+                let eb_s = zsh_skip_ws(s, look + 4u64)
+                if eb_s >= s.len || s[eb_s] == ';' { break }
+                let ebs: u64 = 0u64; let ebe: u64 = 0u64; let enext: u64 = 0u64
+                if s[eb_s] == '{' {
+                    let ebc = match zsh_find_close_balanced(s, eb_s, '{', '}') { .Some(c) => c, .None => break }
+                    ebs = eb_s + 1u64; ebe = ebc; enext = ebc + 1u64
+                } else {
+                    let ebe2 = zsh_scan_inline_cmd_end(s, eb_s)
+                    if ebe2 <= eb_s { break }
+                    ebs = eb_s; ebe = ebe2; enext = ebe2
+                }
+                out.push_str("; else ")
+                push_lowered_body(s[ebs..ebe], mut st, mut out, depth)?
+                next_pos = enext
+            }
+            break
+        }
+    }
     out.push_str("; ${end_kw}")
     .Some(next_pos)
 }
@@ -394,7 +494,7 @@ priv fn rewrite_zsh_into(
         if ch == '\\' || ch == '\'' || ch == '"' || (ch == '$' && i + 1u64 < s.len && s[i + 1u64] == '\'') {
             let end = zsh_scan_quoted_or_escape(s, i)
             if ch == '"' {
-                let norm_dq = normalize_zsh_array_slices(s[i..end])
+                let norm_dq = normalize_zsh_plus_params(normalize_zsh_array_slices(s[i..end]).as_slice())
                 out.push_slice(norm_dq.as_slice())
             } else {
                 out.push_slice(s[i..end])
@@ -439,7 +539,7 @@ priv fn rewrite_zsh_into(
         if end == i {
             out.push_byte(s[i]); i += 1u64; at_cmd = false
         } else {
-            let norm_word = normalize_zsh_array_slices(s[i..end])
+            let norm_word = normalize_zsh_plus_params(normalize_zsh_array_slices(s[i..end]).as_slice())
             out.push_slice(norm_word.as_slice())
             at_cmd = at_cmd && zsh_is_cmd_reset_kw(s[i..end])
             i = end

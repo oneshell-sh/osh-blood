@@ -1,0 +1,179 @@
+namespace osh.sys
+
+/// Readiness bitmask flags for `ZselectOps.poll_rwe` (`zsh/zselect`).
+pub const ZSELECT_READ: u8 = 1u8
+pub const ZSELECT_WRITE: u8 = 2u8
+pub const ZSELECT_EXCEPT: u8 = 4u8
+
+/// Snapshot returned by `ZselectOps.poll_rwe`.
+pub struct ZselectResult {
+    /// Per-descriptor bitmask of ready events (`ZSELECT_READ | ZSELECT_WRITE | ZSELECT_EXCEPT`).
+    pub revents: Vec<u8>
+    /// Total count of descriptors with non-zero readiness flags (`0` on timeout).
+    pub ready_count: u64
+}
+
+/// Additive read/write/except poll capability backing `zsh/zselect`.
+pub service ZselectOps default ZselectOps.Live {
+    fn poll_rwe(fds: Vec<i32>, events: Vec<u8>, timeout_ms: i32) -> ZselectResult fails { SysError };
+}
+
+priv fn pack_zselect_fds_le(fds: Vec<i32>) -> std.bytes.Bytes {
+    let n = fds.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let u = fds[i].to_u32()
+        buf.push_byte((u & 0xffu32).to_u8())
+        buf.push_byte(((u >> 8u32) & 0xffu32).to_u8())
+        buf.push_byte(((u >> 16u32) & 0xffu32).to_u8())
+        buf.push_byte(((u >> 24u32) & 0xffu32).to_u8())
+        i += 1u64
+    }
+    buf
+}
+
+pub layer ZselectOps.Live: ZselectOps needs { OshSysRaw } {
+    fn poll_rwe(fds: Vec<i32>, events: Vec<u8>, timeout_ms: i32) -> ZselectResult fails { SysError } {
+        let n = fds.len()
+        if events.len() < n {
+            fail SysError { kind: .Invalid, code: 22, detail: "zselect events len mismatch" }
+        }
+        if n == 0u64 {
+            let empty_in: std.bytes.Bytes = std.bytes.Bytes.new()
+            let empty_ev: std.bytes.Bytes = std.bytes.Bytes.new()
+            let empty_out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let rc_count: u64 = 0u64
+            let rc = OshSysRaw.poll_rwe(
+                empty_in.view_of(),
+                empty_ev.view_of(),
+                timeout_ms,
+                mut empty_out.slice_mut(0u64, 0u64),
+                mut rc_count,
+            )
+            if rc != 0 { fail SysError.from_code(rc, "poll_rwe") }
+            return ZselectResult { revents: [], ready_count: 0u64 }
+        }
+        let packed_fds = pack_zselect_fds_le(fds)
+        let ev_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            ev_buf.push_byte(events[i])
+            i += 1u64
+        }
+        let out_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(n)
+        let ready_count: u64 = 0u64
+        let rc = OshSysRaw.poll_rwe(
+            packed_fds.view_of(),
+            ev_buf.view_of(),
+            timeout_ms,
+            mut out_buf.slice_mut(0u64, n),
+            mut ready_count,
+        )
+        if rc != 0 { fail SysError.from_code(rc, "poll_rwe") }
+        let revents: Vec<u8> = []
+        let j: u64 = 0u64
+        while j < n {
+            revents.push(out_buf.byte(j))
+            j += 1u64
+        }
+        ZselectResult { revents, ready_count }
+    }
+}
+
+/// Pure in-memory no-op layer for hermetic unit tests (zero FFI required).
+pub layer ZselectOps.Null: ZselectOps {
+    fn poll_rwe(fds: Vec<i32>, _events: Vec<u8>, _timeout_ms: i32) -> ZselectResult fails { SysError } {
+        let revents: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < fds.len() {
+            revents.push(0u8)
+            i += 1u64
+        }
+        ZselectResult { revents, ready_count: 0u64 }
+    }
+}
+
+/// Additive `terminfo` lookup capability backing `zsh/terminfo` (no `-ltinfo` link dep).
+pub service TerminfoOps default TerminfoOps.Live {
+    fn cap_num(term: str, cap: str) -> Option<i64>;
+    fn cap_bool(term: str, cap: str) -> bool;
+    fn cap_str(term: str, cap: str) -> Option<str>;
+}
+
+priv fn term_is_dumb(term: str) -> bool {
+    term.len() == 0u64 || term == "dumb"
+}
+
+priv fn term_color_count(term: str) -> i64 {
+    if term_is_dumb(term) { return -1 }
+    if term.contains("256color") { return 256 }
+    if term.contains("truecolor") || term.contains("direct") { return 16777216 }
+    if term.contains("color") || term.starts_with("xterm") || term.starts_with("screen") || term.starts_with("tmux") || term.starts_with("alacritty") || term.starts_with("kitty") {
+        return 8
+    }
+    -1
+}
+
+pub layer TerminfoOps.Live: TerminfoOps needs { TtyOps } {
+    fn cap_num(term: str, cap: str) -> Option<i64> {
+        if cap == "colors" || cap == "Co" {
+            let n = term_color_count(term)
+            return if n >= 0 { .Some(n) } else { .None }
+        }
+        if cap == "cols" || cap == "co" {
+            if TtyOps.winsize(1) is .Some(ws) { return .Some(ws.cols.to_i64()) }
+            return .Some(80)
+        }
+        if cap == "lines" || cap == "li" {
+            if TtyOps.winsize(1) is .Some(ws) { return .Some(ws.rows.to_i64()) }
+            return .Some(24)
+        }
+        .None
+    }
+    fn cap_bool(term: str, cap: str) -> bool {
+        if term_is_dumb(term) { return false }
+        if cap == "am" || cap == "xenl" || cap == "bce" { return true }
+        false
+    }
+    fn cap_str(term: str, cap: str) -> Option<str> {
+        if term_is_dumb(term) {
+            return match cap {
+                "cr" => .Some("\r"),
+                "cud1" => .Some("\n"),
+                _ => .None,
+            }
+        }
+        match cap {
+            "sgr0" => .Some("\x1b(B\x1b[m"),
+            "bold" => .Some("\x1b[1m"),
+            "dim" => .Some("\x1b[2m"),
+            "sitm" => .Some("\x1b[3m"),
+            "ritm" => .Some("\x1b[23m"),
+            "smul" => .Some("\x1b[4m"),
+            "rmul" => .Some("\x1b[24m"),
+            "smso" => .Some("\x1b[7m"),
+            "rmso" => .Some("\x1b[27m"),
+            "rev" => .Some("\x1b[7m"),
+            "civis" => .Some("\x1b[?25l"),
+            "cnorm" => .Some("\x1b[?12l\x1b[?25h"),
+            "el" => .Some("\x1b[K"),
+            "ed" => .Some("\x1b[J"),
+            "clear" => .Some("\x1b[H\x1b[2J"),
+            "home" => .Some("\x1b[H"),
+            "cuu1" => .Some("\x1b[A"),
+            "cud1" => .Some("\n"),
+            "cuf1" => .Some("\x1b[C"),
+            "cub1" => .Some("\x08"),
+            "cr" => .Some("\r"),
+            _ => .None,
+        }
+    }
+}
+
+/// Pure in-memory no-op layer for hermetic unit tests.
+pub layer TerminfoOps.Null: TerminfoOps {
+    fn cap_num(_term: str, _cap: str) -> Option<i64> { .None }
+    fn cap_bool(_term: str, _cap: str) -> bool { false }
+    fn cap_str(_term: str, _cap: str) -> Option<str> { .None }
+}

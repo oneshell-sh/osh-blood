@@ -1,0 +1,219 @@
+namespace osh.parse
+
+/// Structural kind of a Zsh 5.9.3 parameter expansion preserved verbatim by
+/// `parse_script_for_dialect(..., .Zsh)` for downstream VM expansion.
+@derive(Copy, Eq, Hash, Show)
+pub enum ZshParamKind {
+    /// `${+name}` or `${+arr[sub]}` (evaluates to `1` if set, `0` otherwise).
+    IsSet
+    /// `${(flags)name...}` (may also carry `:#pat` / `:|exclude` in `arg`).
+    Flags
+    /// `${${...}}` nested parameter expansion.
+    Nested
+    /// `${#${...}}` length of nested parameter expansion.
+    LengthNested
+    /// `${name:#pat}` or `${name:|exclude}` element/string filter.
+    Filter { exclude: bool }
+}
+
+/// Structured parse of a Zsh-only braced parameter expansion `${...}` or `$+name`.
+pub struct ZshParamExpr {
+    pub kind: ZshParamKind
+    pub flags: osh.core.ByteStr
+    pub name: osh.core.ByteStr
+    pub subscript: osh.core.ByteStr
+    pub arg: osh.core.ByteStr
+    pub raw: osh.core.ByteStr
+}
+
+/// Scans past `name` and optional `[sub]` starting at `i` in `spec`.
+/// Returns `(name_end, sub_start, sub_end, after_idx)`.
+priv fn zsh_scan_name_and_sub(spec: [u8], i0: u64) -> (u64, u64, u64, u64) {
+    let i = i0
+    if i >= spec.len { return (i, i, i, i) }
+    if !zsh_is_ident_start(spec[i]) {
+        return (i + 1u64, i + 1u64, i + 1u64, i + 1u64)
+    }
+    let ne = i + 1u64
+    while ne < spec.len && zsh_is_ident_char(spec[ne]) { ne += 1u64 }
+    if ne < spec.len && spec[ne] == '[' {
+        match find_matching_bracket(spec, ne) {
+            .Some(c) => return (ne, ne + 1u64, c, c + 1u64),
+            .None => return (ne, ne, ne, ne),
+        }
+    }
+    (ne, ne, ne, ne)
+}
+
+/// Returns `true` when `spec` (the interior of `${...}`) uses a Zsh-only
+/// syntax that must NOT be misparsed as Bash substring/error syntax.
+pub fn is_zsh_special_brace_spec(spec: [u8]) -> bool {
+    if spec.len == 0u64 { return false }
+    let c0 = spec[0u64]
+    // `${+name}` / `${+arr[sub]}`
+    if c0 == '+' && spec.len >= 2u64 {
+        return zsh_is_ident_start(spec[1u64]) || is_special_param(spec[1u64])
+    }
+    // `${(flags)...}`
+    if c0 == '(' {
+        return zsh_find_close_balanced(spec, 0u64, '(', ')') is .Some(_)
+    }
+    // `${${...}}`
+    if c0 == '$' && spec.len >= 2u64 && spec[1u64] == '{' { return true }
+    // `${#${...}}`
+    if c0 == '#' && spec.len >= 3u64 && spec[1u64] == '$' && spec[2u64] == '{' { return true }
+    // `${name:#pat}` / `${name:|exclude}` / `${arr[@]:#pat}`
+    let (_, _, _, after) = zsh_scan_name_and_sub(spec, 0u64)
+    if after + 1u64 < spec.len && spec[after] == ':' {
+        let op = spec[after + 1u64]
+        if op == '#' || op == '|' { return true }
+    }
+    false
+}
+
+/// Parses a raw Zsh parameter expression (`${+name}`, `${+arr[k]}`, `$+name`,
+/// `${(flags)name...}`, `${${...}}`, `${#${...}}`, `${arr:#pat}`, `${arr:|ex}`).
+pub fn parse_zsh_param_expr(raw: [u8]) -> Option<ZshParamExpr> {
+    if raw.len < 2u64 || raw[0u64] != '$' { return .None }
+    // Handle unbraced `$+name` / `$+arr[sub]`.
+    if raw[1u64] == '+' && raw.len >= 3u64 {
+        let body = raw[2u64..raw.len]
+        let (ne, ss, se, after) = zsh_scan_name_and_sub(body, 0u64)
+        if after != body.len { return .None }
+        return .Some(ZshParamExpr {
+            kind: .IsSet,
+            flags: osh.core.ByteStr.empty(),
+            name: osh.core.ByteStr.from_bytes(body[0u64..ne]),
+            subscript: osh.core.ByteStr.from_bytes(body[ss..se]),
+            arg: osh.core.ByteStr.empty(),
+            raw: osh.core.ByteStr.from_bytes(raw),
+        })
+    }
+    if raw[1u64] != '{' || raw[raw.len - 1u64] != '}' || raw.len < 4u64 {
+        return .None
+    }
+    let spec = raw[2u64..raw.len - 1u64]
+    let c0 = spec[0u64]
+    if c0 == '+' && spec.len >= 2u64 {
+        let body = spec[1u64..spec.len]
+        let (ne, ss, se, after) = zsh_scan_name_and_sub(body, 0u64)
+        if after != body.len { return .None }
+        return .Some(ZshParamExpr {
+            kind: .IsSet,
+            flags: osh.core.ByteStr.empty(),
+            name: osh.core.ByteStr.from_bytes(body[0u64..ne]),
+            subscript: osh.core.ByteStr.from_bytes(body[ss..se]),
+            arg: osh.core.ByteStr.empty(),
+            raw: osh.core.ByteStr.from_bytes(raw),
+        })
+    }
+    if c0 == '(' {
+        let close = match zsh_find_close_balanced(spec, 0u64, '(', ')') {
+            .Some(c) => c,
+            .None => return .None,
+        }
+        let flags = osh.core.ByteStr.from_bytes(spec[1u64..close])
+        let rest = spec[close + 1u64..spec.len]
+        let (ne, ss, se, after) = zsh_scan_name_and_sub(rest, 0u64)
+        return .Some(ZshParamExpr {
+            kind: .Flags,
+            flags,
+            name: osh.core.ByteStr.from_bytes(rest[0u64..ne]),
+            subscript: osh.core.ByteStr.from_bytes(rest[ss..se]),
+            arg: osh.core.ByteStr.from_bytes(rest[after..rest.len]),
+            raw: osh.core.ByteStr.from_bytes(raw),
+        })
+    }
+    if c0 == '$' && spec.len >= 2u64 && spec[1u64] == '{' {
+        return .Some(ZshParamExpr {
+            kind: .Nested,
+            flags: osh.core.ByteStr.empty(),
+            name: osh.core.ByteStr.empty(),
+            subscript: osh.core.ByteStr.empty(),
+            arg: osh.core.ByteStr.from_bytes(spec),
+            raw: osh.core.ByteStr.from_bytes(raw),
+        })
+    }
+    if c0 == '#' && spec.len >= 3u64 && spec[1u64] == '$' && spec[2u64] == '{' {
+        return .Some(ZshParamExpr {
+            kind: .LengthNested,
+            flags: osh.core.ByteStr.empty(),
+            name: osh.core.ByteStr.empty(),
+            subscript: osh.core.ByteStr.empty(),
+            arg: osh.core.ByteStr.from_bytes(spec[1u64..spec.len]),
+            raw: osh.core.ByteStr.from_bytes(raw),
+        })
+    }
+    let (ne, ss, se, after) = zsh_scan_name_and_sub(spec, 0u64)
+    if after + 1u64 < spec.len && spec[after] == ':' {
+        let op = spec[after + 1u64]
+        if op == '#' || op == '|' {
+            return .Some(ZshParamExpr {
+                kind: .Filter { exclude: op == '|' },
+                flags: osh.core.ByteStr.empty(),
+                name: osh.core.ByteStr.from_bytes(spec[0u64..ne]),
+                subscript: osh.core.ByteStr.from_bytes(spec[ss..se]),
+                arg: osh.core.ByteStr.from_bytes(spec[after + 2u64..spec.len]),
+                raw: osh.core.ByteStr.from_bytes(raw),
+            })
+        }
+    }
+    .None
+}
+
+/// Scans an unbraced `$+name` or `$+arr[sub]` starting at `i` (`s[i] == '$'`).
+priv fn try_match_dollar_plus(s: [u8], i: u64) -> Option<u64> {
+    if i + 2u64 >= s.len || s[i] != '$' || s[i + 1u64] != '+' { return .None }
+    if !zsh_is_ident_start(s[i + 2u64]) { return .None }
+    let j = i + 3u64
+    while j < s.len && zsh_is_ident_char(s[j]) { j += 1u64 }
+    if j < s.len && s[j] == '[' {
+        match find_matching_bracket(s, j) {
+            .Some(c) => return .Some(c + 1u64),
+            .None => return .Some(j),
+        }
+    }
+    .Some(j)
+}
+
+/// Rewrites unbraced Zsh `$+name` and `$+arr[sub]` (outside single quotes)
+/// to `${+name}` and `${+arr[sub]}` so both word and arithmetic parsers see
+/// a single unambiguous braced Zsh parameter expansion.
+pub fn normalize_zsh_plus_params(s: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    let in_dq = false
+    while i < s.len {
+        let ch = s[i]
+        if ch == '\\' && i + 1u64 < s.len {
+            out.push_byte(ch)
+            out.push_byte(s[i + 1u64])
+            i += 2u64
+            continue
+        }
+        if !in_dq && (ch == '\'' || (ch == '$' && i + 1u64 < s.len && s[i + 1u64] == '\'')) {
+            let end = zsh_scan_quoted_or_escape(s, i)
+            out.push_slice(s[i..end])
+            i = end
+            continue
+        }
+        if ch == '"' {
+            in_dq = !in_dq
+            out.push_byte(ch)
+            i += 1u64
+            continue
+        }
+        if ch == '$' {
+            if try_match_dollar_plus(s, i) is .Some(end) {
+                out.push_str("$${")
+                out.push_slice(s[i + 1u64..end])
+                out.push_byte('}')
+                i = end
+                continue
+            }
+        }
+        out.push_byte(ch)
+        i += 1u64
+    }
+    move out
+}

@@ -232,3 +232,161 @@ priv fn eval_int_opt(opt: Option<osh.core.ByteStr>, mut st: osh.state.ShellState
     match opt { .Some(o) => eval_cond_int(o.as_slice(), mut st), .None => 0i64 }
 }
 
+/// Converts a Zsh 1-based (or negative) indexed-array write subscript into internal 0-based storage.
+/// Returns `raw_idx` unchanged for Bash/POSIX and when `ksharrays` is enabled.
+pub fn adjust_zsh_write_index(st: osh.state.ShellState, name: osh.core.ByteStr, raw_idx: i64) -> i64 {
+    if !(st.core.options.dialect is .Zsh) || st.session.zsh.get_opt("ksharrays") { return raw_idx }
+    if raw_idx > 0i64 { return raw_idx - 1i64 }
+    if raw_idx < 0i64 {
+        let len: i64 = 0i64
+        for k in st.core.scopes.array_keys(name) {
+            if (try { std.num.parse_i64(k.to_str_lossy())? }).ok() is .Some(kv) && kv + 1i64 > len {
+                len = kv + 1i64
+            }
+        }
+        return len + raw_idx
+    }
+    0i64
+}
+
+/// Synchronizes Zsh tied scalar/array pairs (`path` <-> `PATH`, `fpath` <-> `FPATH`).
+pub fn sync_zsh_tied_var(name: osh.core.ByteStr, mut st: osh.state.ShellState) {
+    if !(st.core.options.dialect is .Zsh) { return }
+    if name.eq_str("path") || name.eq_str("fpath") {
+        let target = if name.eq_str("path") { "PATH" } else { "FPATH" }
+        let out = osh.core.ByteStr.empty()
+        let first = true
+        for k in st.core.scopes.array_keys(name) {
+            if (try { std.num.parse_i64(k.to_str_lossy())? }).ok() is .Some(idx) {
+                if st.core.scopes.get_indexed_elem(name, idx) is .Some(v) {
+                    if !first { out.push_byte(':') }
+                    out.push_other(v)
+                    first = false
+                }
+            }
+        }
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str(target), move out, name.eq_str("path"))? } catch { _ => () }
+    } else if name.eq_str("PATH") || name.eq_str("FPATH") {
+        let target = if name.eq_str("PATH") { "path" } else { "fpath" }
+        let items: Vec<osh.core.ByteStr> = []
+        if st.core.scopes.get_str(name.to_str_lossy()) is .Some(val) {
+            let bs = val.as_slice()
+            let s: u64 = 0u64
+            for i in 0..=bs.len {
+                if i == bs.len || bs[i] == ':' {
+                    items.push(osh.core.ByteStr.from_bytes(bs[s..i]))
+                    s = i + 1u64
+                }
+            }
+        }
+        let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str(target), items, false, false)? } catch { _ => () }
+    }
+}
+
+/// Evaluates Zsh `$+name` / `$+arr[k]` / `${+name}` / `${+arr[k]}` inside pure arithmetic expansion.
+/// Checks `commands` via `cmd_hash`, `aliases`, `functions`, `builtins`, `parameters`, `options`, and variables.
+pub fn expand_zsh_arith_plus(
+    raw: [u8],
+    mut i: u64,
+    st: osh.state.ShellState,
+    mut out: osh.core.ByteStr,
+) -> bool {
+    let braced = i + 1u64 < raw.len && raw[i + 1u64] == '{'
+    let p = if braced { i + 3u64 } else { i + 2u64 }
+    if p >= raw.len || !osh.core.is_name_start(raw[p]) { return false }
+    let ns = p
+    while p < raw.len && osh.core.is_name_cont(raw[p]) { p += 1u64 }
+    let name = osh.core.ByteStr.from_bytes(raw[ns..p])
+    let sub: Option<osh.core.ByteStr> = .None
+    if p < raw.len && raw[p] == '[' {
+        let ss = p + 1u64
+        while p < raw.len && raw[p] != ']' { p += 1u64 }
+        if p >= raw.len { return false }
+        sub = .Some(osh.core.ByteStr.from_bytes(raw[ss..p]))
+        p += 1u64
+    }
+    if braced {
+        if p >= raw.len || raw[p] != '}' { return false }
+        p += 1u64
+    }
+    let found = match sub {
+        .Some(k) => {
+            if name.eq_str("commands") { st.session.cmd_hash.get_view(k) is .Some(_) }
+            else if name.eq_str("aliases") { st.core.aliases.contains(k) }
+            else if name.eq_str("functions") { st.core.functions.contains(k) }
+            else if name.eq_str("builtins") { osh.builtins.lookup_builtin(k.as_slice()).is_some() }
+            else if name.eq_str("parameters") { st.core.scopes.lookup_cell(k).is_some() }
+            else if name.eq_str("options") { st.session.zsh.zsh_opts.get_view(osh.state.normalize_zsh_opt_name(k.as_slice())).is_some() }
+            else if st.core.scopes.lookup_cell(name) is .Some(c) && c.attrs.assoc { st.core.scopes.get_assoc_elem(name, k).is_some() }
+            else {
+                match (try { std.num.parse_i64(k.to_str_lossy())? }).ok() {
+                    .Some(iv) => st.core.scopes.get_indexed_elem(name, adjust_zsh_write_index(st, name, iv)).is_some(),
+                    .None => false,
+                }
+            }
+        },
+        .None => st.core.scopes.lookup_cell(name).is_some(),
+    }
+    out.push_byte(if found { '1' } else { '0' })
+    i = p
+    true
+}
+
+/// Applies Zsh 1-based indexed array element or slice splice (`a[1]=(42 43)`, `a[1,4]=(42 43)`).
+pub fn apply_zsh_array_splice(
+    u: osh.hir.HirUnit,
+    a: osh.hir.Assign,
+    sub_wid: osh.hir.WordId,
+    item_wids: Vec<osh.hir.WordId>,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let sub = expand_word_scalar(u, sub_wid, mut st) ?? return false
+    let sbs = sub.as_slice()
+    let comma: Option<u64> = sub.find_byte(',', 0u64)
+    let (s_raw, e_raw): (i64, i64) = match comma {
+        .Some(ci) => {
+            let p1 = eval_cond_int(sbs[0..ci], mut st)
+            let p2 = eval_cond_int(sbs[ci + 1u64..sbs.len], mut st)
+            (p1, p2)
+        },
+        .None => {
+            let p1 = eval_cond_int(sbs, mut st)
+            (p1, p1)
+        },
+    }
+    let old_len: i64 = 0i64
+    for k in st.core.scopes.array_keys(a.name) {
+        if (try { std.num.parse_i64(k.to_str_lossy())? }).ok() is .Some(kv) && kv + 1i64 > old_len {
+            old_len = kv + 1i64
+        }
+    }
+    let old: Vec<osh.core.ByteStr> = []
+    for i in 0i64..old_len {
+        old.push(st.core.scopes.get_indexed_elem(a.name, i) ?? osh.core.ByteStr.empty())
+    }
+    let lo = adjust_zsh_write_index(st, a.name, s_raw)
+    let hi = adjust_zsh_write_index(st, a.name, e_raw)
+    if lo < 0i64 { lo = 0i64 }
+    if hi < lo - 1i64 { hi = lo - 1i64 }
+    let out: Vec<osh.core.ByteStr> = []
+    let prefix_end = if lo < old_len { lo } else { old_len }
+    for i in 0i64..prefix_end { out.push(old[i.to_u64()].clone()) }
+    while out.len().to_i64() < lo { out.push(osh.core.ByteStr.empty()) }
+    for wid in item_wids {
+        let fs = expand_word_to_fields(u, wid, mut st) ?? return false
+        for f in fs { out.push(f.clone()) }
+    }
+    let suffix_start = hi + 1i64
+    if suffix_start < 0i64 { suffix_start = 0i64 }
+    for i in suffix_start..old_len { out.push(old[i.to_u64()].clone()) }
+    let _ = try { st.core.scopes.set_indexed_array(a.name.clone(), out, false, false)? } catch {
+        osh.state.VarError { name, msg } => {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${name}: ${msg}\n")
+            st.core.last_status = 1u8
+            return false
+        },
+    }
+    sync_zsh_tied_var(a.name, mut st)
+    true
+}
+

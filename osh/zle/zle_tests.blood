@@ -444,3 +444,130 @@ test "zle fd watch polling enforces stdin fairness error eviction and read_line_
     assert !contains_subseq(wout.as_slice(), "\x1b[2J")
     assert !contains_subseq(wout.as_slice(), "\x1b[H")
 }
+
+priv layer ZleMockFsOps: osh.sys.FsOps {
+    fn chdir(_path: [u8]) fails { osh.sys.SysError } {}
+    fn getcwd() -> osh.core.ByteStr fails { osh.sys.SysError } {
+        osh.core.ByteStr.from_str("/work")
+    }
+    fn stat(path: [u8]) -> osh.sys.FileStat fails { osh.sys.SysError } {
+        let is_d = path.len >= 3u64
+            && path[path.len - 3u64] == 'd'
+            && path[path.len - 2u64] == 'i'
+            && path[path.len - 1u64] == 'r'
+        let mode: u32 = if is_d { 0o040755u32 } else { 0o100755u32 }
+        osh.sys.FileStat { mode, size: 12i64, uid: 0u32, gid: 0u32, mtime_sec: 0i64 }
+    }
+    fn lstat(path: [u8]) -> osh.sys.FileStat fails { osh.sys.SysError } {
+        let mode: u32 = 0o100755u32
+        let _ = path.len
+        osh.sys.FileStat { mode, size: 12i64, uid: 0u32, gid: 0u32, mtime_sec: 0i64 }
+    }
+    fn access(path: [u8], _mode_mask: i32) -> bool {
+        // Pretend every entry except "notes.txt" is executable.
+        !(path.len >= 9u64 && path[path.len - 4u64] == '.' && path[path.len - 3u64] == 't')
+    }
+    fn readdir(path: [u8]) -> Vec<osh.core.ByteStr> fails { osh.sys.SysError } {
+        let _ = path.len
+        [
+            osh.core.ByteStr.from_str(".hidden"),
+            osh.core.ByteStr.from_str("sub_dir"),
+            osh.core.ByteStr.from_str("alpha"),
+            osh.core.ByteStr.from_str("alps"),
+            osh.core.ByteStr.from_str("notes.txt"),
+        ]
+    }
+    fn read_environ() -> Vec<osh.core.ByteStr> {
+        [osh.core.ByteStr.from_str("PATH=/bin")]
+    }
+}
+
+test "zle live filesystem and PATH command completion populates CompMenu" {
+    provide { ZleMockFsOps } {
+        assert lookup_path_from_environ().eq_str("/bin")
+
+        // Path completion hides dotfiles unless prefix starts with '.', appends '/' to dirs, sorts.
+        let p_items = complete_path_candidates(osh.core.ByteStr.from_str("").as_slice())
+        assert p_items.len() == 4u64
+        assert p_items[0u64].display.eq_str("alpha")
+        assert p_items[1u64].display.eq_str("alps")
+        assert p_items[2u64].display.eq_str("notes.txt")
+        assert p_items[3u64].display.eq_str("sub_dir/")
+        assert p_items[3u64].is_dir
+
+        let dot_items = complete_path_candidates(osh.core.ByteStr.from_str(".").as_slice())
+        assert dot_items.len() == 1u64
+        assert dot_items[0u64].display.eq_str(".hidden")
+
+        // Command completion merges builtins + executable PATH entries, skips non-exec notes.txt.
+        let builtins: Vec<osh.core.ByteStr> = [
+            osh.core.ByteStr.from_str("alias"),
+            osh.core.ByteStr.from_str("alpha"),
+        ]
+        let ed = ZleEditor.new(ZleConfig.default_for("% "))
+        ed.buf.insert_bytes(osh.core.ByteStr.from_str("al").as_slice())
+        let ok = ed.trigger_live_completion(osh.core.ByteStr.from_str("/bin").as_slice(), builtins)
+        assert ok
+        assert ed.menu.is_active()
+        let rows = ed.menu.render_rows(40u64)
+        assert rows.len() == 1u64
+        assert contains_subseq(rows[0u64].as_slice(), "alias")
+        assert contains_subseq(rows[0u64].as_slice(), "alpha")
+        assert contains_subseq(rows[0u64].as_slice(), "alps")
+        // Initial selection is 0 ("alias"); Right cycles to 1 ("alpha").
+        assert ed.buf.text_str().eq_str("alias")
+        assert ed.handle_key(.Right, 40u64) == .None
+        assert ed.buf.text_str().eq_str("alpha")
+    }
+}
+
+test "zle standard widgets and incremental reverse history search work inline" {
+    assert parse_zle_widget(osh.core.ByteStr.from_str("accept-line").as_slice()) == .AcceptLine
+    assert parse_zle_widget(osh.core.ByteStr.from_str("redisplay").as_slice()) == .Redisplay
+    assert parse_zle_widget(osh.core.ByteStr.from_str("clear-screen").as_slice()) == .ClearScreen
+    assert parse_zle_widget(osh.core.ByteStr.from_str("beginning-of-line").as_slice()) == .BeginningOfLine
+    assert parse_zle_widget(osh.core.ByteStr.from_str("end-of-line").as_slice()) == .EndOfLine
+    assert parse_zle_widget(osh.core.ByteStr.from_str("backward-kill-word").as_slice()) == .BackwardKillWord
+    assert parse_zle_widget(osh.core.ByteStr.from_str("history-incremental-search-backward").as_slice()) == .HistoryIncrementalSearchBackward
+
+    let ed = ZleEditor.new(ZleConfig.default_for("zsh% "))
+    ed.history.push(osh.core.ByteStr.from_str("git status"))
+    ed.history.push(osh.core.ByteStr.from_str("echo hi"))
+    ed.history.push(osh.core.ByteStr.from_str("git commit -m ok"))
+    ed.buf.set_text_and_cursor(osh.core.ByteStr.from_str("hello world").as_slice(), 11u64)
+
+    assert ed.invoke_widget(osh.core.ByteStr.from_str("beginning-of-line").as_slice()) == .Redisplay
+    assert ed.buf.cursor == 0u64
+    assert ed.invoke_widget(osh.core.ByteStr.from_str("end-of-line").as_slice()) == .Redisplay
+    assert ed.buf.cursor == 11u64
+    assert ed.invoke_widget(osh.core.ByteStr.from_str("backward-kill-word").as_slice()) == .Redisplay
+    assert ed.buf.text_str().eq_str("hello ")
+    assert ed.invoke_widget(osh.core.ByteStr.from_str("redisplay").as_slice()) == .Redisplay
+    assert ed.invoke_widget(osh.core.ByteStr.from_str("clear-screen").as_slice()) == .ClearScreen
+
+    // Explicit clear-screen helper emits ESC[2J ESC[H; redisplay never does.
+    let cleared = ed.renderer.build_clear_screen(ed.current_frame(40u64))
+    assert contains_subseq(cleared.view_of(), "\x1b[2J\x1b[H")
+    let inline_out = ed.renderer.build_redisplay(ed.current_frame(40u64))
+    assert !contains_subseq(inline_out.view_of(), "\x1b[2J")
+    assert !contains_subseq(inline_out.view_of(), "\x1b[H")
+
+    // Ctrl-R incremental reverse search: match newest "git ...", step to older, Esc restores.
+    assert ed.handle_key(.Ctrl('r'), 80u64) == .None
+    assert ed.search.active
+    assert ed.handle_key(.Char('g'), 80u64) == .None
+    assert ed.handle_key(.Char('i'), 80u64) == .None
+    assert ed.handle_key(.Char('t'), 80u64) == .None
+    assert ed.buf.text_str().eq_str("git commit -m ok")
+    assert contains_subseq(ed.current_frame(80u64).prompt.as_slice(), "reverse-i-search")
+    assert ed.handle_key(.Ctrl('r'), 80u64) == .None
+    assert ed.buf.text_str().eq_str("git status")
+    assert ed.handle_key(.Esc, 80u64) == .None
+    assert !ed.search.active
+    assert ed.buf.text_str().eq_str("hello ")
+
+    match ed.invoke_widget(osh.core.ByteStr.from_str("accept-line").as_slice()) {
+        .Submit(s) => assert s.eq_str("hello "),
+        _ => assert false,
+    }
+}

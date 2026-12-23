@@ -2,10 +2,11 @@
 """Live PTY smoke test for `osh.zle` interactive prompt rendering and editing.
 
 Verifies against `./osh-blood-release` (or `--shell <path>`):
-  1. Interactive prompt renders on a real PTY without emitting `\\x1b[2J` / `\\x1b[H`.
-  2. Line-editing keys (arrows, backspace, Ctrl-A, Ctrl-E, Ctrl-U) work inline.
-  3. Tab completion triggers cleanly without clearing the screen.
-  4. Clean session exit via `exit` / Ctrl-D.
+  1. Runs `zsh -f -i` (with `OSH_NO_RCS=1`) so user rc files never block CI.
+  2. Interactive prompt renders on a real PTY without emitting `\\x1b[2J` / `\\x1b[H`.
+  3. Line-editing keys (arrows, backspace, Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-L inline redisplay).
+  4. Tab completion triggers cleanly without clearing the screen.
+  5. Clean session exit via `exit`.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import select
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 
@@ -67,71 +69,79 @@ def wait_for_bytes(fd: int, needle: bytes, timeout: float = 2.0) -> bytes:
 
 
 def run_pty_zle_check(shell_path: str, mode: str) -> tuple[bool, str]:
-    master, slave = pty.openpty()
-    set_winsize(slave, 24, 80)
-    env = os.environ.copy()
-    env["TERM"] = "xterm-256color"
-    env["PS1"] = "ZLE> "
-    env["HOME"] = "/tmp"
-    proc = subprocess.Popen(
-        [shell_path, mode, "-i"],
-        stdin=slave,
-        stdout=slave,
-        stderr=slave,
-        env=env,
-        start_new_session=True,
-        close_fds=True,
-    )
-    os.close(slave)
-    transcript = bytearray()
-    try:
-        out0 = wait_for_bytes(master, b"ZLE>", timeout=3.0)
-        transcript.extend(out0)
-        if not out0:
-            return False, "prompt did not render on PTY"
+    with tempfile.TemporaryDirectory(prefix="osh-pty-zle-") as tmpdir:
+        for name in ("alpha_one", "alpha_two", "beta_item"):
+            with open(os.path.join(tmpdir, name), "w", encoding="utf-8") as fh:
+                fh.write("x\n")
 
-        # 1. Arrow-left edit: type `echo helo`, left, `l`, Ctrl-E, ` ok`, Enter
-        os.write(master, b"echo helo\x1b[Dl\x05 ok\r")
-        out1 = wait_for_bytes(master, b"hello ok", timeout=2.0)
-        transcript.extend(out1)
-        if b"hello ok" not in out1:
-            return False, f"arrow/Ctrl-E edit failed: got {out1!r}"
-
-        # 2. Backspace + Ctrl-U + echo after
-        os.write(master, b"junk\x08\x15echo after\r")
-        out2 = wait_for_bytes(master, b"after", timeout=2.0)
-        transcript.extend(out2)
-        if b"after" not in out2:
-            return False, f"backspace/Ctrl-U edit failed: got {out2!r}"
-
-        # 3. Ctrl-A + Ctrl-E sanity + Tab completion trigger (must not clear screen)
-        os.write(master, b"echo tab\t\x01\x05\r")
-        out3 = read_until_quiet(master, timeout=1.0, quiet=0.2)
-        transcript.extend(out3)
-
-        # 4. Clean exit
-        os.write(master, b"exit\r")
-        out4 = read_until_quiet(master, timeout=1.0, quiet=0.2)
-        transcript.extend(out4)
+        master, slave = pty.openpty()
+        set_winsize(slave, 24, 80)
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        env["PS1"] = "ZLE> "
+        env["HOME"] = tmpdir
+        env["OSH_NO_RCS"] = "1"
+        args = [os.path.abspath(shell_path), mode, "-f", "-i"] if mode == "zsh" else [os.path.abspath(shell_path), mode, "-i"]
+        proc = subprocess.Popen(
+            args,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            cwd=tmpdir,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        os.close(slave)
+        transcript = bytearray()
         try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=1.0)
-            return False, "shell did not exit cleanly after exit"
+            out0 = wait_for_bytes(master, b"ZLE>", timeout=3.0)
+            transcript.extend(out0)
+            if not out0:
+                return False, "prompt did not render on PTY"
 
-        raw = bytes(transcript)
-        if b"\x1b[2J" in raw or b"\x1b[H" in raw:
-            return False, "inline redisplay emitted forbidden clear-screen ESC[2J/ESC[H"
-        return True, "ok (prompt, arrows, ctrl-a/e/u, backspace, tab, inline no-clear)"
-    finally:
-        try:
-            os.close(master)
-        except OSError:
-            pass
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=1.0)
+            # 1. Arrow-left edit: type `echo helo`, left, `l`, Ctrl-E, ` ok`, Enter
+            os.write(master, b"echo helo\x1b[Dl\x05 ok\r")
+            out1 = wait_for_bytes(master, b"hello ok", timeout=2.0)
+            transcript.extend(out1)
+            if b"hello ok" not in out1:
+                return False, f"arrow/Ctrl-E edit failed: got {out1!r}"
+
+            # 2. Backspace + Ctrl-U + Ctrl-L inline redisplay + echo after
+            os.write(master, b"junk\x08\x15echo after\x0c\r")
+            out2 = wait_for_bytes(master, b"after", timeout=2.0)
+            transcript.extend(out2)
+            if b"after" not in out2:
+                return False, f"backspace/Ctrl-U/Ctrl-L edit failed: got {out2!r}"
+
+            # 3. Ctrl-A + Ctrl-E + Tab completion trigger (must not clear screen)
+            os.write(master, b"echo al\t\x1b[B\x01\x05\r")
+            out3 = read_until_quiet(master, timeout=1.0, quiet=0.2)
+            transcript.extend(out3)
+
+            # 4. Clean exit
+            os.write(master, b"exit\r")
+            out4 = read_until_quiet(master, timeout=1.0, quiet=0.2)
+            transcript.extend(out4)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+                return False, "shell did not exit cleanly after exit"
+
+            raw = bytes(transcript)
+            if b"\x1b[2J" in raw or b"\x1b[H" in raw:
+                return False, "inline redisplay emitted forbidden clear-screen ESC[2J/ESC[H"
+            return True, "ok (prompt, arrows, ctrl-a/e/u/l, backspace, tab, inline no-clear)"
+        finally:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=1.0)
 
 
 def main() -> int:

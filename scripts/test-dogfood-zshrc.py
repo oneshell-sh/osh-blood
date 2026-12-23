@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Interactive PTY dogfood dry-run for `osh-blood zsh -i` against ~/.zshenv + ~/.zshrc.
+"""Dogfood verification for `osh-blood zsh` against ~/.zshenv + ~/.zshrc.
 
-Runs with a strict timeout, measures startup latency, and reports only
-sanitized diagnostic categories/line snippets (never dumps raw environment
-values or potential secrets). Never touches `/home/xus/.local/bin/osh`.
+Runs two sanitized checks with strict timeouts (never prints raw env values or
+potential secrets, and never touches `/home/xus/.local/bin/osh`):
+  (a) Non-interactive `source ~/.zshenv && source ~/.zshrc`: exit rc, stderr
+      error line count, elapsed ms, and sanitized blocker snippets.
+  (b) Real interactive PTY `zsh -i` startup with sentinel command
+      `echo __OSH_DOGFOOD_OK__` and `/proc/<pid>/stat` foreground `tpgid` check.
 """
 
 import argparse
@@ -22,6 +25,9 @@ SECRET_RE = re.compile(
 )
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=")
+BLOCKER_RE = re.compile(
+    r"(?i)(error|not found|invalid|unsupported|syntax|unexpected|unknown|failed|cannot|no such)"
+)
 
 
 def sanitize_line(line: str) -> str:
@@ -30,7 +36,6 @@ def sanitize_line(line: str) -> str:
         return ""
     if SECRET_RE.search(clean):
         return "[redacted sensitive line]"
-    # Avoid leaking raw env assignments (VAR=value) if echoed during startup.
     if ASSIGN_RE.match(clean):
         name = clean.split("=", 1)[0].strip()
         return f"{name}=[redacted]"
@@ -39,24 +44,33 @@ def sanitize_line(line: str) -> str:
     return clean
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--shell", default="./osh-blood-release")
-    parser.add_argument("--timeout", type=float, default=10.0)
-    parser.add_argument("--source-rc", action="store_true", help="Explicitly source ~/.zshenv and ~/.zshrc if startup does not auto-source them")
-    args = parser.parse_args()
+def read_tpgid(pid: int) -> int:
+    if not os.path.exists(f"/proc/{pid}/stat"):
+        return -1
+    with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+        data = f.read()
+    rest = data.rsplit(")", 1)[1].split()
+    return int(rest[5])
 
-    shell_path = os.path.abspath(args.shell)
-    if not os.path.exists(shell_path):
-        print(f"ERR: shell binary not found: {shell_path}", file=sys.stderr)
-        return 2
 
-    home = os.path.expanduser("~")
-    has_zshenv = os.path.exists(os.path.join(home, ".zshenv"))
-    has_zshrc = os.path.exists(os.path.join(home, ".zshrc"))
+def collect_blockers(text: str, limit: int = 12) -> list[str]:
+    out = []
+    seen = set()
+    for raw in text.splitlines():
+        if not BLOCKER_RE.search(raw):
+            continue
+        s = sanitize_line(raw)
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+        if len(out) >= limit:
+            break
+    return out
 
-    # Use a minimal sanitized env preserving only non-secret shell basics.
-    env = {
+
+def make_env(shell_path: str, home: str) -> dict[str, str]:
+    return {
         "HOME": home,
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "TERM": os.environ.get("TERM", "xterm-256color"),
@@ -64,42 +78,85 @@ def main() -> int:
         "SHELL": shell_path,
     }
 
+
+def check_source_rc(shell_path: str, home: str, timeout: float) -> None:
+    has_zshenv = os.path.exists(os.path.join(home, ".zshenv"))
+    has_zshrc = os.path.exists(os.path.join(home, ".zshrc"))
+    cmd = (
+        '[ -f "$HOME/.zshenv" ] && source "$HOME/.zshenv"; '
+        '[ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc"'
+    )
+    t0 = time.monotonic()
+    timed_out = False
+    rc = -1
+    stderr_text = ""
+    try:
+        res = subprocess.run(
+            [shell_path, "zsh", "-f", "-c", cmd],
+            env=make_env(shell_path, home),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+        rc = res.returncode
+        stderr_text = res.stderr.decode("utf-8", errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        if exc.stderr:
+            stderr_text = exc.stderr.decode("utf-8", errors="replace")
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    stderr_lines = [l for l in stderr_text.splitlines() if l.strip()]
+    blockers = collect_blockers(stderr_text)
+    print(
+        f"dogfood-source-rc: zshenv={has_zshenv} zshrc={has_zshrc} "
+        f"timed_out={timed_out} rc={rc} elapsed_ms={elapsed_ms:.1f} "
+        f"stderr_lines={len(stderr_lines)} unique_blockers={len(blockers)}"
+    )
+    for i, b in enumerate(blockers, 1):
+        print(f"  source_blocker[{i}]: {b}")
+
+
+def check_interactive_pty(shell_path: str, home: str, timeout: float, no_rcs: bool) -> None:
     master_fd, slave_fd = pty.openpty()
     proc = None
     t0 = time.monotonic()
     buf = bytearray()
     timed_out = False
-    prompt_ready = False
-    marker = b"DOGFOOD_OK"
-    marker_sent = False
+    sentinel_ok = False
+    sentinel_sent = False
+    tpgid_ok = False
+    idle_tpgid = -1
+    shell_pid = -1
+    sentinel = b"__OSH_DOGFOOD_OK__"
+    argv = [shell_path, "zsh", "-f", "-i"] if no_rcs else [shell_path, "zsh", "-i"]
     try:
         def preexec() -> None:
             os.setsid()
             fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
 
         proc = subprocess.Popen(
-            [shell_path, "zsh", "-i"],
+            argv,
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
-            env=env,
+            env=make_env(shell_path, home),
             close_fds=True,
             preexec_fn=preexec,
         )
         os.close(slave_fd)
         slave_fd = -1
+        shell_pid = proc.pid
 
-        deadline = t0 + args.timeout
+        deadline = t0 + timeout
         while time.monotonic() < deadline:
-            if not marker_sent and (time.monotonic() - t0) >= 0.4:
+            if not sentinel_sent and (time.monotonic() - t0) >= 0.4:
+                idle_tpgid = read_tpgid(shell_pid)
+                tpgid_ok = (idle_tpgid == shell_pid) or (idle_tpgid == -1)
                 try:
-                    cmd = b""
-                    if args.source_rc:
-                        cmd = b'[ -f "$HOME/.zshenv" ] && source "$HOME/.zshenv"; [ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc"; echo DOGFOOD"_"OK; exit\n'
-                    else:
-                        cmd = b'echo DOGFOOD"_"OK; exit\n'
-                    os.write(master_fd, cmd)
-                    marker_sent = True
+                    os.write(master_fd, b'echo __OSH_DOGFOOD"_"OK__; exit\n')
+                    sentinel_sent = True
                 except OSError:
                     break
             rlist, _, _ = select.select([master_fd], [], [], 0.1)
@@ -111,8 +168,8 @@ def main() -> int:
                 if not chunk:
                     break
                 buf.extend(chunk)
-                if marker in buf:
-                    prompt_ready = True
+                if sentinel in buf:
+                    sentinel_ok = True
             if proc.poll() is not None:
                 break
 
@@ -134,32 +191,32 @@ def main() -> int:
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     rc = proc.returncode if proc is not None else -1
     text = bytes(buf).decode("utf-8", errors="replace")
-
-    # Classify exact first blockers (error/warning/unsupported lines only).
-    blocker_re = re.compile(
-        r"(?i)(error|not found|invalid|unsupported|syntax|unexpected|unknown|failed|cannot|no such)"
-    )
-    blockers = []
-    seen = set()
-    for raw in text.splitlines():
-        if not blocker_re.search(raw):
-            continue
-        s = sanitize_line(raw)
-        if not s or s in seen:
-            continue
-        seen.add(s)
-        blockers.append(s)
-        if len(blockers) >= 12:
-            break
-
+    blockers = collect_blockers(text)
+    label = "dogfood-pty-norcs" if no_rcs else "dogfood-pty-zshrc"
     print(
-        f"dogfood-zshrc: zshenv={has_zshenv} zshrc={has_zshrc} "
-        f"prompt_ready={prompt_ready} timed_out={timed_out} "
-        f"rc={rc} elapsed_ms={elapsed_ms:.1f} raw_bytes={len(buf)} "
-        f"unique_blockers={len(blockers)}"
+        f"{label}: sentinel_ok={sentinel_ok} tpgid_ok={tpgid_ok} "
+        f"idle_tpgid={idle_tpgid} shell_pid={shell_pid} "
+        f"timed_out={timed_out} rc={rc} elapsed_ms={elapsed_ms:.1f} "
+        f"raw_bytes={len(buf)} unique_blockers={len(blockers)}"
     )
     for i, b in enumerate(blockers, 1):
-        print(f"  blocker[{i}]: {b}")
+        print(f"  pty_blocker[{i}]: {b}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--shell", default="./osh-blood-release")
+    parser.add_argument("--timeout", type=float, default=10.0)
+    args = parser.parse_args()
+
+    shell_path = os.path.abspath(args.shell)
+    if not os.path.exists(shell_path):
+        print(f"ERR: shell binary not found: {shell_path}", file=sys.stderr)
+        return 2
+    home = os.path.expanduser("~")
+    check_source_rc(shell_path, home, args.timeout)
+    check_interactive_pty(shell_path, home, args.timeout, no_rcs=True)
+    check_interactive_pty(shell_path, home, args.timeout, no_rcs=False)
     return 0
 
 

@@ -1094,3 +1094,99 @@ int32_t osh_sys_lstat_ext(
 #endif
     return 0;
 }
+
+/* Multi-fd read/write/except poll backing `zsh/zselect`.
+ * Bitmask values: 1 = read (POLLIN), 2 = write (POLLOUT),
+ * 4 = except/error/hup (POLLPRI | POLLERR | POLLHUP | POLLNVAL). */
+int32_t osh_sys_poll_rwe(
+    const uint8_t *fds_le, uint64_t fds_len,
+    const uint8_t *events_mask, uint64_t events_len,
+    int32_t timeout_ms,
+    uint8_t *out_revents, uint64_t out_cap,
+    uint64_t *out_ready_count
+) {
+    if (out_ready_count == NULL) return EINVAL;
+    *out_ready_count = 0;
+    if ((fds_len % 4) != 0) return EINVAL;
+    uint64_t count = fds_len / 4;
+    if (events_len < count) return EINVAL;
+    if (count == 0) {
+        if (timeout_ms > 0) {
+            int rc;
+            for (;;) {
+                rc = poll(NULL, 0, timeout_ms);
+                if (rc < 0 && errno == EINTR) {
+                    if (atomic_load_explicit(&g_pending_signals, memory_order_acquire) != 0) {
+                        return EINTR;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (rc < 0) return errno;
+        }
+        return 0;
+    }
+    if (fds_le == NULL || events_mask == NULL || out_revents == NULL || out_cap < count) {
+        return EINVAL;
+    }
+    memset(out_revents, 0, (size_t)count);
+
+    struct pollfd stack_pfds[64];
+    struct pollfd *pfds = stack_pfds;
+    int heap_alloc = 0;
+    if (count > 64) {
+        pfds = (struct pollfd *)calloc((size_t)count, sizeof(struct pollfd));
+        if (pfds == NULL) return ENOMEM;
+        heap_alloc = 1;
+    }
+
+    for (uint64_t i = 0; i < count; ++i) {
+        uint32_t raw = (uint32_t)fds_le[i * 4]
+            | ((uint32_t)fds_le[i * 4 + 1] << 8)
+            | ((uint32_t)fds_le[i * 4 + 2] << 16)
+            | ((uint32_t)fds_le[i * 4 + 3] << 24);
+        int32_t fd = 0;
+        memcpy(&fd, &raw, sizeof(fd));
+        short ev = 0;
+        if (events_mask[i] & 1) ev |= POLLIN;
+        if (events_mask[i] & 2) ev |= POLLOUT;
+        if (events_mask[i] & 4) ev |= POLLPRI;
+        pfds[i].fd = (int)fd;
+        pfds[i].events = ev;
+        pfds[i].revents = 0;
+    }
+
+    int rc;
+    for (;;) {
+        rc = poll(pfds, (nfds_t)count, timeout_ms);
+        if (rc < 0 && errno == EINTR) {
+            if (atomic_load_explicit(&g_pending_signals, memory_order_acquire) != 0) {
+                if (heap_alloc) free(pfds);
+                return EINTR;
+            }
+            continue;
+        }
+        break;
+    }
+    if (rc < 0) {
+        int err = errno;
+        if (heap_alloc) free(pfds);
+        return err;
+    }
+
+    uint64_t ready_count = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        short rev = pfds[i].revents;
+        uint8_t flags = 0;
+        if (rev & (POLLIN | POLLHUP)) flags |= (events_mask[i] & 1) ? 1 : 0;
+        if (rev & POLLOUT) flags |= (events_mask[i] & 2) ? 2 : 0;
+        if (rev & (POLLPRI | POLLERR | POLLNVAL)) flags |= 4;
+        if ((rev & POLLHUP) && !(events_mask[i] & 1)) flags |= 4;
+        out_revents[i] = flags;
+        if (flags != 0) ++ready_count;
+    }
+    *out_ready_count = ready_count;
+    if (heap_alloc) free(pfds);
+    return 0;
+}

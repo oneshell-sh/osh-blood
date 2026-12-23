@@ -52,8 +52,8 @@ pub fn zsh_module_known(name: [u8]) -> bool {
     s == "zsh/mathfunc"
 }
 
-/// Applies module-load side effects for `zmodload` (e.g. default keymaps or terminfo/parameter tables).
-pub fn zsh_module_on_load(name: [u8], mut st: osh.state.ShellState) {
+/// Applies module-load side effects for `zmodload` (keymaps, `terminfo`, `sysparams`, `parameters`).
+pub fn zsh_module_on_load(name: [u8], mut st: osh.state.ShellState) needs { osh.sys.ProcessOps } {
     let s = std.text.from_utf8_lossy(name)
     if s == "zsh/zle" {
         let km_names = ["main", "emacs", "viins", "vicmd"]
@@ -75,6 +75,19 @@ pub fn zsh_module_on_load(name: [u8], mut st: osh.state.ShellState) {
                 attrs: osh.state.VarAttrs { is_set: true, assoc: true },
                 indexed_elems: .None,
                 assoc_elems: .Some(move m),
+            })
+        }
+    } else if s == "zsh/system" {
+        let spn = osh.core.ByteStr.from_str("sysparams")
+        if st.core.scopes.lookup_cell_raw(spn).is_none() {
+            let m: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+            m.insert(osh.core.ByteStr.from_str("uid"), zm_u64_bs(osh.sys.ProcessOps.getuid().to_u64()))
+            m.insert(osh.core.ByteStr.from_str("euid"), zm_u64_bs(osh.sys.ProcessOps.geteuid().to_u64()))
+            m.insert(osh.core.ByteStr.from_str("pid"), zm_i64_bs(osh.sys.ProcessOps.getpid().to_i64()))
+            m.insert(osh.core.ByteStr.from_str("ppid"), zm_i64_bs(osh.sys.ProcessOps.getppid().to_i64()))
+            st.core.scopes.frames[0].vars.insert(spn, osh.state.VarCell {
+                value: osh.core.ByteStr.empty(), attrs: osh.state.VarAttrs { is_set: true, assoc: true },
+                indexed_elems: .None, assoc_elems: .Some(move m),
             })
         }
     } else if s == "zsh/parameter" {
@@ -99,6 +112,14 @@ pub fn builtin_strftime(
     args: Vec<osh.core.ByteStr>,
     mut st: osh.state.ShellState,
 ) -> u8 needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    builtin_strftime_at(args, mut st, osh.sys.ProcessOps.clock_realtime_us().sec)
+}
+
+fn builtin_strftime_at(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+    now_sec: i64,
+) -> u8 needs { osh.sys.FdIo } {
     let target_var: Option<osh.core.ByteStr> = .None
     let idx: u64 = 0u64
     while idx < args.len() {
@@ -135,7 +156,7 @@ pub fn builtin_strftime(
             },
         }
     } else {
-        osh.sys.ProcessOps.clock_realtime_us().sec
+        now_sec
     }
     let tz_str = match st.core.scopes.get_str("TZ") { .Some(v) => v.to_str_lossy(), .None => "" }
     let formatted = format_printf_time(fmt, epoch, tz_str)
@@ -169,25 +190,26 @@ priv fn zstat_symbolic_mode(mode: u32) -> osh.core.ByteStr {
     out
 }
 
-priv fn zstat_field_val(fs: osh.sys.FileStat, field: str, symbolic: bool) -> Option<osh.core.ByteStr> {
+priv fn zstat_info_field_val(fs: osh.sys.ZstatInfo, field: str, symbolic: bool) -> Option<osh.core.ByteStr> {
     match field {
         "device" => .Some(zm_u64_bs(fs.dev)),
         "inode" => .Some(zm_u64_bs(fs.ino)),
         "mode" => .Some(if symbolic { zstat_symbolic_mode(fs.mode) } else { zm_octal_bs(fs.mode) }),
+        "nlink" => .Some(zm_u64_bs(fs.nlink)),
         "uid" => .Some(zm_u64_bs(fs.uid.to_u64())),
         "gid" => .Some(zm_u64_bs(fs.gid.to_u64())),
         "size" => .Some(zm_i64_bs(fs.size)),
         "atime" => .Some(zm_i64_bs(fs.atime_sec)),
         "mtime" => .Some(zm_i64_bs(fs.mtime_sec)),
-        "ctime" => .Some(zm_i64_bs(fs.mtime_sec)),
+        "ctime" => .Some(zm_i64_bs(fs.ctime_sec)),
         _ => .None,
     }
 }
 
-priv fn zstat_emit_kv(mut map: Map<osh.core.ByteStr, osh.core.ByteStr>, fs: osh.sys.FileStat, symbolic: bool) {
-    let names = ["device", "inode", "mode", "uid", "gid", "size", "atime", "mtime", "ctime"]
+priv fn zstat_emit_kv(mut map: Map<osh.core.ByteStr, osh.core.ByteStr>, fs: osh.sys.ZstatInfo, symbolic: bool) {
+    let names = ["device", "inode", "mode", "nlink", "uid", "gid", "size", "atime", "mtime", "ctime"]
     for fn_name in names {
-        if zstat_field_val(fs, fn_name, symbolic) is .Some(v) {
+        if zstat_info_field_val(fs, fn_name, symbolic) is .Some(v) {
             map.insert(osh.core.ByteStr.from_str(fn_name), move v)
         }
     }
@@ -251,31 +273,31 @@ pub fn builtin_zstat(
     let rc: u8 = 0u8
     while idx < args.len() {
         let path = args[idx]
-        let st_res: Result<osh.sys.FileStat, osh.sys.SysError> = if follow {
-            try { .Ok(osh.sys.FsOps.stat(path.as_slice())?) } catch { e => .Err(e) }
+        let st_res: Result<osh.sys.ZstatInfo, osh.sys.SysError> = if follow {
+            try { .Ok(zstat_from_filestat(osh.sys.FsOps.stat(path.as_slice())?)) } catch { e => .Err(e) }
         } else {
-            try { .Ok(osh.sys.FsOps.lstat(path.as_slice())?) } catch { e => .Err(e) }
+            try { .Ok(zstat_from_filestat(osh.sys.FsOps.lstat(path.as_slice())?)) } catch { e => .Err(e) }
         }
         match st_res {
             .Ok(fs) => {
                 if !field.is_empty() {
-                    let v = zstat_field_val(fs, field, symbolic) ?? osh.core.ByteStr.empty()
+                    let v = zstat_info_field_val(fs, field, symbolic) ?? osh.core.ByteStr.empty()
                     if arr_var.is_some() { arr_map.insert(arr_i, move v); arr_i += 1u64 }
                     else { out.push_other(v); out.push_byte('\n') }
                 } else if hash_var.is_some() {
                     zstat_emit_kv(mut hash_map, fs, symbolic)
                 } else if arr_var.is_some() {
-                    let names = ["device", "inode", "mode", "uid", "gid", "size", "atime", "mtime", "ctime"]
+                    let names = ["device", "inode", "mode", "nlink", "uid", "gid", "size", "atime", "mtime", "ctime"]
                     for fn_name in names {
-                        if zstat_field_val(fs, fn_name, symbolic) is .Some(v) {
+                        if zstat_info_field_val(fs, fn_name, symbolic) is .Some(v) {
                             arr_map.insert(arr_i, move v)
                             arr_i += 1u64
                         }
                     }
                 } else {
-                    let names = ["device", "inode", "mode", "uid", "gid", "size", "atime", "mtime", "ctime"]
+                    let names = ["device", "inode", "mode", "nlink", "uid", "gid", "size", "atime", "mtime", "ctime"]
                     for fn_name in names {
-                        if zstat_field_val(fs, fn_name, symbolic) is .Some(v) {
+                        if zstat_info_field_val(fs, fn_name, symbolic) is .Some(v) {
                             out.push_str(fn_name); out.push_byte('\t'); out.push_other(v); out.push_byte('\n')
                         }
                     }
