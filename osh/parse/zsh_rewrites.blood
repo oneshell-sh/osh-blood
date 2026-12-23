@@ -1,0 +1,397 @@
+namespace osh.parse
+
+/// Skips balanced `[...]` character class starting at `i` (`s[i] == '['`),
+/// respecting backslash escapes and ANSI-C `$'...'` quotes inside brackets.
+priv fn zsh_skip_bracket_class(s: [u8], i: u64) -> Option<u64> {
+    if i >= s.len || s[i] != '[' { return .None }
+    let j = i + 1u64
+    if j < s.len && (s[j] == '!' || s[j] == '^') { j += 1u64 }
+    if j < s.len && s[j] == ']' { j += 1u64 }
+    while j < s.len {
+        let c = s[j]
+        if c == '\\' && j + 1u64 < s.len { j += 2u64; continue }
+        if c == '$' && j + 1u64 < s.len && s[j + 1u64] == '\'' {
+            j = zsh_scan_quoted_or_escape(s, j); continue
+        }
+        if c == '\'' || c == '"' {
+            j = zsh_scan_quoted_or_escape(s, j); continue
+        }
+        if c == '[' && j + 1u64 < s.len && s[j + 1u64] == ':' {
+            j += 2u64
+            while j + 1u64 < s.len && !(s[j] == ':' && s[j + 1u64] == ']') { j += 1u64 }
+            if j + 1u64 < s.len { j += 2u64 }
+            continue
+        }
+        if c == ']' { return .Some(j + 1u64) }
+        j += 1u64
+    }
+    .None
+}
+
+/// Scans a balanced `(...)` Zsh glob group inside `[[ ... ]]` RHS, properly
+/// skipping `[ ... ]` classes (which may contain spaces or `|`), quotes, and
+/// nested `(...)` groups.
+pub fn zsh_find_cond_group_end(s: [u8], open_idx: u64) -> Option<u64> {
+    if open_idx >= s.len || s[open_idx] != '(' { return .None }
+    let depth: u32 = 0u32
+    let i = open_idx
+    while i < s.len {
+        let ch = s[i]
+        if ch == '\\' || ch == '\'' || ch == '"' || (ch == '$' && i + 1u64 < s.len && s[i + 1u64] == '\'') {
+            i = zsh_scan_quoted_or_escape(s, i); continue
+        }
+        if ch == '[' {
+            if zsh_skip_bracket_class(s, i) is .Some(after) {
+                i = after; continue
+            }
+            i += 1u64; continue
+        }
+        if ch == '(' { depth += 1u32; i += 1u64; continue }
+        if ch == ')' {
+            if depth == 0u32 { return .None }
+            depth -= 1u32
+            if depth == 0u32 { return .Some(i) }
+            i += 1u64; continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Lowers an unquoted `(...)` glob group on the RHS of `=`/`==`/`!=` inside
+/// Zsh `[[ ... ]]`. Strips `(#b)`/`(#s)`/etc. flags, turns simple `(a|b)` into
+/// `@(a|b)`, turns simple `(pat)` into `pat`, and quotes complex nested groups
+/// (e.g. `(''([ $'\t']|[\\]$'\n')#)`) so `parse_cond_rhs` never errors.
+pub fn zsh_lower_cond_rhs_group(s: [u8], i: u64, mut out: osh.core.ByteStr) -> Option<u64> {
+    if i >= s.len || s[i] != '(' { return .None }
+    if i + 1u64 < s.len && s[i + 1u64] == '#' {
+        if zsh_find_cond_group_end(s, i) is .Some(close) {
+            return .Some(close + 1u64)
+        }
+    }
+    let close = match zsh_find_cond_group_end(s, i) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let inner = s[i + 1u64..close]
+    let has_pipe = false
+    let has_complex = false
+    let g: u64 = 0u64
+    while g < inner.len {
+        let b = inner[g]
+        if b == ';' || b == '\n' { return .None }
+        if b == '|' { has_pipe = true }
+        if b == '(' || b == ')' || b == '[' || b == ']' || b == ' ' || b == '\t' ||
+           b == '\'' || b == '"' || b == '\\' || b == '<' || b == '>' ||
+           b == '&' || b == '!' || b == '?' || b == '$' || b == '`' ||
+           b == '#' || b == '~' {
+            has_complex = true
+        }
+        g += 1u64
+    }
+    if has_complex {
+        // Emit as a single-quoted literal pattern chunk (escaping `'`).
+        out.push_byte('\'')
+        let k: u64 = i
+        while k <= close {
+            if s[k] == '\'' { out.push_str("'\\''") } else { out.push_byte(s[k]) }
+            k += 1u64
+        }
+        out.push_byte('\'')
+    } else if has_pipe {
+        out.push_byte('@')
+        out.push_slice(s[i..close + 1u64])
+    } else {
+        out.push_slice(inner)
+    }
+    .Some(close + 1u64)
+}
+
+/// Checks whether `line` (starting at `i`, right after whitespace at start of
+/// a `case` arm) matches Zsh `<->)` numeric-range pattern or `(a|b)suf)` group
+/// pattern, and rewrites it to POSIX/Bash `case`-arm syntax.
+pub fn try_rewrite_zsh_case_arm(s: [u8], i: u64, mut out: osh.core.ByteStr) -> Option<u64> {
+    if i >= s.len { return .None }
+    // Form 1: `<->)` -> `[0-9]*)` (`termsupport.zsh:72`)
+    if i + 3u64 < s.len && s[i] == '<' && s[i + 1u64] == '-' && s[i + 2u64] == '>' && s[i + 3u64] == ')' {
+        out.push_str("[0-9]*)")
+        return .Some(i + 4u64)
+    }
+    // Form 2: `(p1|p2)suf)` -> `p1suf|p2suf)` (`theme-and-appearance.zsh:63`)
+    if s[i] == '(' {
+        let close = match zsh_find_cond_group_end(s, i) {
+            .Some(c) => c,
+            .None => return .None,
+        }
+        let suf_start = close + 1u64
+        let suf_end = suf_start
+        while suf_end < s.len && s[suf_end] != ')' && s[suf_end] != '\n' &&
+              s[suf_end] != ';' && !zsh_is_ws(s[suf_end]) {
+            suf_end += 1u64
+        }
+        if suf_end > suf_start && suf_end < s.len && s[suf_end] == ')' {
+            let inner = s[i + 1u64..close]
+            let suf = s[suf_start..suf_end]
+            let has_pipe = false
+            let ps: u64 = 0u64
+            let k: u64 = 0u64
+            while k < inner.len {
+                if inner[k] == '|' {
+                    if has_pipe { out.push_byte('|') }
+                    out.push_slice(inner[ps..k])
+                    out.push_slice(suf)
+                    has_pipe = true
+                    ps = k + 1u64
+                }
+                k += 1u64
+            }
+            if has_pipe {
+                out.push_byte('|')
+                out.push_slice(inner[ps..inner.len])
+                out.push_slice(suf)
+                out.push_byte(')')
+                return .Some(suf_end + 1u64)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `s[i..]` is an all-ASCII-digit positive integer (e.g. `1`, `2`, `3`).
+pub fn zsh_is_pos_digits(s: [u8]) -> bool {
+    if s.len == 0u64 || s[0u64] == '0' { return false }
+    let i: u64 = 0u64
+    while i < s.len {
+        if s[i] < '0' || s[i] > '9' { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Skips horizontal whitespace and backslash-newline line continuations.
+pub fn zsh_skip_hws_or_cont(s: [u8], i0: u64) -> u64 {
+    let i = i0
+    while i < s.len {
+        if zsh_is_hws(s[i]) { i += 1u64; continue }
+        if s[i] == '\\' && i + 1u64 < s.len && s[i + 1u64] == '\n' {
+            i += 2u64; continue
+        }
+        break
+    }
+    i
+}
+
+/// Tries to rewrite Zsh short loops:
+/// - `for var (list) body` / `for var (list) { body }`
+/// - `for var in list { body }`
+/// - `for var in list; cmd` (when `cmd` does not start with `do`)
+priv fn try_rewrite_short_for(
+    s: [u8],
+    i: u64,
+    mut st: ZshState,
+    mut out: osh.core.ByteStr,
+    depth: u32,
+) -> Option<u64> fails { ParseError } {
+    if !zsh_match_kw(s, i, "for") { return .None }
+    let j = zsh_skip_hws(s, i + 3u64)
+    if j >= s.len || !(zsh_is_ident_start(s[j]) || (s[j] >= '1' && s[j] <= '9')) { return .None }
+    let v_end = j + 1u64
+    if zsh_is_ident_start(s[j]) {
+        while v_end < s.len && zsh_is_ident_char(s[v_end]) { v_end += 1u64 }
+    } else {
+        while v_end < s.len && s[v_end] >= '0' && s[v_end] <= '9' { v_end += 1u64 }
+    }
+    let var = s[j..v_end]
+    let vars: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_bytes(var)]
+    let k = zsh_skip_hws(s, v_end)
+    while k < s.len && (zsh_is_ident_start(s[k]) || (s[k] >= '1' && s[k] <= '9')) && !zsh_match_kw(s, k, "in") {
+        let ve = k + 1u64
+        if zsh_is_ident_start(s[k]) {
+            while ve < s.len && zsh_is_ident_char(s[ve]) { ve += 1u64 }
+        } else {
+            while ve < s.len && s[ve] >= '0' && s[ve] <= '9' { ve += 1u64 }
+        }
+        vars.push(osh.core.ByteStr.from_bytes(s[k..ve]))
+        k = zsh_skip_hws(s, ve)
+    }
+
+    // Multi-var `for 1 2 3; do` iterating positional params (`main-highlighter.zsh:102`)
+    if vars.len() >= 2u64 && zsh_is_pos_digits(vars[0].as_slice()) && k < s.len && (s[k] == ';' || s[k] == '\n') {
+        let after = zsh_skip_ws(s, if s[k] == ';' { k + 1u64 } else { k })
+        if after < s.len && zsh_match_kw(s, after, "do") {
+            let id = next_id(mut st)
+            let arr = "__osh_mf_${id}"
+            let idx = "__osh_mfi_${id}"
+            out.push_str("${arr}=( \"$$@\" ); for ((${idx} = 1; ${idx} <= $${#${arr}[@]}; ${idx} += ${vars.len()})); do set --")
+            let vi: u64 = 0u64
+            while vi < vars.len() {
+                out.push_str(" \"$${${arr}[${idx} + ${vi}]}\"")
+                vi += 1u64
+            }
+            out.push_byte(';')
+            return .Some(after + 2u64)
+        }
+    }
+
+    if k < s.len && s[k] == '(' && !(k + 1u64 < s.len && s[k + 1u64] == '(') {
+        let close = match zsh_find_close_balanced(s, k, '(', ')') {
+            .Some(c) => c,
+            .None => fail parse_err(osh.core.Span.zero(), "expected ')' to close 'for'"),
+        }
+        let words = trim_ascii_ws(s[k + 1u64..close])
+        let bstart = zsh_skip_ws(s, close + 1u64)
+        if bstart < s.len && s[bstart] == ';' {
+            bstart = zsh_skip_ws(s, bstart + 1u64)
+        }
+        let is_multi = vars.len() >= 2u64
+        let hdr = osh.core.ByteStr.empty()
+        if is_multi {
+            let id = next_id(mut st)
+            let arr = "__osh_mf_${id}"
+            let idx = "__osh_mfi_${id}"
+            hdr.push_str("${arr}=( ")
+            hdr.push_slice(words)
+            hdr.push_str(" ); for ((${idx} = 1; ${idx} <= $${#${arr}[@]}; ${idx} += ${vars.len()})); do ")
+            let vi: u64 = 0u64
+            while vi < vars.len() {
+                hdr.push_slice(vars[vi].as_slice())
+                hdr.push_str("=\"$${${arr}[${idx} + ${vi}]}\"; ")
+                vi += 1u64
+            }
+        } else {
+            hdr.push_str("for "); hdr.push_slice(var); hdr.push_str(" in ")
+            hdr.push_slice(words); hdr.push_str("; do ")
+        }
+        if bstart < s.len && zsh_match_kw(s, bstart, "do") {
+            out.push_slice(trim_ascii_ws(hdr.as_slice()))
+            return .Some(bstart + 2u64)
+        }
+        let body_s: u64 = 0u64
+        let body_e: u64 = 0u64
+        let next_pos: u64 = 0u64
+        if bstart < s.len && s[bstart] == '{' {
+            let bc = match zsh_find_close_balanced(s, bstart, '{', '}') {
+                .Some(c) => c,
+                .None => fail parse_err(osh.core.Span.zero(), "expected '}' to close 'for'"),
+            }
+            body_s = bstart + 1u64; body_e = bc; next_pos = bc + 1u64
+        } else {
+            let be = zsh_scan_inline_cmd_end(s, bstart)
+            if be <= bstart {
+                fail parse_err(osh.core.Span.zero(), "zsh: parse error: expected command in short 'for'")
+            }
+            body_s = bstart; body_e = be; next_pos = be
+        }
+        out.push_slice(hdr.as_slice())
+        push_lowered_body(s[body_s..body_e], mut st, mut out, depth)?
+        out.push_str("; done")
+        return .Some(next_pos)
+    }
+    if vars.len() >= 2u64 && zsh_match_kw(s, k, "in") {
+        let w_s = zsh_skip_hws(s, k + 2u64)
+        let p2 = w_s
+        while p2 < s.len {
+            let c2 = s[p2]
+            if c2 == '\\' || c2 == '\'' || c2 == '"' || (c2 == '$' && p2 + 1u64 < s.len && s[p2 + 1u64] == '\'') {
+                p2 = zsh_scan_quoted_or_escape(s, p2); continue
+            }
+            if c2 == ';' || c2 == '\n' { break }
+            p2 += 1u64
+        }
+        if p2 < s.len {
+            let words = trim_ascii_ws(s[w_s..p2])
+            let after = zsh_skip_ws(s, if s[p2] == ';' { p2 + 1u64 } else { p2 })
+            if after < s.len && zsh_match_kw(s, after, "do") {
+                let id = next_id(mut st)
+                let arr = "__osh_mf_${id}"
+                let idx = "__osh_mfi_${id}"
+                let all_pos = true
+                let vi0: u64 = 0u64
+                while vi0 < vars.len() {
+                    if !zsh_is_pos_digits(vars[vi0].as_slice()) { all_pos = false; break }
+                    vi0 += 1u64
+                }
+                out.push_str("${arr}=( ")
+                out.push_slice(words)
+                out.push_str(" ); for ((${idx} = 1; ${idx} <= $${#${arr}[@]}; ${idx} += ${vars.len()})); do ")
+                if all_pos {
+                    let sp = "__osh_sp_${id}"
+                    out.push_str("${sp}=( \"$$@\" ); ")
+                    let vi: u64 = 0u64
+                    while vi < vars.len() {
+                        out.push_str("${sp}[")
+                        out.push_slice(vars[vi].as_slice())
+                        out.push_str("]=\"$${${arr}[${idx} + ${vi}]}\"; ")
+                        vi += 1u64
+                    }
+                    out.push_str("set -- \"$${${sp}[@]}\"; ")
+                } else {
+                    let vi: u64 = 0u64
+                    while vi < vars.len() {
+                        out.push_slice(vars[vi].as_slice())
+                        out.push_str("=\"$${${arr}[${idx} + ${vi}]}\"; ")
+                        vi += 1u64
+                    }
+                }
+                return .Some(after + 2u64)
+            }
+        }
+        return .None
+    }
+    if vars.len() >= 2u64 { return .None }
+
+    if !zsh_match_kw(s, k, "in") { return .None }
+    let w_start = zsh_skip_hws(s, k + 2u64)
+    let p = w_start
+    while p < s.len {
+        let ch = s[p]
+        if ch == '\\' || ch == '\'' || ch == '"' || (ch == '$' && p + 1u64 < s.len && s[p + 1u64] == '\'') {
+            p = zsh_scan_quoted_or_escape(s, p); continue
+        }
+        if ch == ';' || ch == '\n' { break }
+        if ch == '{' && (p == w_start || zsh_is_hws(s[p - 1u64])) &&
+           (p + 1u64 >= s.len || zsh_is_ws(s[p + 1u64]) || s[p + 1u64] == '}') {
+            break
+        }
+        p += 1u64
+    }
+    if p >= s.len { return .None }
+    let words = trim_ascii_ws(s[w_start..p])
+    if s[p] == '{' && (p == w_start || zsh_is_hws(s[p - 1u64])) {
+        let bc = match zsh_find_close_balanced(s, p, '{', '}') {
+            .Some(c) => c,
+            .None => return .None,
+        }
+        out.push_str("for "); out.push_slice(var); out.push_str(" in ")
+        out.push_slice(words); out.push_str("; do ")
+        push_lowered_body(s[p + 1u64..bc], mut st, mut out, depth)?
+        out.push_str("; done")
+        return .Some(bc + 1u64)
+    }
+    if s[p] == ';' {
+        let after = zsh_skip_ws(s, p + 1u64)
+        if after >= s.len || zsh_match_kw(s, after, "do") {
+            return .None
+        }
+        if s[after] == '{' {
+            let bc = match zsh_find_close_balanced(s, after, '{', '}') {
+                .Some(c) => c,
+                .None => return .None,
+            }
+            out.push_str("for "); out.push_slice(var); out.push_str(" in ")
+            out.push_slice(words); out.push_str("; do ")
+            push_lowered_body(s[after + 1u64..bc], mut st, mut out, depth)?
+            out.push_str("; done")
+            return .Some(bc + 1u64)
+        }
+        let be = zsh_scan_inline_cmd_end(s, after)
+        if be <= after { return .None }
+        out.push_str("for "); out.push_slice(var); out.push_str(" in ")
+        out.push_slice(words); out.push_str("; do ")
+        push_lowered_body(s[after..be], mut st, mut out, depth)?
+        out.push_str("; done")
+        return .Some(be)
+    }
+    .None
+}
+

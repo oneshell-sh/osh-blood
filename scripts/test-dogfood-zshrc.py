@@ -300,6 +300,77 @@ def check_parse_files(shell_path: str, home: str, timeout: float) -> tuple[int, 
     return clean_count, total_count
 
 
+def check_extra_parse_files(shell_path: str, home: str, timeout: float) -> tuple[int, int, bool]:
+    lib_dir = os.path.join(home, ".oh-my-zsh/lib")
+    lib_paths = []
+    if os.path.isdir(lib_dir):
+        for name in sorted(os.listdir(lib_dir)):
+            if name.endswith(".zsh"):
+                lib_paths.append((f"lib/{name}", os.path.join(lib_dir, name)))
+    main_hl = os.path.join(
+        home,
+        ".config/zsh-custom/plugins/zsh-syntax-highlighting/highlighters/main/main-highlighter.zsh",
+    )
+
+    zdir, zbin = make_zsh_symlink(shell_path)
+    lib_clean = 0
+    lib_total = 0
+    lib_fails = []
+    main_hl_clean = False
+    main_hl_detail = ""
+    try:
+        for label, path in lib_paths:
+            lib_total += 1
+            try:
+                res = subprocess.run(
+                    [zbin, "-f", "-n", path],
+                    env=make_env(zbin, home),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout,
+                    check=False,
+                )
+                if res.returncode == 0 and not res.stderr.strip():
+                    lib_clean += 1
+                else:
+                    err_text = res.stderr.decode("utf-8", errors="replace")
+                    first = next((sanitize_line(l) for l in err_text.splitlines() if sanitize_line(l)), "")
+                    lib_fails.append((label, f"rc={res.returncode} {first}".strip()))
+            except subprocess.TimeoutExpired:
+                lib_fails.append((label, "timeout"))
+
+        if os.path.exists(main_hl):
+            try:
+                res = subprocess.run(
+                    [zbin, "-f", "-n", main_hl],
+                    env=make_env(zbin, home),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout,
+                    check=False,
+                )
+                if res.returncode == 0 and not res.stderr.strip():
+                    main_hl_clean = True
+                else:
+                    err_text = res.stderr.decode("utf-8", errors="replace")
+                    first = next((sanitize_line(l) for l in err_text.splitlines() if sanitize_line(l)), "")
+                    main_hl_detail = f"rc={res.returncode} {first}".strip()
+            except subprocess.TimeoutExpired:
+                main_hl_detail = "timeout"
+        else:
+            main_hl_detail = "missing"
+    finally:
+        shutil.rmtree(zdir, ignore_errors=True)
+
+    print(f"omz_libs_clean: {lib_clean}/{lib_total}")
+    for label, detail in lib_fails[:12]:
+        print(f"  omz_lib_fail[{label}]: {detail}")
+    print(f"main_hl_clean: {main_hl_clean}" + ("" if main_hl_clean else f" ({main_hl_detail})"))
+    return lib_clean, lib_total, main_hl_clean
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--shell", default="./osh-blood-release")
@@ -317,10 +388,16 @@ def main() -> int:
         return 2
     home = os.path.expanduser("~")
     clean_count, total_count = check_parse_files(shell_path, home, args.timeout)
+    lib_clean, lib_total, main_hl_clean = check_extra_parse_files(shell_path, home, args.timeout)
     check_source_rc(shell_path, home, args.timeout)
     check_interactive_pty(shell_path, home, args.timeout, no_rcs=True)
     check_interactive_pty(shell_path, home, args.timeout, no_rcs=False)
-    if args.require_all_clean and (total_count == 0 or clean_count != total_count):
+    if args.require_all_clean and (
+        total_count == 0
+        or clean_count != total_count
+        or (lib_total > 0 and lib_clean != lib_total)
+        or not main_hl_clean
+    ):
         return 1
     return 0
 

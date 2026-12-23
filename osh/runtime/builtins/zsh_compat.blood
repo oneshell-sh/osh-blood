@@ -104,17 +104,18 @@ pub fn zsh_sync_core_opt(mut st: osh.state.ShellState, norm: [u8], enable: bool)
     }
 }
 
-/// Zsh `alias -s [ext[=cmd] ...]` suffix alias handler.
-pub fn zsh_alias_suffix(args: Vec<osh.core.ByteStr>, idx_in: u64, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+/// Zsh `alias -g` / `alias -s [name[=val] ...]` handler backed by `global_aliases`/`suffix_aliases`.
+pub fn zsh_alias_table(args: Vec<osh.core.ByteStr>, idx_in: u64, mut st: osh.state.ShellState, is_global: bool) -> u8 needs { osh.sys.FdIo } {
     let idx = idx_in
     if idx < args.len() && args[idx].eq_str("--") { idx += 1u64 }
     if idx >= args.len() {
+        let tbl = if is_global { st.session.zsh.global_aliases } else { st.session.zsh.suffix_aliases }
         let keys: Vec<osh.core.ByteStr> = []
-        for k in st.session.zsh.suffix_aliases.keys_view() { keys.push(k.clone()) }
+        for k in tbl.keys_view() { keys.push(k.clone()) }
         keys.sort()
         let out = osh.core.ByteStr.empty()
         for k in keys {
-            if st.session.zsh.suffix_aliases.get_view(k) is .Some(v) {
+            if tbl.get_view(k) is .Some(v) {
                 out.push_other(k); out.push_byte('='); out.push_other(osh.core.posix_quote(v.as_slice())); out.push_byte('\n')
             }
         }
@@ -125,14 +126,78 @@ pub fn zsh_alias_suffix(args: Vec<osh.core.ByteStr>, idx_in: u64, mut st: osh.st
     while idx < args.len() {
         let a = args[idx]
         if a.find_byte('=', 0) is .Some(eq) {
-            st.session.zsh.suffix_aliases.insert(a.slice(0u64, eq), a.slice(eq + 1u64, a.len()))
-        } else if st.session.zsh.suffix_aliases.get_view(a) is .Some(v) {
-            let out = osh.core.ByteStr.empty()
-            out.push_other(a); out.push_byte('='); out.push_other(osh.core.posix_quote(v.as_slice())); out.push_byte('\n')
-            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+            if is_global { st.session.zsh.global_aliases.insert(a.slice(0u64, eq), a.slice(eq + 1u64, a.len())) }
+            else { st.session.zsh.suffix_aliases.insert(a.slice(0u64, eq), a.slice(eq + 1u64, a.len())) }
         } else {
-            rc = 1u8
+            let hit: Option<osh.core.ByteStr> = if is_global {
+                match st.session.zsh.global_aliases.get_view(a) { .Some(v) => .Some(v.to_owned()), .None => .None }
+            } else {
+                match st.session.zsh.suffix_aliases.get_view(a) { .Some(v) => .Some(v.to_owned()), .None => .None }
+            }
+            if hit is .Some(v) {
+                let out = osh.core.ByteStr.empty()
+                out.push_other(a); out.push_byte('='); out.push_other(osh.core.posix_quote(v.as_slice())); out.push_byte('\n')
+                let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+            } else {
+                rc = 1u8
+            }
         }
+        idx += 1u64
+    }
+    rc
+}
+
+/// Zsh `alias -s` wrapper retained for callers expecting the suffix-only name.
+pub fn zsh_alias_suffix(args: Vec<osh.core.ByteStr>, idx_in: u64, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    zsh_alias_table(args, idx_in, mut st, false)
+}
+
+/// Zsh `alias [-L] [-m] [pat ...]` listing handler (supports `[^+]*` via `zp_glob_match`).
+pub fn zsh_alias_list(args: Vec<osh.core.ByteStr>, idx_in: u64, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let as_cmd = false; let use_pat = false; let idx = idx_in
+    while idx < args.len() {
+        let a = args[idx]; let s = a.as_slice()
+        if a.eq_str("--") { idx += 1u64; break }
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len { if s[j] == 'L' { as_cmd = true } else if s[j] == 'm' { use_pat = true }; j += 1u64 }
+        idx += 1u64
+    }
+    let keys: Vec<osh.core.ByteStr> = []
+    for k in st.core.aliases.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let pats: Vec<osh.core.ByteStr> = []
+    if use_pat && idx < args.len() { while idx < args.len() { pats.push(args[idx].clone()); idx += 1u64 } }
+    else { pats.push(osh.core.ByteStr.from_str("*")) }
+    let out = osh.core.ByteStr.empty()
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    for p in pats {
+        for k in keys {
+            if !zp_glob_match(p.as_slice(), k.as_slice(), false) { continue }
+            if !seen.insert(k.clone()) { continue }
+            if st.core.aliases.get_view(k) is .Some(v) {
+                if as_cmd { out.push_str("alias ") }
+                out.push_other(k); out.push_byte('='); out.push_other(osh.core.posix_quote(v.as_slice())); out.push_byte('\n')
+            }
+        }
+    }
+    if !out.is_empty() { let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 } }
+    0u8
+}
+
+/// Zsh `unalias -m pat ...` handler removing aliases matching glob pattern(s).
+pub fn zsh_unalias_glob(args: Vec<osh.core.ByteStr>, idx_in: u64, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let idx = idx_in
+    if idx < args.len() && args[idx].eq_str("--") { idx += 1u64 }
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let pat = args[idx].as_slice()
+        let to_del: Vec<osh.core.ByteStr> = []
+        for k in st.core.aliases.keys_view() {
+            if zp_glob_match(pat, k.as_slice(), false) { to_del.push(k.clone()) }
+        }
+        if to_del.len() == 0u64 { rc = 1u8 }
+        for k in to_del { let _ = st.core.aliases.remove(k) }
         idx += 1u64
     }
     rc
@@ -197,12 +262,14 @@ fn zsh_format_var_decl(name: osh.core.ByteStr, cell: osh.state.VarCell, as_types
                 let keys: Vec<u64> = []
                 for k in m.keys_view() { keys.push(k) }
                 keys.sort()
+                if keys.len() > 0u64 { out.push_byte(' ') }
                 let first = true
                 for k in keys {
                     if !first { out.push_byte(' ') }
                     first = false
                     if m.get_view(k) is .Some(v) { out.push_other(osh.core.posix_quote_if_needed(v.as_slice())) }
                 }
+                if keys.len() > 0u64 { out.push_byte(' ') }
             }
             out.push_byte(')')
         } else {
@@ -234,21 +301,70 @@ pub fn builtin_integer(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
     builtin_declare(wrapped, mut st)
 }
 
-/// Zsh `float` builtin (declares floating-point scalar variables preserving decimal text).
-pub fn builtin_float(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
-    let wrapped: Vec<osh.core.ByteStr> = []
+priv fn zsh_parse_opt_u8(s: [u8]) -> Option<u8> {
+    if s.len == 0u64 { return .None }
+    let v: u64 = 0u64
     let i: u64 = 0u64
+    while i < s.len {
+        if s[i] < '0' || s[i] > '9' { return .None }
+        v = v * 10u64 + (s[i] - '0').to_u64()
+        if v > 255u64 { return .Some(255u8) }
+        i += 1u64
+    }
+    .Some(v.to_u8())
+}
+
+priv fn zsh_apply_float_attrs(mut st: osh.state.ShellState, args: Vec<osh.core.ByteStr>, start_idx: u64, fmt: u8, prec: u8, global_scope: bool) {
+    let fidx: u64 = if global_scope || st.core.scopes.frames.len() <= 1u64 { 0u64 } else { st.core.scopes.frames.len() - 1u64 }
+    let i = start_idx
     while i < args.len() {
         let a = args[i]
-        let s = a.as_slice()
-        if s.len >= 2u64 && s[0] == '-' && (s[1] == 'F' || s[1] == 'E' || s[1] == 'l') {
-            i += 1u64
-            if s.len == 2u64 && i < args.len() && args[i].len() > 0u64 && args[i].byte_at(0) >= '0' && args[i].byte_at(0) <= '9' { i += 1u64 }
-            continue
+        let name = if a.find_byte('=', 0) is .Some(eq) { a.slice(0u64, eq) } else { a.clone() }
+        if osh.core.is_valid_name(name.as_slice()) {
+            let tf = if st.core.scopes.frames[fidx].vars.contains(name) { fidx } else { find_var_frame(st, name) }
+            if st.core.scopes.frames[tf].vars.index_of_opt(name) is .Some(slot) {
+                st.core.scopes.frames[tf].vars.with_value_mut(slot) { mut cell =>
+                    cell.attrs.float_fmt = fmt
+                    cell.attrs.float_prec = prec
+                }
+            }
         }
+        i += 1u64
+    }
+}
+
+/// Zsh `float` builtin (declares floating-point scalar variables with `VarAttrs.{float_fmt, float_prec}`).
+pub fn builtin_float(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let fmt: u8 = 2u8
+    let prec: u8 = 10u8
+    let global_scope = false
+    let wrapped: Vec<osh.core.ByteStr> = []
+    let i: u64 = 0u64
+    let in_opts = true
+    while i < args.len() {
+        let a = args[i]
+        if in_opts && a.eq_str("--") { in_opts = false; wrapped.push(a.clone()); i += 1u64; continue }
+        let s = a.as_slice()
+        if in_opts && s.len >= 2u64 && s[0] == '-' {
+            if s[1] == 'F' || s[1] == 'E' {
+                fmt = if s[1] == 'F' { 1u8 } else { 2u8 }
+                if s.len > 2u64 {
+                    if zsh_parse_opt_u8(s[2..s.len]) is .Some(p) { prec = p }
+                } else if i + 1u64 < args.len() {
+                    if zsh_parse_opt_u8(args[i + 1u64].as_slice()) is .Some(p) { prec = p; i += 1u64 }
+                }
+                i += 1u64; continue
+            }
+            if s[1] == 'l' { i += 1u64; continue }
+            if s[1] == 'g' { global_scope = true }
+            wrapped.push(a.clone()); i += 1u64; continue
+        }
+        in_opts = false
         wrapped.push(a.clone()); i += 1u64
     }
-    builtin_declare(wrapped, mut st)
+    let rc = builtin_declare(wrapped.clone(), mut st)
+    if rc == 0u8 { zsh_apply_float_attrs(mut st, wrapped, 0u64, fmt, prec, global_scope) }
+    rc
 }
 
 /// Zsh-mode `set -A name [vals...]` (replace array) and `set +A name [vals...]`.
@@ -348,11 +464,59 @@ pub fn zsh_autopushd_push(mut st: osh.state.ShellState, move old_pwd: osh.core.B
     sync_dirstack_var(mut st)
 }
 
-/// Zsh `functions` builtin (`typeset -f`, `-u` -> `autoload`, `-M`/`-Ms` math fn stub).
+/// Strips Zsh `U` flag from option tokens when combined with other flags (`typeset -gUa`, `local -Ua`).
+/// Returns `Some(rc)` when handled, or `None` if no `U` flag was present alongside other flags.
+pub fn zsh_try_typeset_u_combined(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState, is_local: bool) -> Option<u8> needs { osh.sys.FdIo } {
+    let found_u = false
+    let other_flag = false
+    let out: Vec<osh.core.ByteStr> = []
+    let names: Vec<osh.core.ByteStr> = []
+    let in_opts = true
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if in_opts && a.eq_str("--") { in_opts = false; out.push(a.clone()); i += 1u64; continue }
+        let s = a.as_slice()
+        if in_opts && s.len >= 2u64 && (s[0] == '-' || s[0] == '+') {
+            let kept = osh.core.ByteStr.empty()
+            kept.push_byte(s[0])
+            let j: u64 = 1u64
+            let tok_u = false
+            while j < s.len {
+                if s[j] == 'T' { return .None }
+                if s[j] == 'U' { tok_u = true; found_u = true }
+                else { other_flag = true; kept.push_byte(s[j]) }
+                j += 1u64
+            }
+            if tok_u { if kept.len() > 1u64 { out.push(move kept) } }
+            else { out.push(a.clone()) }
+        } else {
+            in_opts = false
+            out.push(a.clone())
+            let nm = if a.find_byte('=', 0) is .Some(eq) { a.slice(0u64, eq) } else { a.clone() }
+            if osh.core.is_valid_name(nm.as_slice()) { names.push(move nm) }
+        }
+        i += 1u64
+    }
+    if !found_u || !other_flag { return .None }
+    let rc = if is_local { builtin_local(out, mut st) } else { builtin_declare(out, mut st) }
+    if rc == 0u8 {
+        let ni: u64 = 0u64
+        while ni < names.len() {
+            let tf = find_var_frame(st, names[ni])
+            zsh_dedup_indexed_array(mut st, tf, names[ni].clone())
+            ni += 1u64
+        }
+    }
+    .Some(rc)
+}
+
+/// Zsh `functions` builtin (`typeset -f`, `-u` -> `autoload`, `-M`/`-Ms` math fn registration).
 pub fn builtin_functions(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
     let idx: u64 = 0u64
     let is_autoload = false
     let is_math = false
+    let is_math_str = false
     while idx < args.len() {
         let a = args[idx]
         if a.eq_str("--") { idx += 1u64; break }
@@ -363,14 +527,58 @@ pub fn builtin_functions(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellSta
             match s[j] {
                 'u' => is_autoload = true,
                 'M' => is_math = true,
-                's' | 't' | 'T' | 'k' | 'z' | 'r' | 'R' | 'X' | 'U' => (),
+                's' => is_math_str = true,
+                't' | 'T' | 'k' | 'z' | 'r' | 'R' | 'X' | 'U' => (),
                 _ => (),
             }
             j += 1u64
         }
         idx += 1u64
     }
-    if is_math { return 0u8 }
+    if is_math {
+        if idx >= args.len() {
+            let names: Vec<osh.core.ByteStr> = []
+            for k in st.session.zsh.math_funcs.keys_view() { names.push(k.clone()) }
+            names.sort()
+            let out = osh.core.ByteStr.empty()
+            for k in names {
+                if st.session.zsh.math_funcs.get_view(k) is .Some(d) {
+                    out.push_str(if d.string_arg { "functions -Ms " } else { "functions -M " })
+                    out.push_other(k)
+                    if d.min_args != 0 || d.max_args != -1 || !osh.core.bytes_eq(k.as_slice(), d.fn_name.as_slice()) {
+                        out.push_byte(' '); out.push_i64(d.min_args.to_i64())
+                        out.push_byte(' '); out.push_i64(d.max_args.to_i64())
+                        if !osh.core.bytes_eq(k.as_slice(), d.fn_name.as_slice()) {
+                            out.push_byte(' '); out.push_other(d.fn_name)
+                        }
+                    }
+                    out.push_byte('\n')
+                }
+            }
+            if !out.is_empty() { let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 } }
+            return 0u8
+        }
+        let math_name = args[idx].clone()
+        let min_a: i32 = 0
+        let max_a: i32 = -1
+        let shell_fn = math_name.clone()
+        if idx + 1u64 < args.len() {
+            let p1: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
+            if p1 is .Some(v1) { min_a = v1.to_i32() }
+        }
+        if idx + 2u64 < args.len() {
+            let p2: Option<i64> = try { std.num.parse_i64(args[idx + 2u64].to_str_lossy().trim())? }
+            if p2 is .Some(v2) { max_a = v2.to_i32() }
+        }
+        if idx + 3u64 < args.len() { shell_fn = args[idx + 3u64].clone() }
+        st.session.zsh.math_funcs.insert(math_name, osh.state.ZshMathFuncDef {
+            fn_name: move shell_fn,
+            min_args: min_a,
+            max_args: max_a,
+            string_arg: is_math_str,
+        })
+        return 0u8
+    }
     if is_autoload {
         let al_args: Vec<osh.core.ByteStr> = []
         while idx < args.len() { al_args.push(args[idx].clone()); idx += 1u64 }
@@ -381,12 +589,17 @@ pub fn builtin_functions(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellSta
     builtin_declare(wrapped, mut st)
 }
 
-/// Zsh-mode `typeset` / `export` / `declare` fast-path for `-U`, `-T`, `-H`/`-h`, `-m`/`+m`, `-p`, and `-g`.
+/// Zsh-mode `typeset` / `export` / `declare` fast-path for `-U`, `-T`, `-H`/`-h`, `-F`/`-E`, `-m`/`+m`, `-p`, and `-g`.
 pub fn zsh_try_typeset_compat(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> Option<u8> needs { osh.sys.FdIo } {
     if zsh_strip_hide_flags(args) is .Some(stripped) {
         return .Some(builtin_declare(stripped, mut st))
     }
+    if zsh_try_typeset_u_combined(args, mut st, false) is .Some(rc) { return .Some(rc) }
     if zsh_try_typeset_ut(args, mut st) is .Some(rc) { return .Some(rc) }
+    // Handle `typeset -F [prec] name...` / `typeset -E [prec] name...`
+    if args.len() >= 1u64 && args[0].len() >= 2u64 && args[0].byte_at(0) == '-' && (args[0].byte_at(1) == 'F' || args[0].byte_at(1) == 'E') {
+        return .Some(builtin_float(args, mut st))
+    }
     let has_m = false; let plus_m = false; let has_p = false
     let filt_x = false; let filt_r = false; let filt_i = false; let filt_a = false; let filt_big_a = false; let has_g = false
     let idx: u64 = 0u64

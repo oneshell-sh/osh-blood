@@ -111,10 +111,38 @@ pub fn format_zsh_arith_output(raw: [u8], val: i64, st: osh.state.ShellState) ->
     }
 }
 
-/// Returns `true` when raw arithmetic text in Zsh mode uses float literals, `#name`, or a
-/// variable whose current value contains a decimal point.
+/// Decodes the first UTF-8 codepoint from `s`, returning `(codepoint, byte_len)`.
+pub fn decode_utf8_first_cp(s: [u8]) -> (i64, u64) {
+    if s.len == 0u64 { return (0i64, 0u64) }
+    let b0 = s[0u64].to_u32()
+    if (b0 & 0x80u32) == 0u32 { return (b0.to_i64(), 1u64) }
+    if (b0 & 0xE0u32) == 0xC0u32 && s.len >= 2u64 {
+        let cp = ((b0 & 0x1Fu32) << 6u32) | (s[1u64].to_u32() & 0x3Fu32)
+        return (cp.to_i64(), 2u64)
+    }
+    if (b0 & 0xF0u32) == 0xE0u32 && s.len >= 3u64 {
+        let cp = ((b0 & 0x0Fu32) << 12u32)
+            | ((s[1u64].to_u32() & 0x3Fu32) << 6u32)
+            | (s[2u64].to_u32() & 0x3Fu32)
+        return (cp.to_i64(), 3u64)
+    }
+    if (b0 & 0xF8u32) == 0xF0u32 && s.len >= 4u64 {
+        let cp = ((b0 & 0x07u32) << 18u32)
+            | ((s[1u64].to_u32() & 0x3Fu32) << 12u32)
+            | ((s[2u64].to_u32() & 0x3Fu32) << 6u32)
+            | (s[3u64].to_u32() & 0x3Fu32)
+        return (cp.to_i64(), 4u64)
+    }
+    (b0.to_i64(), 1u64)
+}
+
+/// Returns `true` when raw arithmetic text in Zsh mode uses float literals, `#name`, `##c`,
+/// or (when `!c_precedences`) bitwise/shift operators whose precedence differs from C.
 pub fn zsh_arith_needs_f64_or_hash_st(raw: [u8], st: osh.state.ShellState) -> bool {
     if zsh_arith_needs_f64_or_hash(raw) { return true }
+    if !st.session.zsh.get_opt("cprecedences") && zsh_arith_has_bitwise_or_shift(raw) {
+        return true
+    }
     let i: u64 = 0u64
     while i < raw.len {
         if osh.core.is_name_start(raw[i]) {
@@ -128,6 +156,27 @@ pub fn zsh_arith_needs_f64_or_hash_st(raw: [u8], st: osh.state.ShellState) -> bo
         } else {
             i += 1u64
         }
+    }
+    false
+}
+
+/// Returns `true` when `raw` contains single `&`, `^`, `|`, `<<`, or `>>` (not `&&`/`||`).
+pub fn zsh_arith_has_bitwise_or_shift(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        if b == '^' { return true }
+        if b == '&' {
+            if i + 1u64 < raw.len && raw[i + 1u64] == '&' { i += 2u64; continue }
+            return true
+        }
+        if b == '|' {
+            if i + 1u64 < raw.len && raw[i + 1u64] == '|' { i += 2u64; continue }
+            return true
+        }
+        if b == '<' && i + 1u64 < raw.len && raw[i + 1u64] == '<' { return true }
+        if b == '>' && i + 1u64 < raw.len && raw[i + 1u64] == '>' { return true }
+        i += 1u64
     }
     false
 }
@@ -159,7 +208,7 @@ pub fn zsh_arith_needs_f64_or_hash(raw: [u8]) -> bool {
         }
         if b == '#' {
             let is_radix = i > 0u64 && raw[i - 1u64] >= '0' && raw[i - 1u64] <= '9'
-            if !is_radix && i + 1u64 < raw.len && osh.core.is_name_start(raw[i + 1u64]) {
+            if !is_radix && i + 1u64 < raw.len && (osh.core.is_name_start(raw[i + 1u64]) || raw[i + 1u64] == '#') {
                 return true
             }
         }
@@ -179,7 +228,7 @@ priv fn zsh_arith_hash_value(st: osh.state.ShellState, name: osh.core.ByteStr, i
             return st.core.scopes.array_keys(name).len().to_i64()
         }
         if !cell.attrs.is_set || cell.value.is_empty() { return 0i64 }
-        return if is_len { cell.value.len().to_i64() } else { cell.value.byte_at(0u64).to_i64() }
+        return if is_len { cell.value.len().to_i64() } else { decode_utf8_first_cp(cell.value.as_slice()).0 }
     }
     0i64
 }
@@ -341,12 +390,56 @@ priv fn format_zsh_f64_for_var(v: f64, is_int: bool) -> osh.core.ByteStr {
     move out
 }
 
-priv fn zsh_arith_store_var(mut st: osh.state.ShellState, name: osh.core.ByteStr, v: f64) fails { ArithErr } {
-    let is_int = match st.core.scopes.lookup_cell(name) {
-        .Some(c) => c.attrs.integer,
-        .None => false,
+/// Formats `v` according to Zsh variable `attrs` (`integer`, `-F` fixed, `-E` scientific).
+pub fn format_zsh_float_with_attrs(v: f64, attrs: osh.state.VarAttrs) -> osh.core.ByteStr {
+    if attrs.integer {
+        let out = osh.core.ByteStr.empty()
+        out.push_i64(v.to_i64())
+        return move out
     }
-    let bs = format_zsh_f64_for_var(v, is_int)
+    if attrs.float_fmt == 1u8 || attrs.float_fmt == 2u8 {
+        let prec: i32 = if attrs.float_prec > 0u8 { attrs.float_prec.to_i32() } else if attrs.float_fmt == 1u8 { 10 } else { 9 }
+        let out = osh.core.ByteStr.empty()
+        let neg = v < 0.0
+        let av = if neg { 0.0 - v } else { v }
+        if neg { out.push_byte('-') }
+        let exp: i32 = 0
+        if attrs.float_fmt == 2u8 && av != 0.0 {
+            while av >= 10.0 { av = av / 10.0; exp += 1 }
+            while av < 1.0 { av = av * 10.0; exp -= 1 }
+        }
+        let whole = av.to_i64()
+        out.push_i64(whole)
+        let frac = av - whole.to_f64()
+        out.push_byte('.')
+        let k: i32 = 0
+        while k < prec {
+            frac = frac * 10.0
+            let d = frac.to_i64()
+            if d > 9i64 { d = 9i64 }
+            if d < 0i64 { d = 0i64 }
+            out.push_byte('0' + d.to_u8())
+            frac = frac - d.to_f64()
+            k += 1
+        }
+        if attrs.float_fmt == 2u8 {
+            out.push_byte('e')
+            out.push_byte(if exp < 0 { '-' } else { '+' })
+            let ae = if exp < 0 { 0 - exp } else { exp }
+            if ae < 10 { out.push_byte('0') }
+            out.push_i64(ae.to_i64())
+        }
+        return move out
+    }
+    format_zsh_f64_for_var(v, false)
+}
+
+priv fn zsh_arith_store_var(mut st: osh.state.ShellState, name: osh.core.ByteStr, v: f64) fails { ArithErr } {
+    let attrs = match st.core.scopes.lookup_cell(name) {
+        .Some(c) => c.attrs,
+        .None => osh.state.VarAttrs {},
+    }
+    let bs = format_zsh_float_with_attrs(v, attrs)
     try { st.core.scopes.set_var(name.clone(), move bs, st.core.options.allexport)? } catch {
         osh.state.VarError { name: en, msg } => fail ArithErr { msg: "${en}: ${msg}" },
     }
@@ -373,6 +466,18 @@ priv fn zsh_parse_primary(mut p: ZshArithParser, mut st: osh.state.ShellState) -
         p.skip_ws()
         if p.peek() is .Some(')') { p.pos += 1u64; return v }
         fail ArithErr { msg: "expected ')' in arithmetic expression" }
+    }
+    if ch == '#' && p.pos + 1u64 < p.src.len && p.src[p.pos + 1u64] == '#' {
+        p.pos += 2u64
+        if p.pos >= p.src.len { fail ArithErr { msg: "character missing after ##" } }
+        if p.src[p.pos] == '\\' && p.pos + 3u64 < p.src.len && p.src[p.pos + 1u64] == 'C' && p.src[p.pos + 2u64] == '-' {
+            let cc = p.src[p.pos + 3u64]
+            p.pos += 4u64
+            return (cc & 0x1Fu8).to_i64().to_f64()
+        }
+        let (cp, blen) = decode_utf8_first_cp(p.src[p.pos..p.src.len])
+        p.pos += blen
+        return cp.to_f64()
     }
     if ch == '#' || (ch == '$' && p.pos + 1u64 < p.src.len && p.src[p.pos + 1u64] == '#') {
         let is_len = ch == '$'
@@ -415,8 +520,61 @@ priv fn zsh_parse_unary(mut p: ZshArithParser, mut st: osh.state.ShellState) -> 
     zsh_parse_primary(mut p, mut st)?
 }
 
+priv fn zsh_parse_shift(mut p: ZshArithParser, mut st: osh.state.ShellState) -> f64 fails { ArithErr } {
+    let lhs = zsh_parse_unary(mut p, mut st)?
+    loop {
+        p.skip_ws()
+        if p.match_two('<', '<') && !(p.pos + 2u64 < p.src.len && p.src[p.pos + 2u64] == '=') {
+            p.pos += 2u64
+            let r = zsh_parse_unary(mut p, mut st)?.to_i64()
+            lhs = (lhs.to_i64() << (r & 63i64)).to_f64()
+        } else if p.match_two('>', '>') && !(p.pos + 2u64 < p.src.len && p.src[p.pos + 2u64] == '=') {
+            p.pos += 2u64
+            let r = zsh_parse_unary(mut p, mut st)?.to_i64()
+            lhs = (lhs.to_i64() >> (r & 63i64)).to_f64()
+        } else { break }
+    }
+    lhs
+}
+
+priv fn zsh_parse_bitand(mut p: ZshArithParser, mut st: osh.state.ShellState) -> f64 fails { ArithErr } {
+    let lhs = zsh_parse_shift(mut p, mut st)?
+    loop {
+        p.skip_ws()
+        if p.peek() is .Some('&') && !p.match_two('&', '&') && !p.match_two('&', '=') {
+            p.pos += 1u64
+            lhs = (lhs.to_i64() & zsh_parse_shift(mut p, mut st)?.to_i64()).to_f64()
+        } else { break }
+    }
+    lhs
+}
+
+priv fn zsh_parse_bitxor(mut p: ZshArithParser, mut st: osh.state.ShellState) -> f64 fails { ArithErr } {
+    let lhs = zsh_parse_bitand(mut p, mut st)?
+    loop {
+        p.skip_ws()
+        if p.peek() is .Some('^') && !p.match_two('^', '=') {
+            p.pos += 1u64
+            lhs = (lhs.to_i64() ^ zsh_parse_bitand(mut p, mut st)?.to_i64()).to_f64()
+        } else { break }
+    }
+    lhs
+}
+
+priv fn zsh_parse_bitor(mut p: ZshArithParser, mut st: osh.state.ShellState) -> f64 fails { ArithErr } {
+    let lhs = zsh_parse_bitxor(mut p, mut st)?
+    loop {
+        p.skip_ws()
+        if p.peek() is .Some('|') && !p.match_two('|', '|') && !p.match_two('|', '=') {
+            p.pos += 1u64
+            lhs = (lhs.to_i64() | zsh_parse_bitxor(mut p, mut st)?.to_i64()).to_f64()
+        } else { break }
+    }
+    lhs
+}
+
 priv fn zsh_parse_pow(mut p: ZshArithParser, mut st: osh.state.ShellState) -> f64 fails { ArithErr } {
-    let base = zsh_parse_unary(mut p, mut st)?
+    let base = zsh_parse_bitor(mut p, mut st)?
     p.skip_ws()
     if p.match_two('*', '*') {
         p.pos += 2u64

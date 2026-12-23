@@ -1,0 +1,80 @@
+namespace osh.builtins
+
+priv struct ZrpCap {
+    out: osh.core.ByteStr
+    err: osh.core.ByteStr
+}
+
+priv fn ZrpCap.new() -> ZrpCap {
+    ZrpCap { out: osh.core.ByteStr.empty(), err: osh.core.ByteStr.empty() }
+}
+
+priv fn zrp_cap_out(inner: std.sync.Mutex<ZrpCap>) -> str { let s = ""; inner.with { b => s = b.out.to_str_lossy() }; s }
+priv fn zrp_cap_clear(inner: std.sync.Mutex<ZrpCap>) { inner.with { mut b => b.out = osh.core.ByteStr.empty(); b.err = osh.core.ByteStr.empty() } }
+priv fn zrp_cap_write(inner: std.sync.Mutex<ZrpCap>, fd: i32, buf: [u8]) {
+    inner.with { mut b => if fd == 2 { b.err.push_slice(buf) } else { b.out.push_slice(buf) } }
+}
+
+priv layer ZrpCapFdIo(state: Shared<std.sync.Mutex<ZrpCap>>): osh.sys.FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { 3 }
+    fn close(_fd: i32) fails { osh.sys.SysError } {}
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0 }
+    fn write(fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        state.with { inner => zrp_cap_write(inner, fd, buf) }
+        buf.len
+    }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd == 1 || fd == 2 }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 3, write_fd: 4 } }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+priv fn zrp_bs(s: str) -> osh.core.ByteStr { osh.core.ByteStr.from_str(s) }
+
+test "zsh_zregexparse basic matching grouping alternation closure" {
+    assert lookup_builtin("zregexparse") is .Some(.Zregexparse)
+    let m = Shared.new(std.sync.Mutex.new(ZrpCap.new()))
+    provide { ZrpCapFdIo(m) } {
+        let st = osh.state.ShellState.new(.Zsh, zrp_bs("./zsh.tests"), 1, zrp_bs("/tmp"))
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("")], mut st) == 0u8
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("a"), zrp_bs("/a/")], mut st) == 0u8
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("aaaaaa"), zrp_bs("/a/"), zrp_bs("#")], mut st) == 0u8
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("ab"), zrp_bs("/a/"), zrp_bs("/b/")], mut st) == 0u8
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("abbaaab"), zrp_bs("("), zrp_bs("/a/"), zrp_bs("|"), zrp_bs("/b/"), zrp_bs(")"), zrp_bs("#")], mut st) == 0u8
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("abcdef"), zrp_bs("/ab/"), zrp_bs("%cd%"), zrp_bs("/cdef/")], mut st) == 0u8
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("abcdef"), zrp_bs("/ab/"), zrp_bs("%ZZ%"), zrp_bs("/cdef/")], mut st) == 1u8
+
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("aaa"), zrp_bs("/a/")], mut st) == 2u8
+        assert st.core.scopes.get_str("p1") is .Some(v1) && v1.eq_str("1")
+        assert st.core.scopes.get_str("p2") is .Some(v2) && v2.eq_str("1")
+
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("aaa"), zrp_bs("/a/"), zrp_bs("/b/")], mut st) == 1u8
+        assert st.core.scopes.get_str("p1") is .Some(f1) && f1.eq_str("1")
+        assert st.core.scopes.get_str("p2") is .Some(f2) && f2.eq_str("1")
+
+        // Guard + compaction + action
+        let o = ""
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("abcd"), zrp_bs("/ab/"), zrp_bs("%cd%"), zrp_bs("-print guard; false"), zrp_bs(":print caction"), zrp_bs("/cd/")], mut st) == 1u8
+        m.with { inner => o = zrp_cap_out(inner); zrp_cap_clear(inner) }
+        assert o == "guard\ncaction\n"
+
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("abcdef"), zrp_bs("/ab/"), zrp_bs("{print AB}"), zrp_bs("/cd/"), zrp_bs("{print CD}"), zrp_bs("/ef/"), zrp_bs("{print EF}")], mut st) == 0u8
+        m.with { inner => o = zrp_cap_out(inner); zrp_cap_clear(inner) }
+        assert o == "AB\nCD\nEF\n"
+
+        // Empty class /[]/ never matches
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("a"), zrp_bs("/[]/"), zrp_bs(":print A")], mut st) == 1u8
+        m.with { inner => o = zrp_cap_out(inner); zrp_cap_clear(inner) }
+        assert o == "A\n"
+
+        // /pat/+ keeps p1 at start of match; //- resets p1 = p2
+        assert builtin_zregexparse([zrp_bs("p1"), zrp_bs("p2"), zrp_bs("abcdez"), zrp_bs("/abc/+"), zrp_bs(":print A:$$p1:$$p2"), zrp_bs("/def/"), zrp_bs(":print B:$$p1:$$p2")], mut st) == 1u8
+        m.with { inner => o = zrp_cap_out(inner); zrp_cap_clear(inner) }
+        assert o == "A:0:3\nB:0:3\n"
+    }
+    std.sync.Shared.release_mutex(move m)
+}

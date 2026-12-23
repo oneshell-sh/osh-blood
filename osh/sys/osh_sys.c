@@ -10,10 +10,12 @@
 #define _DARWIN_C_SOURCE
 #endif
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -25,9 +27,11 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -1396,4 +1400,212 @@ int32_t osh_sys_link(
     free(cnew);
     free(cold);
     return err;
+}
+
+static void set_fd_cloexec(int fd) {
+    int fl = fcntl(fd, F_GETFD);
+    if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
+
+static int make_socket_cloexec(int domain, int type, int protocol) {
+    int fd;
+#if defined(SOCK_CLOEXEC)
+    fd = socket(domain, type | SOCK_CLOEXEC, protocol);
+    if (fd >= 0) return fd;
+    if (errno != EINVAL) return -1;
+#endif
+    fd = socket(domain, type, protocol);
+    if (fd >= 0) set_fd_cloexec(fd);
+    return fd;
+}
+
+int32_t osh_sys_tcp_connect(const uint8_t *host, uint64_t host_len, uint32_t port, int32_t *out_fd) {
+    if (out_fd == NULL) return EINVAL;
+    *out_fd = -1;
+    char *chost = dup_cstr(host, host_len);
+    if (chost == NULL) return EINVAL;
+    char port_buf[16];
+    snprintf(port_buf, sizeof(port_buf), "%u", (unsigned)port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    int grc = getaddrinfo(chost, port_buf, &hints, &res);
+    free(chost);
+    if (grc != 0 || res == NULL) {
+        return (grc == EAI_SYSTEM && errno != 0) ? errno : EHOSTUNREACH;
+    }
+
+    int last_err = ECONNREFUSED;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        int fd = make_socket_cloexec(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) {
+            last_err = errno;
+            continue;
+        }
+        int rc;
+        do {
+            rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        } while (rc < 0 && errno == EINTR);
+        if (rc == 0) {
+            freeaddrinfo(res);
+            *out_fd = (int32_t)fd;
+            return 0;
+        }
+        last_err = errno;
+        close(fd);
+    }
+    freeaddrinfo(res);
+    return last_err;
+}
+
+int32_t osh_sys_tcp_listen(const uint8_t *host, uint64_t host_len, uint32_t port, int32_t backlog, int32_t *out_fd) {
+    if (out_fd == NULL) return EINVAL;
+    *out_fd = -1;
+    char *chost = NULL;
+    if (host_len > 0) {
+        chost = dup_cstr(host, host_len);
+        if (chost == NULL) return EINVAL;
+    }
+    char port_buf[16];
+    snprintf(port_buf, sizeof(port_buf), "%u", (unsigned)port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo *res = NULL;
+    int grc = getaddrinfo(chost, port_buf, &hints, &res);
+    free(chost);
+    if (grc != 0 || res == NULL) {
+        return (grc == EAI_SYSTEM && errno != 0) ? errno : EADDRNOTAVAIL;
+    }
+
+    int last_err = EADDRINUSE;
+    int qlen = (backlog > 0) ? backlog : 16;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        int fd = make_socket_cloexec(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) {
+            last_err = errno;
+            continue;
+        }
+        int one = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, qlen) == 0) {
+            freeaddrinfo(res);
+            *out_fd = (int32_t)fd;
+            return 0;
+        }
+        last_err = errno;
+        close(fd);
+    }
+    freeaddrinfo(res);
+    return last_err;
+}
+
+int32_t osh_sys_unix_connect(const uint8_t *path, uint64_t path_len, int32_t *out_fd) {
+    if (out_fd == NULL) return EINVAL;
+    *out_fd = -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (path_len == 0 || path_len >= sizeof(addr.sun_path)) return EINVAL;
+    for (uint64_t i = 0; i < path_len; ++i) {
+        if (path[i] == 0) return EINVAL;
+    }
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, (size_t)path_len);
+    int fd = make_socket_cloexec(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return errno;
+    int rc;
+    do {
+        rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        int err = errno;
+        close(fd);
+        return err;
+    }
+    *out_fd = (int32_t)fd;
+    return 0;
+}
+
+int32_t osh_sys_unix_listen(const uint8_t *path, uint64_t path_len, int32_t backlog, int32_t *out_fd) {
+    if (out_fd == NULL) return EINVAL;
+    *out_fd = -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (path_len == 0 || path_len >= sizeof(addr.sun_path)) return EINVAL;
+    for (uint64_t i = 0; i < path_len; ++i) {
+        if (path[i] == 0) return EINVAL;
+    }
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, (size_t)path_len);
+    int fd = make_socket_cloexec(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return errno;
+    int qlen = (backlog > 0) ? backlog : 16;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, qlen) < 0) {
+        int err = errno;
+        close(fd);
+        return err;
+    }
+    *out_fd = (int32_t)fd;
+    return 0;
+}
+
+int32_t osh_sys_accept(int32_t listen_fd, int32_t *out_fd) {
+    if (out_fd == NULL) return EINVAL;
+    *out_fd = -1;
+    int cfd;
+    for (;;) {
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+        cfd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+#else
+        cfd = accept(listen_fd, NULL, NULL);
+#endif
+        if (cfd < 0 && errno == EINTR) {
+            if (atomic_load_explicit(&g_pending_signals, memory_order_acquire) != 0) {
+                return EINTR;
+            }
+            continue;
+        }
+        break;
+    }
+    if (cfd < 0) return errno;
+#if !(defined(__linux__) && defined(SOCK_CLOEXEC))
+    set_fd_cloexec(cfd);
+#endif
+    *out_fd = (int32_t)cfd;
+    return 0;
+}
+
+int32_t osh_sys_shutdown(int32_t fd, int32_t how) {
+    int mode = SHUT_RDWR;
+    if (how == 0) mode = SHUT_RD;
+    else if (how == 1) mode = SHUT_WR;
+    else if (how == 2) mode = SHUT_RDWR;
+    else return EINVAL;
+    return (shutdown(fd, mode) < 0) ? errno : 0;
+}
+
+int32_t osh_sys_sock_port(int32_t fd, uint32_t *out_port) {
+    if (out_port == NULL) return EINVAL;
+    *out_port = 0;
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    if (getsockname(fd, (struct sockaddr *)&ss, &slen) < 0) return errno;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)&ss;
+        *out_port = (uint32_t)ntohs(in->sin_port);
+        return 0;
+    }
+    if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)&ss;
+        *out_port = (uint32_t)ntohs(in6->sin6_port);
+        return 0;
+    }
+    return EAFNOSUPPORT;
 }

@@ -1,0 +1,263 @@
+namespace osh.zle
+
+/// Counts UTF-8 codepoints in `bs[0..byte_pos]`.
+pub fn byte_to_char_idx(bs: [u8], byte_pos: u64) -> u64 {
+    let limit = if byte_pos > bs.len { bs.len } else { byte_pos }
+    let chars = 0u64
+    let i = 0u64
+    while i < limit {
+        if !is_utf8_cont(bs[i]) {
+            chars += 1u64
+        }
+        i += 1u64
+    }
+    chars
+}
+
+/// Converts a UTF-8 codepoint index to a byte offset in `bs` (clamped to `bs.len`).
+pub fn char_to_byte_idx(bs: [u8], char_pos: u64) -> u64 {
+    let chars = 0u64
+    let i = 0u64
+    while i < bs.len {
+        if !is_utf8_cont(bs[i]) {
+            if chars == char_pos {
+                return i
+            }
+            chars += 1u64
+        }
+        i += 1u64
+    }
+    bs.len
+}
+
+priv fn total_chars(bs: [u8]) -> u64 {
+    byte_to_char_idx(bs, bs.len)
+}
+
+/// Pure non-FFI snapshot of Zsh ZLE editing parameters (`BUFFER`, `LBUFFER`, `RBUFFER`,
+/// `CURSOR`, `MARK`, `REGION_ACTIVE`) for `zsh-autosuggestions` & `zsh-syntax-highlighting`.
+/// `cursor` and `mark` are UTF-8 character offsets (matching Zsh semantics).
+pub struct ZleParamSnapshot {
+    pub buffer: osh.core.ByteStr
+    pub lbuffer: osh.core.ByteStr
+    pub rbuffer: osh.core.ByteStr
+    pub cursor: u64
+    pub mark: u64
+    pub region_active: i32
+}
+
+priv fn rebuild_lr(mut s: ZleParamSnapshot) {
+    let bs = s.buffer.as_slice()
+    let max_c = total_chars(bs)
+    if s.cursor > max_c { s.cursor = max_c }
+    if s.mark > max_c { s.mark = max_c }
+    let split = char_to_byte_idx(bs, s.cursor)
+    s.lbuffer = osh.core.ByteStr.from_bytes(bs[0..split])
+    s.rbuffer = osh.core.ByteStr.from_bytes(bs[split..bs.len])
+}
+
+/// Captures a ZLE parameter snapshot from `ed` with `mark_byte` and `region_active`.
+pub fn ZleParamSnapshot.from_editor(ed: ZleEditor, mark_byte: u64, region_active: i32) -> ZleParamSnapshot {
+    let buffer = ed.buf.text_str()
+    let bs = buffer.as_slice()
+    let cursor = byte_to_char_idx(bs, ed.buf.cursor)
+    let mark = byte_to_char_idx(bs, mark_byte)
+    let active: i32 = if region_active <= 0 { 0 } else if region_active >= 2 { 2 } else { 1 }
+    let snap = ZleParamSnapshot {
+        buffer,
+        lbuffer: osh.core.ByteStr.empty(),
+        rbuffer: osh.core.ByteStr.empty(),
+        cursor,
+        mark,
+        region_active: active,
+    }
+    rebuild_lr(mut snap)
+    snap
+}
+
+/// Writes `snap.buffer` and `snap.cursor` back onto `buf` on a valid UTF-8 boundary.
+pub fn ZleParamSnapshot.apply_to_buffer(snap: ZleParamSnapshot, mut buf: LineBuffer) {
+    let bs = snap.buffer.as_slice()
+    let cbyte = char_to_byte_idx(bs, snap.cursor)
+    buf.set_text_and_cursor(bs, cbyte)
+}
+
+pub fn ZleParamSnapshot.set_buffer(mut snap: ZleParamSnapshot, new_buf: [u8]) {
+    snap.buffer = osh.core.ByteStr.from_bytes(new_buf)
+    rebuild_lr(mut snap)
+}
+
+pub fn ZleParamSnapshot.set_lbuffer(mut snap: ZleParamSnapshot, new_l: [u8]) {
+    let next = osh.core.ByteStr.from_bytes(new_l)
+    let new_cursor = total_chars(new_l)
+    next.push_other(snap.rbuffer)
+    snap.buffer = move next
+    snap.cursor = new_cursor
+    rebuild_lr(mut snap)
+}
+
+pub fn ZleParamSnapshot.set_rbuffer(mut snap: ZleParamSnapshot, new_r: [u8]) {
+    let next = snap.lbuffer.clone()
+    next.push_slice(new_r)
+    snap.buffer = move next
+    rebuild_lr(mut snap)
+}
+
+pub fn ZleParamSnapshot.set_cursor(mut snap: ZleParamSnapshot, new_cursor_char: u64) {
+    snap.cursor = new_cursor_char
+    rebuild_lr(mut snap)
+}
+
+pub fn ZleParamSnapshot.set_mark(mut snap: ZleParamSnapshot, new_mark_char: u64) {
+    let max_c = total_chars(snap.buffer.as_slice())
+    snap.mark = if new_mark_char > max_c { max_c } else { new_mark_char }
+}
+
+pub fn ZleParamSnapshot.set_region_active(mut snap: ZleParamSnapshot, active: i32) {
+    snap.region_active = if active <= 0 { 0 } else if active >= 2 { 2 } else { 1 }
+}
+
+/// Returns the highlighted region substring when `region_active > 0`, or empty otherwise.
+pub fn ZleParamSnapshot.selected_region(snap: ZleParamSnapshot) -> osh.core.ByteStr {
+    if snap.region_active <= 0 {
+        return osh.core.ByteStr.empty()
+    }
+    let bs = snap.buffer.as_slice()
+    if snap.region_active == 2 {
+        return snap.buffer.clone()
+    }
+    let lo_c = if snap.mark < snap.cursor { snap.mark } else { snap.cursor }
+    let hi_c = if snap.mark > snap.cursor { snap.mark } else { snap.cursor }
+    let lo_b = char_to_byte_idx(bs, lo_c)
+    let hi_b = char_to_byte_idx(bs, hi_c)
+    osh.core.ByteStr.from_bytes(bs[lo_b..hi_b])
+}
+
+/// Single `zle -F [-w] <fd> <handler>` descriptor watch binding.
+pub struct FdWatchBinding {
+    pub fd: i32
+    pub widget_name: osh.core.ByteStr
+    pub is_widget: bool
+    pub errors: u32
+    pub evict_after: u32
+}
+
+priv fn clone_watch_binding(b: FdWatchBinding) -> FdWatchBinding {
+    FdWatchBinding {
+        fd: b.fd,
+        widget_name: b.widget_name.clone(),
+        is_widget: b.is_widget,
+        errors: b.errors,
+        evict_after: b.evict_after,
+    }
+}
+
+/// Pure non-FFI registry of `zle -F` fd-watch widget/function bindings.
+pub struct FdWatchRegistry {
+    bindings: Vec<FdWatchBinding>
+}
+
+pub fn FdWatchRegistry.new() -> FdWatchRegistry {
+    FdWatchRegistry { bindings: [] }
+}
+
+pub fn FdWatchRegistry.len(r: FdWatchRegistry) -> u64 {
+    r.bindings.len()
+}
+
+/// Registers or replaces a `zle -F [-w] <fd> <handler>` binding.
+pub fn FdWatchRegistry.register(mut r: FdWatchRegistry, fd: i32, handler: [u8], is_widget: bool) {
+    let w_bs = osh.core.ByteStr.from_bytes(handler)
+    let i = 0u64
+    while i < r.bindings.len() {
+        if r.bindings[i].fd == fd {
+            r.bindings[i] = FdWatchBinding {
+                fd,
+                widget_name: w_bs,
+                is_widget,
+                errors: 0u32,
+                evict_after: 4u32,
+            }
+            return
+        }
+        i += 1u64
+    }
+    r.bindings.push(FdWatchBinding {
+        fd,
+        widget_name: w_bs,
+        is_widget,
+        errors: 0u32,
+        evict_after: 4u32,
+    })
+}
+
+/// Removes a `zle -F <fd>` binding; returns `true` if one existed.
+pub fn FdWatchRegistry.unregister(mut r: FdWatchRegistry, fd: i32) -> bool {
+    let next: Vec<FdWatchBinding> = []
+    let removed = false
+    for b in r.bindings {
+        if b.fd == fd {
+            removed = true
+        } else {
+            next.push(clone_watch_binding(b))
+        }
+    }
+    if removed {
+        r.bindings = move next
+    }
+    removed
+}
+
+pub fn FdWatchRegistry.lookup(r: FdWatchRegistry, fd: i32) -> Option<FdWatchBinding> {
+    for b in r.bindings {
+        if b.fd == fd {
+            return .Some(clone_watch_binding(b))
+        }
+    }
+    .None
+}
+
+pub fn FdWatchRegistry.list(r: FdWatchRegistry) -> Vec<FdWatchBinding> {
+    let out: Vec<FdWatchBinding> = []
+    for b in r.bindings {
+        out.push(clone_watch_binding(b))
+    }
+    out
+}
+
+/// Converts registered bindings into `FdWatchEntry` values for `ZleEditor.poll_watched_step`.
+pub fn FdWatchRegistry.to_watch_entries(r: FdWatchRegistry) -> Vec<FdWatchEntry> {
+    let out: Vec<FdWatchEntry> = []
+    for b in r.bindings {
+        out.push(FdWatchEntry {
+            fd: b.fd,
+            errors: b.errors,
+            evict_after: b.evict_after,
+        })
+    }
+    out
+}
+
+/// Removes descriptors evicted by `ZleEditor.poll_watched_step` from `r`.
+pub fn FdWatchRegistry.sync_evictions(mut r: FdWatchRegistry, evicted_fds: Vec<i32>) {
+    for efd in evicted_fds {
+        let _ = r.unregister(efd)
+    }
+}
+
+/// Syncs updated error counters from `watches` back into `r` (removing evicted descriptors).
+pub fn FdWatchRegistry.sync_entries(mut r: FdWatchRegistry, entries: Vec<FdWatchEntry>) {
+    let next: Vec<FdWatchBinding> = []
+    for e in entries {
+        if r.lookup(e.fd) is .Some(b) {
+            next.push(FdWatchBinding {
+                fd: b.fd,
+                widget_name: b.widget_name,
+                is_widget: b.is_widget,
+                errors: e.errors,
+                evict_after: e.evict_after,
+            })
+        }
+    }
+    r.bindings = move next
+}

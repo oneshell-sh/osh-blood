@@ -1,0 +1,564 @@
+namespace osh.builtins
+
+// Zsh `zsh/zutil` `zregexparse` MVP.
+// Syntax: zregexparse [-c] [-e] p1 p2 str spec...
+// Supports `/pat/`, `/pat/+`, `//`, `//-`, `%pat%`, `( ... )`, `|`, `#`,
+// `-guard`, `:caction`, and `{action}`.
+
+enum ZrpKind {
+    Pat { pat: osh.core.ByteStr, keep_start: bool }
+    Lookahead { pat: osh.core.ByteStr }
+    Checkpoint { clear_comp: bool }
+    Guard { cmd: osh.core.ByteStr }
+    CompAction { cmd: osh.core.ByteStr }
+    Action { cmd: osh.core.ByteStr }
+    Seq { items: Vec<u64> }
+    Alt { branches: Vec<u64> }
+    Repeat { inner: u64 }
+}
+
+priv struct ZrpArena {
+    nodes: Vec<ZrpKind>
+}
+
+priv fn ZrpArena.new() -> ZrpArena {
+    ZrpArena { nodes: [] }
+}
+
+priv fn ZrpArena.push(mut a: ZrpArena, move k: ZrpKind) -> u64 {
+    let id = a.nodes.len()
+    a.nodes.push(move k)
+    id
+}
+
+priv struct ZrpCtx {
+    s: osh.core.ByteStr
+    p1_var: osh.core.ByteStr
+    p2_var: osh.core.ByteStr
+    p1: u64
+    p2: u64
+    keep_p1: bool
+    last_match: osh.core.ByteStr
+    pending_actions: Vec<osh.core.ByteStr>
+    comp_actions: Vec<osh.core.ByteStr>
+    had_comp: bool
+}
+
+priv fn zrp_set_vars(mut st: osh.state.ShellState, ctx: ZrpCtx) {
+    let b1 = osh.core.ByteStr.empty(); b1.push_u64(ctx.p1)
+    let b2 = osh.core.ByteStr.empty(); b2.push_u64(ctx.p2)
+    let _ = try { st.core.scopes.set_var(ctx.p1_var.clone(), move b1, st.core.options.allexport)? }
+    let _ = try { st.core.scopes.set_var(ctx.p2_var.clone(), move b2, st.core.options.allexport)? }
+    let m: Map<u64, osh.core.ByteStr> = Map.new()
+    m.insert(0u64, ctx.last_match.clone())
+    let fidx = find_var_frame(st, osh.core.ByteStr.from_str("match"))
+    st.core.scopes.frames[fidx].vars.insert(osh.core.ByteStr.from_str("match"), osh.state.VarCell {
+        value: ctx.last_match.clone(),
+        attrs: osh.state.VarAttrs { is_set: true, indexed: true },
+        indexed_elems: .Some(move m),
+        assoc_elems: .None,
+    })
+}
+
+priv fn zrp_subst_vars(raw: osh.core.ByteStr, ctx: ZrpCtx) -> osh.core.ByteStr {
+    let s = raw.as_slice()
+    let out = osh.core.ByteStr.empty()
+    let p1n = ctx.p1_var.as_slice()
+    let p2n = ctx.p2_var.as_slice()
+    let i: u64 = 0u64
+    while i < s.len {
+        if s[i] == '$' && i + 1u64 < s.len {
+            if s[i + 1u64] == '{' {
+                let j = i + 2u64
+                while j < s.len && s[j] != '}' { j += 1u64 }
+                if j < s.len {
+                    let vn = s[i + 2u64..j]
+                    if osh.core.bytes_eq(vn, p1n) { out.push_u64(ctx.p1); i = j + 1u64; continue }
+                    if osh.core.bytes_eq(vn, p2n) { out.push_u64(ctx.p2); i = j + 1u64; continue }
+                    if std.text.from_utf8_lossy(vn) == "match[1]" { out.push_other(ctx.last_match); i = j + 1u64; continue }
+                }
+            }
+            let rest = s[i + 1u64..s.len]
+            if rest.len >= 8u64 && std.text.from_utf8_lossy(rest[0..8]) == "match[1]" {
+                out.push_other(ctx.last_match); i += 9u64; continue
+            }
+            if rest.len >= p1n.len && osh.core.bytes_eq(rest[0..p1n.len], p1n) {
+                let after = i + 1u64 + p1n.len
+                let is_id = after < s.len && ((s[after] >= 'a' && s[after] <= 'z') || (s[after] >= 'A' && s[after] <= 'Z') || (s[after] >= '0' && s[after] <= '9') || s[after] == '_')
+                if !is_id { out.push_u64(ctx.p1); i = after; continue }
+            }
+            if rest.len >= p2n.len && osh.core.bytes_eq(rest[0..p2n.len], p2n) {
+                let after = i + 1u64 + p2n.len
+                let is_id = after < s.len && ((s[after] >= 'a' && s[after] <= 'z') || (s[after] >= 'A' && s[after] <= 'Z') || (s[after] >= '0' && s[after] <= '9') || s[after] == '_')
+                if !is_id { out.push_u64(ctx.p2); i = after; continue }
+            }
+        }
+        out.push_byte(s[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn zrp_split_print_args(raw: [u8]) -> Vec<osh.core.ByteStr> {
+    let args: Vec<osh.core.ByteStr> = []
+    let i: u64 = 0u64
+    while i < raw.len {
+        while i < raw.len && (raw[i] == ' ' || raw[i] == '\t') { i += 1u64 }
+        if i >= raw.len { break }
+        let cur = osh.core.ByteStr.empty()
+        if raw[i] == '"' || raw[i] == '\'' {
+            let q = raw[i]; i += 1u64
+            while i < raw.len && raw[i] != q {
+                if q == '"' && raw[i] == '\\' && i + 1u64 < raw.len { i += 1u64 }
+                cur.push_byte(raw[i]); i += 1u64
+            }
+            if i < raw.len { i += 1u64 }
+        } else {
+            while i < raw.len && raw[i] != ' ' && raw[i] != '\t' {
+                cur.push_byte(raw[i]); i += 1u64
+            }
+        }
+        args.push(move cur)
+    }
+    args
+}
+
+/// Runs simple Zsh actions (`print ...`, `true`, `false`, `;`-separated).
+priv fn zrp_run_cmd(raw: osh.core.ByteStr, mut ctx: ZrpCtx, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    zrp_set_vars(mut st, ctx)
+    let sub = zrp_subst_vars(raw, ctx)
+    let bs = sub.as_slice()
+    let rc: u8 = 0u8
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == ';' {
+            let seg = std.text.from_utf8_lossy(bs[start..i]).trim()
+            if !seg.is_empty() {
+                if seg == "false" { rc = 1u8 }
+                else if seg == "true" || seg == ":" { rc = 0u8 }
+                else if seg == "print" { rc = zsh_builtin_print([], mut st) }
+                else if seg.len() > 6u64 && seg[0..6] == "print " {
+                    let pargs = zrp_split_print_args(seg[6..seg.len()])
+                    rc = zsh_builtin_print(pargs, mut st)
+                } else {
+                    rc = 0u8
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    rc
+}
+
+priv fn zrp_flush_actions(mut ctx: ZrpCtx, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    let i: u64 = 0u64
+    while i < ctx.pending_actions.len() {
+        let _ = zrp_run_cmd(ctx.pending_actions[i], mut ctx, mut st)
+        i += 1u64
+    }
+    ctx.pending_actions = []
+}
+
+priv fn zrp_flush_comp(mut ctx: ZrpCtx, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    let i: u64 = 0u64
+    while i < ctx.comp_actions.len() {
+        let _ = zrp_run_cmd(ctx.comp_actions[i], mut ctx, mut st)
+        i += 1u64
+    }
+    ctx.comp_actions = []
+}
+
+// --- Pattern matcher for `/pat/` and `%pat%` ---
+
+priv fn zrp_match_class(pat: [u8], pi_in: u64, ch: u8) -> Option<u64> {
+    if pi_in >= pat.len || pat[pi_in] != '[' { return .None }
+    let i = pi_in + 1u64
+    if i >= pat.len { return .None }
+    // Zsh `/[]/` is an empty character class that never matches.
+    if pat[i] == ']' { return .None }
+    let neg = false
+    if pat[i] == '^' || pat[i] == '!' { neg = true; i += 1u64 }
+    let hit = false
+    while i < pat.len && pat[i] != ']' {
+        let lo = pat[i]
+        if i + 2u64 < pat.len && pat[i + 1u64] == '-' && pat[i + 2u64] != ']' {
+            if ch >= lo && ch <= pat[i + 2u64] { hit = true }
+            i += 3u64
+        } else {
+            if ch == lo { hit = true }
+            i += 1u64
+        }
+    }
+    if i < pat.len && pat[i] == ']' && (hit != neg) { return .Some(i + 1u64) }
+    .None
+}
+
+priv fn zrp_class_end(pat: [u8], pi_in: u64) -> Option<u64> {
+    let i = pi_in + 1u64
+    if i >= pat.len || pat[i] == ']' { return .None }
+    if pat[i] == '^' || pat[i] == '!' { i += 1u64 }
+    while i < pat.len && pat[i] != ']' { i += 1u64 }
+    if i < pat.len && pat[i] == ']' { .Some(i + 1u64) } else { .None }
+}
+
+priv fn zrp_atom_end(pat: [u8], pi: u64) -> Option<u64> {
+    if pi >= pat.len { return .None }
+    if pat[pi] == '[' { return zrp_class_end(pat, pi) }
+    if pat[pi] == '\\' && pi + 1u64 < pat.len { return .Some(pi + 2u64) }
+    .Some(pi + 1u64)
+}
+
+priv fn zrp_match_atom(pat: [u8], pi: u64, ch: u8) -> bool {
+    if pi >= pat.len { return false }
+    if pat[pi] == '[' { return zrp_match_class(pat, pi, ch).is_some() }
+    if pat[pi] == '?' { return true }
+    if pat[pi] == '\\' && pi + 1u64 < pat.len { return pat[pi + 1u64] == ch }
+    pat[pi] == ch
+}
+
+/// Returns longest match end offset (greedy) for `pat[ps..pe]` starting at `s[si]`.
+priv fn zrp_match_pat_seq(pat: [u8], ps: u64, pe: u64, s: [u8], si: u64) -> Option<u64> {
+    if ps >= pe { return .Some(si) }
+    let ae = match zrp_atom_end(pat, ps) {
+        .Some(e) if e <= pe => e,
+        _ => return .None,
+    }
+    if ae < pe && pat[ae] == '#' {
+        let rest = ae + 1u64
+        // Collect all valid repeat lengths (greedy: try longest first).
+        let positions: Vec<u64> = [si]
+        let cur = si
+        while cur < s.len && zrp_match_atom(pat, ps, s[cur]) {
+            cur += 1u64
+            positions.push(cur)
+        }
+        let best: Option<u64> = .None
+        let k = positions.len()
+        while k > 0u64 {
+            k -= 1u64
+            if zrp_match_pat_seq(pat, rest, pe, s, positions[k]) is .Some(end_p) {
+                if best is .Some(b) { if end_p > b { best = .Some(end_p) } }
+                else { best = .Some(end_p) }
+            }
+        }
+        return best
+    }
+    if si >= s.len || !zrp_match_atom(pat, ps, s[si]) { return .None }
+    zrp_match_pat_seq(pat, ae, pe, s, si + 1u64)
+}
+
+/// Matches a Zsh glob pattern (with top-level `|` alternation) anchored at `s[si]`.
+priv fn zrp_match_pat(pat: [u8], s: [u8], si: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let start: u64 = 0u64
+    let depth: i32 = 0
+    let i: u64 = 0u64
+    while i <= pat.len {
+        let is_sep = i == pat.len || (pat[i] == '|' && depth == 0)
+        if !is_sep {
+            if pat[i] == '[' { depth += 1 }
+            else if pat[i] == ']' && depth > 0 { depth -= 1 }
+            i += 1u64
+            continue
+        }
+        if zrp_match_pat_seq(pat, start, i, s, si) is .Some(end_p) {
+            if best is .Some(b) { if end_p > b { best = .Some(end_p) } }
+            else { best = .Some(end_p) }
+        }
+        start = i + 1u64
+        i += 1u64
+    }
+    best
+}
+
+// --- Spec parser ---
+
+priv fn zrp_parse_pat_tok(raw: [u8], delim: u8) -> Option<(osh.core.ByteStr, bool)> {
+    if raw.len < 2u64 || raw[0] != delim { return .None }
+    let end = raw.len
+    let keep = false
+    if raw[end - 1u64] == '+' && end >= 3u64 && raw[end - 2u64] == delim {
+        keep = true
+        end -= 1u64
+    }
+    if raw[end - 1u64] != delim { return .None }
+    .Some((osh.core.ByteStr.from_bytes(raw[1..end - 1u64]), keep))
+}
+
+priv fn zrp_parse_alt(args: Vec<osh.core.ByteStr>, mut idx: u64, mut arena: ZrpArena, in_group: bool) -> Option<u64> {
+    let branches: Vec<u64> = []
+    let cur: Vec<u64> = []
+    while idx < args.len() {
+        let a = args[idx]
+        let s = a.as_slice()
+        if a.eq_str(")") {
+            if !in_group { return .None }
+            idx += 1u64
+            break
+        }
+        if a.eq_str("|") {
+            let sid = arena.push(.Seq { items: move cur })
+            branches.push(sid)
+            cur = []
+            idx += 1u64
+            continue
+        }
+        if a.eq_str("(") {
+            idx += 1u64
+            let inner = match zrp_parse_alt(args, mut idx, mut arena, true) {
+                .Some(nid) => nid,
+                .None => return .None,
+            }
+            cur.push(inner)
+            continue
+        }
+        if a.eq_str("#") {
+            if cur.len() > 0u64 {
+                let last = cur[cur.len() - 1u64]
+                let _ = try { cur.pop()? }
+                let rep = arena.push(.Repeat { inner: last })
+                cur.push(rep)
+            }
+            idx += 1u64
+            continue
+        }
+        if a.eq_str("//") {
+            cur.push(arena.push(.Checkpoint { clear_comp: false }))
+            idx += 1u64; continue
+        }
+        if a.eq_str("//-") {
+            cur.push(arena.push(.Checkpoint { clear_comp: true }))
+            idx += 1u64; continue
+        }
+        if s.len >= 2u64 && s[0] == '/' {
+            if zrp_parse_pat_tok(s, '/') is .Some((pat, keep)) {
+                cur.push(arena.push(.Pat { pat, keep_start: keep }))
+                idx += 1u64; continue
+            }
+        }
+        if s.len >= 2u64 && s[0] == '%' {
+            if zrp_parse_pat_tok(s, '%') is .Some((pat, _)) {
+                cur.push(arena.push(.Lookahead { pat }))
+                idx += 1u64; continue
+            }
+        }
+        if s.len >= 1u64 && s[0] == '-' {
+            cur.push(arena.push(.Guard { cmd: osh.core.ByteStr.from_bytes(s[1..s.len]) }))
+            idx += 1u64; continue
+        }
+        if s.len >= 1u64 && s[0] == ':' {
+            cur.push(arena.push(.CompAction { cmd: osh.core.ByteStr.from_bytes(s[1..s.len]) }))
+            idx += 1u64; continue
+        }
+        if s.len >= 2u64 && s[0] == '{' && s[s.len - 1u64] == '}' {
+            cur.push(arena.push(.Action { cmd: osh.core.ByteStr.from_bytes(s[1..s.len - 1u64]) }))
+            idx += 1u64; continue
+        }
+        idx += 1u64
+    }
+    if branches.len() == 0u64 {
+        return .Some(arena.push(.Seq { items: move cur }))
+    }
+    branches.push(arena.push(.Seq { items: move cur }))
+    .Some(arena.push(.Alt { branches: move branches }))
+}
+
+priv fn zrp_node_has_comp_only_after_pat(arena: ZrpArena, items: Vec<u64>, idx: u64) -> Option<osh.core.ByteStr> {
+    if idx < items.len() {
+        if arena.nodes[items[idx]] is .CompAction { cmd } { return .Some(cmd.clone()) }
+    }
+    .None
+}
+
+priv fn zrp_eval(
+    arena: ZrpArena,
+    nid: u64,
+    mut ctx: ZrpCtx,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo } {
+    match arena.nodes[nid] {
+        .Pat { pat, keep_start } => {
+            if zrp_match_pat(pat.as_slice(), ctx.s.as_slice(), ctx.p2) is .Some(end_p) {
+                zrp_flush_actions(mut ctx, mut st)
+                ctx.comp_actions = []
+                ctx.had_comp = false
+                if !keep_start && !ctx.keep_p1 { ctx.p1 = ctx.p2 }
+                else if !ctx.keep_p1 { ctx.p1 = ctx.p2 }
+                ctx.keep_p1 = keep_start
+                ctx.last_match = ctx.s.slice(ctx.p2, end_p)
+                ctx.p2 = end_p
+                true
+            } else {
+                false
+            }
+        },
+        .Lookahead { pat } => {
+            zrp_match_pat(pat.as_slice(), ctx.s.as_slice(), ctx.p2).is_some()
+        },
+        .Checkpoint { clear_comp } => {
+            if clear_comp {
+                ctx.p1 = ctx.p2
+                ctx.keep_p1 = false
+                ctx.comp_actions = []
+                ctx.had_comp = false
+            }
+            true
+        },
+        .Guard { cmd } => {
+            zrp_run_cmd(cmd, mut ctx, mut st) == 0u8
+        },
+        .CompAction { cmd } => {
+            ctx.comp_actions.push(cmd.clone())
+            ctx.had_comp = true
+            true
+        },
+        .Action { cmd } => {
+            ctx.pending_actions.push(cmd.clone())
+            true
+        },
+        .Seq { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let child = items[i]
+                if arena.nodes[child] is .Pat { .. } {
+                    let saved_p1 = ctx.p1
+                    let saved_p2 = ctx.p2
+                    let saved_keep = ctx.keep_p1
+                    let saved_match = ctx.last_match.clone()
+                    let ok = zrp_eval(arena, child, mut ctx, mut st)
+                    if !ok {
+                        ctx.p1 = saved_p1; ctx.p2 = saved_p2; ctx.keep_p1 = saved_keep; ctx.last_match = saved_match
+                        if zrp_node_has_comp_only_after_pat(arena, items, i + 1u64) is .Some(cc) {
+                            ctx.comp_actions.push(cc)
+                            ctx.had_comp = true
+                        }
+                        return false
+                    }
+                    // Look ahead for attached guard/comp/action right after pattern.
+                    let j = i + 1u64
+                    while j < items.len() {
+                        match arena.nodes[items[j]] {
+                            .Guard { cmd } => {
+                                let g_rc = zrp_run_cmd(cmd, mut ctx, mut st)
+                                if g_rc != 0u8 {
+                                    ctx.p1 = saved_p1; ctx.p2 = saved_p2; ctx.keep_p1 = saved_keep; ctx.last_match = saved_match
+                                    if j + 1u64 < items.len() {
+                                        if arena.nodes[items[j + 1u64]] is .CompAction { cmd: cc } {
+                                            ctx.comp_actions.push(cc.clone())
+                                            ctx.had_comp = true
+                                        }
+                                    }
+                                    return false
+                                }
+                                j += 1u64
+                            },
+                            .CompAction { cmd: cc } => {
+                                if ctx.keep_p1 { ctx.comp_actions.push(cc.clone()); ctx.had_comp = true }
+                                j += 1u64
+                            },
+                            .Action { cmd } => { ctx.pending_actions.push(cmd.clone()); j += 1u64 },
+                            _ => break,
+                        }
+                    }
+                    i = j
+                    continue
+                }
+                if !zrp_eval(arena, child, mut ctx, mut st) {
+                    if arena.nodes[child] is .Guard { .. } {
+                        if zrp_node_has_comp_only_after_pat(arena, items, i + 1u64) is .Some(cc) {
+                            ctx.comp_actions.push(cc)
+                            ctx.had_comp = true
+                        }
+                    }
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        .Alt { branches } => {
+            let bi: u64 = 0u64
+            let saved_p1 = ctx.p1; let saved_p2 = ctx.p2
+            let saved_keep = ctx.keep_p1; let saved_match = ctx.last_match.clone()
+            let saved_acts = ctx.pending_actions.clone()
+            while bi < branches.len() {
+                ctx.p1 = saved_p1; ctx.p2 = saved_p2
+                ctx.keep_p1 = saved_keep; ctx.last_match = saved_match.clone()
+                ctx.pending_actions = saved_acts.clone()
+                if zrp_eval(arena, branches[bi], mut ctx, mut st) { return true }
+                bi += 1u64
+            }
+            ctx.p1 = saved_p1; ctx.p2 = saved_p2
+            ctx.keep_p1 = saved_keep; ctx.last_match = saved_match
+            ctx.pending_actions = saved_acts
+            false
+        },
+        .Repeat { inner } => {
+            while true {
+                let prev_p2 = ctx.p2
+                if !zrp_eval(arena, inner, mut ctx, mut st) { break }
+                if ctx.p2 == prev_p2 { break }
+            }
+            true
+        },
+    }
+}
+
+/// Zsh `zsh/zutil` `zregexparse [-c] [-e] p1 p2 str spec...` builtin.
+pub fn builtin_zregexparse(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        if a.eq_str("-c") || a.eq_str("-e") { idx += 1u64; continue }
+        break
+    }
+    if idx + 2u64 >= args.len() {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: zregexparse: not enough arguments\n")
+        return 1u8
+    }
+    let p1_var = args[idx].clone()
+    let p2_var = args[idx + 1u64].clone()
+    let input = args[idx + 2u64].clone()
+    let spec_args: Vec<osh.core.ByteStr> = []
+    let si = idx + 3u64
+    while si < args.len() { spec_args.push(args[si].clone()); si += 1u64 }
+    let ctx = ZrpCtx {
+        s: input,
+        p1_var,
+        p2_var,
+        p1: 0u64,
+        p2: 0u64,
+        keep_p1: false,
+        last_match: osh.core.ByteStr.empty(),
+        pending_actions: [],
+        comp_actions: [],
+        had_comp: false,
+    }
+    if spec_args.len() == 0u64 {
+        zrp_set_vars(mut st, ctx)
+        return if ctx.s.len() == 0u64 { 0u8 } else { 2u8 }
+    }
+    let arena = ZrpArena.new()
+    let sidx: u64 = 0u64
+    let root = match zrp_parse_alt(spec_args, mut sidx, mut arena, false) {
+        .Some(r) => r,
+        .None => {
+            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: zregexparse: invalid regex\n")
+            return 1u8
+        },
+    }
+    let ok = zrp_eval(arena, root, mut ctx, mut st)
+    if ok {
+        zrp_flush_actions(mut ctx, mut st)
+        if !ctx.keep_p1 { ctx.p1 = ctx.p2 }
+        zrp_set_vars(mut st, ctx)
+        return if ctx.p2 >= ctx.s.len() { 0u8 } else { 2u8 }
+    }
+    if ctx.had_comp { zrp_flush_comp(mut ctx, mut st) }
+    if !ctx.keep_p1 { ctx.p1 = ctx.p2 }
+    zrp_set_vars(mut st, ctx)
+    1u8
+}

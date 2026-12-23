@@ -54,31 +54,33 @@ priv fn zpf_byte_str(b: u8) -> str {
     s.to_str_lossy()
 }
 
-priv fn zpf_get_arg_i64(args: Vec<osh.core.ByteStr>, ai: u64, arg_base: u64, total_args: u64) -> i64 {
+priv fn zpf_get_arg_i64_st(args: Vec<osh.core.ByteStr>, ai: u64, arg_base: u64, total_args: u64, has_st: bool, st: osh.state.ShellState) -> i64 {
     if ai >= args.len() || total_args == 0u64 { return 0i64 }
-    let idx = ai
-    if idx < arg_base { return 0i64 }
-    let (v, _, _) = parse_printf_i64_full_ex(args[idx].as_slice(), true, false)
+    if ai < arg_base { return 0i64 }
+    let av = args[ai].as_slice()
+    let (v, _, inv) = parse_printf_i64_full_ex(av, true, false)
+    if inv && has_st && osh.core.is_valid_name(av) {
+        if st.core.scopes.get_value(args[ai]) is .Some(vv) {
+            return eval_int_str(vv.as_slice(), st)
+        }
+    }
     v
 }
 
-/// Zsh `printf` core supporting `%N$` positional argument specifiers, `\c` literal format
-/// truncation, and Zsh invalid-directive / argument-specifier diagnostics (`B03print.ztst`).
-pub fn zsh_format_printf_core(
+priv fn zpf_run_passes(
     args: Vec<osh.core.ByteStr>,
     fmt_idx: u64,
     arg0: str,
-    now_sec: i64,
-    start_sec: i64,
-    tz_str: str,
-    uni_mode: UnicodeLocMode,
-) -> (osh.core.ByteStr, u8, Vec<PrintfNAssign>) needs { osh.sys.FdIo } {
-    let _ = now_sec; let _ = start_sec; let _ = tz_str; let _ = uni_mode
+    has_st: bool,
+    mut st: osh.state.ShellState,
+    collect_passes: bool,
+) -> (osh.core.ByteStr, Vec<osh.core.ByteStr>, u8, Vec<PrintfNAssign>) needs { osh.sys.FdIo } {
     let fmt = args[fmt_idx].as_slice()
     let arg_base = fmt_idx + 1u64
     let n_args = if args.len() > arg_base { args.len() - arg_base } else { 0u64 }
     let pfx = "${arg0}: printf: "
     let out = osh.core.ByteStr.empty()
+    let passes: Vec<osh.core.ByteStr> = []
     let n_assigns: Vec<PrintfNAssign> = []
     let had_err = false
     let stop = false
@@ -86,7 +88,8 @@ pub fn zsh_format_printf_core(
     let pass_num: u64 = 0u64
 
     while !stop {
-        let pass_out_start = out.len()
+        let pass_out = osh.core.ByteStr.empty()
+        let pass_out_start = if collect_passes { 0u64 } else { out.len() }
         let start_ai = ai
         let max_pos_used: u64 = 0u64
         let used_pos = false
@@ -96,11 +99,15 @@ pub fn zsh_format_printf_core(
             if b == '\\' {
                 i += 1u64
                 if i < fmt.len && fmt[i] == 'c' { stop = true; break }
-                if parse_c_escape(fmt, mut i, mut out, true) { stop = true; break }
+                if collect_passes {
+                    if parse_c_escape(fmt, mut i, mut pass_out, true) { stop = true; break }
+                } else {
+                    if parse_c_escape(fmt, mut i, mut out, true) { stop = true; break }
+                }
                 continue
             }
             if b != '%' {
-                out.push_byte(b)
+                if collect_passes { pass_out.push_byte(b) } else { out.push_byte(b) }
                 i += 1u64
                 continue
             }
@@ -109,7 +116,10 @@ pub fn zsh_format_printf_core(
                 osh.sys.write_stderr("${pfx}%: invalid directive\n")
                 had_err = true; stop = true; break
             }
-            if fmt[i] == '%' { out.push_byte('%'); i += 1u64; continue }
+            if fmt[i] == '%' {
+                if collect_passes { pass_out.push_byte('%') } else { out.push_byte('%') }
+                i += 1u64; continue
+            }
 
             let val_pos: Option<u64> = .None
             if zpf_parse_pos_spec(fmt, i) is .Some((ps, np)) {
@@ -124,6 +134,7 @@ pub fn zsh_format_printf_core(
                     ' ' => space_sign = true,
                     '#' => alt_form = true,
                     '0' => pad_zero = true,
+                    '\'' => (),
                     _ => break,
                 }
                 i += 1u64
@@ -135,18 +146,20 @@ pub fn zsh_format_printf_core(
             }
 
             let width: u64 = 0u64
+            let width_star_pos = false
             if i < fmt.len && fmt[i] == '*' {
                 i += 1u64
                 let w_val: i64 = if zpf_parse_pos_spec(fmt, i) is .Some((wp, np)) {
-                    i = np; used_pos = true
+                    i = np; used_pos = true; width_star_pos = true
                     if wp == 0u64 || wp > n_args {
                         osh.sys.write_stderr("${pfx}${wp}: argument specifier out of range\n")
                         had_err = true; stop = true; break
                     }
                     if wp > max_pos_used { max_pos_used = wp }
-                    zpf_get_arg_i64(args, arg_base + wp - 1u64, arg_base, n_args)
+                    ai = arg_base + wp
+                    zpf_get_arg_i64_st(args, arg_base + wp - 1u64, arg_base, n_args, has_st, st)
                 } else {
-                    let v = zpf_get_arg_i64(args, ai, arg_base, n_args)
+                    let v = zpf_get_arg_i64_st(args, ai, arg_base, n_args, has_st, st)
                     if ai < args.len() { ai += 1u64 }
                     v
                 }
@@ -156,6 +169,7 @@ pub fn zsh_format_printf_core(
             }
 
             let prec: Option<u64> = .None
+            let prec_star_anon = false
             if i < fmt.len && fmt[i] == '.' {
                 i += 1u64
                 if i < fmt.len && fmt[i] == '*' {
@@ -167,15 +181,32 @@ pub fn zsh_format_printf_core(
                             had_err = true; stop = true; break
                         }
                         if pp > max_pos_used { max_pos_used = pp }
-                        zpf_get_arg_i64(args, arg_base + pp - 1u64, arg_base, n_args)
+                        ai = arg_base + pp
+                        zpf_get_arg_i64_st(args, arg_base + pp - 1u64, arg_base, n_args, has_st, st)
                     } else {
-                        let v = zpf_get_arg_i64(args, ai, arg_base, n_args)
+                        prec_star_anon = true
+                        let v = zpf_get_arg_i64_st(args, ai, arg_base, n_args, has_st, st)
                         if ai < args.len() { ai += 1u64 }
                         v
                     }
                     if p_val >= 0i64 { prec = .Some(p_val.to_u64()) }
                 } else {
                     prec = .Some(zpf_parse_uint(fmt, mut i))
+                }
+            }
+            let _ = width_star_pos
+            // Zsh quirk: `%*.*1$d` applies `1$` to the preceding anonymous `.*` and advances `ai`.
+            if val_pos.is_none() && prec_star_anon {
+                if zpf_parse_pos_spec(fmt, i) is .Some((pp, np)) {
+                    i = np; used_pos = true
+                    if pp == 0u64 || pp > n_args {
+                        osh.sys.write_stderr("${pfx}${pp}: argument specifier out of range\n")
+                        had_err = true; stop = true; break
+                    }
+                    if pp > max_pos_used { max_pos_used = pp }
+                    ai = arg_base + pp
+                    let pv = zpf_get_arg_i64_st(args, arg_base + pp - 1u64, arg_base, n_args, has_st, st)
+                    if pv >= 0i64 { prec = .Some(pv.to_u64()) }
                 }
             }
 
@@ -225,13 +256,31 @@ pub fn zsh_format_printf_core(
                     rendered.push_other(q)
                     if prec is .Some(p) && p < rendered.len() { rendered = rendered.slice(0u64, p) }
                 },
-                'n' => { n_assigns.push(PrintfNAssign { name: osh.core.ByteStr.from_bytes(arg_view), count: out.len() - pass_out_start }); continue },
+                'n' => {
+                    let cnt = (if collect_passes { pass_out.len() } else { out.len() }) - pass_out_start
+                    let nm = osh.core.ByteStr.from_bytes(arg_view)
+                    if has_st && osh.core.is_valid_name(nm.as_slice()) {
+                        let cbs = osh.core.ByteStr.empty()
+                        cbs.push_u64(cnt)
+                        let _ = try { st.core.scopes.set_var(nm.clone(), move cbs, st.core.options.allexport)? }
+                    } else {
+                        n_assigns.push(PrintfNAssign { name: nm, count: cnt })
+                    }
+                    continue
+                },
                 'd' | 'i' => {
                     let (iv, ovf, inv) = parse_printf_i64_full_ex(arg_view, has_arg, false)
                     if ovf { had_err = true }
                     if inv {
                         let (fv, finv) = parse_printf_f64(arg_view, has_arg)
-                        if !finv { iv = fv.to_i64() } else if osh.core.is_valid_name(arg_view) { iv = 0i64 } else {
+                        if !finv { iv = fv.to_i64() } else if osh.core.is_valid_name(arg_view) {
+                            iv = 0i64
+                            if has_st {
+                                if st.core.scopes.get_value(args[arg_i]) is .Some(vv) {
+                                    iv = eval_int_str(vv.as_slice(), st)
+                                }
+                            }
+                        } else {
                             let tok = zpf_bad_math_tok(arg_view)
                             osh.sys.write_stderr("${arg0}: bad math expression: operator expected at `${tok}'\n")
                             iv = 0i64; had_err = true
@@ -272,7 +321,15 @@ pub fn zsh_format_printf_core(
             let total_len = prefix.len() + rendered.len()
             let pad_len = if width > total_len { width - total_len } else { 0u64 }
             let use_zero = pad_zero && !left_align && (is_flt || (prec.is_none() && is_int))
-            if use_zero {
+            if collect_passes {
+                if use_zero {
+                    pass_out.push_other(prefix); for _ in 0..pad_len { pass_out.push_byte('0') }; pass_out.push_other(rendered)
+                } else {
+                    if !left_align { for _ in 0..pad_len { pass_out.push_byte(' ') } }
+                    pass_out.push_other(prefix); pass_out.push_other(rendered)
+                    if left_align { for _ in 0..pad_len { pass_out.push_byte(' ') } }
+                }
+            } else if use_zero {
                 out.push_other(prefix); for _ in 0..pad_len { out.push_byte('0') }; out.push_other(rendered)
             } else {
                 if !left_align { for _ in 0..pad_len { out.push_byte(' ') } }
@@ -280,10 +337,15 @@ pub fn zsh_format_printf_core(
                 if left_align { for _ in 0..pad_len { out.push_byte(' ') } }
             }
         }
+        if collect_passes && (!pass_out.is_empty() || pass_num == 0u64) {
+            passes.push(move pass_out)
+        }
         if stop { break }
         if used_pos {
-            if max_pos_used == 0u64 { break }
-            arg_base += max_pos_used
+            let consumed = if ai > arg_base { ai - arg_base } else { 0u64 }
+            let step = if max_pos_used > consumed { max_pos_used } else { consumed }
+            if step == 0u64 { break }
+            arg_base += step
             n_args = if args.len() > arg_base { args.len() - arg_base } else { 0u64 }
             ai = arg_base
             if n_args == 0u64 { break }
@@ -293,5 +355,98 @@ pub fn zsh_format_printf_core(
         pass_num += 1u64
         if pass_num > 100000u64 { break }
     }
-    (out, if had_err { 1u8 } else { 0u8 }, move n_assigns)
+    (out, move passes, if had_err { 1u8 } else { 0u8 }, move n_assigns)
+}
+
+/// Zsh `printf` core supporting `%N$` positional argument specifiers, `\c` literal format
+/// truncation, and Zsh invalid-directive / argument-specifier diagnostics (`B03print.ztst`).
+pub fn zsh_format_printf_core(
+    args: Vec<osh.core.ByteStr>,
+    fmt_idx: u64,
+    arg0: str,
+    now_sec: i64,
+    start_sec: i64,
+    tz_str: str,
+    uni_mode: UnicodeLocMode,
+) -> (osh.core.ByteStr, u8, Vec<PrintfNAssign>) needs { osh.sys.FdIo } {
+    let _ = now_sec; let _ = start_sec; let _ = tz_str; let _ = uni_mode
+    let dummy_st = osh.state.ShellState.new(.Zsh, osh.core.ByteStr.from_str(arg0), 0, osh.core.ByteStr.empty())
+    let (out, _, rc, n_assigns) = zpf_run_passes(args, fmt_idx, arg0, false, mut dummy_st, false)
+    (out, rc, move n_assigns)
+}
+
+/// Zsh `printf` runner applying `%n` immediately between format reuse passes (`B03print #37`).
+pub fn zsh_format_printf_passes(
+    args: Vec<osh.core.ByteStr>,
+    fmt_idx: u64,
+    mut st: osh.state.ShellState,
+    collect_passes: bool,
+) -> (osh.core.ByteStr, Vec<osh.core.ByteStr>, u8) needs { osh.sys.FdIo } {
+    let arg0 = st.core.arg0.to_str_lossy()
+    let (out, passes, rc, _) = zpf_run_passes(args, fmt_idx, arg0, true, mut st, collect_passes)
+    (out, move passes, rc)
+}
+
+/// Zsh `printf` builtin option parser (`printf --` -> rc 1, unknown `-x`/`-` treated as format).
+pub fn zsh_builtin_printf_state(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo } {
+    let target_var: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        if a.eq_str("-") { break }
+        if a.eq_str("-v") && idx + 1u64 < args.len() {
+            target_var = .Some(args[idx + 1u64].clone())
+            idx += 2u64
+            continue
+        }
+        if a.starts_with_bytes("-v") && a.len() > 2u64 {
+            target_var = .Some(a.slice(2u64, a.len()))
+            idx += 1u64
+            continue
+        }
+        break
+    }
+    if idx >= args.len() {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: printf: not enough arguments\n")
+        return 1u8
+    }
+    let is_arr = match target_var {
+        .Some(vn) => match st.core.scopes.lookup_cell_raw(vn) {
+            .Some(c) => c.attrs.indexed,
+            .None => false,
+        },
+        .None => false,
+    }
+    let (out, passes, rc) = zsh_format_printf_passes(args, idx, mut st, is_arr)
+    if target_var is .Some(vname) {
+        if is_arr && passes.len() > 1u64 {
+            let fidx = find_var_frame(st, vname)
+            let m: Map<u64, osh.core.ByteStr> = Map.new()
+            let pi: u64 = 0u64
+            while pi < passes.len() { m.insert(pi, passes[pi].clone()); pi += 1u64 }
+            let zero = passes[0].clone()
+            st.core.scopes.frames[fidx].vars.insert(vname, osh.state.VarCell {
+                value: move zero, attrs: osh.state.VarAttrs { is_set: true, indexed: true },
+                indexed_elems: .Some(move m), assoc_elems: .None,
+            })
+            return rc
+        }
+        let val = if is_arr && passes.len() == 1u64 { passes[0].clone() } else { move out }
+        if is_arr && passes.len() == 1u64 {
+            let fidx = find_var_frame(st, vname)
+            st.core.scopes.frames[fidx].vars.insert(vname, osh.state.VarCell {
+                value: move val, attrs: osh.state.VarAttrs { is_set: true },
+                indexed_elems: .None, assoc_elems: .None,
+            })
+            return rc
+        }
+        let arc = assign_printf_var(mut st, vname, move val, "${st.core.arg0.to_str_lossy()}: ")
+        return if arc != 0u8 { arc } else { rc }
+    }
+    let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    rc
 }
