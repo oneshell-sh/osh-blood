@@ -21,20 +21,20 @@ check_forbidden() {
     exit 1
   fi
 }
-check_forbidden "pkg/osh/core" '\bosh\.(hir|pattern|parse|state|sys|jit|builtins|vm)\b'
-check_forbidden "pkg/osh/hir" '\bosh\.(pattern|parse|state|sys|jit|builtins|vm)\b'
-check_forbidden "pkg/osh/pattern" '\bosh\.(hir|parse|state|sys|jit|builtins|vm)\b'
-check_forbidden "pkg/osh/parse" '\bosh\.(pattern|state|sys|jit|builtins|vm)\b'
-check_forbidden "pkg/osh/state" '\bosh\.(parse|sys|jit|builtins|vm)\b'
-check_forbidden "pkg/osh/runtime/builtins" '\bosh\.(vm|jit)\b'
-check_forbidden "pkg/osh/jit" '\bosh\.(sys|state|pattern|parse|builtins|vm)\b'
-check_forbidden "pkg/osh/sys" '\bosh\.(hir|pattern|parse|state|jit|builtins|vm)\b'
-check_forbidden "pkg/osh/core" 'extern service|\bffi:'
-check_forbidden "pkg/osh/hir" 'extern service|\bffi:'
-check_forbidden "pkg/osh/pattern" 'extern service|\bffi:'
-check_forbidden "pkg/osh/parse" 'extern service|\bffi:'
-check_forbidden "pkg/osh/state" 'extern service|\bffi:'
-check_forbidden "pkg/osh/runtime" 'extern service|\bffi:'
+check_forbidden "osh/core" '\bosh\.(hir|pattern|parse|state|sys|jit|builtins|vm)\b'
+check_forbidden "osh/hir" '\bosh\.(pattern|parse|state|sys|jit|builtins|vm)\b'
+check_forbidden "osh/pattern" '\bosh\.(hir|parse|state|sys|jit|builtins|vm)\b'
+check_forbidden "osh/parse" '\bosh\.(pattern|state|sys|jit|builtins|vm)\b'
+check_forbidden "osh/state" '\bosh\.(parse|sys|jit|builtins|vm)\b'
+check_forbidden "osh/runtime/builtins" '\bosh\.(vm|jit)\b'
+check_forbidden "osh/jit" '\bosh\.(sys|state|pattern|parse|builtins|vm)\b'
+check_forbidden "osh/sys" '\bosh\.(hir|pattern|parse|state|jit|builtins|vm)\b'
+check_forbidden "osh/core" 'extern service|\bffi:'
+check_forbidden "osh/hir" 'extern service|\bffi:'
+check_forbidden "osh/pattern" 'extern service|\bffi:'
+check_forbidden "osh/parse" 'extern service|\bffi:'
+check_forbidden "osh/state" 'extern service|\bffi:'
+check_forbidden "osh/runtime" 'extern service|\bffi:'
 check_forbidden "app" 'extern service|\bffi:'
 bad_names=""
 while IFS= read -r f; do
@@ -42,7 +42,7 @@ while IFS= read -r f; do
   if [[ "$base" =~ ^(w[0-9]+_|wave[0-9]+|codex|challenger|audit_wave|phase[0-9]+) ]]; then
     bad_names+="$f"$'\n'
   fi
-done < <(find app pkg -name '*.blood' | sort)
+done < <(find app osh -name '*.blood' | sort)
 if [ -n "$bad_names" ]; then
   echo "FILENAME HYGIENE VIOLATION (use domain-based filenames):"
   printf "%s" "$bad_names"

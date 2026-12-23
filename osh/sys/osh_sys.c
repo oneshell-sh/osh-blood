@@ -36,7 +36,7 @@ extern char **environ;
 static char **osh_environ(void) { return environ; }
 #endif
 
-/* Portable open flag bits (must match `pkg/osh/sys/ffi.blood`). */
+/* Portable open flag bits (must match `osh/sys/ffi.blood`). */
 #define OSH_O_RDONLY   0
 #define OSH_O_WRONLY   1
 #define OSH_O_RDWR     2
