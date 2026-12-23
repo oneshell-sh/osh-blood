@@ -26,6 +26,11 @@ pub fn exec_external_here(
     let err = osh.sys.ProcessOps.execve(path.as_slice(), argv, envp)
     // Fallback for scripts lacking a shebang (`ENOEXEC`)
     if err.kind is .ExecFormat {
+        if !st.core.options.posix {
+            let self_argv: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("bash"), path.clone()]
+            for i in 1..argv.len() { self_argv.push(argv[i].clone()) }
+            let _ = osh.sys.ProcessOps.execve("/proc/self/exe", self_argv, envp)
+        }
         let sh_argv: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("/bin/sh"), path.clone()]
         for i in 1..argv.len() { sh_argv.push(argv[i].clone()) }
         let _ = osh.sys.ProcessOps.execve("/bin/sh", sh_argv, envp)
@@ -51,7 +56,7 @@ priv fn exec_simple_ex(
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let ps_mark = st.session.procsub_fds.len()
     let (cf, keep_procsub) = exec_simple_inner(u, sid, mut st, exec_direct)
-    if !keep_procsub {
+    if !keep_procsub && st.session.procsub_fds.len() > ps_mark {
         close_procsub_since(mut st, ps_mark, .None)
     }
     cf
@@ -72,6 +77,10 @@ priv fn exec_simple_inner(
         if st.core.traps.len() > 0u64 && run_debug_trap(mut st) {
             return (.None, false)
         }
+    }
+    // Assignment-only fast path (avoids allocating `argv`, `extra_env`, `SavedFdFrame`).
+    if words.len() == 0 {
+        return (exec_assign_only(u, assigns, redirs, mut st), false)
     }
     // Expand words first (use assignment-mode tilde expansion for declaration builtins
     // and, outside POSIX mode, for assignment-shaped ordinary command arguments).
@@ -118,37 +127,9 @@ priv fn exec_simple_inner(
             },
         }
     }
-    // Assignment-only command updates current shell state
+    // Expansion can yield zero fields (e.g. unquoted empty variable).
     if argv.len() == 0 {
-        let frame_opt: Option<SavedFdFrame> = if redirs.len() > 0 { .Some(SavedFdFrame.new()) } else { .None }
-        let (rok, f2) = apply_redirs(u, redirs, mut st, frame_opt)
-        if !rok {
-            if f2 is .Some(fr) { fr.restore(mut st) }
-            st.core.last_status = 1u8
-            return (.None, false)
-        }
-        let has_cmdsub = redirs.len() > 0
-        for a in assigns {
-            if word_has_cmdsub(u, a.value) { has_cmdsub = true }
-            if a.subscript is .Some(sw) && word_has_cmdsub(u, sw) { has_cmdsub = true }
-            if a.array_items is .Some(items) {
-                for iw in items {
-                    if word_has_cmdsub(u, iw) { has_cmdsub = true }
-                }
-            }
-            if !apply_bash_assign(u, a, mut st) {
-                if f2 is .Some(fr) { fr.restore(mut st) }
-                if st.core.exit_requested is .Some(ec) {
-                    return (.Some(.Exit(ec)), false)
-                }
-                return (.None, false)
-            }
-        }
-        if !has_cmdsub {
-            st.core.last_status = 0u8
-        }
-        if f2 is .Some(fr) { fr.restore(mut st) }
-        return (.None, false)
+        return (exec_assign_only(u, assigns, redirs, mut st), false)
     }
     // Print xtrace if enabled
     if st.core.options.xtrace {
@@ -165,26 +146,29 @@ priv fn exec_simple_inner(
     }
     // Expand prefix assignments into temporary overlay pairs
     let extra_env: Vec<osh.core.ByteStr> = []
-    for a in assigns {
-        match expand_assign_value(u, a.value, mut st) {
-            .Some(rhs) => {
-                let val = resolve_assign_rhs(a.name, move rhs, a.is_append, mut st)
-                let kv = a.name.clone()
-                kv.push_byte('=')
-                kv.push_other(val)
-                extra_env.push(move kv)
-            },
-            .None => {
-                if st.core.exit_requested is .Some(ec) {
-                    return (.Some(.Exit(ec)), false)
-                }
-                return (.None, false)
-            },
+    if assigns.len() > 0 {
+        for a in assigns {
+            match expand_assign_value(u, a.value, mut st) {
+                .Some(rhs) => {
+                    let val = resolve_assign_rhs(a.name, move rhs, a.is_append, mut st)
+                    let kv = a.name.clone()
+                    kv.push_byte('=')
+                    kv.push_other(val)
+                    extra_env.push(move kv)
+                },
+                .None => {
+                    if st.core.exit_requested is .Some(ec) {
+                        return (.Some(.Exit(ec)), false)
+                    }
+                    return (.None, false)
+                },
+            }
         }
     }
     let cmd_name = argv[0].as_slice()
+    let bk_opt = osh.builtins.lookup_builtin(cmd_name)
     // 1. Check special builtins
-    if osh.builtins.lookup_builtin(cmd_name) is .Some(bk) {
+    if bk_opt is .Some(bk) {
         if osh.builtins.is_special_builtin(bk) {
             let keep_ps = bk is .Exec && argv.len() == 1 && redirs.len() > 0
             return (run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false), keep_ps)
@@ -195,7 +179,7 @@ priv fn exec_simple_inner(
         return (run_function_with_redirs(u, argv, extra_env, redirs, mut st), false)
     }
     // 3. Check regular builtins
-    if osh.builtins.lookup_builtin(cmd_name) is .Some(bk) {
+    if bk_opt is .Some(bk) {
         return (run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false), false)
     }
     // 4. External command
@@ -236,12 +220,13 @@ priv fn run_builtin_with_redirs(
     under_command: bool,
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let is_exec = bk is .Exec
-    let frame_opt: Option<SavedFdFrame> = if redirs.len() > 0 && !is_exec {
-        .Some(SavedFdFrame.new())
+    let has_redirs = redirs.len() > 0
+    let (rok, f2): (bool, Option<SavedFdFrame>) = if has_redirs {
+        let frame_opt: Option<SavedFdFrame> = if !is_exec { .Some(SavedFdFrame.new()) } else { .None }
+        apply_redirs(u, redirs, mut st, frame_opt)
     } else {
-        .None
+        (true, .None)
     }
-    let (rok, f2) = apply_redirs(u, redirs, mut st, frame_opt)
     if !rok {
         if f2 is .Some(fr) { fr.restore(mut st) }
         st.core.last_status = 1u8
@@ -251,9 +236,10 @@ priv fn run_builtin_with_redirs(
     for i in 1..argv.len() { args.push(argv[i].clone()) }
     // Apply prefix assignments (persist for special builtins, restore for regular ones).
     let persist_env = osh.builtins.is_special_builtin(bk)
-    let saved_env = apply_temp_env(extra_env, persist_env, mut st)
+    let has_extra = extra_env.len() > 0
+    let saved_env: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> = if has_extra { apply_temp_env(extra_env, persist_env, mut st) } else { [] }
     let outcome = osh.builtins.run_builtin(bk, args, mut st)
-    if !persist_env {
+    if has_extra && !persist_env {
         restore_temp_env(saved_env, mut st)
     }
     let cf: Option<osh.builtins.ControlFlow> = match outcome {
@@ -284,7 +270,7 @@ priv fn run_builtin_with_redirs(
             let unit = try {
                 osh.parse.parse_script(expanded.as_slice())?
             } catch {
-                osh.parse.ParseError { diag } => {
+                osh.parse.ParseError { diag, .. } => {
                     osh.sys.write_stderr(format_eval_syntax_error(st, src.as_slice(), diag))
                     st.core.last_status = 2u8
                     if f2 is .Some(fr) { fr.restore(mut st) }

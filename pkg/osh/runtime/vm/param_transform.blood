@@ -1,0 +1,714 @@
+namespace osh.vm
+
+/// Returns true if `op` is a supported Bash `${v@op}` parameter transformation operator.
+pub fn is_valid_transform_op(op: u8) -> bool {
+    op == 'Q' || op == 'E' || op == 'P' || op == 'A' || op == 'a'
+        || op == 'K' || op == 'k' || op == 'u' || op == 'U' || op == 'L'
+}
+
+/// Formats `ParamOp.BadSubst` errors matching GNU Bash 5.3 diagnostics.
+pub fn report_bad_subst(pe: osh.hir.ParamExpand, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if pe.name.len() >= 2 && pe.name.byte_at(0) == '$' && pe.name.byte_at(1) == '{' {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: ${pe.name.to_str_lossy()}: bad substitution\n")
+    } else if !pe.name.is_empty() {
+        osh.sys.write_stderr("${pe.name.to_str_lossy()}: bad substitution\n")
+    } else {
+        osh.sys.write_stderr("osh: bad substitution\n")
+    }
+    st.core.last_status = 1u8
+}
+
+/// Pushes positional parameter values for unquoted `$*`, preserving field breaks
+/// while tagging them so `expand_word_scalar` joins with `IFS[0]` instead of `' '`.
+pub fn push_star_values(vals: Vec<osh.core.ByteStr>, mut segs: Vec<ExpSeg>) {
+    for i in 0..vals.len() {
+        if i > 0 {
+            segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true, star_break: true })
+        }
+        push_seg_exp(mut segs, vals[i].clone(), false)
+    }
+}
+
+/// Expands `${var-$@}` / `${var+$@}` RHS for Bash 5.3 `posixexp4.sub` parity:
+/// when unquoted with non-empty `IFS`, joins `$@` with `' '` and only splits if `' '` is in `IFS`.
+pub fn try_expand_default_at_rhs(
+    rhs_parts: Vec<osh.hir.WordPart>,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool {
+    if in_dquote || rhs_parts.len() != 1 || st.ifs_is_empty() { return false }
+    let rhs_pe = match rhs_parts[0] {
+        .Param(p) => p,
+        _ => return false,
+    }
+    if !rhs_pe.name.eq_str("@") || rhs_pe.braced || !(rhs_pe.op is .Plain) || rhs_pe.subscript is .Some(_) {
+        return false
+    }
+    let params = st.core.scopes.current_pos_params()
+    if params.len() == 0 { return true }
+    let joined = osh.core.ByteStr.empty()
+    for i in 0..params.len() {
+        if i > 0 { joined.push_byte(' ') }
+        joined.push_other(params[i])
+    }
+    let ifs = st.get_ifs()
+    let split_space = is_in_ifs(ifs.as_slice(), ' ')
+    if !joined.is_empty() {
+        segs.push(ExpSeg { bytes: move joined, quoted: !split_space, split: split_space, field_break: false, star_break: false })
+    }
+    true
+}
+
+priv fn has_ctrl_byte(s: [u8]) -> bool {
+    for i in 0..s.len {
+        let b = s[i]
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+priv fn push_ansic_body(mut out: osh.core.ByteStr, s: [u8]) {
+    out.push_str("$'")
+    for i in 0..s.len {
+        let b = s[i]
+        match b {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            7u8 => out.push_str("\\a"),
+            8u8 => out.push_str("\\b"),
+            11u8 => out.push_str("\\v"),
+            12u8 => out.push_str("\\f"),
+            27u8 => out.push_str("\\E"),
+            _ => {
+                if b < 0x20u8 || b == 0x7fu8 {
+                    out.push_byte('\\')
+                    out.push_byte('0' + ((b >> 6u8) & 7u8))
+                    out.push_byte('0' + ((b >> 3u8) & 7u8))
+                    out.push_byte('0' + (b & 7u8))
+                } else {
+                    out.push_byte(b)
+                }
+            },
+        }
+    }
+    out.push_byte('\'')
+}
+
+/// Formats arbitrary bytes for GNU Bash 5.3 `${var@Q}` quoting.
+pub fn format_bash_q(s: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    if s.len == 0 {
+        out.push_str("''")
+        return out
+    }
+    if has_ctrl_byte(s) {
+        push_ansic_body(mut out, s)
+        return out
+    }
+    out.push_byte('\'')
+    for i in 0..s.len {
+        if s[i] == '\'' { out.push_str("'\\''") } else { out.push_byte(s[i]) }
+    }
+    out.push_byte('\'')
+    out
+}
+
+/// Formats an array element value as double-quoted (or `$'...'` for control bytes) for `@K` / `@A`.
+pub fn format_bash_dq_val(s: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    if has_ctrl_byte(s) {
+        push_ansic_body(mut out, s)
+        return out
+    }
+    out.push_byte('"')
+    for i in 0..s.len {
+        let b = s[i]
+        if b == '\\' || b == '"' || b == '$' || b == '`' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+    out
+}
+
+priv fn format_key_for_K(k: [u8]) -> osh.core.ByteStr {
+    if k.len == 0 { return osh.core.ByteStr.from_str("''") }
+    if has_ctrl_byte(k) {
+        let out = osh.core.ByteStr.empty()
+        push_ansic_body(mut out, k)
+        return out
+    }
+    if osh.core.is_safe_bare_word(k) {
+        return osh.core.ByteStr.from_bytes(k)
+    }
+    format_bash_q(k)
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10u8).to_u32()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10u8).to_u32()) }
+    else { .None }
+}
+
+priv fn parse_hex_run(raw: [u8], mut pos: u64, max_digits: i32) -> (u32, i32) {
+    let val: u32 = 0u32
+    let count: i32 = 0
+    while count < max_digits && pos < raw.len {
+        match hex_val(raw[pos]) {
+            .Some(d) => { val = val * 16u32 + d; pos += 1; count += 1 },
+            .None => break,
+        }
+    }
+    (val, count)
+}
+
+priv fn push_utf8_cp(cp: u32, mut out: osh.core.ByteStr) {
+    if cp <= 0x7fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ffu32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0xffffu32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0x10ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+/// Decodes Bash ANSI-C backslash escapes across the whole slice (does not stop at `'`).
+pub fn decode_ansi_c_transform(raw: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(raw.len)
+    let pos: u64 = 0u64
+    while pos < raw.len {
+        let ch = raw[pos]
+        if ch == '\\' && pos + 1 < raw.len {
+            pos += 1
+            let e = raw[pos]
+            pos += 1
+            match e {
+                'n' => out.push_byte('\n'),
+                't' => out.push_byte('\t'),
+                'r' => out.push_byte('\r'),
+                'a' => out.push_byte(7u8),
+                'b' => out.push_byte(8u8),
+                'e' | 'E' => out.push_byte(27u8),
+                'f' => out.push_byte(12u8),
+                'v' => out.push_byte(11u8),
+                '\\' => out.push_byte('\\'),
+                '\'' => out.push_byte('\''),
+                '"' => out.push_byte('"'),
+                '?' => out.push_byte('?'),
+                'x' => {
+                    let (v, count) = parse_hex_run(raw, mut pos, 2)
+                    if count > 0 { out.push_byte((v & 0xffu32).to_u8()) }
+                    else { out.push_byte('\\'); out.push_byte('x') }
+                },
+                'u' => {
+                    let (v, count) = parse_hex_run(raw, mut pos, 4)
+                    if count > 0 { push_utf8_cp(v, mut out) }
+                    else { out.push_byte('\\'); out.push_byte('u') }
+                },
+                'U' => {
+                    let (v, count) = parse_hex_run(raw, mut pos, 8)
+                    if count > 0 { push_utf8_cp(v, mut out) }
+                    else { out.push_byte('\\'); out.push_byte('U') }
+                },
+                'c' => {
+                    if pos < raw.len {
+                        let ctrl = raw[pos]
+                        pos += 1
+                        if ctrl == '\\' && pos < raw.len && raw[pos] == '\\' {
+                            pos += 1
+                            out.push_byte(0x1cu8)
+                        } else if ctrl == '?' {
+                            out.push_byte(0x7fu8)
+                        } else {
+                            out.push_byte(ctrl & 0x1fu8)
+                        }
+                    } else {
+                        out.push_byte('\\')
+                        out.push_byte('c')
+                    }
+                },
+                '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                    let v: u32 = (e - '0').to_u32()
+                    let count: i32 = 1
+                    while count < 3 && pos < raw.len && raw[pos] >= '0' && raw[pos] <= '7' {
+                        v = v * 8u32 + (raw[pos] - '0').to_u32()
+                        pos += 1
+                        count += 1
+                    }
+                    out.push_byte((v & 0xffu32).to_u8())
+                },
+                _ => {
+                    out.push_byte('\\')
+                    out.push_byte(e)
+                },
+            }
+        } else {
+            out.push_byte(ch)
+            pos += 1
+        }
+    }
+    out
+}
+
+/// Expands basic Bash prompt escapes for `${var@P}`.
+pub fn expand_prompt_basic(raw: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(raw.len)
+    let pos: u64 = 0u64
+    while pos < raw.len {
+        let ch = raw[pos]
+        if ch == '\\' && pos + 1 < raw.len {
+            let e = raw[pos + 1]
+            pos += 2
+            match e {
+                'a' => out.push_byte(7u8),
+                'e' => out.push_byte(27u8),
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                '\\' => out.push_byte('\\'),
+                '[' | ']' => (),
+                '$' => out.push_byte('$'),
+                '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                    let v: u32 = (e - '0').to_u32()
+                    let count: i32 = 1
+                    while count < 3 && pos < raw.len && raw[pos] >= '0' && raw[pos] <= '7' {
+                        v = v * 8u32 + (raw[pos] - '0').to_u32()
+                        pos += 1
+                        count += 1
+                    }
+                    out.push_byte((v & 0xffu32).to_u8())
+                },
+                _ => {
+                    out.push_byte('\\')
+                    out.push_byte(e)
+                },
+            }
+        } else {
+            out.push_byte(ch)
+            pos += 1
+        }
+    }
+    out
+}
+
+/// Formats variable attribute flags for `${var@a}` (empty string when none are set).
+pub fn format_attrs_string(a: osh.state.VarAttrs) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    if a.indexed { out.push_byte('a') }
+    if a.assoc { out.push_byte('A') }
+    if a.integer { out.push_byte('i') }
+    if a.nameref { out.push_byte('n') }
+    if a.lower { out.push_byte('l') }
+    if a.readonly { out.push_byte('r') }
+    if a.upper { out.push_byte('u') }
+    if a.exported { out.push_byte('x') }
+    if a.capcase { out.push_byte('c') }
+    out
+}
+
+/// Formats a variable assignment / declaration string for `${var@A}` (no trailing newline).
+pub fn format_declare_assign(name: osh.core.ByteStr, cell: osh.state.VarCell) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let flags = format_attrs_string(cell.attrs)
+    if cell.attrs.indexed || cell.attrs.assoc {
+        out.push_str("declare -")
+        out.push_other(flags)
+        out.push_byte(' ')
+        out.push_other(name)
+        if !cell.attrs.is_set { return out }
+        out.push_str("=(")
+        if cell.attrs.indexed && cell.indexed_elems is .Some(elems) {
+            let keys: Vec<u64> = []
+            for k in elems.keys_view() { keys.push(k) }
+            keys.sort()
+            for ki in 0..keys.len() {
+                if ki > 0 { out.push_byte(' ') }
+                out.push_byte('[')
+                out.push_u64(keys[ki])
+                out.push_str("]=")
+                if elems.get_view(keys[ki]) is .Some(v) {
+                    out.push_other(format_bash_dq_val(v.as_slice()))
+                }
+            }
+        } else if cell.attrs.assoc && cell.assoc_elems is .Some(elems) {
+            let keys: Vec<osh.core.ByteStr> = []
+            for k in elems.keys_view() { keys.push(k.clone()) }
+            keys.sort()
+            for ki in 0..keys.len() {
+                if ki > 0 { out.push_byte(' ') }
+                let k = keys[ki]
+                out.push_byte('[')
+                out.push_other(k)
+                out.push_str("]=")
+                if elems.get_view(k) is .Some(v) {
+                    out.push_other(format_bash_dq_val(v.as_slice()))
+                }
+            }
+            if keys.len() > 0 { out.push_byte(' ') }
+        }
+        out.push_byte(')')
+        return out
+    }
+    if !cell.attrs.is_set {
+        if !flags.is_empty() {
+            out.push_str("declare -")
+            out.push_other(flags)
+            out.push_byte(' ')
+            out.push_other(name)
+        }
+        return out
+    }
+    if !flags.is_empty() {
+        out.push_str("declare -")
+        out.push_other(flags)
+        out.push_byte(' ')
+    }
+    out.push_other(name)
+    out.push_byte('=')
+    out.push_other(format_bash_q(cell.value.as_slice()))
+    out
+}
+
+/// Applies a single scalar transformation operator (`Q`, `E`, `P`, `K`, `k`, `u`, `U`, `L`).
+pub fn apply_transform_scalar(op: u8, val: [u8]) -> Option<osh.core.ByteStr> {
+    if op == 'Q' || op == 'K' || op == 'k' {
+        return .Some(format_bash_q(val))
+    }
+    if op == 'E' {
+        return .Some(decode_ansi_c_transform(val))
+    }
+    if op == 'P' {
+        return .Some(expand_prompt_basic(val))
+    }
+    if op == 'u' {
+        let out = osh.core.ByteStr.from_bytes(val)
+        if out.len() > 0 {
+            let c = out.byte_at(0)
+            if c >= 'a' && c <= 'z' {
+                let res = osh.core.ByteStr.with_capacity(val.len)
+                res.push_byte(c - 32u8)
+                res.push_slice(val[1..val.len])
+                return .Some(move res)
+            }
+        }
+        return .Some(move out)
+    }
+    if op == 'U' {
+        let out = osh.core.ByteStr.with_capacity(val.len)
+        for i in 0..val.len {
+            let c = val[i]
+            out.push_byte(if c >= 'a' && c <= 'z' { c - 32u8 } else { c })
+        }
+        return .Some(move out)
+    }
+    if op == 'L' {
+        let out = osh.core.ByteStr.with_capacity(val.len)
+        for i in 0..val.len {
+            let c = val[i]
+            out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Evaluates `${var@op}` for scalar variables (including `@a` / `@A`).
+pub fn expand_param_transform(
+    pe: osh.hir.ParamExpand,
+    op: u8,
+    val_opt: Option<osh.core.ByteStr>,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo } {
+    if !is_valid_transform_op(op) {
+        report_bad_subst(pe, mut st)
+        return false
+    }
+    if op == 'a' {
+        if st.core.scopes.lookup_cell(pe.name) is .Some(cell) {
+            push_seg_exp(mut segs, format_attrs_string(cell.attrs), in_dquote)
+        }
+        return true
+    }
+    if op == 'A' {
+        if st.core.scopes.lookup_cell(pe.name) is .Some(cell) {
+            push_seg_exp(mut segs, format_declare_assign(pe.name, cell), in_dquote)
+        }
+        return true
+    }
+    match val_opt {
+        .Some(v) => {
+            if apply_transform_scalar(op, v.as_slice()) is .Some(res) {
+                push_seg_exp(mut segs, move res, in_dquote)
+            }
+            true
+        },
+        .None => {
+            if st.core.options.nounset {
+                report_nounset(pe.name, mut st)
+                return false
+            }
+            true
+        },
+    }
+}
+
+priv fn push_keyval_transform(
+    keys: Vec<osh.core.ByteStr>,
+    vals: Vec<osh.core.ByteStr>,
+    op: u8,
+    is_assoc: bool,
+    is_star: bool,
+    in_dquote: bool,
+    st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) {
+    let n = if keys.len() < vals.len() { keys.len() } else { vals.len() }
+    if n == 0 { return }
+    if op == 'K' {
+        let joined = osh.core.ByteStr.empty()
+        for i in 0..n {
+            if i > 0 { joined.push_byte(' ') }
+            joined.push_other(format_key_for_K(keys[i].as_slice()))
+            joined.push_byte(' ')
+            joined.push_other(format_bash_dq_val(vals[i].as_slice()))
+        }
+        if is_assoc { joined.push_byte(' ') }
+        push_seg_exp(mut segs, move joined, in_dquote)
+    } else {
+        let out: Vec<osh.core.ByteStr> = []
+        for i in 0..n {
+            out.push(keys[i].clone())
+            out.push(vals[i].clone())
+        }
+        push_array_values(out, is_star, in_dquote, st, mut segs)
+    }
+}
+
+/// Evaluates `${@@op}` and `${*@op}` positional parameter transformations.
+pub fn expand_pos_params_transform(
+    pe: osh.hir.ParamExpand,
+    op: u8,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo } {
+    if !is_valid_transform_op(op) {
+        report_bad_subst(pe, mut st)
+        return false
+    }
+    if op == 'a' || op == 'A' {
+        return true
+    }
+    let is_star = pe.name.eq_str("*")
+    let params = st.core.scopes.current_pos_params()
+    if params.len() == 0 { return true }
+    if op == 'K' || op == 'k' {
+        let keys: Vec<osh.core.ByteStr> = []
+        for i in 0..params.len() {
+            let kb = osh.core.ByteStr.empty()
+            kb.push_u64(i + 1u64)
+            keys.push(move kb)
+        }
+        push_keyval_transform(keys, params, op, false, is_star, in_dquote, st, mut segs)
+        return true
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    for i in 0..params.len() {
+        if apply_transform_scalar(op, params[i].as_slice()) is .Some(res) {
+            out.push(move res)
+        }
+    }
+    push_array_values(out, is_star, in_dquote, st, mut segs)
+    true
+}
+
+/// Evaluates `${a[@]@op}`, `${a[*]@op}`, and `${a[i]@op}` array transformations.
+pub fn expand_array_transform(
+    pe: osh.hir.ParamExpand,
+    op: u8,
+    sub: osh.core.ByteStr,
+    is_all: bool,
+    is_star: bool,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if !is_valid_transform_op(op) {
+        report_bad_subst(pe, mut st)
+        return false
+    }
+    if op == 'a' {
+        if st.core.scopes.lookup_cell(pe.name) is .Some(cell) {
+            let attrs = format_attrs_string(cell.attrs)
+            if is_all {
+                let vals = st.core.scopes.array_values(pe.name)
+                let out: Vec<osh.core.ByteStr> = []
+                for _ in vals { out.push(attrs.clone()) }
+                push_array_values(out, is_star, in_dquote, st, mut segs)
+            } else {
+                push_seg_exp(mut segs, move attrs, in_dquote)
+            }
+        }
+        return true
+    }
+    if op == 'A' {
+        if st.core.scopes.lookup_cell(pe.name) is .Some(cell) {
+            push_seg_exp(mut segs, format_declare_assign(pe.name, cell), in_dquote)
+        }
+        return true
+    }
+    let is_assoc = match st.core.scopes.lookup_cell(pe.name) {
+        .Some(cell) => cell.attrs.assoc,
+        .None => false,
+    }
+    if is_all {
+        let vals = st.core.scopes.array_values(pe.name)
+        if op == 'K' || op == 'k' {
+            let keys = st.core.scopes.array_keys(pe.name)
+            push_keyval_transform(keys, vals, op, is_assoc, is_star, in_dquote, st, mut segs)
+            return true
+        }
+        let out: Vec<osh.core.ByteStr> = []
+        for v in vals {
+            if apply_transform_scalar(op, v.as_slice()) is .Some(res) {
+                out.push(move res)
+            }
+        }
+        push_array_values(out, is_star, in_dquote, st, mut segs)
+        return true
+    }
+    let elem = if is_assoc {
+        st.core.scopes.get_assoc_elem(pe.name, sub)
+    } else {
+        let idx = eval_cond_int(sub.as_slice(), mut st)
+        st.core.scopes.get_indexed_elem(pe.name, idx)
+    }
+    if elem is .Some(v) {
+        if apply_transform_scalar(op, v.as_slice()) is .Some(res) {
+            push_seg_exp(mut segs, move res, in_dquote)
+        }
+    }
+    true
+}
+
+priv fn is_simple_unbraced_var(p: osh.hir.WordPart) -> bool {
+    match p {
+        .Param(pe) => {
+            if pe.braced || !(pe.op is .Plain) || pe.subscript is .Some(_) {
+                return false
+            }
+            let bs = pe.name.as_slice()
+            bs.len > 0 && osh.core.is_name_start(bs[0])
+        },
+        _ => false,
+    }
+}
+
+priv fn parts_has_unbraced_param_brace(parts: Vec<osh.hir.WordPart>) -> bool {
+    let n = parts.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if is_simple_unbraced_var(parts[i]) {
+            if parts[i + 1u64] is .Literal(b) && b.len() > 0 && b.byte_at(0) == '{' {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn expand_parts_braces_once(parts: Vec<osh.hir.WordPart>) -> Option<Vec<Vec<osh.hir.WordPart>>> {
+    let n = parts.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if is_simple_unbraced_var(parts[i]) {
+            if parts[i + 1u64] is .Literal(b) && b.len() > 0 && b.byte_at(0) == '{' {
+                let pe = match parts[i] { .Param(p) => p, _ => return .None }
+                if osh.pattern.expand_braces_for_word(b.as_slice(), []) is .Some(items) {
+                    let out: Vec<Vec<osh.hir.WordPart>> = []
+                    for it in items {
+                        let np: Vec<osh.hir.WordPart> = []
+                        for k in 0..i { np.push(osh.hir.clone_word_part(parts[k])) }
+                        let ib = it.as_slice()
+                        let name = pe.name.clone()
+                        let split: u64 = 0u64
+                        while split < ib.len && osh.core.is_name_cont(ib[split]) {
+                            name.push_byte(ib[split])
+                            split += 1u64
+                        }
+                        np.push(.Param(osh.hir.ParamExpand {
+                            name: move name,
+                            op: .Plain,
+                            arg: .None,
+                            subscript: .None,
+                            extra_arg: .None,
+                            braced: false,
+                        }))
+                        if split < ib.len {
+                            np.push(.Literal(osh.core.ByteStr.from_bytes(ib[split..ib.len])))
+                        }
+                        for k in (i + 2u64)..n { np.push(osh.hir.clone_word_part(parts[k])) }
+                        out.push(move np)
+                    }
+                    return .Some(move out)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// When a word contains unbraced `$var` immediately followed by `{...}` (e.g. `$var{x,y}`),
+/// expands braces before parameter expansion so it yields `$varx` `$vary` instead of `bazx` `bazy`.
+pub fn expand_unbraced_param_braces(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    mut st: osh.state.ShellState,
+) -> Option<Option<Vec<osh.core.ByteStr>>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if !parts_has_unbraced_param_brace(parts) { return .None }
+    let initial = expand_parts_braces_once(parts) ?? return .None
+    let work = initial
+    let final_parts: Vec<Vec<osh.hir.WordPart>> = []
+    let wi: u64 = 0u64
+    while wi < work.len() && final_parts.len() < osh.pattern.MAX_BRACE_ITEMS {
+        let cur = work[wi]
+        wi += 1u64
+        if expand_parts_braces_once(cur) is .Some(more) {
+            for mp in more {
+                if work.len() < osh.pattern.MAX_BRACE_ITEMS {
+                    work.push(osh.hir.clone_word_parts(mp))
+                }
+            }
+        } else {
+            final_parts.push(osh.hir.clone_word_parts(cur))
+        }
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    for fp in final_parts {
+        let segs: Vec<ExpSeg> = []
+        let had_quoted = parts_has_non_at_quote(u, fp)
+        if !expand_parts(u, fp, false, mut st, mut segs) {
+            return .Some(.None)
+        }
+        let fs = finalize_segs_to_fields(segs, had_quoted, st)
+        for f in fs { out.push(f.clone()) }
+    }
+    .Some(.Some(move out))
+}

@@ -15,10 +15,14 @@ priv fn printf_invalid_num_err(err_pfx: str, arg: [u8]) needs { osh.sys.FdIo } {
 }
 
 /// Parses a `printf` integer argument. Returns `(value, overflow, invalid)`.
-pub fn parse_printf_i64_full(s: [u8], has_arg: bool) -> (i64, bool, bool) {
+pub fn parse_printf_i64_full_ex(s: [u8], has_arg: bool, utf8_mode: bool) -> (i64, bool, bool) {
     if !has_arg { return (0, false, false) }
     if s.len == 0 { return (0, false, true) }
     if (s[0] == '\'' || s[0] == '"') && s.len >= 2 {
+        if utf8_mode && s[1] >= 0x80u8 {
+            let (cp, _) = decode_utf8_at(s, 1u64)
+            return (cp, false, false)
+        }
         return (s[1].to_i64(), false, false)
     }
     let txt = std.text.from_utf8_lossy(s).trim()
@@ -75,6 +79,10 @@ pub fn parse_printf_i64_full(s: [u8], has_arg: bool) -> (i64, bool, bool) {
         acc.to_i64()
     }
     (val, false, invalid)
+}
+
+pub fn parse_printf_i64_full(s: [u8], has_arg: bool) -> (i64, bool, bool) {
+    parse_printf_i64_full_ex(s, has_arg, false)
 }
 
 priv fn ascii_lower(b: u8) -> u8 {
@@ -417,6 +425,18 @@ pub fn format_printf_core(
     fmt_idx: u64,
     err_pfx: str,
 ) -> (osh.core.ByteStr, u8, Vec<PrintfNAssign>) needs { osh.sys.FdIo } {
+    format_printf_core_ex(args, fmt_idx, err_pfx, 0i64, 0i64, "", false)
+}
+
+pub fn format_printf_core_ex(
+    args: Vec<osh.core.ByteStr>,
+    fmt_idx: u64,
+    err_pfx: str,
+    now_sec: i64,
+    start_sec: i64,
+    tz_str: str,
+    utf8_mode: bool,
+) -> (osh.core.ByteStr, u8, Vec<PrintfNAssign>) needs { osh.sys.FdIo } {
     let fmt = args[fmt_idx].as_slice()
     let ai: u64 = fmt_idx + 1
     let out = osh.core.ByteStr.empty()
@@ -515,7 +535,9 @@ pub fn format_printf_core(
                     if p_ovf { printf_range_err(err_pfx, fmt[pstart..fi]); had_err = true } else { prec = .Some(pval) }
                 }
             }
+            let has_l_mod = false
             while fi < fmt.len && (fmt[fi] == 'l' || fmt[fi] == 'h' || fmt[fi] == 'j' || fmt[fi] == 't' || fmt[fi] == 'z') {
+                if fmt[fi] == 'l' { has_l_mod = true }
                 fi += 1
             }
             if fi >= fmt.len {
@@ -526,6 +548,34 @@ pub fn format_printf_core(
             }
             let spec = fmt[fi]
             fi += 1
+            let time_fmt: [u8] = fmt[0..0]
+            if spec == '(' {
+                let tf_start = fi
+                let depth: u64 = 1u64
+                while fi < fmt.len && depth > 0u64 {
+                    if fmt[fi] == '(' { depth += 1u64 }
+                    else if fmt[fi] == ')' { depth -= 1u64 }
+                    if depth > 0u64 { fi += 1u64 }
+                }
+                if depth != 0u64 || fi + 1 >= fmt.len {
+                    osh.sys.write_stderr("${err_pfx}printf: `${std.text.from_utf8_lossy(fmt[pct_start..fi])}': missing format character\n")
+                    had_err = true
+                    stop = true
+                    break
+                }
+                time_fmt = fmt[tf_start..fi]
+                fi += 1u64
+                let tspec = fmt[fi]
+                fi += 1u64
+                if tspec != 'T' {
+                    let bad = osh.core.ByteStr.empty()
+                    bad.push_byte(tspec)
+                    osh.sys.write_stderr("${err_pfx}printf: warning: `${bad.to_str_lossy()}': invalid time format specification\n")
+                    out.push_slice(fmt[pct_start..fi])
+                    continue
+                }
+                spec = 'T'
+            }
             let has_arg = ai < args.len()
             let arg_empty = osh.core.ByteStr.empty()
             let arg_view: [u8] = if has_arg {
@@ -537,12 +587,33 @@ pub fn format_printf_core(
             }
             let prefix = osh.core.ByteStr.empty()
             let rendered = osh.core.ByteStr.empty()
+            let display_len: Option<u64> = .None
             let is_int = spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' || spec == 'X' || spec == 'o'
             let is_flt = spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G'
             match spec {
-                's' => {
-                    let take = match prec { .Some(p) if p < arg_view.len => p, _ => arg_view.len }
-                    rendered.push_slice(arg_view[0..take])
+                'T' => {
+                    let ts: i64 = if !has_arg {
+                        now_sec
+                    } else {
+                        let (iv, ovf, inv) = parse_printf_i64_full_ex(arg_view, true, utf8_mode)
+                        if ovf { printf_range_err(err_pfx, arg_view); had_err = true }
+                        else if inv { printf_invalid_num_err(err_pfx, arg_view); had_err = true }
+                        if iv == -1i64 { now_sec } else if iv == -2i64 { start_sec } else { iv }
+                    }
+                    rendered = format_printf_time(time_fmt, ts, tz_str)
+                    if prec is .Some(p) {
+                        if p < rendered.len() { rendered = rendered.slice(0, p) }
+                    }
+                },
+                's' | 'S' => {
+                    if has_l_mod || spec == 'S' {
+                        let take = match prec { .Some(p) => utf8_prefix_bytes(arg_view, p), _ => arg_view.len }
+                        rendered.push_slice(arg_view[0..take])
+                        display_len = .Some(utf8_count_chars(rendered.as_slice()))
+                    } else {
+                        let take = match prec { .Some(p) if p < arg_view.len => p, _ => arg_view.len }
+                        rendered.push_slice(arg_view[0..take])
+                    }
                 },
                 'b' => {
                     let bi: u64 = 0
@@ -564,8 +635,17 @@ pub fn format_printf_core(
                         if p < rendered.len() { rendered = rendered.slice(0, p) }
                     }
                 },
-                'c' => {
-                    if arg_view.len > 0 { rendered.push_byte(arg_view[0]) } else { rendered.push_byte(0u8) }
+                'c' | 'C' => {
+                    if has_l_mod || spec == 'C' {
+                        if arg_view.len > 0 {
+                            let (_, step) = decode_utf8_at(arg_view, 0u64)
+                            let take = if step > 0u64 && step <= arg_view.len { step } else { 1u64 }
+                            rendered.push_slice(arg_view[0..take])
+                        } else { rendered.push_byte(0u8) }
+                        display_len = .Some(1u64)
+                    } else {
+                        if arg_view.len > 0 { rendered.push_byte(arg_view[0]) } else { rendered.push_byte(0u8) }
+                    }
                 },
                 'q' => {
                     let q = if alt_form { format_printf_q_single(arg_view) } else { format_printf_q(arg_view) }
@@ -584,7 +664,7 @@ pub fn format_printf_core(
                     continue
                 },
                 'd' | 'i' => {
-                    let (iv, ovf, inv) = parse_printf_i64_full(arg_view, has_arg)
+                    let (iv, ovf, inv) = parse_printf_i64_full_ex(arg_view, has_arg, utf8_mode)
                     if ovf { printf_range_err(err_pfx, arg_view); had_err = true }
                     else if inv { printf_invalid_num_err(err_pfx, arg_view); had_err = true }
                     let mag: u64 = if iv < 0 {
@@ -598,14 +678,14 @@ pub fn format_printf_core(
                     if !(prec is .Some(0u64) && mag == 0u64) { push_u64_base(mut rendered, mag, 10, false) }
                 },
                 'u' => {
-                    let (iv, ovf, inv) = parse_printf_i64_full(arg_view, has_arg)
+                    let (iv, ovf, inv) = parse_printf_i64_full_ex(arg_view, has_arg, utf8_mode)
                     if ovf { printf_range_err(err_pfx, arg_view); had_err = true }
                     else if inv { printf_invalid_num_err(err_pfx, arg_view); had_err = true }
                     let uv = iv.to_u64()
                     if !(prec is .Some(0u64) && uv == 0u64) { push_u64_base(mut rendered, uv, 10, false) }
                 },
                 'x' | 'X' => {
-                    let (iv, ovf, inv) = parse_printf_i64_full(arg_view, has_arg)
+                    let (iv, ovf, inv) = parse_printf_i64_full_ex(arg_view, has_arg, utf8_mode)
                     if ovf { printf_range_err(err_pfx, arg_view); had_err = true }
                     else if inv { printf_invalid_num_err(err_pfx, arg_view); had_err = true }
                     let uv = iv.to_u64()
@@ -613,7 +693,7 @@ pub fn format_printf_core(
                     if !(prec is .Some(0u64) && uv == 0u64) { push_u64_base(mut rendered, uv, 16, spec == 'X') }
                 },
                 'o' => {
-                    let (iv, ovf, inv) = parse_printf_i64_full(arg_view, has_arg)
+                    let (iv, ovf, inv) = parse_printf_i64_full_ex(arg_view, has_arg, utf8_mode)
                     if ovf { printf_range_err(err_pfx, arg_view); had_err = true }
                     else if inv { printf_invalid_num_err(err_pfx, arg_view); had_err = true }
                     let uv = iv.to_u64()
@@ -646,7 +726,8 @@ pub fn format_printf_core(
                     }
                 }
             }
-            let total_len = prefix.len() + rendered.len()
+            let rlen = display_len ?? rendered.len()
+            let total_len = prefix.len() + rlen
             let pad_len = if width > total_len { width - total_len } else { 0 }
             let use_zero_pad = pad_zero && !left_align && (is_flt || (prec.is_none() && is_int))
             if use_zero_pad {

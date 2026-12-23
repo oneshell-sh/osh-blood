@@ -503,7 +503,7 @@ int32_t osh_sys_getcwd(uint8_t *buf, uint64_t cap, uint64_t *out_len) {
 int32_t osh_sys_stat(
     const uint8_t *path, uint64_t len, int32_t follow_links,
     uint32_t *out_mode, int64_t *out_size, uint32_t *out_uid, uint32_t *out_gid, int64_t *out_mtime_sec,
-    uint64_t *out_dev, uint64_t *out_ino
+    uint64_t *out_dev, uint64_t *out_ino, int64_t *out_atime_sec
 ) {
     char *cpath = dup_cstr(path, len);
     if (cpath == NULL) return EINVAL;
@@ -519,6 +519,7 @@ int32_t osh_sys_stat(
     if (out_mtime_sec) *out_mtime_sec = (int64_t)st.st_mtime;
     if (out_dev) *out_dev = (uint64_t)st.st_dev;
     if (out_ino) *out_ino = (uint64_t)st.st_ino;
+    if (out_atime_sec) *out_atime_sec = (int64_t)st.st_atime;
     return 0;
 }
 

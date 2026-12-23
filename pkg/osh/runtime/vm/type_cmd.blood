@@ -472,7 +472,7 @@ pub fn eval_debug_trap_script(
     let unit = try {
         osh.parse.parse_script(expanded.as_slice())?
     } catch {
-        osh.parse.ParseError { diag } => {
+        osh.parse.ParseError { diag, .. } => {
             osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
             st.core.last_status = 2u8
             return 2u8
@@ -575,7 +575,7 @@ pub fn eval_script_smart(
     if !alias_bytes_contains(src, "\n") || (!alias_bytes_contains(src, "alias") && !(st.core.aliases.len() > 0 && (st.core.options.interactive || st.core.shopt.expand_aliases))) {
         let expanded = expand_aliases_in_source(src, st)
         let unit = try { osh.parse.parse_script(expanded.as_slice())? } catch {
-            osh.parse.ParseError { diag } => {
+            osh.parse.ParseError { diag, .. } => {
                 osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
                 st.core.last_status = 2u8
                 return 2u8
@@ -610,7 +610,7 @@ pub fn eval_script_smart(
                 buf = osh.core.ByteStr.empty()
                 if st.core.exit_requested is .Some(ec) { return ec }
             },
-            .Err(osh.parse.ParseError { diag }) => {
+            .Err(osh.parse.ParseError { diag, .. }) => {
                 if alias_is_incomplete_err(diag.msg) { continue }
                 osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
                 st.core.last_status = 2u8
@@ -627,7 +627,7 @@ pub fn eval_script_smart(
                 st.core.cur_line = start_line
                 rc = alias_run_unit(mut unit, mut st, if start_line > 1u32 { start_line - 1u32 } else { 0u32 })
             },
-            .Err(osh.parse.ParseError { diag }) => {
+            .Err(osh.parse.ParseError { diag, .. }) => {
                 osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
                 st.core.last_status = 2u8
                 rc = 2u8
@@ -635,4 +635,97 @@ pub fn eval_script_smart(
         }
     }
     rc
+}
+
+/// Outcome of compiling a `case` arm pattern word.
+pub enum CasePatOutcome {
+    Matched(osh.pattern.GlobPattern)
+    ArithError
+    ExpandError
+}
+
+priv fn first_stmt_line(u: osh.hir.HirUnit, sid: osh.hir.StmtId) -> u32 {
+    match u.stmts[sid.idx()] {
+        .Simple { line, .. } => line,
+        .ArithCmd { line, .. } => line,
+        .List { items } if items.len() > 0 => first_stmt_line(u, items[0].stmt),
+        .AndOr { lhs, .. } => first_stmt_line(u, lhs),
+        .Pipeline { stages, .. } if stages.len() > 0 => first_stmt_line(u, stages[0]),
+        _ => 0u32,
+    }
+}
+
+priv fn parts_has_arith(parts: Vec<osh.hir.WordPart>) -> bool {
+    for p in parts {
+        match p {
+            .Arith(_) => return true,
+            .DoubleQuoted(inner) => if parts_has_arith(inner) { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn rewrite_case_arith_parts(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    arm_line: u32,
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.hir.WordPart>> needs { osh.sys.FdIo } {
+    let out: Vec<osh.hir.WordPart> = []
+    for p in parts {
+        match p {
+            .Arith(aid) => {
+                match try { eval_arith(u, aid, mut st)? } {
+                    .Ok(v) => {
+                        let bs = osh.core.ByteStr.empty()
+                        bs.push_i64(v)
+                        out.push(.Literal(move bs))
+                    },
+                    .Err(ArithErr { msg }) => {
+                        let saved_line = st.core.cur_line
+                        if arm_line > st.core.cur_line { st.core.cur_line = arm_line }
+                        osh.sys.write_stderr("${diag_line_prefix(st)}${msg}\n")
+                        st.core.cur_line = saved_line
+                        st.core.last_status = 1u8
+                        return .None
+                    },
+                }
+            },
+            .DoubleQuoted(inner) => {
+                let ni = rewrite_case_arith_parts(u, inner, arm_line, mut st) ?? return .None
+                out.push(.DoubleQuoted(move ni))
+            },
+            other => out.push(osh.hir.clone_word_part(other)),
+        }
+    }
+    .Some(move out)
+}
+
+/// Compiles a `case` pattern word, reporting arithmetic errors with `diag_line_prefix`
+/// and status `1` so the `case` aborts without entering subsequent arms.
+pub fn eval_case_pattern(
+    u: osh.hir.HirUnit,
+    pwid: osh.hir.WordId,
+    arm_body: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) -> CasePatOutcome needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let parts = u.words[pwid.idx()].parts
+    if !parts_has_arith(parts) {
+        return match compile_pattern_word(u, pwid, mut st) {
+            .Some(pat) => .Matched(pat),
+            .None => .ExpandError,
+        }
+    }
+    let arm_line = first_stmt_line(u, arm_body)
+    let rewritten = match rewrite_case_arith_parts(u, parts, arm_line, mut st) {
+        .Some(np) => np,
+        .None => return .ArithError,
+    }
+    let tmp = u.clone()
+    let nwid = tmp.push_word(osh.hir.WordExpr { parts: move rewritten })
+    match compile_pattern_word(tmp, nwid, mut st) {
+        .Some(pat) => .Matched(pat),
+        .None => .ExpandError,
+    }
 }

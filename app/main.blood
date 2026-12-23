@@ -425,14 +425,6 @@ priv fn is_stdin_cmd_complete(src: [u8]) -> bool {
     }
 }
 
-priv fn bytes_starts_with(hay: [u8], needle: [u8]) -> bool {
-    if needle.len > hay.len { return false }
-    for i in 0..needle.len {
-        if hay[i] != needle[i] { return false }
-    }
-    true
-}
-
 priv fn is_binary_script(src: [u8]) -> bool {
     let limit = if src.len < 80u64 { src.len } else { 80u64 }
     for i in 0..limit {
@@ -444,58 +436,26 @@ priv fn is_binary_script(src: [u8]) -> bool {
 
 priv fn is_incomplete_parse_err(msg: str) -> bool {
     let mb: [u8] = msg
-    bytes_starts_with(mb, "unterminated ")
-        || bytes_starts_with(mb, "expected '")
-        || bytes_starts_with(mb, "expected pattern")
+    osh.parse.bytes_starts_with(mb, "unterminated ")
+        || osh.parse.bytes_starts_with(mb, "expected '")
+        || osh.parse.bytes_starts_with(mb, "expected pattern")
         || osh.core.bytes_eq(mb, "unexpected token ''")
 }
 
-priv fn extract_src_line(src: [u8], target_line: u32) -> str {
-    let want: u32 = if target_line == 0u32 { 1u32 } else { target_line }
-    let line: u32 = 1u32
-    let start: u64 = 0u64
-    for i in 0..src.len {
-        if src[i] == '\n' {
-            if line == want { return std.text.from_utf8_lossy(src[start..i]) }
-            line += 1u32
-            start = i + 1u64
-        }
+priv fn print_warnings(st: osh.state.ShellState, warnings: Vec<osh.core.ByteStr>, delta: u32) needs { osh.sys.FdIo } {
+    if warnings.len() == 0u64 { return }
+    let pfx = st.core.arg0.to_str_lossy()
+    for w in warnings {
+        let shifted = if delta > 0u32 { osh.parse.shift_warning_line(w, delta) } else { w.clone() }
+        osh.sys.write_stderr("${pfx}: ${shifted.to_str_lossy()}\n")
     }
-    std.text.from_utf8_lossy(src[start..src.len])
 }
 
-priv fn format_cli_syntax_error(st: osh.state.ShellState, src: [u8], diag: osh.core.Diag, is_dash_c: bool) -> str {
+priv fn format_cli_syntax_error(st: osh.state.ShellState, src: [u8], diag: osh.core.Diag, is_dash_c: bool, delta: u32) -> str {
     if !(st.core.options.dialect is .Bash) || st.core.options.interactive {
         return "osh: syntax error: ${diag.format()}\n"
     }
-    let arg0 = st.core.arg0.to_str_lossy()
-    let line_no = if diag.span.line == 0u32 { 1u32 } else { diag.span.line }
-    let pfx = if is_dash_c { "${arg0}: -c: line ${line_no}" } else { "${arg0}: line ${line_no}" }
-    let span_tok = if diag.span.start.to_u64() < diag.span.end.to_u64() && diag.span.end.to_u64() <= src.len {
-        std.text.from_utf8_lossy(src[diag.span.start.to_u64()..diag.span.end.to_u64()])
-    } else {
-        ""
-    }
-    let mb: [u8] = diag.msg
-    if osh.core.bytes_eq(mb, "invalid loop variable name") {
-        return "${arg0}: line ${line_no}: `${span_tok}': not a valid identifier\n"
-    }
-    if osh.core.bytes_eq(mb, "expected ')' to close subshell") || osh.core.bytes_eq(mb, "unterminated command substitution") {
-        let eof_line = count_lines(src)
-        if !is_dash_c && src.len > 0u64 && src[src.len - 1u64] == '\n' { eof_line += 1u32 }
-        let el = if eof_line > line_no { eof_line } else { line_no }
-        let epfx = if is_dash_c { "${arg0}: -c: line ${el}" } else { "${arg0}: line ${el}" }
-        return "${epfx}: unexpected EOF while looking for matching `)'\n"
-    }
-    let line_src = extract_src_line(src, line_no)
-    if bytes_starts_with(mb, "unexpected token '") && mb.len > 19u64 && mb[mb.len - 1u64] == '\'' {
-        let tok = std.text.from_utf8_lossy(mb[18u64..mb.len - 1u64])
-        return "${pfx}: syntax error near unexpected token `${tok}'\n${pfx}: `${line_src}'\n"
-    }
-    if osh.core.bytes_eq(mb, "expected 'in' in case statement") || osh.core.bytes_eq(mb, "expected loop variable name after 'for'") {
-        return "${pfx}: syntax error near unexpected token `${span_tok}'\n${pfx}: `${line_src}'\n"
-    }
-    "osh: syntax error: ${diag.format()}\n"
+    osh.parse.format_bash_syntax_error(st.core.arg0.to_str_lossy(), src, diag, is_dash_c, delta)
 }
 
 priv fn eval_cmd_string(
@@ -506,8 +466,9 @@ priv fn eval_cmd_string(
     let unit = try {
         osh.parse.parse_script(expanded.as_slice())?
     } catch {
-        osh.parse.ParseError { diag } => {
-            osh.sys.write_stderr(format_cli_syntax_error(st, expanded.as_slice(), diag, true))
+        osh.parse.ParseError { diag, warnings } => {
+            print_warnings(st, warnings, 0u32)
+            osh.sys.write_stderr(format_cli_syntax_error(st, expanded.as_slice(), diag, true, 0u32))
             st.core.last_status = 2u8
             return 2u8
         },
@@ -519,12 +480,7 @@ priv fn exec_parsed_unit(
     unit: osh.hir.HirUnit,
     mut st: osh.state.ShellState,
 ) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    if unit.warnings.len() > 0u64 {
-        let pfx = st.core.arg0.to_str_lossy()
-        for w in unit.warnings {
-            osh.sys.write_stderr("${pfx}: ${w.to_str_lossy()}\n")
-        }
-    }
+    print_warnings(st, unit.warnings, 0u32)
     if st.core.options.noexec {
         return 0u8
     }
@@ -543,108 +499,21 @@ priv fn exec_parsed_unit(
     }
 }
 
-priv fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
-    if needle.len == 0 { return true }
-    if needle.len > hay.len { return false }
-    let limit = hay.len - needle.len + 1
-    for i in 0..limit {
-        if hay[i] == needle[0] && bytes_starts_with(hay[i..hay.len], needle) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn count_lines(src: [u8]) -> u32 {
-    if src.len == 0u64 { return 0u32 }
-    let lines: u32 = 0u32
-    for i in 0..src.len {
-        if src[i] == '\n' { lines += 1u32 }
-    }
-    if src[src.len - 1u64] != '\n' { lines += 1u32 }
-    lines
-}
-
-priv fn shift_warning_line(msg: osh.core.ByteStr, delta: u32) -> osh.core.ByteStr {
-    if delta == 0u32 { return msg.clone() }
-    let s = msg.as_slice()
-    let out = osh.core.ByteStr.empty()
-    let i: u64 = 0u64
-    let in_delim = false
-    while i < s.len {
-        if !in_delim && bytes_starts_with(s[i..s.len], " (wanted `") {
-            in_delim = true
-        }
-        if !in_delim && bytes_starts_with(s[i..s.len], "line ") {
-            out.push_str("line ")
-            i += 5u64
-            let dstart = i
-            let val: u32 = 0u32
-            while i < s.len && s[i] >= '0' && s[i] <= '9' {
-                val = val * 10u32 + (s[i] - '0').to_u32()
-                i += 1u64
-            }
-            if i > dstart {
-                out.push_str("${val + delta}")
-            }
-        } else {
-            out.push_byte(s[i])
-            i += 1u64
-        }
-    }
-    move out
-}
-
-priv fn shift_unit_lines(mut unit: osh.hir.HirUnit, delta: u32, max_local_line: u32) {
-    if delta == 0u32 && max_local_line == 0u32 { return }
-    let n = unit.stmts.len()
-    for i in 0..n {
-        let old_line: u32 = match unit.stmts[i] {
-            .Simple { line, .. } => line,
-            .ArithCmd { line, .. } => line,
-            _ => 0u32,
-        }
-        if old_line > 0u32 {
-            let local_line = if max_local_line > 0u32 && old_line > max_local_line {
-                max_local_line
-            } else {
-                old_line
-            }
-            let new_line = local_line + delta
-            let cloned = osh.hir.clone_stmt(unit.stmts[i])
-            match cloned {
-                .Simple { assigns, words, redirs, line: _ } => {
-                    unit.stmts[i] = .Simple { assigns, words, redirs, line: new_line }
-                },
-                .ArithCmd { expr, redirs, line: _ } => {
-                    unit.stmts[i] = .ArithCmd { expr, redirs, line: new_line }
-                },
-                _ => (),
-            }
-        }
-    }
-    if delta > 0u32 && unit.warnings.len() > 0u64 {
-        for wi in 0..unit.warnings.len() {
-            let shifted = shift_warning_line(unit.warnings[wi].clone(), delta)
-            unit.warnings[wi] = move shifted
-        }
-    }
-}
-
 priv fn eval_script_file(
     mut st: osh.state.ShellState,
     src: [u8],
 ) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let line_by_line = (st.core.options.interactive || st.core.shopt.expand_aliases) && st.core.aliases.len() > 0
-        || bytes_contains(src, "expand_aliases")
-        || bytes_contains(src, "alias ")
-        || bytes_contains(src, "<<")
+        || osh.parse.bytes_contains(src, "expand_aliases")
+        || osh.parse.bytes_contains(src, "alias ")
+        || osh.parse.bytes_contains(src, "<<")
     if !line_by_line {
         match try { osh.parse.parse_script(src)? } {
             .Ok(unit) => return exec_parsed_unit(unit, mut st),
-            .Err(osh.parse.ParseError { diag }) => {
+            .Err(osh.parse.ParseError { diag, warnings }) => {
                 if st.core.options.posix || osh.core.bytes_eq(diag.msg, "unterminated command substitution") {
-                    osh.sys.write_stderr(format_cli_syntax_error(st, src, diag, false))
+                    print_warnings(st, warnings, 0u32)
+                    osh.sys.write_stderr(format_cli_syntax_error(st, src, diag, false, 0u32))
                     st.core.last_status = 2u8
                     return 2u8
                 }
@@ -688,10 +557,10 @@ priv fn eval_script_file(
         match try { osh.parse.parse_script(ebs)? } {
             .Ok(unit) => {
                 let delta = if buf_start_line > 1u32 { buf_start_line - 1u32 } else { 0u32 }
-                let orig_lines = count_lines(bs)
-                let exp_lines = count_lines(ebs)
+                let orig_lines = osh.parse.count_lines(bs)
+                let exp_lines = osh.parse.count_lines(ebs)
                 let max_local = if exp_lines != orig_lines { orig_lines } else { 0u32 }
-                shift_unit_lines(mut unit, delta, max_local)
+                osh.parse.shift_unit_lines(mut unit, delta, max_local)
                 st.core.cur_line = buf_start_line
                 rc = exec_parsed_unit(unit, mut st)
                 buf = osh.core.ByteStr.empty()
@@ -699,10 +568,12 @@ priv fn eval_script_file(
                     return ec
                 }
             },
-            .Err(osh.parse.ParseError { diag }) => {
+            .Err(osh.parse.ParseError { diag, warnings }) => {
                 if is_incomplete_parse_err(diag.msg) {
                     continue
                 }
+                let delta = if buf_start_line > 1u32 { buf_start_line - 1u32 } else { 0u32 }
+                print_warnings(st, warnings, delta)
                 osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
                 st.core.last_status = 2u8
                 rc = 2u8
@@ -721,18 +592,19 @@ priv fn eval_script_file(
             buf.clone()
         }
         let ebs = expanded.as_slice()
+        let delta = if buf_start_line > 1u32 { buf_start_line - 1u32 } else { 0u32 }
         match try { osh.parse.parse_script(ebs)? } {
             .Ok(unit) => {
-                let delta = if buf_start_line > 1u32 { buf_start_line - 1u32 } else { 0u32 }
-                let orig_lines = count_lines(bs)
-                let exp_lines = count_lines(ebs)
+                let orig_lines = osh.parse.count_lines(bs)
+                let exp_lines = osh.parse.count_lines(ebs)
                 let max_local = if exp_lines != orig_lines { orig_lines } else { 0u32 }
-                shift_unit_lines(mut unit, delta, max_local)
+                osh.parse.shift_unit_lines(mut unit, delta, max_local)
                 st.core.cur_line = buf_start_line
                 rc = exec_parsed_unit(unit, mut st)
             },
-            .Err(osh.parse.ParseError { diag }) => {
-                osh.sys.write_stderr(format_cli_syntax_error(st, bs, diag, false))
+            .Err(osh.parse.ParseError { diag, warnings }) => {
+                print_warnings(st, warnings, delta)
+                osh.sys.write_stderr(format_cli_syntax_error(st, bs, diag, false, delta))
                 st.core.last_status = 2u8
                 rc = 2u8
             },

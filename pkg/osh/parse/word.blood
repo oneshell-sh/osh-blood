@@ -195,8 +195,10 @@ priv fn parse_dollar(mut u: osh.hir.HirUnit, raw: [u8], mut pos: u64, span: osh.
             return .Arith(aid)
         }
         let (cmd, closed) = extract_balanced_cmdsubst_res(raw, mut pos)
-        if !closed && in_heredoc {
-            fail parse_err(span, "unterminated command substitution")
+        if !closed {
+            let nl = count_newlines(cmd.as_slice())
+            let line = if in_heredoc { span.line + 1u32 + nl } else { span.line + nl }
+            return .UnclosedCmdSubst { cmd: move cmd, line }
         }
         return .CmdSubst(move cmd)
     }
@@ -341,7 +343,19 @@ priv fn parse_dquoted_param_arg(mut u: osh.hir.HirUnit, raw: [u8], span: osh.cor
 }
 
 priv fn bad_subst_param(move name: osh.core.ByteStr) -> osh.hir.WordPart {
-    .Param(osh.hir.ParamExpand { name: move name, op: .BadSubst, arg: .None })
+    .Param(osh.hir.ParamExpand { name: move name, op: .BadSubst, arg: .None, braced: true })
+}
+
+priv fn raw_braced_spec(spec: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.from_str(r"${")
+    out.push_slice(spec)
+    out.push_byte('}')
+    move out
+}
+
+priv fn is_transform_op(b: u8) -> bool {
+    b == 'Q' || b == 'E' || b == 'P' || b == 'A' || b == 'a' ||
+    b == 'K' || b == 'k' || b == 'u' || b == 'U' || b == 'L'
 }
 
 priv fn parse_param_spec(mut u: osh.hir.HirUnit, spec: [u8], span: osh.core.Span, depth: u32, in_dquote: bool, in_heredoc: bool) -> osh.hir.WordPart fails { ParseError } {
@@ -349,8 +363,17 @@ priv fn parse_param_spec(mut u: osh.hir.HirUnit, spec: [u8], span: osh.core.Span
     let i: u64 = 0
     if spec[0] == '#' && spec.len > 1 {
         let j: u64 = 1
-        let name = osh.core.ByteStr.empty()
-        if osh.core.is_name_start(spec[j]) {
+        let c1 = spec[1]
+        if c1 == ':' && spec.len > 2 {
+            // Fall through to special parameter `#` with `:-`, `:=`, `:?`, `:+`, `:off[:len]`.
+        } else if (c1 == '?' || c1 == '-' || c1 == '=' || c1 == '+' || c1 == '#' || c1 == '%' || c1 == '/') && spec.len > 2 {
+            // Fall through to special parameter `#` operator (e.g. `${#?:-xyz}`).
+        } else if c1 >= '0' && c1 <= '9' {
+            while j < spec.len && spec[j] >= '0' && spec[j] <= '9' { j += 1 }
+            if j < spec.len { return bad_subst_param(raw_braced_spec(spec)) }
+            return .Param(osh.hir.ParamExpand { name: osh.core.ByteStr.from_bytes(spec[1..spec.len]), op: .Length, arg: .None, braced: true })
+        } else if osh.core.is_name_start(c1) {
+            let name = osh.core.ByteStr.empty()
             while j < spec.len && osh.core.is_name_cont(spec[j]) {
                 name.push_byte(spec[j])
                 j += 1
@@ -358,16 +381,20 @@ priv fn parse_param_spec(mut u: osh.hir.HirUnit, spec: [u8], span: osh.core.Span
             if j < spec.len && spec[j] == '[' {
                 let close = match find_matching_bracket(spec, j) {
                     .Some(c) if c == spec.len - 1 && c > j + 1 => c,
-                    _ => return bad_subst_param(move name),
+                    _ => return bad_subst_param(raw_braced_spec(spec)),
                 }
                 let sub_wid = parse_word(mut u, spec[j + 1..close], span, depth)?
-                return .Param(osh.hir.ParamExpand { name: move name, op: .Length, arg: .None, subscript: .Some(sub_wid) })
+                return .Param(osh.hir.ParamExpand { name: move name, op: .Length, arg: .None, subscript: .Some(sub_wid), braced: true })
             }
+            if j < spec.len { return bad_subst_param(raw_braced_spec(spec)) }
+            return .Param(osh.hir.ParamExpand { name: move name, op: .Length, arg: .None, braced: true })
+        } else if spec.len == 2 && is_special_param(c1) {
+            return .Param(osh.hir.ParamExpand { name: osh.core.ByteStr.from_bytes(spec[1..2]), op: .Length, arg: .None, braced: true })
+        } else {
+            return bad_subst_param(raw_braced_spec(spec))
         }
-        let full = osh.core.ByteStr.from_bytes(spec[1..spec.len])
-        return .Param(osh.hir.ParamExpand { name: move full, op: .Length, arg: .None })
     }
-    if spec[0] == '!' && spec.len > 1 {
+    if spec[0] == '!' && spec.len > 1 && spec[1] != '?' {
         let j: u64 = 1
         let name = osh.core.ByteStr.empty()
         if is_special_param(spec[j]) {
@@ -385,20 +412,20 @@ priv fn parse_param_spec(mut u: osh.hir.HirUnit, spec: [u8], span: osh.core.Span
                 j += 1
             }
         } else {
-            return bad_subst_param(osh.core.ByteStr.from_bytes(spec))
+            return bad_subst_param(raw_braced_spec(spec))
         }
         if j < spec.len && spec[j] == '[' {
             let close = match find_matching_bracket(spec, j) {
                 .Some(c) if c == spec.len - 1 && c > j + 1 => c,
-                _ => return bad_subst_param(move name),
+                _ => return bad_subst_param(raw_braced_spec(spec)),
             }
             let sub_wid = parse_word(mut u, spec[j + 1..close], span, depth)?
-            return .Param(osh.hir.ParamExpand { name: move name, op: .ArrayKeys, arg: .None, subscript: .Some(sub_wid) })
+            return .Param(osh.hir.ParamExpand { name: move name, op: .ArrayKeys, arg: .None, subscript: .Some(sub_wid), braced: true })
         }
         if j < spec.len {
-            return bad_subst_param(osh.core.ByteStr.from_bytes(spec))
+            return bad_subst_param(raw_braced_spec(spec))
         }
-        return .Param(osh.hir.ParamExpand { name: move name, op: .Indirect, arg: .None })
+        return .Param(osh.hir.ParamExpand { name: move name, op: .Indirect, arg: .None, braced: true })
     }
     let name = osh.core.ByteStr.empty()
     let subscript: Option<osh.hir.WordId> = .None
@@ -413,12 +440,12 @@ priv fn parse_param_spec(mut u: osh.hir.HirUnit, spec: [u8], span: osh.core.Span
             } else { break }
         }
         if !osh.core.is_valid_name(name.as_slice()) {
-            return bad_subst_param(osh.core.ByteStr.from_bytes(spec))
+            return bad_subst_param(raw_braced_spec(spec))
         }
         if i < spec.len && spec[i] == '[' {
             let close = match find_matching_bracket(spec, i) {
                 .Some(c) if c > i + 1 => c,
-                _ => return bad_subst_param(move name),
+                _ => return bad_subst_param(raw_braced_spec(spec)),
             }
             subscript = .Some(parse_word(mut u, spec[i + 1..close], span, depth)?)
             i = close + 1
@@ -441,21 +468,21 @@ priv fn parse_param_spec(mut u: osh.hir.HirUnit, spec: [u8], span: osh.core.Span
         if i < spec.len && spec[i] == '[' {
             let close = match find_matching_bracket(spec, i) {
                 .Some(c) if c > i + 1 => c,
-                _ => return bad_subst_param(move name),
+                _ => return bad_subst_param(raw_braced_spec(spec)),
             }
             subscript = .Some(parse_word(mut u, spec[i + 1..close], span, depth)?)
             i = close + 1
         }
     } else {
-        return bad_subst_param(osh.core.ByteStr.from_bytes(spec))
+        return bad_subst_param(raw_braced_spec(spec))
     }
     if i >= spec.len {
-        return .Param(osh.hir.ParamExpand { name: move name, op: .Plain, arg: .None, subscript })
+        return .Param(osh.hir.ParamExpand { name: move name, op: .Plain, arg: .None, subscript, braced: true })
     }
     let op_byte = spec[i]
     let colon = false
     if op_byte == ':' {
-        if i + 1 >= spec.len { return bad_subst_param(move name) }
+        if i + 1 >= spec.len { return bad_subst_param(raw_braced_spec(spec)) }
         let nxt = spec[i + 1]
         if nxt == '-' || nxt == '=' || nxt == '?' || nxt == '+' {
             colon = true
@@ -467,14 +494,20 @@ priv fn parse_param_spec(mut u: osh.hir.HirUnit, spec: [u8], span: osh.core.Span
                 .Some(c2) => {
                     let off_id = parse_word(mut u, spec[i..c2], span, depth)?
                     let len_id = parse_word(mut u, spec[c2 + 1..spec.len], span, depth)?
-                    return .Param(osh.hir.ParamExpand { name: move name, op: .Substr, arg: .Some(off_id), subscript, extra_arg: .Some(len_id) })
+                    return .Param(osh.hir.ParamExpand { name: move name, op: .Substr, arg: .Some(off_id), subscript, extra_arg: .Some(len_id), braced: true })
                 },
                 .None => {
                     let off_id = parse_word(mut u, spec[i..spec.len], span, depth)?
-                    return .Param(osh.hir.ParamExpand { name: move name, op: .Substr, arg: .Some(off_id), subscript })
+                    return .Param(osh.hir.ParamExpand { name: move name, op: .Substr, arg: .Some(off_id), subscript, braced: true })
                 },
             }
         }
+    }
+    if !colon && op_byte == '@' {
+        if i + 2 != spec.len || !is_transform_op(spec[i + 1]) {
+            return bad_subst_param(raw_braced_spec(spec))
+        }
+        return .Param(osh.hir.ParamExpand { name: move name, op: .Transform { op: spec[i + 1] }, arg: .None, subscript, braced: true })
     }
     if !colon && op_byte == '/' {
         i += 1
@@ -495,11 +528,11 @@ priv fn parse_param_spec(mut u: osh.hir.HirUnit, spec: [u8], span: osh.core.Span
             .Some(sl) => {
                 let pat_id = parse_word(mut u, spec[i..sl], span, depth)?
                 let rep_id = parse_word(mut u, spec[sl + 1..spec.len], span, depth)?
-                return .Param(osh.hir.ParamExpand { name: move name, op, arg: .Some(pat_id), subscript, extra_arg: .Some(rep_id) })
+                return .Param(osh.hir.ParamExpand { name: move name, op, arg: .Some(pat_id), subscript, extra_arg: .Some(rep_id), braced: true })
             },
             .None => {
                 let pat_id = parse_word(mut u, spec[i..spec.len], span, depth)?
-                return .Param(osh.hir.ParamExpand { name: move name, op, arg: .Some(pat_id), subscript })
+                return .Param(osh.hir.ParamExpand { name: move name, op, arg: .Some(pat_id), subscript, braced: true })
             },
         }
     }
@@ -520,7 +553,7 @@ priv fn parse_param_spec(mut u: osh.hir.HirUnit, spec: [u8], span: osh.core.Span
         } else {
             .CaseMod { upper: op_byte == '^', all }
         }
-        return .Param(osh.hir.ParamExpand { name: move name, op, arg, subscript })
+        return .Param(osh.hir.ParamExpand { name: move name, op, arg, subscript, braced: true })
     }
     let op: osh.hir.ParamOp = match op_byte {
         '-' => { i += 1; .UseDefault { colon } },
@@ -539,7 +572,7 @@ priv fn parse_param_spec(mut u: osh.hir.HirUnit, spec: [u8], span: osh.core.Span
             if i < spec.len && spec[i] == '%' { longest = true; i += 1 }
             .TrimSuffix { longest }
         },
-        _ => return bad_subst_param(move name),
+        _ => return bad_subst_param(raw_braced_spec(spec)),
     }
     let is_trim = op is .TrimPrefix { .. } | .TrimSuffix { .. }
     let arg_id = if in_dquote && !is_trim {
@@ -548,7 +581,7 @@ priv fn parse_param_spec(mut u: osh.hir.HirUnit, spec: [u8], span: osh.core.Span
     } else {
         parse_word(mut u, spec[i..spec.len], span, depth)?
     }
-    .Param(osh.hir.ParamExpand { name: move name, op, arg: .Some(arg_id), subscript })
+    .Param(osh.hir.ParamExpand { name: move name, op, arg: .Some(arg_id), subscript, braced: true })
 }
 
 priv fn arith_needs_raw(inner: [u8]) -> bool {

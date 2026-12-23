@@ -1,0 +1,184 @@
+namespace osh.parse
+
+priv fn w12_word_bytes(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    for p in u.words[wid.idx()].parts {
+        match p {
+            .Literal(b) => out.push_other(b),
+            .Quoted(b) => out.push_other(b),
+            _ => (),
+        }
+    }
+    move out
+}
+
+priv fn w12_ansi(raw: [u8]) -> osh.core.ByteStr {
+    let pos: u64 = 0
+    parse_ansi_c_word(raw, mut pos)
+}
+
+test "w12 nquote4 braced hex escapes and nul truncation" {
+    assert w12_ansi(r"$'ab\x{}cd'").eq_str("ab")
+    assert w12_ansi(r"$'ab\x{41}cd'").eq_str("abAcd")
+    let b4 = w12_ansi(r"$'ab\x{4}cd'")
+    assert b4.len() == 5 && b4.byte_at(2) == 4u8
+    let bcde = w12_ansi(r"$'ab\x{cde'")
+    assert bcde.len() == 3 && bcde.byte_at(0) == 'a' && bcde.byte_at(1) == 'b' && bcde.byte_at(2) == 0xdeu8
+    let bcd_e = w12_ansi(r"$'ab\x{cd}e'")
+    assert bcd_e.len() == 4 && bcd_e.byte_at(2) == 0xcdu8 && bcd_e.byte_at(3) == 'e'
+    let bc_de = w12_ansi(r"$'ab\x{c}de'")
+    assert bc_de.len() == 5 && bc_de.byte_at(2) == 0x0cu8 && bc_de.byte_at(3) == 'd'
+    let babc = w12_ansi(r"$'\x{abcX'")
+    assert babc.len() == 2 && babc.byte_at(0) == 0xbcu8 && babc.byte_at(1) == 'X'
+    let bab_c = w12_ansi(r"$'\x{ab}cX'")
+    assert bab_c.len() == 3 && bab_c.byte_at(0) == 0xabu8 && bab_c.byte_at(1) == 'c' && bab_c.byte_at(2) == 'X'
+    assert w12_ansi(r"$'\x{}X'").len() == 0
+    assert w12_ansi(r"$'\x{X'").len() == 0
+    assert w12_ansi(r"$'\x{01234567X'").eq_str("gX")
+    assert w12_ansi(r"$'\x{41}b'").eq_str("Ab")
+    assert w12_ansi(r"$'\x{}bc'").len() == 0
+    let b1 = w12_ansi(r"$'\x{1}bcd'")
+    assert b1.len() == 4 && b1.byte_at(0) == 1u8 && b1.byte_at(1) == 'b'
+    let bbde = w12_ansi(r"$'\x{bde'")
+    assert bbde.len() == 1 && bbde.byte_at(0) == 0xdeu8
+    assert w12_ansi(r"$'ab\x00cd'").eq_str("ab")
+    assert w12_ansi(r"$'ab\0cd'").eq_str("ab")
+}
+
+test "w12 comsub-eof warnings propagation and unclosed cmdsubst" {
+    let err_ok = false
+    try {
+        let _ = parse_script("foo=$$(cat <<EOF\nhi\n)\necho $$foo\n")?
+    } catch {
+        ParseError { diag, warnings } => {
+            assert osh.core.bytes_eq(diag.msg, "unterminated command substitution")
+            assert warnings.len() == 1
+            assert warnings[0].eq_str("line 4: warning: here-document at line 1 delimited by end-of-file (wanted `EOF')")
+            err_ok = true
+        },
+    }
+    assert err_ok
+
+    let u6 = parse_script("read foo <<EOF\n$$(seq 10\nEOF\n")?
+    osh.hir.verify_unit(u6)?
+    let hd_wid = u6.redirs[0].target
+    match u6.words[hd_wid.idx()].parts[0] {
+        .UnclosedCmdSubst { cmd, line } => {
+            assert cmd.eq_str("seq 10\n")
+            assert line == 3u32
+        },
+        _ => assert false,
+    }
+
+    let ub = parse_script("echo \"$${a+'$$('\\'}\"")?
+    osh.hir.verify_unit(ub)?
+    let has_unclosed = false
+    match ub.stmts[ub.root.idx()] {
+        .Simple { words, .. } => {
+            match ub.words[words[1].idx()].parts[0] {
+                .DoubleQuoted(inner) => {
+                    match inner[0] {
+                        .Param(pe) => {
+                            let aid = pe.arg ?? osh.hir.WordId.new(0)
+                            for p in ub.words[aid.idx()].parts {
+                                if p is .UnclosedCmdSubst { .. } { has_unclosed = true }
+                            }
+                        },
+                        _ => (),
+                    }
+                },
+                _ => (),
+            }
+        },
+        _ => (),
+    }
+    assert has_unclosed
+}
+
+test "w12 select statement parsing" {
+    let u = parse_script("select i; do echo; done; select j do echo in; done; select k in a b; do echo $$k; done")?
+    osh.hir.verify_unit(u)?
+    match u.stmts[u.root.idx()] {
+        .List { items } => {
+            assert items.len() == 3
+            match u.stmts[items[0].stmt.idx()] {
+                .Select { var, words, .. } => assert var.eq_str("i") && words.is_none(),
+                _ => assert false,
+            }
+            match u.stmts[items[1].stmt.idx()] {
+                .Select { var, words, .. } => assert var.eq_str("j") && words.is_none(),
+                _ => assert false,
+            }
+            match u.stmts[items[2].stmt.idx()] {
+                .Select { var, words, .. } => {
+                    assert var.eq_str("k")
+                    match words {
+                        .Some(ws) => assert ws.len() == 2 && w12_word_bytes(u, ws[0]).eq_str("a") && w12_word_bytes(u, ws[1]).eq_str("b"),
+                        .None => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "w12 param transform braced flag and posixexp bad substs" {
+    let u = parse_script(r"echo $x $? ${x} ${x@Q} ${x@E} ${x@P} ${x@A} ${x@a} ${x@K} ${x@k} ${x@u} ${x@U} ${x@L} ${x@Z}")?
+    osh.hir.verify_unit(u)?
+    let ws = match u.stmts[u.root.idx()] { .Simple { words, .. } => words, _ => { assert false; return } }
+    match u.words[ws[1].idx()].parts[0] { .Param(pe) => assert !pe.braced && pe.op is .Plain, _ => assert false }
+    match u.words[ws[2].idx()].parts[0] { .Param(pe) => assert !pe.braced && pe.name.eq_str("?"), _ => assert false }
+    match u.words[ws[3].idx()].parts[0] { .Param(pe) => assert pe.braced && pe.op is .Plain, _ => assert false }
+    let ops: Vec<u8> = ['Q', 'E', 'P', 'A', 'a', 'K', 'k', 'u', 'U', 'L']
+    for i in 0..ops.len() {
+        match u.words[ws[4 + i].idx()].parts[0] {
+            .Param(pe) => assert pe.braced && pe.op is .Transform { op } && op == ops[i],
+            _ => assert false,
+        }
+    }
+    match u.words[ws[14].idx()].parts[0] {
+        .Param(pe) => assert pe.braced && pe.op is .BadSubst && pe.name.eq_str(r"${x@Z}"),
+        _ => assert false,
+    }
+
+    let u2 = parse_script(r"echo ${!?} ${#:} ${#/} ${#%} ${#=} ${#+} ${#1xyz} ${#?} ${#:-foo} ${#?:-xyz} ${#:%} ${'x1'%'t'}")?
+    osh.hir.verify_unit(u2)?
+    let w2 = match u2.stmts[u2.root.idx()] { .Simple { words, .. } => words, _ => { assert false; return } }
+    match u2.words[w2[1].idx()].parts[0] {
+        .Param(pe) => assert pe.braced && pe.name.eq_str("!") && pe.op is .ErrorIfUnset { colon: false },
+        _ => assert false,
+    }
+    let bad_raw: Vec<str> = [r"${#:}", r"${#/}", r"${#%}", r"${#=}", r"${#+}", r"${#1xyz}"]
+    for i in 0..bad_raw.len() {
+        match u2.words[w2[2 + i].idx()].parts[0] {
+            .Param(pe) => assert pe.braced && pe.op is .BadSubst && pe.name.eq_str(bad_raw[i]),
+            _ => assert false,
+        }
+    }
+    match u2.words[w2[8].idx()].parts[0] {
+        .Param(pe) => assert pe.braced && pe.op is .Length && pe.name.eq_str("?"),
+        _ => assert false,
+    }
+    match u2.words[w2[9].idx()].parts[0] {
+        .Param(pe) => assert pe.braced && pe.name.eq_str("#") && pe.op is .UseDefault { colon: true },
+        _ => assert false,
+    }
+    match u2.words[w2[10].idx()].parts[0] {
+        .Param(pe) => assert pe.braced && pe.name.eq_str("#") && pe.op is .ErrorIfUnset { colon: false },
+        _ => assert false,
+    }
+    match u2.words[w2[11].idx()].parts[0] {
+        .Param(pe) => assert pe.braced && pe.name.eq_str("#") && pe.op is .Substr,
+        _ => assert false,
+    }
+    match u2.words[w2[12].idx()].parts[0] {
+        .Param(pe) => assert pe.braced && pe.op is .BadSubst && pe.name.eq_str(r"${'x1'%'t'}"),
+        _ => assert false,
+    }
+
+    let d = osh.core.Diag.new(osh.core.Span.new(6u32, 18u32, 1u32, 7u32), "unterminated parameter expansion")
+    let msg = format_bash_syntax_error("./posixexp.tests", "echo \"$${foo:-\"a}\"\n", d, false, 96u32)
+    assert osh.core.bytes_eq(msg, "./posixexp.tests: line 97: unexpected EOF while looking for matching `}'\n")
+}

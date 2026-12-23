@@ -37,7 +37,7 @@ pub fn exec_bytecode(
     let ops_len = chunk.ops.len()
 
     while pc < ops_len {
-        dispatch_pending_traps(mut st)
+        if st.core.traps.len() > 0u64 { dispatch_pending_traps(mut st) }
         let op = chunk.ops[pc]
         pc += 1
         match op {
@@ -74,8 +74,7 @@ pub fn exec_bytecode(
                     .BraceGroup { redirs, .. } => redirs,
                     .If { redirs, .. } => redirs,
                     .While { redirs, .. } => redirs,
-                    .For { redirs, .. } => redirs,
-                    .Case { redirs, .. } => redirs,
+                    .For { redirs, .. } | .Select { redirs, .. } | .Case { redirs, .. } => redirs,
                     _ => [],
                 }
                 let (rok, fopt) = apply_redirs(u, redirs, mut st, .Some(SavedFdFrame.new()))
@@ -208,18 +207,21 @@ pub fn exec_bytecode(
                     let subj = expand_word_scalar(u, subject, mut st) ?? osh.core.ByteStr.empty()
                     let matched = false
                     let falling_through = false
+                    let abort_case = false
                     for aid in arms {
                         let arm = u.case_arms[aid.idx()]
                         let run_arm = falling_through
                         if !run_arm {
                             for pwid in arm.patterns {
-                                let pat = compile_pattern_word(u, pwid, mut st) ?? osh.pattern.compile_masked([], [])
-                                if osh.pattern.glob_match(pat, subj.as_slice()) {
-                                    run_arm = true
-                                    break
+                                let pat = match eval_case_pattern(u, pwid, arm.body, mut st) {
+                                    .Matched(p) => p,
+                                    .ArithError => { abort_case = true; matched = true; break },
+                                    .ExpandError => osh.pattern.compile_masked([], []),
                                 }
+                                if osh.pattern.glob_match(pat, subj.as_slice()) { run_arm = true; break }
                             }
                         }
+                        if abort_case { break }
                         if run_arm {
                             matched = true
                             let sub_chunk = compile_hir(u, arm.body)
@@ -295,6 +297,25 @@ pub fn exec_bytecode(
                             }
                         },
                     }
+                }
+            },
+            .SelectInit { stmt } => {
+                if u.stmts[stmt.idx()] is .Select { var, words, .. } {
+                    let items: Vec<osh.core.ByteStr> = []
+                    match words {
+                        .None => { let ps = st.core.scopes.current_pos_params(); for i in 0..ps.len() { items.push(ps[i].clone()) } },
+                        .Some(ws) => { for wid in ws { if expand_word_to_fields(u, wid, mut st) is .Some(fs) { for f in fs { items.push(f.clone()) } } } },
+                    }
+                    if items.len() > 0 { select_print_menu(items) }
+                    fors.push(ForState { var_name: var.clone(), items: move items, idx: 0 })
+                }
+            },
+            .SelectNext { done_pc, .. } => {
+                if fors.len() > 0 && select_read_next(fors[fors.len() - 1].var_name, fors[fors.len() - 1].items, mut st) {
+                    ()
+                } else {
+                    if fors.len() > 0 { let _ = try { fors.pop()? } } else { st.core.last_status = 0u8 }
+                    pc = done_pc.to_u64()
                 }
             },
         }
@@ -543,16 +564,8 @@ priv fn compact_stmt(src: osh.hir.HirUnit, mut ctx: CompactCtx, sid: osh.hir.Stm
             let nb = compact_stmt(src, mut ctx, body)
             .FuncDef { name: name.clone(), body: nb, body_src: body_src.clone() }
         },
-        .ArithCmd { expr, redirs, line } => {
-            let na = compact_arith(src, mut ctx, expr)
-            let nr = compact_redir_vec(src, mut ctx, redirs)
-            .ArithCmd { expr: na, redirs: move nr, line }
-        },
-        .CondCmd { expr, redirs } => {
-            let nc = compact_cond(src, mut ctx, expr)
-            let nr = compact_redir_vec(src, mut ctx, redirs)
-            .CondCmd { expr: nc, redirs: move nr }
-        },
+        .ArithCmd { expr, redirs, line } => { .ArithCmd { expr: compact_arith(src, mut ctx, expr), redirs: compact_redir_vec(src, mut ctx, redirs), line } },
+        .CondCmd { expr, redirs } => { .CondCmd { expr: compact_cond(src, mut ctx, expr), redirs: compact_redir_vec(src, mut ctx, redirs) } },
         .ArithFor { init, cond, step, body, redirs } => {
             let ni: Option<osh.hir.ArithId> = match init { .Some(a) => .Some(compact_arith(src, mut ctx, a)), .None => .None }
             let nc: Option<osh.hir.ArithId> = match cond { .Some(a) => .Some(compact_arith(src, mut ctx, a)), .None => .None }
@@ -560,6 +573,12 @@ priv fn compact_stmt(src: osh.hir.HirUnit, mut ctx: CompactCtx, sid: osh.hir.Stm
             let nb = compact_stmt(src, mut ctx, body)
             let nr = compact_redir_vec(src, mut ctx, redirs)
             .ArithFor { init: ni, cond: nc, step: ns, body: nb, redirs: move nr }
+        },
+        .Select { var, words, body, redirs } => {
+            let nw: Option<Vec<osh.hir.WordId>> = match words { .None => .None, .Some(ws) => .Some(compact_word_vec(src, mut ctx, ws)) }
+            let nb = compact_stmt(src, mut ctx, body)
+            let nr = compact_redir_vec(src, mut ctx, redirs)
+            .Select { var: var.clone(), words: move nw, body: nb, redirs: move nr }
         },
     }
     ctx.dst.stmts[new_id.idx()] = move remapped
@@ -604,6 +623,7 @@ priv fn compact_word_parts(src: osh.hir.HirUnit, mut ctx: CompactCtx, parts: Vec
             .CmdSubst(b) => .CmdSubst(b.clone()),
             .Arith(aid) => .Arith(compact_arith(src, mut ctx, aid)),
             .ProcSubst { is_write, cmd } => .ProcSubst { is_write, cmd: cmd.clone() },
+            .UnclosedCmdSubst { cmd, line } => .UnclosedCmdSubst { cmd: cmd.clone(), line },
         }
         out.push(move np)
     }
@@ -687,6 +707,7 @@ priv fn push_hir_word_parts(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>, mu
                 out.push_other(cmd)
                 out.push_byte(')')
             },
+            .UnclosedCmdSubst { cmd, .. } => { out.push_str("$("); out.push_other(cmd) },
         }
     }
 }

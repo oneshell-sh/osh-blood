@@ -1,0 +1,166 @@
+namespace osh.vm
+
+priv fn mk_test_state() -> osh.state.ShellState {
+    let st = osh.state.ShellState.new(
+        .Bash,
+        osh.core.ByteStr.from_str("./w12.sh"),
+        4242,
+        osh.core.ByteStr.from_str("/tmp"),
+    )
+    st.core.options.braceexpand = true
+    st
+}
+
+priv fn expand_single_pe(
+    move pe: osh.hir.ParamExpand,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let u = osh.hir.HirUnit.new()
+    let parts: Vec<osh.hir.WordPart> = if in_dquote {
+        [.DoubleQuoted([.Param(move pe)])]
+    } else {
+        [.Param(move pe)]
+    }
+    let wid = u.push_word(osh.hir.WordExpr { parts: move parts })
+    expand_word_to_fields(u, wid, mut st)
+}
+
+test "w12 case pattern unquoted backslash and ctrl bytes" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = mk_test_state()
+        let rc = eval_script(
+            mut st,
+            r#"x='\x'; r=''; case x in $x) r=ok2;; *) r=bad2;; esac; case $x in \\$x) r="$r:ok4";; $x) r="$r:bad4";; esac; case $x in $x) r="$r:oops1";; *) r="$r:myst1";; esac"#,
+        )
+        assert rc == 0u8
+        assert st.core.scopes.get_str("r") is .Some(v) && v.eq_str("ok2:ok4:myst1")
+    }
+}
+
+test "w12 case2 and case3 ctl bytes with unquoted backslash" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = mk_test_state()
+        let rc = eval_script(
+            mut st,
+            r#"x=$'\\a\\b\\c\\\001\\d\\e\\f'; z=$'abc\001def'; r=''; case $z in $x) r=ok;; *) r=fail;; esac; c=$'\1'; p="\\$c"; case "$c" in $p) r="$r:c1";; *) r="$r:f1";; esac; case ",$p" in ,"$p") r="$r:c4";; *) r="$r:f4";; esac; c2=$'\177'; p2="\\$c2"; case "$c2" in $p2) r="$r:c177";; *) r="$r:f177";; esac"#,
+        )
+        assert rc == 0u8
+        assert st.core.scopes.get_str("r") is .Some(v) && v.eq_str("ok:c1:c4:c177")
+    }
+}
+
+test "w12 unbraced param brace expansion vs braced" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = mk_test_state()
+        let _ = eval_script(mut st, "var=baz; varx=vx; vary=vy")
+        let u1 = osh.hir.HirUnit.new()
+        let w1 = u1.push_word(osh.hir.WordExpr {
+            parts: [
+                .Param(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("var"), op: .Plain, arg: .None, braced: false }),
+                .Literal(osh.core.ByteStr.from_str("{x,y}")),
+            ],
+        })
+        let f1 = expand_word_to_fields(u1, w1, mut st)
+        assert f1 is .Some(xs) && xs.len() == 2 && xs[0].eq_str("vx") && xs[1].eq_str("vy")
+        let u2 = osh.hir.HirUnit.new()
+        let w2 = u2.push_word(osh.hir.WordExpr {
+            parts: [
+                .Param(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("var"), op: .Plain, arg: .None, braced: true }),
+                .Literal(osh.core.ByteStr.from_str("{x,y}")),
+            ],
+        })
+        let f2 = expand_word_to_fields(u2, w2, mut st)
+        assert f2 is .Some(xs) && xs.len() == 2 && xs[0].eq_str("bazx") && xs[1].eq_str("bazy")
+        let _ = eval_script(mut st, "varxz=vxz; varyz=vyz")
+        let u3 = osh.hir.HirUnit.new()
+        let w3 = u3.push_word(osh.hir.WordExpr {
+            parts: [
+                .Param(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("var"), op: .Plain, arg: .None, braced: false }),
+                .Literal(osh.core.ByteStr.from_str("{x,y}z")),
+            ],
+        })
+        let f3 = expand_word_to_fields(u3, w3, mut st)
+        assert f3 is .Some(xs) && xs.len() == 2 && xs[0].eq_str("vxz") && xs[1].eq_str("vyz")
+    }
+}
+
+test "w12 param transform scalar Q E P u U L a A and BadSubst" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = mk_test_state()
+        let _ = eval_script(mut st, "s=\"a'b\"; e='a\\nb\\tc\\x41'; declare -rx R=42; plain=hi; mixed=HeLLo; unset uvar")
+        let q = expand_single_pe(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("s"), op: .Transform { op: 'Q' }, arg: .None, braced: true }, true, mut st)
+        assert q is .Some(xs) && xs.len() == 1 && xs[0].eq_str("'a'\\''b'")
+        let ev = expand_single_pe(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("e"), op: .Transform { op: 'E' }, arg: .None, braced: true }, true, mut st)
+        assert ev is .Some(xs) && xs.len() == 1 && xs[0].eq_str("a\nb\tcA")
+        let tu = expand_single_pe(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("plain"), op: .Transform { op: 'u' }, arg: .None, braced: true }, true, mut st)
+        assert tu is .Some(xs) && xs.len() == 1 && xs[0].eq_str("Hi")
+        let tU = expand_single_pe(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("plain"), op: .Transform { op: 'U' }, arg: .None, braced: true }, true, mut st)
+        assert tU is .Some(xs) && xs.len() == 1 && xs[0].eq_str("HI")
+        let tL = expand_single_pe(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("mixed"), op: .Transform { op: 'L' }, arg: .None, braced: true }, true, mut st)
+        assert tL is .Some(xs) && xs.len() == 1 && xs[0].eq_str("hello")
+        let _ = eval_script(mut st, r"pr='a\nb\$'")
+        let tP = expand_single_pe(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("pr"), op: .Transform { op: 'P' }, arg: .None, braced: true }, true, mut st)
+        assert tP is .Some(xs) && xs.len() == 1 && xs[0].eq_str("a\nb$")
+        let bs_res = expand_single_pe(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str(r"${'x1'%'t'}"), op: .BadSubst, arg: .None, braced: true }, true, mut st)
+        assert bs_res is .None && st.core.last_status == 1u8
+        let ta = expand_single_pe(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("R"), op: .Transform { op: 'a' }, arg: .None, braced: true }, true, mut st)
+        assert ta is .Some(xs) && xs.len() == 1 && xs[0].eq_str("rx")
+        let tA = expand_single_pe(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("R"), op: .Transform { op: 'A' }, arg: .None, braced: true }, true, mut st)
+        assert tA is .Some(xs) && xs.len() == 1 && xs[0].eq_str("declare -rx R='42'")
+        let tp = expand_single_pe(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("plain"), op: .Transform { op: 'A' }, arg: .None, braced: true }, true, mut st)
+        assert tp is .Some(xs) && xs.len() == 1 && xs[0].eq_str("plain='hi'")
+        let tpa = expand_single_pe(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("plain"), op: .Transform { op: 'a' }, arg: .None, braced: true }, true, mut st)
+        assert tpa is .Some(xs) && xs.len() == 1 && xs[0].eq_str("")
+    }
+}
+
+test "w12 param transform arrays and positional params" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = mk_test_state()
+        let _ = eval_script(mut st, "a=(one 'two three'); set -- 'x y' \"z'w\"")
+        let u1 = osh.hir.HirUnit.new()
+        let sw1 = u1.push_word(osh.hir.WordExpr { parts: [.Literal(osh.core.ByteStr.from_str("@"))] })
+        let w1 = u1.push_word(osh.hir.WordExpr {
+            parts: [.DoubleQuoted([.Param(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("a"), op: .Transform { op: 'Q' }, arg: .None, subscript: .Some(sw1), braced: true })])],
+        })
+        let f1 = expand_word_to_fields(u1, w1, mut st)
+        assert f1 is .Some(xs) && xs.len() == 2 && xs[0].eq_str("'one'") && xs[1].eq_str("'two three'")
+        let u2 = osh.hir.HirUnit.new()
+        let sw2 = u2.push_word(osh.hir.WordExpr { parts: [.Literal(osh.core.ByteStr.from_str("@"))] })
+        let w2 = u2.push_word(osh.hir.WordExpr {
+            parts: [.DoubleQuoted([.Param(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("a"), op: .Transform { op: 'k' }, arg: .None, subscript: .Some(sw2), braced: true })])],
+        })
+        let f2 = expand_word_to_fields(u2, w2, mut st)
+        assert f2 is .Some(xs) && xs.len() == 4 && xs[0].eq_str("0") && xs[1].eq_str("one") && xs[2].eq_str("1") && xs[3].eq_str("two three")
+        let u3 = osh.hir.HirUnit.new()
+        let sw3 = u3.push_word(osh.hir.WordExpr { parts: [.Literal(osh.core.ByteStr.from_str("@"))] })
+        let w3 = u3.push_word(osh.hir.WordExpr {
+            parts: [.DoubleQuoted([.Param(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("a"), op: .Transform { op: 'K' }, arg: .None, subscript: .Some(sw3), braced: true })])],
+        })
+        let f3 = expand_word_to_fields(u3, w3, mut st)
+        assert f3 is .Some(xs) && xs.len() == 1 && xs[0].eq_str("0 \"one\" 1 \"two three\"")
+        let qat = expand_single_pe(osh.hir.ParamExpand { name: osh.core.ByteStr.from_str("@"), op: .Transform { op: 'Q' }, arg: .None, braced: true }, true, mut st)
+        assert qat is .Some(xs) && xs.len() == 2 && xs[0].eq_str("'x y'") && xs[1].eq_str("'z'\\''w'")
+    }
+}
+
+test "w12 more-exp and posixexp positional defaults and joining" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = mk_test_state()
+        let rc1 = eval_script(mut st, r"set --; a=${*-x}; b=${@-x}")
+        assert rc1 == 0u8
+        assert st.core.scopes.get_str("a") is .Some(v) && v.eq_str("x")
+        assert st.core.scopes.get_str("b") is .Some(v) && v.eq_str("x")
+        let rc2 = eval_script(mut st, r#"set -- a b; out=''; for i in "${@-}"; do out="$out:$i:"; done"#)
+        assert rc2 == 0u8
+        assert st.core.scopes.get_str("out") is .Some(v) && v.eq_str(":a::b:")
+        let rc3 = eval_script(mut st, r"set -- 1 2; IFS=; unset var; cnt=0; for x in ${var-$*}; do cnt=$((cnt+1)); done")
+        assert rc3 == 0u8
+        assert st.core.scopes.get_str("cnt") is .Some(v) && v.eq_str("2")
+        let rc4 = eval_script(mut st, r#"set -- ' abc' 'def ghi' 'jkl '; IFS=:; unset var; cnt=0; got=''; for x in ${var-$@}; do cnt=$((cnt+1)); got="$x"; done"#)
+        assert rc4 == 0u8
+        assert st.core.scopes.get_str("cnt") is .Some(v) && v.eq_str("1")
+        assert st.core.scopes.get_str("got") is .Some(v) && v.eq_str(" abc def ghi jkl ")
+    }
+}

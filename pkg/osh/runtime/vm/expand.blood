@@ -1,22 +1,23 @@
 namespace osh.vm
 
 /// Fragment accumulated during word expansion before IFS splitting and globbing.
-priv struct ExpSeg {
+pub struct ExpSeg {
     bytes: osh.core.ByteStr
     quoted: bool
     split: bool
     field_break: bool
+    star_break: bool = false
 }
 
 priv fn push_seg(mut segs: Vec<ExpSeg>, move bytes: osh.core.ByteStr, quoted: bool) {
     if !bytes.is_empty() {
-        segs.push(ExpSeg { bytes: move bytes, quoted, split: false, field_break: false })
+        segs.push(ExpSeg { bytes: move bytes, quoted, split: false, field_break: false, star_break: false })
     }
 }
 
-priv fn push_seg_exp(mut segs: Vec<ExpSeg>, move bytes: osh.core.ByteStr, quoted: bool) {
+pub fn push_seg_exp(mut segs: Vec<ExpSeg>, move bytes: osh.core.ByteStr, quoted: bool) {
     if !bytes.is_empty() {
-        segs.push(ExpSeg { bytes: move bytes, quoted, split: !quoted, field_break: false })
+        segs.push(ExpSeg { bytes: move bytes, quoted, split: !quoted, field_break: false, star_break: false })
     }
 }
 
@@ -30,8 +31,17 @@ pub fn expand_word_scalar(
     let segs: Vec<ExpSeg> = []
     if !expand_parts(u, w.parts, false, mut st, mut segs) { return .None }
     let out = osh.core.ByteStr.empty()
+    let ifs = st.get_ifs()
     for sg in segs {
-        if sg.field_break { out.push_byte(' ') } else { out.push_other(sg.bytes) }
+        if sg.field_break {
+            if sg.star_break {
+                if !ifs.is_empty() { out.push_byte(ifs.byte_at(0)) }
+            } else {
+                out.push_byte(' ')
+            }
+        } else {
+            out.push_other(sg.bytes)
+        }
     }
     .Some(move out)
 }
@@ -65,27 +75,45 @@ pub fn compile_pattern_word(
     let segs: Vec<ExpSeg> = []
     if !expand_parts(u, w.parts, false, mut st, mut segs) { return .None }
     let all_unquoted = true
+    let has_bs = false
     for sg in segs {
         if sg.field_break || sg.quoted { all_unquoted = false; break }
+        if sg.bytes.contains_byte('\\') { has_bs = true }
     }
     let out = osh.core.ByteStr.empty()
-    if all_unquoted {
+    if all_unquoted && !has_bs {
         for sg in segs { out.push_other(sg.bytes) }
         return .Some(osh.pattern.compile_masked(out.as_slice(), []))
     }
     let qmask: Vec<bool> = []
+    let pending_esc = false
     for sg in segs {
         if sg.field_break {
+            if pending_esc { out.push_byte('\\'); qmask.push(true); pending_esc = false }
             out.push_byte(' ')
             qmask.push(true)
-        } else {
+        } else if sg.quoted {
             let bs = sg.bytes.as_slice()
             for i in 0..bs.len {
                 out.push_byte(bs[i])
-                qmask.push(sg.quoted)
+                qmask.push(true)
+                pending_esc = false
+            }
+        } else {
+            let bs = sg.bytes.as_slice()
+            for i in 0..bs.len {
+                let b = bs[i]
+                if pending_esc {
+                    out.push_byte(b); qmask.push(true); pending_esc = false
+                } else if b == '\\' {
+                    pending_esc = true
+                } else {
+                    out.push_byte(b); qmask.push(false)
+                }
             }
         }
     }
+    if pending_esc { out.push_byte('\\'); qmask.push(true) }
     .Some(osh.pattern.compile_masked(out.as_slice(), qmask.view_of()))
 }
 
@@ -124,6 +152,11 @@ pub fn expand_word_to_fields(
     mut st: osh.state.ShellState,
 ) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let w = u.words[wid.idx()]
+    if !(st.core.options.dialect is .Posix) && st.core.options.braceexpand {
+        if expand_unbraced_param_braces(u, w.parts, mut st) is .Some(res) {
+            return res
+        }
+    }
     let segs: Vec<ExpSeg> = []
     let had_quoted = parts_has_non_at_quote(u, w.parts)
     if !expand_parts(u, w.parts, false, mut st, mut segs) {
@@ -132,7 +165,7 @@ pub fn expand_word_to_fields(
     .Some(finalize_segs_to_fields(segs, had_quoted, st))
 }
 
-priv fn finalize_segs_to_fields(
+pub fn finalize_segs_to_fields(
     segs: Vec<ExpSeg>,
     had_quoted: bool,
     st: osh.state.ShellState,
@@ -177,7 +210,8 @@ priv fn word_is_literal_at(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> bool {
 priv fn is_at_list_param(u: osh.hir.HirUnit, pe: osh.hir.ParamExpand) -> bool {
     let op_ok = match pe.op {
         .Plain | .Substr | .TrimPrefix { .. } | .TrimSuffix { .. }
-        | .Replace { .. } | .CaseMod { .. } | .CaseToggle { .. } | .ArrayKeys => true,
+        | .Replace { .. } | .CaseMod { .. } | .CaseToggle { .. } | .ArrayKeys
+        | .Transform { .. } => true,
         _ => false,
     }
     if !op_ok { return false }
@@ -311,11 +345,16 @@ priv fn expand_one_part_split(
                 .None => return false,
             }
         },
+        .UnclosedCmdSubst { cmd: _, line } => {
+            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: command substitution: line ${line}: unexpected EOF while looking for matching `)'\n")
+            st.core.last_status = 2u8
+            return false
+        },
     }
     true
 }
 
-priv fn report_nounset(name: osh.core.ByteStr, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+pub fn report_nounset(name: osh.core.ByteStr, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
     osh.sys.write_stderr("${name.to_str_lossy()}: unbound variable\n")
     st.core.last_status = 127u8
     if !st.core.options.interactive {
@@ -334,10 +373,14 @@ priv fn expand_param(
     if pe.subscript is .Some(sub_wid) {
         return expand_array_subscript(u, pe, sub_wid, in_dquote, mut st, mut segs)
     }
-    // Special handling for "$@" / "${@/..}" / "${*..}" preserves element boundaries!
+    // Special handling for "$@" / unquoted "$*" / "${@/..}" / "${*..}" preserves element boundaries!
     if pe.name.eq_str("@") && pe.op is .Plain {
         let params = st.core.scopes.current_pos_params()
         push_array_values(params, false, in_dquote, st, mut segs)
+        return true
+    }
+    if !in_dquote && pe.name.eq_str("*") && pe.op is .Plain {
+        push_star_values(st.core.scopes.current_pos_params(), mut segs)
         return true
     }
     if pe.name.eq_str("@") || pe.name.eq_str("*") {
@@ -346,6 +389,9 @@ priv fn expand_param(
             .TrimPrefix { .. } | .TrimSuffix { .. } | .Replace { .. }
             | .CaseMod { .. } | .CaseToggle { .. } => {
                 return expand_pos_params_op(u, pe, in_dquote, mut st, mut segs)
+            },
+            .Transform { op } => {
+                return expand_pos_params_transform(pe, op, in_dquote, mut st, mut segs)
             },
             _ => (),
         }
@@ -356,7 +402,7 @@ priv fn expand_param(
             match val_opt {
                 .Some(v) => push_seg_exp(mut segs, move v, in_dquote),
                 .None => {
-                    if st.core.options.nounset {
+                    if st.core.options.nounset && !pe.name.eq_str("@") && !pe.name.eq_str("*") {
                         report_nounset(pe.name, mut st)
                         return false
                     }
@@ -385,17 +431,21 @@ priv fn expand_param(
             }
         },
         .UseDefault { colon } => {
-            let use_def = match val_opt {
-                .None => true,
-                .Some(v) => colon && v.is_empty(),
-            }
-            if use_def {
-                if pe.arg is .Some(aid) {
-                    let w = u.words[aid.idx()]
-                    return expand_parts_split(u, w.parts, in_dquote, !in_dquote, mut st, mut segs)
+            if pe.name.eq_str("@") || pe.name.eq_str("*") {
+                let params = st.core.scopes.current_pos_params()
+                let use_def = params.len() == 0 || (colon && params.len() == 1 && params[0].is_empty())
+                if !use_def { push_array_values(params, pe.name.eq_str("*"), in_dquote, st, mut segs); return true }
+            } else {
+                let use_def = match val_opt { .None => true, .Some(v) => colon && v.is_empty() }
+                if !use_def {
+                    if val_opt is .Some(v) { push_seg_exp(mut segs, move v, in_dquote) }
+                    return true
                 }
-            } else if val_opt is .Some(v) {
-                push_seg_exp(mut segs, move v, in_dquote)
+            }
+            if pe.arg is .Some(aid) {
+                let w = u.words[aid.idx()]
+                if try_expand_default_at_rhs(w.parts, in_dquote, mut st, mut segs) { return true }
+                return expand_parts_split(u, w.parts, in_dquote, !in_dquote, mut st, mut segs)
             }
         },
         .AssignDefault { colon } => {
@@ -436,13 +486,19 @@ priv fn expand_param(
             }
         },
         .UseAlt { colon } => {
-            let has_val = match val_opt {
-                .None => false,
-                .Some(v) => !colon || !v.is_empty(),
+            let is_pos = pe.name.eq_str("@") || pe.name.eq_str("*")
+            let has_val = if is_pos {
+                let params = st.core.scopes.current_pos_params()
+                params.len() > 0 && !(colon && params.len() == 1 && params[0].is_empty())
+            } else {
+                match val_opt { .None => false, .Some(v) => !colon || !v.is_empty() }
             }
             if has_val {
                 if pe.arg is .Some(aid) {
                     let w = u.words[aid.idx()]
+                    if try_expand_default_at_rhs(w.parts, in_dquote, mut st, mut segs) {
+                        return true
+                    }
                     return expand_parts_split(u, w.parts, in_dquote, !in_dquote, mut st, mut segs)
                 }
             }
@@ -501,9 +557,11 @@ priv fn expand_param(
             return expand_bash_param(u, pe, val_opt, in_dquote, mut st, mut segs)
         },
         .BadSubst => {
-            osh.sys.write_stderr("osh: bad substitution\n")
-            st.core.last_status = 1u8
+            report_bad_subst(pe, mut st)
             return false
+        },
+        .Transform { op } => {
+            return expand_param_transform(pe, op, val_opt, in_dquote, mut st, mut segs)
         },
     }
     true
@@ -534,6 +592,7 @@ priv fn lookup_param(mut st: osh.state.ShellState, name: osh.core.ByteStr) -> Op
     }
     if name.eq_str("*") || name.eq_str("@") {
         let params = st.core.scopes.current_pos_params()
+        if params.len() == 0 { return .None }
         let ifs = st.get_ifs()
         let sep: u8 = if ifs.is_empty() { 0u8 } else { ifs.byte_at(0) }
         let out = osh.core.ByteStr.empty()
@@ -562,7 +621,7 @@ priv fn lookup_param(mut st: osh.state.ShellState, name: osh.core.ByteStr) -> Op
     st.core.scopes.get_value(name)
 }
 
-priv fn is_in_ifs(ifs: [u8], b: u8) -> bool {
+pub fn is_in_ifs(ifs: [u8], b: u8) -> bool {
     for i in 0..ifs.len { if ifs[i] == b { return true } }
     false
 }
