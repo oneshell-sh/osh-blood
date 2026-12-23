@@ -1,0 +1,316 @@
+namespace osh.vm
+
+/// Returns the dynamic Zsh `$widgets` map when `zsh/zleparameter` is loaded.
+pub fn zsh_widgets_dyn_map(st: osh.state.ShellState) -> Map<osh.core.ByteStr, osh.core.ByteStr> {
+    let m: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+    let builtins = [
+        "accept-line", "backward-char", "backward-delete-char", "backward-kill-word",
+        "beginning-of-line", "clear-screen", "delete-char", "down-line-or-history",
+        "end-of-line", "expand-or-complete", "forward-char",
+        "history-incremental-search-backward", "kill-line", "redisplay",
+        "self-insert", "up-line-or-history",
+    ]
+    for w in builtins {
+        m.insert(osh.core.ByteStr.from_str(w), osh.core.ByteStr.from_str("builtin"))
+    }
+    for k in st.session.zsh.widgets.keys_view() {
+        if st.session.zsh.widgets.get_view(k) is .Some(v) {
+            m.insert(k.clone(), v.to_owned())
+        }
+    }
+    move m
+}
+
+/// Returns the dynamic Zsh `$builtins` map (`V04features #21`).
+pub fn zsh_builtins_dyn_map(st: osh.state.ShellState) -> Map<osh.core.ByteStr, osh.core.ByteStr> {
+    let m: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+    let def_v = osh.core.ByteStr.from_str("defined")
+    let core = [
+        "autoload", "bg", "bindkey", "break", "builtin", "cd", "command", "compadd",
+        "compctl", "compdef", "continue", "declare", "dirs", "echo", "emulate", "eval",
+        "exec", "exit", "export", "false", "fg", "float", "functions", "getopts", "hash",
+        "integer", "jobs", "kill", "let", "limit", "local", "popd", "print", "printf",
+        "private", "pushd", "pwd", "read", "readonly", "return", "set", "setopt", "shift",
+        "source", "test", "times", "trap", "true", "type", "typeset", "ulimit", "umask",
+        "unalias", "unfunction", "unset", "unsetopt", "wait", "whence", "zle", "zmodload",
+        "zparseopts", "zformat", "zregexparse", "zstyle",
+    ]
+    for b in core { m.insert(osh.core.ByteStr.from_str(b), def_v.clone()) }
+    if zsh_builtin_enabled("strftime", st) {
+        m.insert(osh.core.ByteStr.from_str("strftime"), def_v.clone())
+    }
+    move m
+}
+
+/// Reports `<fn>:<line>: parameter name reference used with array` and returns `true`
+/// for `${${(P)arr}[...]}` when `arr` has more than 1 element (`D04parameter #165`).
+pub fn try_report_zsh_p_array_err(raw_body: [u8], mut st: osh.state.ShellState) -> bool needs { osh.sys.FdIo } {
+    let body = if raw_body.len >= 6u64 && raw_body[0] == '$' && raw_body[1] == '{' && raw_body[raw_body.len - 1u64] == '}' {
+        raw_body[2..raw_body.len - 1u64]
+    } else { raw_body }
+    if body.len < 7u64 || body[0] != '$' || body[1] != '{' { return false }
+    let depth: u64 = 1u64
+    let j: u64 = 2u64
+    while j < body.len && depth > 0u64 {
+        if body[j] == '{' { depth += 1u64 } else if body[j] == '}' { depth -= 1u64 }
+        j += 1u64
+    }
+    if depth != 0u64 { return false }
+    let inner_raw = body[2..j - 1u64]
+    if inner_raw.len < 4u64 || inner_raw[0] != '(' || inner_raw[1] != 'P' || inner_raw[2] != ')' { return false }
+    let pnm = osh.core.ByteStr.from_bytes(inner_raw[3..inner_raw.len])
+    if st.core.scopes.lookup_cell(pnm) is .Some(pc) && pc.attrs.indexed {
+        if st.core.scopes.array_values(pnm).len() > 1u64 {
+            let who = if st.core.func_stack.len() > 0u64 { st.core.func_stack[st.core.func_stack.len() - 1u64].to_str_lossy() } else { st.core.arg0.to_str_lossy() }
+            osh.sys.write_stderr("${who}:${st.core.cur_line}: parameter name reference used with array\n")
+            st.core.last_status = 1u8
+            return true
+        }
+    }
+    false
+}
+
+priv fn inner_raw_has_at(s: [u8]) -> bool {
+    for i in 0..s.len { if s[i] == '@' { return true } }
+    false
+}
+
+/// Evaluates nested Zsh `${${inner}:mods}` (`zsh-syntax-highlighting.zsh:554`).
+pub fn eval_zsh_nested_with_mods(
+    rest: [u8],
+    flags: ZshParamFlags,
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    if rest.len < 4u64 || rest[0] != '$' || rest[1] != '{' { return .None }
+    let depth: u64 = 1u64
+    let j: u64 = 2u64
+    while j < rest.len && depth > 0u64 {
+        if rest[j] == '{' { depth += 1u64 } else if rest[j] == '}' { depth -= 1u64 }
+        j += 1u64
+    }
+    if depth != 0u64 { return .None }
+    let inner_raw = rest[2..j - 1u64]
+    let tail = rest[j..rest.len]
+    // Fast path for `${(q-)${(P)1}[$2]}` (`V12zparseopts` `order_assoc`).
+    if tail.len >= 3u64 && tail[0] == '[' && tail[tail.len - 1u64] == ']'
+        && inner_raw.len >= 4u64 && inner_raw[0] == '(' && inner_raw[1] == 'P' && inner_raw[2] == ')' {
+        let p_arg = inner_raw[3..inner_raw.len]
+        let tnm_opt: Option<osh.core.ByteStr> = if p_arg.len > 0u64 && p_arg[0] >= '1' && p_arg[0] <= '9' {
+            let pp: Option<u64> = try { std.num.parse_u64(std.text.from_utf8_lossy(p_arg))? }
+            let pos = st.core.scopes.current_pos_params()
+            match pp { .Some(ix) if ix >= 1u64 && ix <= pos.len() => .Some(pos[ix - 1u64].clone()), _ => .None }
+        } else {
+            let pnm = osh.core.ByteStr.from_bytes(p_arg)
+            if st.core.scopes.lookup_cell(pnm) is .Some(pc) && pc.attrs.indexed {
+                let pvals = st.core.scopes.array_values(pnm)
+                if pvals.len() > 1u64 {
+                    let who = if st.core.func_stack.len() > 0u64 { st.core.func_stack[st.core.func_stack.len() - 1u64].to_str_lossy() } else { st.core.arg0.to_str_lossy() }
+                    osh.sys.write_stderr("${who}:${st.core.cur_line}: parameter name reference used with array\n")
+                    st.core.last_status = 1u8
+                    return .Some([])
+                } else if pvals.len() == 1u64 { .Some(pvals[0].clone()) }
+                else { .None }
+            } else {
+                st.core.scopes.get_value(pnm)
+            }
+        }
+        if tnm_opt is .Some(tnm) && osh.core.is_valid_name(tnm.as_slice()) {
+            let sub_exp = zsh_expand_vars_simple(tail[1..tail.len - 1u64], st)
+            let hit: Option<osh.core.ByteStr> = if st.core.scopes.lookup_cell(tnm) is .Some(c) && c.attrs.assoc {
+                st.core.scopes.get_assoc_elem(tnm, sub_exp)
+            } else if st.core.scopes.lookup_cell(tnm) is .Some(c) && c.attrs.indexed {
+                let p: Option<i64> = try { std.num.parse_i64(sub_exp.to_str_lossy().trim())? }
+                match p { .Some(idx) => zsh_or_bash_indexed_elem(st, tnm, idx), .None => .None }
+            } else {
+                match st.core.scopes.get_value(tnm) { .Some(sv) => slice_zsh_str_sub(sv.as_slice(), sub_exp.as_slice()), .None => .None }
+            }
+            let out_p: Vec<osh.core.ByteStr> = match hit { .Some(hv) => [move hv], .None => [] }
+            return .Some(apply_zsh_param_flags_to_list(move out_p, flags, st))
+        }
+    }
+    let inner_exp = if inner_raw.len > 0u64 && !(inner_raw[0] == '$' && inner_raw.len > 1u64 && inner_raw[1] == '{') && !osh.core.ByteStr.from_bytes(inner_raw).contains_byte('{') {
+        zsh_expand_vars_simple(inner_raw, st)
+    } else {
+        osh.core.ByteStr.from_bytes(inner_raw)
+    }
+    let inner = inner_exp.as_slice()
+    let inner_vals: Vec<osh.core.ByteStr> = if inner.len > 1u64 && inner[0] == '=' {
+        let ifs = st.get_ifs()
+        let base_v = eval_zsh_raw_param(inner[1..inner.len], mut st) ?? return .None
+        let sp: Vec<osh.core.ByteStr> = []
+        for bv in base_v {
+            for pt in zsh_split_on_ifs(bv.as_slice(), ifs.as_slice()) { sp.push(pt.clone()) }
+        }
+        move sp
+    } else {
+        match eval_zsh_param_mods_raw_list(inner, st) {
+            .Some(mvs) => move mvs,
+            .None => match eval_zsh_raw_param(inner, mut st) {
+                .Some(rv) => move rv,
+                .None => {
+                    let ti: u64 = 0u64
+                    while ti < inner.len && inner[ti] != '#' && inner[ti] != '%' { ti += 1u64 }
+                    if ti == 0u64 || ti >= inner.len { return .None }
+                    let nm = osh.core.ByteStr.from_bytes(inner[0..ti])
+                    if !osh.core.is_valid_name(nm.as_slice()) { return .None }
+                    let bvs = zsh_bare_array_values(st, nm) ?? (match st.core.scopes.get_value(nm) { .Some(v) => [move v], .None => [] })
+                    let tv: Vec<osh.core.ByteStr> = []
+                    for bv in bvs {
+                        if apply_zsh_trim_op(bv.as_slice(), inner[ti..inner.len]) is .Some(res) { tv.push(move res) }
+                    }
+                    move tv
+                },
+            },
+        }
+    }
+    let out: Vec<osh.core.ByteStr> = if tail.len >= 2u64 && ((tail[0] == ':' && tail[1] == '-') || tail[0] == '-') {
+        let is_colon = tail[0] == ':'
+        let non_empty = inner_vals.len() > 1u64 || (inner_vals.len() == 1u64 && (!is_colon || !inner_vals[0].is_empty()))
+        if non_empty { move inner_vals }
+        else { [osh.core.ByteStr.from_bytes(tail[if is_colon { 2u64 } else { 1u64 }..tail.len])] }
+    } else if tail.len > 0u64 && tail[0] == ':' {
+        let mv_list: Vec<osh.core.ByteStr> = []
+        for v in inner_vals {
+            mv_list.push(apply_zsh_hist_mods_cwd(v.clone(), tail, st.session.logical_cwd.as_slice()))
+        }
+        move mv_list
+    } else if tail.len >= 3u64 && tail[0] == '[' && tail[tail.len - 1u64] == ']' {
+        let is_indirect_p = inner_raw.len >= 3u64 && inner_raw[0] == '(' && inner_raw[1] == 'P' && inner_raw[2] == ')'
+        let sub_exp = zsh_expand_vars_simple(tail[1..tail.len - 1u64], st)
+        let is_slice = has_bracket_comma(inner_raw)
+        if inner_vals.len() == 0u64 {
+            []
+        } else if is_indirect_p && inner_vals.len() == 1u64 && st.core.scopes.lookup_cell(inner_vals[0].clone()).is_some() {
+            let tnm = inner_vals[0].clone()
+            let hit: Option<osh.core.ByteStr> = if st.core.scopes.lookup_cell(tnm) is .Some(c) && c.attrs.assoc {
+                st.core.scopes.get_assoc_elem(tnm, sub_exp)
+            } else if st.core.scopes.lookup_cell(tnm) is .Some(c) && c.attrs.indexed {
+                let p: Option<i64> = try { std.num.parse_i64(sub_exp.to_str_lossy().trim())? }
+                match p { .Some(idx) => zsh_or_bash_indexed_elem(st, tnm, idx), .None => .None }
+            } else {
+                match st.core.scopes.get_value(tnm) { .Some(sv) => slice_zsh_str_sub(sv.as_slice(), sub_exp.as_slice()), .None => .None }
+            }
+            match hit { .Some(hv) => [move hv], .None => [] }
+        } else if inner_vals.len() == 1u64 && !is_slice && zsh_parse_sub_flag(sub_exp.as_slice()).is_none() {
+            match slice_zsh_str_sub(inner_vals[0].as_slice(), sub_exp.as_slice()) {
+                .Some(sv) => [move sv],
+                .None => [],
+            }
+        } else if flags.keep_array && inner_vals.len() > 1u64 && !inner_raw_has_at(inner_raw) {
+            let joined = osh.core.ByteStr.empty()
+            for ki in 0..inner_vals.len() {
+                if ki > 0u64 { joined.push_byte(' ') }
+                joined.push_other(inner_vals[ki])
+            }
+            match slice_zsh_str_sub(joined.as_slice(), sub_exp.as_slice()) {
+                .Some(sv) => [move sv],
+                .None => [],
+            }
+        } else if parse_zsh_sub_flag_ex(sub_exp.as_slice()) is .Some((sf, s1, pat)) {
+            let pm = osh.pattern.compile_masked(pat, [])
+            let hit_v: Option<osh.core.ByteStr> = .None
+            let hit_i: Option<u64> = .None
+            let start_i = if s1 > 0u64 { s1 - 1u64 } else { 0u64 }
+            let k = start_i
+            while k < inner_vals.len() {
+                if osh.pattern.glob_match(pm, inner_vals[k].as_slice()) {
+                    hit_v = .Some(inner_vals[k].clone())
+                    hit_i = .Some(k + 1u64)
+                    if sf == 'r' || sf == 'i' { break }
+                }
+                k += 1u64
+            }
+            if sf == 'i' || sf == 'I' {
+                let ib = osh.core.ByteStr.empty()
+                ib.push_u64(hit_i ?? (inner_vals.len() + 1u64))
+                [move ib]
+            } else {
+                match hit_v { .Some(hv) => [move hv], .None => [] }
+            }
+        } else {
+            let sub_s = sub_exp.to_str_lossy().trim()
+            let p: Option<i64> = try { std.num.parse_i64(sub_s)? }
+            let idx = p ?? return .None
+            let n = inner_vals.len().to_i64()
+            let k1 = if idx < 0i64 { n + 1i64 + idx } else { idx }
+            if k1 >= 1i64 && k1 <= n { [inner_vals[(k1 - 1i64).to_u64()].clone()] } else { [] }
+        }
+    } else if tail.len == 0u64 {
+        move inner_vals
+    } else {
+        return .None
+    }
+    .Some(apply_zsh_param_flags_to_list(move out, flags, st))
+}
+
+/// Applies Zsh `(g:opts:)`, `(V)`, and `(q)/(qq)/(qqq)/(qqqq)/(q-)/(q+)` flags respecting `RC_QUOTES`.
+pub fn apply_zsh_gvq_flags_st(
+    move in_vals: Vec<osh.core.ByteStr>,
+    flags: ZshParamFlags,
+    st: osh.state.ShellState,
+) -> Vec<osh.core.ByteStr> {
+    if flags.quote && flags.quote_level == 6u8 {
+        let rcq = st.session.zsh.get_opt("rcquotes")
+        let f_no_q = flags
+        f_no_q.quote = false
+        let mid = apply_zsh_gvq_flags(move in_vals, f_no_q)
+        let out: Vec<osh.core.ByteStr> = []
+        for v in mid { out.push(zsh_quote_qplus(v.as_slice(), rcq)) }
+        return move out
+    }
+    apply_zsh_gvq_flags(move in_vals, flags)
+}
+
+/// Applies Zsh `(g:opts:)`, `(V)`, and `(q)/(qq)/(qqq)/(qqqq)/(q-)` flags to `vals`.
+pub fn apply_zsh_gvq_flags(move in_vals: Vec<osh.core.ByteStr>, flags: ZshParamFlags) -> Vec<osh.core.ByteStr> {
+    let vals = move in_vals
+    if flags.unquote {
+        let uv: Vec<osh.core.ByteStr> = []
+        for v in vals { uv.push(zsh_unquote_str(v.as_slice())) }
+        vals = move uv
+    }
+    if flags.pad_width > 0u64 {
+        let pv: Vec<osh.core.ByteStr> = []
+        let s1_raw = match flags.pad_s1 { .Some(b) => b.as_slice(), .None => std.bytes.of_str(" ").view_of() }
+        let s2_raw = match flags.pad_s2 { .Some(b) => b.as_slice(), .None => std.bytes.of_str("").view_of() }
+        let s1_d = if flags.prompt_expand { zsh_decode_p_escapes(s1_raw) } else { osh.core.ByteStr.from_bytes(s1_raw) }
+        let s2_d = if flags.prompt_expand { zsh_decode_p_escapes(s2_raw) } else { osh.core.ByteStr.from_bytes(s2_raw) }
+        for v in vals { pv.push(zsh_pad_str(v.as_slice(), flags.pad_left, flags.pad_width, s1_d.as_slice(), s2_d.as_slice())) }
+        vals = move pv
+    }
+    if flags.g_opts is .Some(gopt) {
+        let gv: Vec<osh.core.ByteStr> = []
+        for v in vals { gv.push(zsh_expand_g_flag(v.as_slice(), gopt.as_slice())) }
+        vals = move gv
+    }
+    if flags.visible {
+        let vv: Vec<osh.core.ByteStr> = []
+        for v in vals { vv.push(zsh_visible_str(v.as_slice())) }
+        vals = move vv
+    }
+    if flags.quote {
+        let qv: Vec<osh.core.ByteStr> = []
+        let ql = if flags.quote_level == 0u8 { 1u8 } else { flags.quote_level }
+        for v in vals { qv.push(zsh_quote_variant(v.as_slice(), ql)) }
+        vals = move qv
+    }
+    move vals
+}
+
+/// Parses Zsh `(g:opts:)` / `(q)` / `(qq)` / `(qqq)` / `(qqqq)` / `(q-)` flag suffix.
+pub fn parse_zsh_q_or_g_flag(b: u8, raw: [u8], mut i: u64, mut flags: ZshParamFlags) -> bool {
+    if b == 'q' {
+        if i < raw.len && raw[i] == '-' { flags.quote_level = 5u8; i += 1u64 }
+        else if i < raw.len && raw[i] == '+' { flags.quote_level = 6u8; i += 1u64 }
+        else { let ql: u8 = 1u8; while ql < 4u8 && i < raw.len && raw[i] == 'q' { ql += 1u8; i += 1u64 }; flags.quote_level = ql }
+        flags.quote = true; return true
+    }
+    if b == 'g' {
+        if i >= raw.len { return false }
+        let delim = raw[i]; i += 1u64; let gs = i
+        while i < raw.len && raw[i] != delim { i += 1u64 }
+        if i >= raw.len { return false }
+        flags.g_opts = .Some(osh.core.ByteStr.from_bytes(raw[gs..i])); i += 1u64; return true
+    }
+    false
+}

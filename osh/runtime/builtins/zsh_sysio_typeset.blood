@@ -1,0 +1,370 @@
+namespace osh.builtins
+
+/// Zsh `zsh/system` `sysopen [-r] [-w] [-a] [-c] [-t] [-u fdvar] [-m mode] file`.
+pub fn builtin_sysopen(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let rd = false; let wr = false; let ap = false; let cr = false; let tr = false
+    let mode: u32 = 0o666u32
+    let fd_var: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        if a.eq_str("-u") {
+            idx += 1u64
+            if idx >= args.len() { return 1u8 }
+            fd_var = .Some(args[idx].clone())
+            idx += 1u64
+            continue
+        }
+        if a.eq_str("-m") {
+            idx += 1u64
+            if idx >= args.len() { return 1u8 }
+            let mp: Option<i64> = try { std.num.parse_i64(args[idx].to_str_lossy().trim())? }
+            if mp is .Some(mv) { mode = mv.to_u32() }
+            idx += 1u64
+            continue
+        }
+        let j: u64 = 1u64
+        while j < s.len {
+            match s[j] {
+                'r' => rd = true,
+                'w' => wr = true,
+                'a' => ap = true,
+                'c' => cr = true,
+                't' => tr = true,
+                _ => (),
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    if idx >= args.len() {
+        osh.sys.write_stderr("${zm_err_pfx(st)}sysopen: file name required\n")
+        return 1u8
+    }
+    let flags: i32 = if rd && wr { osh.sys.O_RDWR } else if wr { osh.sys.O_WRONLY } else { osh.sys.O_RDONLY }
+    if ap { flags = flags | osh.sys.O_APPEND }
+    if cr { flags = flags | osh.sys.O_CREAT }
+    if tr { flags = flags | osh.sys.O_TRUNC }
+    let fd = try { osh.sys.FdIo.open(args[idx].as_slice(), flags, mode)? } catch {
+        _ => {
+            osh.sys.write_stderr("${zm_err_pfx(st)}sysopen: can't open file ${args[idx].to_str_lossy()}\n")
+            return 1u8
+        },
+    }
+    if fd_var is .Some(vn) {
+        return zm_set_var(mut st, vn, zm_i64_bs(fd.to_i64()))
+    }
+    let out = zm_i64_bs(fd.to_i64())
+    out.push_byte('\n')
+    let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    0u8
+}
+
+/// Zsh `zsh/system` `syswrite [-o fd] [-c countvar] data`.
+pub fn builtin_syswrite(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let out_fd: i32 = 1
+    let count_var: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        if a.eq_str("-o") && idx + 1u64 < args.len() {
+            let p: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
+            if p is .Some(v) { out_fd = v.to_i32() }
+            idx += 2u64; continue
+        }
+        if a.eq_str("-c") && idx + 1u64 < args.len() {
+            count_var = .Some(args[idx + 1u64].clone())
+            idx += 2u64; continue
+        }
+        break
+    }
+    if idx >= args.len() { return 0u8 }
+    let data = args[idx].as_slice()
+    let _ = try { osh.sys.write_all(out_fd, data)? } catch { _ => return 1u8 }
+    if count_var is .Some(cv) { let _ = zm_set_var(mut st, cv, zm_u64_bs(data.len)) }
+    0u8
+}
+
+/// Deduplicates indexed array elements (and colon-delimited scalars, syncing tied arrays) for `typeset -U`.
+pub fn zsh_dedup_indexed_array(mut st: osh.state.ShellState, frame_idx: u64, name: osh.core.ByteStr) {
+    let tied_arr: Option<osh.core.ByteStr> = match st.session.zsh.tied_vars.get_view(name) {
+        .Some(tv) => .Some(tv.to_owned()),
+        .None => .None,
+    }
+    if st.core.scopes.frames[frame_idx].vars.index_of_opt(name) is .Some(slot) {
+        st.core.scopes.frames[frame_idx].vars.with_value_mut(slot) { mut cell =>
+            cell.attrs.unique = true
+            if cell.indexed_elems is .Some(m) {
+                let keys: Vec<u64> = []
+                for k in m.keys_view() { keys.push(k) }
+                keys.sort()
+                let seen: Set<osh.core.ByteStr> = Set.new()
+                let out: Map<u64, osh.core.ByteStr> = Map.new()
+                let ni: u64 = 0u64
+                for k in keys {
+                    if m.get_view(k) is .Some(v) {
+                        if seen.insert(v.to_owned()) {
+                            out.insert(ni, v.to_owned())
+                            ni += 1u64
+                        }
+                    }
+                }
+                cell.indexed_elems = .Some(move out)
+            } else if cell.attrs.is_set && !cell.attrs.assoc {
+                let bs = cell.value.as_slice(); let seen: Set<osh.core.ByteStr> = Set.new()
+                let out = osh.core.ByteStr.empty(); let start: u64 = 0u64; let i: u64 = 0u64; let first = true
+                while i <= bs.len {
+                    if i == bs.len || bs[i] == ':' {
+                        let tok = osh.core.ByteStr.from_bytes(bs[start..i])
+                        if seen.insert(tok.clone()) { if !first { out.push_byte(':') }; first = false; out.push_other(tok) }
+                        start = i + 1u64
+                    }
+                    i += 1u64
+                }
+                cell.value = move out
+            }
+        }
+    }
+    if tied_arr is .Some(arr_name) {
+        zsh_tie_scalar_array(mut st, frame_idx, name, arr_name, ':')
+    }
+}
+
+/// Splits `scalar` on `sep` (default `:`) and populates `arr_name` for `typeset -T`.
+pub fn zsh_tie_scalar_array(
+    mut st: osh.state.ShellState,
+    frame_idx: u64,
+    scalar_name: osh.core.ByteStr,
+    arr_name: osh.core.ByteStr,
+    sep: u8,
+) {
+    st.session.zsh.tied_vars.insert(scalar_name.clone(), arr_name.clone())
+    let val = st.core.scopes.get_value(scalar_name) ?? osh.core.ByteStr.empty()
+    let bs = val.as_slice()
+    let out: Map<u64, osh.core.ByteStr> = Map.new()
+    let ni: u64 = 0u64
+    if bs.len > 0u64 {
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= bs.len {
+            if i == bs.len || bs[i] == sep {
+                out.insert(ni, osh.core.ByteStr.from_bytes(bs[start..i]))
+                ni += 1u64
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    st.core.scopes.frames[frame_idx].vars.insert(arr_name.clone(), osh.state.VarCell {
+        value: osh.core.ByteStr.empty(),
+        attrs: osh.state.VarAttrs { is_set: true, indexed: true },
+        indexed_elems: .Some(move out),
+        assoc_elems: .None,
+    })
+}
+
+priv fn zsh_special_tied_peer(name: [u8]) -> Option<(bool, str)> {
+    match std.text.from_utf8_lossy(name) {
+        "PATH" => .Some((true, "path")),
+        "path" => .Some((false, "PATH")),
+        "FPATH" => .Some((true, "fpath")),
+        "fpath" => .Some((false, "FPATH")),
+        "CDPATH" => .Some((true, "cdpath")),
+        "cdpath" => .Some((false, "CDPATH")),
+        "MANPATH" => .Some((true, "manpath")),
+        "manpath" => .Some((false, "MANPATH")),
+        "MAILPATH" => .Some((true, "mailpath")),
+        "mailpath" => .Some((false, "MAILPATH")),
+        "MODULE_PATH" => .Some((true, "module_path")),
+        "module_path" => .Some((false, "MODULE_PATH")),
+        _ => .None,
+    }
+}
+
+priv fn zm_typeset_err_pfx(st: osh.state.ShellState) -> str {
+    let who = if st.core.func_stack.len() > 0u64 {
+        let top = st.core.func_stack[st.core.func_stack.len() - 1u64]
+        if top.is_empty() || top.eq_str("(anon)") || top.starts_with_bytes("__anon") || top.starts_with_bytes("__osh_anon") {
+            "(anon)"
+        } else {
+            top.to_str_lossy()
+        }
+    } else {
+        let a0 = st.core.arg0.as_slice()
+        let bstart: u64 = 0u64
+        let bi: u64 = 0u64
+        while bi < a0.len { if a0[bi] == '/' { bstart = bi + 1u64 }; bi += 1u64 }
+        std.text.from_utf8_lossy(a0[bstart..a0.len])
+    }
+    let rel = if !st.core.options.interactive && st.core.cur_line > 0u32 {
+        let r = if st.core.func_start_line > 0u32 && st.core.cur_line > st.core.func_start_line { st.core.cur_line - st.core.func_start_line } else { st.core.cur_line }
+        ":${r}"
+    } else { "" }
+    "${who}:typeset${rel}: "
+}
+
+/// Handles Zsh-mode `typeset`/`local` `-U` (unique array) and `-T` (tied scalar/array) forms.
+/// Returns `Some(rc)` when handled, or `None` to fall through to normal `declare`/`local`.
+pub fn zsh_try_typeset_ut(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> Option<u8> needs { osh.sys.FdIo } {
+    let has_u = false; let has_t = false; let has_x = false; let plus_x = false; let has_upper = false; let has_lower = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1u64; break }
+        if s.len < 2u64 || (s[0] != '-' && s[0] != '+') { break }
+        let is_plus = s[0] == '+'
+        let j: u64 = 1u64
+        let only_ut = true
+        while j < s.len {
+            if !is_plus && s[j] == 'U' { has_u = true }
+            else if !is_plus && s[j] == 'T' { has_t = true }
+            else if !is_plus && s[j] == 'x' { has_x = true }
+            else if !is_plus && s[j] == 'u' { has_upper = true }
+            else if !is_plus && s[j] == 'l' { has_lower = true }
+            else if is_plus && s[j] == 'x' { plus_x = true }
+            else { only_ut = false; break }
+            j += 1u64
+        }
+        if !only_ut { return .None }
+        idx += 1u64
+    }
+    if !has_u && !has_t { return .None }
+    let fidx = st.core.scopes.frames.len() - 1u64
+    if has_t {
+        if idx + 1u64 >= args.len() { return .Some(1u8) }
+        if idx + 3u64 < args.len() {
+            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: typeset: too many arguments for -T\n")
+            return .Some(1u8)
+        }
+        let first = args[idx]
+        let scalar_name = if first.find_byte('=', 0) is .Some(eq) {
+            let sn = first.slice(0u64, eq)
+            let sv = first.slice(eq + 1u64, first.len())
+            let _ = zm_set_var(mut st, sn.clone(), move sv)
+            sn
+        } else {
+            first.clone()
+        }
+        let arr_arg = args[idx + 1u64]
+        let sep: u8 = if idx + 2u64 < args.len() && args[idx + 2u64].len() > 0u64 {
+            args[idx + 2u64].byte_at(0)
+        } else { ':' }
+        let arr_nm_check = if arr_arg.find_byte('=', 0) is .Some(aeq) { arr_arg.slice(0u64, aeq) } else { arr_arg.clone() }
+        if zsh_special_tied_peer(arr_nm_check.as_slice()) is .Some((false, peer_sc)) {
+            if !scalar_name.eq_str(peer_sc) {
+                osh.sys.write_stderr("${zm_typeset_err_pfx(st)}${arr_nm_check.to_str_lossy()} special parameter can only be tied to special parameter ${peer_sc}\n")
+                return .Some(1u8)
+            }
+            if idx + 2u64 < args.len() && sep != ':' {
+                osh.sys.write_stderr("${zm_typeset_err_pfx(st)}cannot change the join character of special tied parameters\n")
+                return .Some(1u8)
+            }
+        }
+        if zsh_special_tied_peer(scalar_name.as_slice()) is .Some((true, peer_arr)) {
+            if !arr_nm_check.eq_str(peer_arr) {
+                osh.sys.write_stderr("${zm_typeset_err_pfx(st)}${scalar_name.to_str_lossy()} special parameter can only be tied to special parameter ${peer_arr}\n")
+                return .Some(1u8)
+            }
+            if idx + 2u64 < args.len() && sep != ':' {
+                osh.sys.write_stderr("${zm_typeset_err_pfx(st)}cannot change the join character of special tied parameters\n")
+                return .Some(1u8)
+            }
+            if fidx > 0u64 {
+                if st.core.scopes.frames[fidx].vars.get_view(arr_nm_check).is_some() {
+                    osh.sys.write_stderr("${zm_typeset_err_pfx(st)}${scalar_name.to_str_lossy()} special parameter can only be tied to special parameter ${peer_arr}\n")
+                    return .Some(1u8)
+                }
+                if st.core.scopes.frames[fidx].vars.get_view(scalar_name).is_some() {
+                    osh.sys.write_stderr("${zm_typeset_err_pfx(st)}${peer_arr} special parameter can only be tied to special parameter ${scalar_name.to_str_lossy()}\n")
+                    return .Some(1u8)
+                }
+            }
+        }
+        if arr_arg.find_byte('=', 0) is .Some(aeq) {
+            let arr_name = arr_arg.slice(0u64, aeq)
+            let arr_rhs = arr_arg.slice(aeq + 1u64, arr_arg.len())
+            if is_compound_array_literal(arr_rhs.as_slice()) {
+                let _ = assign_compound_array_in_frame(mut st, fidx, arr_name.clone(), arr_rhs.as_slice(), false, osh.state.VarAttrs { is_set: true, indexed: true })
+                let joined = osh.core.ByteStr.empty()
+                if st.core.scopes.frames[fidx].vars.get_view(arr_name) is .Some(ac) && ac.indexed_elems is .Some(m) {
+                    let ks: Vec<u64> = []
+                    for k in m.keys_view() { ks.push(k) }
+                    ks.sort()
+                    let first_e = true
+                    for k in ks {
+                        if m.get_view(k) is .Some(v) {
+                            if !first_e { joined.push_byte(sep) }
+                            first_e = false; joined.push_other(v)
+                        }
+                    }
+                }
+                let _ = zm_set_var(mut st, scalar_name.clone(), move joined)
+            }
+            zsh_tie_scalar_array(mut st, fidx, scalar_name.clone(), arr_name.clone(), sep)
+            if has_u { zsh_dedup_indexed_array(mut st, fidx, arr_name) }
+        } else {
+            let re_join = (has_u || has_upper || has_lower) && st.core.scopes.frames[fidx].vars.get_view(arr_arg).is_some()
+            if !re_join {
+                zsh_tie_scalar_array(mut st, fidx, scalar_name.clone(), arr_arg.clone(), sep)
+            } else {
+                st.session.zsh.tied_vars.insert(scalar_name.clone(), arr_arg.clone())
+            }
+            if has_u { zsh_dedup_indexed_array(mut st, fidx, arr_arg.clone()) }
+            if has_upper || has_lower {
+                let joined = osh.core.ByteStr.empty()
+                if st.core.scopes.frames[fidx].vars.index_of_opt(arr_arg) is .Some(aslot) {
+                    st.core.scopes.frames[fidx].vars.with_value_mut(aslot) { mut ac =>
+                        if ac.indexed_elems is .Some(m) {
+                            let ks: Vec<u64> = []
+                            for k in m.keys_view() { ks.push(k) }
+                            ks.sort()
+                            let first_e = true
+                            for k in ks {
+                                if m.get_view(k) is .Some(v) {
+                                    let nv = osh.state.apply_case_transform(v.to_owned(), osh.state.VarAttrs { upper: has_upper, lower: has_lower })
+                                    if !first_e { joined.push_byte(sep) }
+                                    first_e = false; joined.push_other(nv)
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = zm_set_var(mut st, scalar_name.clone(), move joined)
+            }
+        }
+        if has_x || plus_x {
+            let sf = if has_x { fidx } else { find_var_frame(st, scalar_name) }
+            if st.core.scopes.frames[sf].vars.index_of_opt(scalar_name) is .Some(slot) {
+                st.core.scopes.frames[sf].vars.with_value_mut(slot) { mut cell => cell.attrs.exported = has_x }
+            } else if has_x {
+                st.core.scopes.frames[sf].vars.insert(scalar_name.clone(), osh.state.VarCell {
+                    value: osh.core.ByteStr.empty(),
+                    attrs: osh.state.VarAttrs { is_set: true, exported: true },
+                    indexed_elems: .None,
+                    assoc_elems: .None,
+                })
+            }
+        }
+        return .Some(0u8)
+    }
+    while idx < args.len() {
+        let a = args[idx]
+        if a.find_byte('=', 0) is .Some(eq) {
+            let k = a.slice(0u64, eq)
+            let rhs = a.slice(eq + 1u64, a.len())
+            if is_compound_array_literal(rhs.as_slice()) {
+                let _ = assign_compound_array_in_frame(mut st, fidx, k.clone(), rhs.as_slice(), false, osh.state.VarAttrs { is_set: true, indexed: true })
+            }
+            zsh_dedup_indexed_array(mut st, fidx, k)
+        } else {
+            let target_f = find_var_frame(st, a)
+            if !zsh_dedup_tied_scalar(mut st, target_f, a.clone()) { zsh_dedup_indexed_array(mut st, target_f, a.clone()) }
+        }
+        idx += 1u64
+    }
+    .Some(0u8)
+}
