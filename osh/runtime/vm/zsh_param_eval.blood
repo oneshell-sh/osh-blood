@@ -1,0 +1,267 @@
+namespace osh.vm
+
+/// Evaluates Zsh `${~foo+"$foo"}` / `${~foo:+"$foo"}` returning an unquoted value for globbing.
+pub fn eval_zsh_tilde_alt(body: [u8], mut st: osh.state.ShellState) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    if body.len < 4u64 || body[0] != '~' { return .None }
+    let i: u64 = 1u64
+    while i < body.len && osh.core.is_name_cont(body[i]) { i += 1u64 }
+    if i <= 1u64 || i >= body.len { return .None }
+    let colon = body[i] == ':'
+    let op_i = if colon { i + 1u64 } else { i }
+    if op_i >= body.len || body[op_i] != '+' { return .None }
+    let name = osh.core.ByteStr.from_bytes(body[1..i])
+    let val = lookup_param(mut st, name)
+    let ok = match val { .Some(v) => !colon || !v.is_empty(), .None => false }
+    if !ok { return .Some(osh.core.ByteStr.empty()) }
+    let rhs = body[op_i + 1u64..body.len]
+    let unq = if rhs.len >= 2u64 && ((rhs[0] == '"' && rhs[rhs.len - 1u64] == '"') || (rhs[0] == '\'' && rhs[rhs.len - 1u64] == '\'')) {
+        rhs[1..rhs.len - 1u64]
+    } else { rhs }
+    .Some(zsh_expand_vars_simple(unq, st))
+}
+
+/// Evaluates Zsh `${arr:|mod}` / `${arr:*mod}` honoring double-quote array joining (`D04parameter #24`).
+pub fn eval_zsh_filter_dquote(raw_body: [u8], in_dquote: bool, st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> {
+    let flags = ZshParamFlags {}
+    let idx: u64 = 0u64
+    if raw_body.len > 0u64 && raw_body[0] == '(' {
+        let (pf, used) = parse_zsh_param_flags(raw_body)?
+        flags = pf
+        idx = used
+    }
+    let rest = raw_body[idx..raw_body.len]
+    let (lhs, op_ch, rhs) = find_zsh_filter_op(rest)?
+    if op_ch == '#' { return .None }
+    let (name, _) = split_zsh_name_sub(lhs)?
+    let (ename, _) = split_zsh_name_sub(rhs)?
+    let base_vals = zsh_bare_array_values(st, name) ?? st.core.scopes.array_values(name)
+    if base_vals.len() == 0u64 {
+        if st.core.scopes.get_value(name) is .Some(sv) { base_vals = [move sv] }
+    }
+    if in_dquote && !flags.keep_array && base_vals.len() > 1u64 {
+        let joined = osh.core.ByteStr.empty()
+        let ifs = st.get_ifs()
+        for k in 0..base_vals.len() {
+            if k > 0u64 && !ifs.is_empty() { push_ifs_first_char(mut joined, ifs, is_utf8_locale(st)) }
+            joined.push_other(base_vals[k])
+        }
+        base_vals = [move joined]
+    }
+    let ev = zsh_bare_array_values(st, ename) ?? st.core.scopes.array_values(ename)
+    if ev.len() == 0u64 {
+        if st.core.scopes.get_value(ename) is .Some(sv) { ev = [move sv] }
+    }
+    let filtered = zsh_filter_array_exclude(base_vals, ev, op_ch == '*')
+    .Some(apply_zsh_param_flags_to_list(move filtered, flags, st))
+}
+
+/// Returns associative-array keys in GNU Bash 5.3 FNV-1 bucket order in `.Bash` mode,
+/// leaving `.Zsh` and `.Posix` unchanged.
+pub fn array_keys_for_dialect(st: osh.state.ShellState, name: osh.core.ByteStr) -> Vec<osh.core.ByteStr> {
+    if st.core.options.dialect is .Bash {
+        if st.core.scopes.lookup_cell(name) is .Some(c) && c.attrs.assoc {
+            if c.assoc_elems is .Some(m) {
+                return osh.state.bash_assoc_keys_ordered(m, osh.state.ASSOC_HASH_BUCKETS)
+            }
+        }
+    }
+    st.core.scopes.array_keys(name)
+}
+
+/// Returns associative-array values in GNU Bash 5.3 FNV-1 bucket order in `.Bash` mode,
+/// leaving `.Zsh` and `.Posix` unchanged.
+pub fn array_values_for_dialect(st: osh.state.ShellState, name: osh.core.ByteStr) -> Vec<osh.core.ByteStr> {
+    if st.core.options.dialect is .Bash {
+        if st.core.scopes.lookup_cell(name) is .Some(c) && c.attrs.assoc {
+            if c.assoc_elems is .Some(m) {
+                let ks = osh.state.bash_assoc_keys_ordered(m, osh.state.ASSOC_HASH_BUCKETS)
+                let out: Vec<osh.core.ByteStr> = []
+                for k in ks {
+                    if m.get_view(k) is .Some(v) { out.push(v.to_owned()) }
+                }
+                return move out
+            }
+        }
+    }
+    st.core.scopes.array_values(name)
+}
+
+/// Sorts map keys in GNU Bash 5.3 bucket order for `BASH_ALIASES`/`BASH_CMDS` in `.Bash` mode.
+pub fn sort_map_keys_for_dialect(
+    name: osh.core.ByteStr,
+    map: Map<osh.core.ByteStr, osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> Vec<osh.core.ByteStr> {
+    if st.core.options.dialect is .Bash {
+        let bk = if name.eq_str("BASH_ALIASES") { osh.state.ALIAS_HASH_BUCKETS }
+            else if name.eq_str("BASH_CMDS") { osh.state.FILENAME_HASH_BUCKETS }
+            else { osh.state.ASSOC_HASH_BUCKETS }
+        return osh.state.bash_assoc_keys_ordered(map, bk)
+    }
+    let ks: Vec<osh.core.ByteStr> = []
+    for k in map.keys_view() { ks.push(k.clone()) }
+    ks.sort()
+    move ks
+}
+
+/// Evaluates a raw Zsh `${...}` body directly into `segs`, honoring `(=)` splitting and array element boundaries.
+pub fn eval_zsh_raw_param_to_segs(
+    raw_body: [u8],
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let body = if raw_body.len > 4u64 && raw_body[0] == '$' && raw_body[1] == '{' && raw_body[raw_body.len - 1u64] == '}' {
+        raw_body[2..raw_body.len - 1u64]
+    } else { raw_body }
+    if body.len >= 6u64 && body[0] == '$' && body[1] == '(' && body[2] == '(' {
+        if try_eval_zsh_cmd_subst_ext(body, in_dquote, mut st, mut segs) { return true }
+    }
+    if try_eval_zsh_cmd_subst_segs(body, in_dquote, mut st, mut segs) { return true }
+    if try_eval_zsh_e_flag_segs(body, in_dquote, mut st, mut segs) { return true }
+    if try_eval_zsh_prompt_flag_raw(body, st) is .Some(pv) {
+        let pv2 = if body.len >= 5u64 && body[2] == '%' && st.session.zsh.get_opt("promptsubst") { expand_zsh_prompt_subst(pv.as_slice(), mut st) } else { move pv }
+        if !pv2.is_empty() { segs.push(ExpSeg { bytes: move pv2, quoted: in_dquote || !st.session.zsh.get_opt("globsubst"), split: false, field_break: false, star_break: false }) }
+        return true
+    }
+    if body.len >= 3u64 && body[body.len - 2u64] == ':' && body[body.len - 1u64] == 'P' {
+        let nm = body[0..body.len - 2u64]
+        let raw_v: Option<osh.core.ByteStr> = if nm.len == 1u64 && nm[0] >= '1' && nm[0] <= '9' {
+            let pp = st.core.scopes.current_pos_params()
+            let ix = (nm[0] - '1').to_u64()
+            if ix < pp.len() { .Some(pp[ix].clone()) } else { .None }
+        } else if osh.core.is_valid_name(nm) {
+            st.core.scopes.get_value(osh.core.ByteStr.from_bytes(nm))
+        } else { .None }
+        if raw_v is .Some(rv) {
+            let pv = resolve_zsh_p_mod_fs(rv.as_slice(), st.session.logical_cwd.as_slice())
+            if !pv.is_empty() { segs.push(ExpSeg { bytes: move pv, quoted: in_dquote || !st.session.zsh.get_opt("globsubst"), split: false, field_break: false, star_break: false }) }
+            return true
+        }
+    }
+    if eval_zsh_param_mods_raw(body, st) is .Some(mv) {
+        if !mv.is_empty() { segs.push(ExpSeg { bytes: move mv, quoted: in_dquote || !st.session.zsh.get_opt("globsubst"), split: false, field_break: false, star_break: false }) }
+        return true
+    }
+    if try_eval_zsh_chained_sub_io(body, mut st) is .Some(cs_v) {
+        if !cs_v.is_empty() { segs.push(ExpSeg { bytes: move cs_v, quoted: in_dquote || !st.session.zsh.get_opt("globsubst"), split: false, field_break: false, star_break: false }) }
+        return true
+    }
+    if try_eval_zsh_hash_trim(body, st) is .Some(hv) {
+        if !hv.is_empty() { segs.push(ExpSeg { bytes: move hv, quoted: in_dquote, split: false, field_break: false, star_break: false }) }
+        return true
+    }
+    if eval_zsh_tilde_alt(body, mut st) is .Some(tv) {
+        if !tv.is_empty() { segs.push(ExpSeg { bytes: move tv, quoted: false, split: false, field_break: false, star_break: false }) }
+        return true
+    }
+    let after_f: [u8] = if body.len > 2u64 && body[0] == '(' {
+        match parse_zsh_param_flags(body) { .Some((_, used)) => body[used..body.len], .None => body }
+    } else { body }
+    let eq_cnt: u64 = 0u64; let has_tilde = false; let mi: u64 = 0u64
+    while mi < after_f.len && (after_f[mi] == '=' || after_f[mi] == '~' || after_f[mi] == '^') {
+        if after_f[mi] == '=' { eq_cnt += 1u64 }
+        if after_f[mi] == '~' { has_tilde = true }
+        mi += 1u64
+    }
+    let has_eq = eq_cnt == 1u64
+    let no_eq = eq_cnt >= 2u64
+    let alt_q_at = after_f.len >= 6u64 && osh.core.bytes_eq(after_f[after_f.len - 5u64..after_f.len], std.bytes.of_str("+\"$@\"").view_of())
+    let def_is_quoted = false
+    if mi < after_f.len {
+        let di: u64 = mi
+        while di < after_f.len && after_f[di] != '-' && after_f[di] != '+' { di += 1u64 }
+        if di + 2u64 < after_f.len && (after_f[di] == '-' || after_f[di] == '+') {
+            let rhs = after_f[di + 1u64..after_f.len]
+            if rhs.len >= 2u64 && ((rhs[0] == '"' && rhs[rhs.len - 1u64] == '"') || (rhs[0] == '\'' && rhs[rhs.len - 1u64] == '\'')) {
+                let lhs_end = if di > mi && after_f[di - 1u64] == ':' { di - 1u64 } else { di }
+                let lhs_b = after_f[mi..lhs_end]
+                let lhs_v: Option<osh.core.ByteStr> = if lhs_b.len == 1u64 && lhs_b[0] >= '1' && lhs_b[0] <= '9' {
+                    let pp = st.core.scopes.current_pos_params()
+                    let pi = (lhs_b[0] - '1').to_u64()
+                    if pi < pp.len() { .Some(pp[pi].clone()) } else { .None }
+                } else {
+                    st.core.scopes.get_value(osh.core.ByteStr.from_bytes(lhs_b))
+                }
+                let is_set = match lhs_v {
+                    .Some(lv) => !(di > mi && after_f[di - 1u64] == ':' && lv.is_empty()),
+                    .None => false,
+                }
+                if after_f[di] == '-' && !is_set { def_is_quoted = true }
+                if after_f[di] == '+' && is_set { def_is_quoted = true }
+            }
+        }
+    }
+    if alt_q_at || def_is_quoted { has_eq = false; no_eq = true }
+    let pf_opt: Option<(ZshParamFlags, u64)> = if body.len > 2u64 && body[0] == '(' { parse_zsh_param_flags(body) } else { .None }
+    if !has_tilde && !has_eq && (pf_opt is .Some((pf, _))) && pf.join_glob_subst && (pf.join_sep is .Some(jsep)) {
+        let bare = osh.core.ByteStr.from_bytes(after_f)
+        let elems = zsh_bare_array_values(st, bare) ?? (match st.core.scopes.get_value(bare) { .Some(v) => [move v], .None => [] })
+        for ei in 0..elems.len() {
+            if ei > 0u64 && !jsep.is_empty() {
+                segs.push(ExpSeg { bytes: jsep.clone(), quoted: false, split: false, field_break: false, star_break: false })
+            }
+            if !elems[ei].is_empty() {
+                segs.push(ExpSeg { bytes: elems[ei].clone(), quoted: true, split: false, field_break: false, star_break: false })
+            }
+        }
+        return true
+    }
+    let eff_body = if in_dquote && osh.parse.bytes_contains(body, "\\\"") && osh.parse.bytes_contains(body, "[$") {
+        let nb = osh.core.ByteStr.with_capacity(body.len)
+        let bi: u64 = 0u64
+        while bi < body.len {
+            if body[bi] == '\\' && bi + 1u64 < body.len && body[bi + 1u64] == '"' {
+                nb.push_byte('"'); bi += 2u64
+            } else {
+                nb.push_byte(body[bi]); bi += 1u64
+            }
+        }
+        move nb
+    } else { osh.core.ByteStr.from_bytes(body) }
+    let vals = eval_zsh_filter_dquote(body, in_dquote, st) ?? (eval_zsh_raw_param(eff_body.as_slice(), mut st) ?? return false)
+    if has_tilde && vals.len() > 0u64 {
+        let v0 = vals[0].as_slice()
+        if v0.len >= 2u64 && v0[0] == '~' {
+            let sl: u64 = 1u64
+            while sl < v0.len && v0[sl] != '/' { sl += 1u64 }
+            let resolved = resolve_tilde_prefix(v0[1..sl], st)
+            resolved.push_slice(v0[sl..v0.len])
+            vals[0] = move resolved
+        }
+    }
+    let pf_is_assign = match pf_opt { .Some((f, _)) => f.assign_array, .None => false }
+    if has_eq && !pf_is_assign {
+        let ifs = st.get_ifs()
+        let out_v: Vec<osh.core.ByteStr> = []
+        for v in vals {
+            for p in zsh_split_on_ifs(v.as_slice(), ifs.as_slice()) { out_v.push(p.clone()) }
+        }
+        vals = move out_v
+    }
+    let has_z_split = body.len > 2u64 && body[0] == '(' && (match parse_zsh_param_flags(body) { .Some((f, _)) => f.z_split, .None => false })
+    let is_def_expr = after_f.len > 0u64 && (after_f[0] == ':' || after_f[0] == '-')
+    let seg_quoted = if has_tilde { false } else if has_z_split || (!is_def_expr && !st.session.zsh.get_opt("globsubst")) { true } else { in_dquote }
+    let want_split = !in_dquote && !has_eq && !no_eq && !pf_is_assign && (st.session.zsh.get_opt("shwordsplit") || (body.len > 0u64 && body[0] == '(' && (match parse_zsh_param_flags(body) { .Some((f, _)) => f.word_split, .None => false })))
+    let join_dq = in_dquote && !has_eq && body.len > 2u64 && body[0] == '(' && (match parse_zsh_param_flags(body) { .Some((f, _)) => f.assign_array && !f.keep_array, .None => false })
+    for i in 0..vals.len() {
+        if i > 0u64 {
+            if join_dq { segs.push(ExpSeg { bytes: osh.core.ByteStr.from_str(" "), quoted: true, split: false, field_break: false, star_break: false }) }
+            else { segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true, star_break: in_dquote && !has_eq }) }
+        }
+        if !vals[i].is_empty() { segs.push(ExpSeg { bytes: vals[i].clone(), quoted: seg_quoted, split: want_split, field_break: false, star_break: false }) }
+        else if in_dquote && !has_eq { segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: true, split: false, field_break: false }) }
+    }
+    true
+}
+
+pub fn find_zsh_filter_op(raw: [u8]) -> Option<([u8], u8, [u8])> {
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len {
+        if raw[i] == ':' && (raw[i + 1u64] == '#' || raw[i + 1u64] == '|' || raw[i + 1u64] == '*') {
+            return .Some((raw[0..i], raw[i + 1u64], raw[i + 2u64..raw.len]))
+        }
+        i += 1u64
+    }
+    .None
+}

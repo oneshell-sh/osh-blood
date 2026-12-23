@@ -2707,3 +2707,145 @@ int32_t osh_sys_encode_codepoint(
     *out_len = (uint64_t)n;
     return 0;
 }
+
+static int decode_utf8_cp(const uint8_t *s, size_t len, uint32_t *out_cp, size_t *out_consumed) {
+    if (len == 0) return EILSEQ;
+    uint8_t b0 = s[0];
+    if (b0 <= 0x7Fu) {
+        *out_cp = (uint32_t)b0;
+        *out_consumed = 1;
+        return 0;
+    }
+    if ((b0 & 0xE0u) == 0xC0u) {
+        if (len < 2 || (s[1] & 0xC0u) != 0x80u) return EILSEQ;
+        uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+        if (cp < 0x80u) return EILSEQ;
+        *out_cp = cp;
+        *out_consumed = 2;
+        return 0;
+    }
+    if ((b0 & 0xF0u) == 0xE0u) {
+        if (len < 3 || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u) return EILSEQ;
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12)
+                    | ((uint32_t)(s[1] & 0x3Fu) << 6)
+                    | (uint32_t)(s[2] & 0x3Fu);
+        if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return EILSEQ;
+        *out_cp = cp;
+        *out_consumed = 3;
+        return 0;
+    }
+    if ((b0 & 0xF8u) == 0xF0u) {
+        if (len < 4 || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u || (s[3] & 0xC0u) != 0x80u) {
+            return EILSEQ;
+        }
+        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18)
+                    | ((uint32_t)(s[1] & 0x3Fu) << 12)
+                    | ((uint32_t)(s[2] & 0x3Fu) << 6)
+                    | (uint32_t)(s[3] & 0x3Fu);
+        if (cp < 0x10000u || cp > 0x10FFFFu) return EILSEQ;
+        *out_cp = cp;
+        *out_consumed = 4;
+        return 0;
+    }
+    return EILSEQ;
+}
+
+int32_t osh_sys_decode_mb_char(
+    const uint8_t *loc, uint64_t loc_len,
+    const uint8_t *input, uint64_t input_len,
+    uint32_t *out_cp, uint64_t *out_consumed
+) {
+    if (out_cp == NULL || out_consumed == NULL) return EINVAL;
+    *out_cp = 0;
+    *out_consumed = 0;
+    if (input == NULL || input_len == 0) return EILSEQ;
+    if (loc_len >= 256 || (loc_len > 0 && loc == NULL)) return EINVAL;
+
+    if (input[0] <= 0x7Fu) {
+        *out_cp = (uint32_t)input[0];
+        *out_consumed = 1;
+        return 0;
+    }
+
+    char loc_c[256];
+    for (uint64_t i = 0; i < loc_len; ++i) {
+        if (loc[i] == 0) return EINVAL;
+        loc_c[i] = (char)loc[i];
+    }
+    loc_c[loc_len] = '\0';
+
+    if (loc_len > 0 && (strcmp(loc_c, "C") == 0 || strcmp(loc_c, "POSIX") == 0)) {
+        return EILSEQ;
+    }
+
+    char cs[128];
+    extract_charset_upper(loc_c, cs);
+
+    if (loc_len == 0 || ascii_eq_ci(cs, "UTF-8") || ascii_eq_ci(cs, "UTF8")) {
+        uint32_t cp = 0;
+        size_t cons = 0;
+        int rc = decode_utf8_cp(input, (size_t)input_len, &cp, &cons);
+        if (rc != 0) return rc;
+        *out_cp = cp;
+        *out_consumed = (uint64_t)cons;
+        return 0;
+    }
+
+#if defined(__linux__)
+    if (cs[0] != '\0') {
+        iconv_t cd = iconv_open("UTF-8", cs);
+        if (cd != (iconv_t)-1) {
+            size_t max_try = (input_len < 4u) ? (size_t)input_len : 4u;
+            for (size_t try_len = 1; try_len <= max_try; ++try_len) {
+                char in_arr[4];
+                memcpy(in_arr, input, try_len);
+                char *in_ptr = in_arr;
+                size_t in_left = try_len;
+                char tmp_out[16];
+                char *out_ptr = tmp_out;
+                size_t out_left = sizeof(tmp_out);
+                (void)iconv(cd, NULL, NULL, NULL, NULL);
+                size_t rc = iconv(cd, &in_ptr, &in_left, &out_ptr, &out_left);
+                int saved_err = errno;
+                if (rc != (size_t)-1 && in_left == 0) {
+                    size_t prod = sizeof(tmp_out) - out_left;
+                    uint32_t cp = 0;
+                    size_t cons = 0;
+                    if (decode_utf8_cp((const uint8_t *)tmp_out, prod, &cp, &cons) == 0 && cons == prod) {
+                        (void)iconv_close(cd);
+                        *out_cp = cp;
+                        *out_consumed = (uint64_t)try_len;
+                        return 0;
+                    }
+                    (void)iconv_close(cd);
+                    return EILSEQ;
+                }
+                if (rc == (size_t)-1 && saved_err == EINVAL) {
+                    continue;
+                }
+                (void)iconv_close(cd);
+                return saved_err ? saved_err : EILSEQ;
+            }
+            (void)iconv_close(cd);
+            return EINVAL;
+        }
+    }
+#endif
+
+    locale_t nl = newlocale(LC_CTYPE_MASK, loc_c, (locale_t)0);
+    if (nl == (locale_t)0) return ENOENT;
+    locale_t old_loc = uselocale(nl);
+    wchar_t wc = 0;
+    mbstate_t mbs;
+    memset(&mbs, 0, sizeof(mbs));
+    size_t n = mbrtowc(&wc, (const char *)input, (size_t)input_len, &mbs);
+    int saved_err = errno;
+    (void)uselocale(old_loc);
+    freelocale(nl);
+    if (n == (size_t)-1 || n == (size_t)-2 || n == 0) {
+        return saved_err ? saved_err : EILSEQ;
+    }
+    *out_cp = (uint32_t)wc;
+    *out_consumed = (uint64_t)n;
+    return 0;
+}

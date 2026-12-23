@@ -1,0 +1,347 @@
+namespace osh.zle
+
+/// Lifecycle phase of the ZLE incremental history search state machine.
+@derive(Copy, Eq, Show)
+pub enum IsearchPhase {
+    Idle
+    Searching
+    Matched
+    Failing
+    Accepted
+    Cancelled
+}
+
+/// Matching mode for incremental search (plain substring vs `*`/`?` pattern).
+@derive(Copy, Eq, Show)
+pub enum IsearchMode {
+    Plain
+    GlobPattern
+}
+
+/// Pure non-FFI incremental history search session (`bck-i-search` / `fwd-i-search`
+/// and pattern search) with `$LASTSEARCH` recall and exact match-highlight spans.
+pub struct IsearchSession {
+    pub phase: IsearchPhase
+    pub direction: SearchDir
+    pub mode: IsearchMode
+    pub query: osh.core.ByteStr
+    pub match_idx: Option<u64>
+    pub match_start: u64
+    pub match_end: u64
+    pub saved_line: osh.core.ByteStr
+    pub saved_cursor: u64
+    pub last_query: osh.core.ByteStr
+}
+
+pub fn IsearchSession.new() -> IsearchSession {
+    IsearchSession {
+        phase: .Idle,
+        direction: .Backward,
+        mode: .Plain,
+        query: osh.core.ByteStr.empty(),
+        match_idx: .None,
+        match_start: 0u64,
+        match_end: 0u64,
+        saved_line: osh.core.ByteStr.empty(),
+        saved_cursor: 0u64,
+        last_query: osh.core.ByteStr.empty(),
+    }
+}
+
+pub fn IsearchSession.is_active(s: IsearchSession) -> bool {
+    s.phase == .Searching || s.phase == .Matched || s.phase == .Failing
+}
+
+pub fn IsearchSession.start(
+    mut s: IsearchSession,
+    buf: LineBuffer,
+    dir: SearchDir,
+    mode: IsearchMode,
+) {
+    s.phase = .Searching
+    s.direction = dir
+    s.mode = mode
+    s.query = osh.core.ByteStr.empty()
+    s.match_idx = .None
+    s.match_start = 0u64
+    s.match_end = 0u64
+    s.saved_line = buf.text_str()
+    s.saved_cursor = buf.cursor
+}
+
+/// Formats the canonical inline search prompt (e.g. `failing bck-i-search: foo_`).
+pub fn IsearchSession.prompt_str(s: IsearchSession) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    if s.phase == .Failing {
+        out.push_str("failing ")
+    }
+    match (s.direction, s.mode) {
+        (.Backward, .Plain) => out.push_str("bck-i-search: "),
+        (.Forward, .Plain) => out.push_str("fwd-i-search: "),
+        (.Backward, .GlobPattern) => out.push_str("bck-pat-search: "),
+        (.Forward, .GlobPattern) => out.push_str("fwd-pat-search: "),
+    }
+    out.push_other(s.query)
+    out.push_byte('_')
+    out
+}
+
+/// Returns a bold/underline `HlSpan` covering the active matched substring, or `.None`.
+pub fn IsearchSession.match_highlight(s: IsearchSession) -> Option<HlSpan> {
+    if s.phase != .Matched || s.match_end <= s.match_start {
+        return .None
+    }
+    let st = HlStyle.plain()
+    st.underline = true
+    st.bold = true
+    .Some(HlSpan { start: s.match_start, end: s.match_end, style: st })
+}
+
+priv fn is_find_plain(hay: [u8], needle: [u8]) -> Option<(u64, u64)> {
+    if needle.len == 0u64 { return .None }
+    if needle.len > hay.len { return .None }
+    let pos = 0u64
+    while pos + needle.len <= hay.len {
+        let ok = true
+        let j = 0u64
+        while j < needle.len && ok {
+            if hay[pos + j] != needle[j] { ok = false }
+            j += 1u64
+        }
+        if ok { return .Some((pos, pos + needle.len)) }
+        pos += 1u64
+    }
+    .None
+}
+
+priv fn is_match_glob_at(hay: [u8], pat: [u8], start: u64) -> Option<u64> {
+    let hi = start
+    let pi = 0u64
+    let star_pi: Option<u64> = .None
+    let star_hi = 0u64
+    while pi < pat.len {
+        let pb = pat[pi]
+        if pb == '*' {
+            star_pi = .Some(pi + 1u64)
+            star_hi = hi
+            pi += 1u64
+        } else if hi < hay.len && (pb == '?' || pb == hay[hi]) {
+            hi += 1u64
+            pi += 1u64
+        } else if star_pi is .Some(sp) {
+            if star_hi >= hay.len { return .None }
+            star_hi += 1u64
+            hi = star_hi
+            pi = sp
+        } else {
+            return .None
+        }
+    }
+    .Some(hi)
+}
+
+priv fn is_find_span(hay: [u8], query: [u8], mode: IsearchMode) -> Option<(u64, u64)> {
+    if query.len == 0u64 { return .None }
+    match mode {
+        .Plain => is_find_plain(hay, query),
+        .GlobPattern => {
+            let pos = 0u64
+            while pos < hay.len {
+                if is_match_glob_at(hay, query, pos) is .Some(end) {
+                    if end > pos {
+                        return .Some((pos, end))
+                    }
+                }
+                pos += 1u64
+            }
+            .None
+        },
+    }
+}
+
+priv fn is_run_search(
+    mut s: IsearchSession,
+    mut buf: LineBuffer,
+    history: HistoryList,
+    start_idx: u64,
+) -> bool {
+    let q = s.query.as_slice()
+    if q.len == 0u64 {
+        s.phase = .Searching
+        s.match_idx = .None
+        s.match_start = 0u64
+        s.match_end = 0u64
+        return false
+    }
+    let n = history.entries.len()
+    if n == 0u64 {
+        s.phase = .Failing
+        return false
+    }
+    match s.direction {
+        .Backward => {
+            let idx = if start_idx >= n { n - 1u64 } else { start_idx }
+            loop {
+                let entry = history.entries[idx].as_slice()
+                if is_find_span(entry, q, s.mode) is .Some((ms, me)) {
+                    s.phase = .Matched
+                    s.match_idx = .Some(idx)
+                    s.match_start = ms
+                    s.match_end = me
+                    buf.set_text_and_cursor(entry, ms)
+                    return true
+                }
+                if idx == 0u64 { break }
+                idx -= 1u64
+            }
+        },
+        .Forward => {
+            let idx = start_idx
+            while idx < n {
+                let entry = history.entries[idx].as_slice()
+                if is_find_span(entry, q, s.mode) is .Some((ms, me)) {
+                    s.phase = .Matched
+                    s.match_idx = .Some(idx)
+                    s.match_start = ms
+                    s.match_end = me
+                    buf.set_text_and_cursor(entry, ms)
+                    return true
+                }
+                idx += 1u64
+            }
+        },
+    }
+    s.phase = .Failing
+    false
+}
+
+/// Processes one key event inside `IsearchSession` without touching TTY or emitting clear escapes.
+pub fn IsearchSession.apply_key(
+    mut s: IsearchSession,
+    key: Key,
+    mut buf: LineBuffer,
+    history: HistoryList,
+) -> Option<EditOutcome> {
+    if !s.is_active() { return .None }
+    match key {
+        .Ctrl('r') => {
+            s.direction = .Backward
+            if s.query.is_empty() && !s.last_query.is_empty() {
+                s.query = s.last_query.clone()
+                let _ = is_run_search(mut s, mut buf, history, history.entries.len())
+            } else {
+                match s.match_idx {
+                    .Some(0u64) => { s.phase = .Failing },
+                    .Some(idx) => { let _ = is_run_search(mut s, mut buf, history, idx - 1u64) },
+                    .None => { let _ = is_run_search(mut s, mut buf, history, history.entries.len()) },
+                }
+            }
+            .None
+        },
+        .Ctrl('s') => {
+            s.direction = .Forward
+            if s.query.is_empty() && !s.last_query.is_empty() {
+                s.query = s.last_query.clone()
+                let _ = is_run_search(mut s, mut buf, history, 0u64)
+            } else {
+                let next_idx = match s.match_idx {
+                    .Some(idx) => idx + 1u64,
+                    .None => 0u64,
+                }
+                let _ = is_run_search(mut s, mut buf, history, next_idx)
+            }
+            .None
+        },
+        .Backspace => {
+            let qbs = s.query.as_slice()
+            if qbs.len == 0u64 {
+                buf.set_text_and_cursor(s.saved_line.as_slice(), s.saved_cursor)
+                s.phase = .Cancelled
+                return .None
+            }
+            let p = qbs.len - 1u64
+            while p > 0u64 && is_utf8_cont(qbs[p]) { p -= 1u64 }
+            s.query = osh.core.ByteStr.from_bytes(qbs[0..p])
+            if s.query.is_empty() {
+                buf.set_text_and_cursor(s.saved_line.as_slice(), s.saved_cursor)
+                s.phase = .Searching
+                s.match_idx = .None
+                s.match_start = 0u64
+                s.match_end = 0u64
+            } else {
+                let start = match s.direction {
+                    .Backward => history.entries.len(),
+                    .Forward => 0u64,
+                }
+                let _ = is_run_search(mut s, mut buf, history, start)
+            }
+            .None
+        },
+        .Char(cp) => {
+            let tmp: Vec<u8> = []
+            encode_utf8_into(cp, mut tmp)
+            for b in tmp { s.query.push_byte(b) }
+            let start = match s.match_idx {
+                .Some(idx) => idx,
+                .None => match s.direction {
+                    .Backward => history.entries.len(),
+                    .Forward => 0u64,
+                },
+            }
+            let _ = is_run_search(mut s, mut buf, history, start)
+            .None
+        },
+        .Enter => {
+            if !s.query.is_empty() {
+                s.last_query = s.query.clone()
+            }
+            s.phase = .Accepted
+            .None
+        },
+        .Esc => {
+            buf.set_text_and_cursor(s.saved_line.as_slice(), s.saved_cursor)
+            s.phase = .Cancelled
+            .None
+        },
+        .Ctrl('g') => {
+            buf.set_text_and_cursor(s.saved_line.as_slice(), s.saved_cursor)
+            s.phase = .Cancelled
+            .None
+        },
+        .Ctrl('c') => {
+            buf.clear()
+            s.phase = .Cancelled
+            .Some(.Interrupted)
+        },
+        _ => {
+            if !s.query.is_empty() {
+                s.last_query = s.query.clone()
+            }
+            s.phase = .Accepted
+            .None
+        },
+    }
+}
+
+/// Renders the active `IsearchSession` prompt, buffer, and bold/underline match highlight
+/// strictly inline (never emits `\x1b[2J` or `\x1b[H`).
+pub fn render_isearch_inline(
+    s: IsearchSession,
+    mut renderer: InlineRenderer,
+    buf: LineBuffer,
+    cols: u64,
+) -> std.bytes.Bytes {
+    let spans: Vec<HlSpan> = []
+    if s.match_highlight() is .Some(sp) {
+        spans.push(sp)
+    }
+    let frame = RenderFrame {
+        prompt: s.prompt_str(),
+        line: buf.text_str(),
+        cursor_byte: buf.cursor,
+        menu_rows: [],
+        term_cols: if cols == 0u64 { 80u64 } else { cols },
+        always_last_prompt: true,
+    }
+    renderer.build_redisplay_full(frame, spans, osh.core.ByteStr.empty().as_slice())
+}

@@ -1,0 +1,332 @@
+namespace osh.builtins
+
+priv fn zpty_err_pfx(st: osh.state.ShellState) -> str {
+    zsh_cmd_err_pfx(st, "zpty")
+}
+
+priv fn zpty_find_idx(st: osh.state.ShellState, name: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.session.zsh.zptys.len() {
+        if osh.core.bytes_eq(st.session.zsh.zptys[i].name.as_slice(), name) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn zpty_remove_at(mut st: osh.state.ShellState, idx: u64) -> Option<osh.state.ZptyEntry> {
+    if idx >= st.session.zsh.zptys.len() { return .None }
+    let kept: Vec<osh.state.ZptyEntry> = []
+    let removed: Option<osh.state.ZptyEntry> = .None
+    let i: u64 = 0u64
+    while i < st.session.zsh.zptys.len() {
+        let e = st.session.zsh.zptys[i]
+        let copy = osh.state.ZptyEntry {
+            name: e.name.clone(),
+            master_fd: e.master_fd,
+            pid: e.pid,
+            cmd: e.cmd.clone(),
+            blocking: e.blocking,
+            echo: e.echo,
+        }
+        if i == idx { removed = .Some(move copy) } else { kept.push(move copy) }
+        i += 1u64
+    }
+    st.session.zsh.zptys = move kept
+    removed
+}
+
+priv fn zpty_join_cmd(argv: Vec<osh.core.ByteStr>) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < argv.len() {
+        if i > 0u64 { out.push_byte(' ') }
+        out.push_other(argv[i])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn zpty_read_stdin_all() -> osh.core.ByteStr needs { osh.sys.FdIo } {
+    let out = osh.core.ByteStr.empty()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+    loop {
+        let n = try { osh.sys.FdIo.read(0, mut buf.slice_mut(0u64, 4096u64))? } catch { _ => 0u64 }
+        if n == 0u64 { break }
+        out.push_slice(buf.view_of()[0u64..n])
+        if out.len() >= 1048576u64 { break }
+    }
+    move out
+}
+
+priv fn zpty_list(st: osh.state.ShellState, as_cmd: bool) -> u8 needs { osh.sys.FdIo } {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < st.session.zsh.zptys.len() {
+        let e = st.session.zsh.zptys[i]
+        if as_cmd {
+            out.push_str("zpty ")
+            if e.blocking { out.push_str("-b ") }
+            if e.echo { out.push_str("-e ") }
+            out.push_other(e.name)
+            out.push_byte(' ')
+            out.push_other(e.cmd)
+            out.push_byte('\n')
+        } else {
+            out.push_other(e.name)
+            out.push_str(": ")
+            out.push_other(e.cmd)
+            out.push_byte('\n')
+        }
+        i += 1u64
+    }
+    if !out.is_empty() {
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    }
+    0u8
+}
+
+priv fn zpty_do_delete(mut st: osh.state.ShellState, names: Vec<osh.core.ByteStr>) -> u8 needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+    if names.len() == 0u64 {
+        let i: u64 = 0u64
+        while i < st.session.zsh.zptys.len() {
+            let e = st.session.zsh.zptys[i]
+            let _ = try { osh.sys.ShellExtOps.zpty_cleanup(e.master_fd, e.pid, 1)? } catch { _ => osh.sys.JobWaitStatus.Unknown(0) }
+            i += 1u64
+        }
+        st.session.zsh.zptys = []
+        return 0u8
+    }
+    let rc: u8 = 0u8
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let nm = names[ni]
+        match zpty_find_idx(st, nm.as_slice()) {
+            .Some(idx) => {
+                if zpty_remove_at(mut st, idx) is .Some(e) {
+                    let _ = try { osh.sys.ShellExtOps.zpty_cleanup(e.master_fd, e.pid, 1)? } catch { _ => osh.sys.JobWaitStatus.Unknown(0) }
+                }
+            },
+            .None => {
+                osh.sys.write_stderr("${zpty_err_pfx(st)}no such pty command: ${nm.to_str_lossy()}\n")
+                rc = 1u8
+            },
+        }
+        ni += 1u64
+    }
+    rc
+}
+
+priv fn zpty_do_write(
+    st: osh.state.ShellState,
+    names: Vec<osh.core.ByteStr>,
+    no_newline: bool,
+) -> u8 needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+    if names.len() == 0u64 {
+        osh.sys.write_stderr("${zpty_err_pfx(st)}not enough arguments for -w\n")
+        return 1u8
+    }
+    let nm = names[0]
+    let idx = match zpty_find_idx(st, nm.as_slice()) {
+        .Some(i) => i,
+        .None => {
+            osh.sys.write_stderr("${zpty_err_pfx(st)}no such pty command: ${nm.to_str_lossy()}\n")
+            return 1u8
+        },
+    }
+    let fd = st.session.zsh.zptys[idx].master_fd
+    let payload = if names.len() == 1u64 {
+        zpty_read_stdin_all()
+    } else {
+        let p = osh.core.ByteStr.empty()
+        let i: u64 = 1u64
+        while i < names.len() {
+            if i > 1u64 { p.push_byte(' ') }
+            p.push_other(names[i])
+            i += 1u64
+        }
+        if !no_newline { p.push_byte('\n') }
+        move p
+    }
+    if payload.is_empty() { return 0u8 }
+    try {
+        osh.sys.ShellExtOps.zpty_write_all(fd, payload.as_slice())?
+        0u8
+    } catch {
+        _ => 1u8,
+    }
+}
+
+priv fn zpty_do_read(
+    mut st: osh.state.ShellState,
+    names: Vec<osh.core.ByteStr>,
+    nonblock_test: bool,
+    multi_match: bool,
+) -> u8 needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+    let _ = multi_match
+    if names.len() == 0u64 {
+        osh.sys.write_stderr("${zpty_err_pfx(st)}not enough arguments for -r\n")
+        return 1u8
+    }
+    let nm = names[0]
+    let idx = match zpty_find_idx(st, nm.as_slice()) {
+        .Some(i) => i,
+        .None => {
+            osh.sys.write_stderr("${zpty_err_pfx(st)}no such pty command: ${nm.to_str_lossy()}\n")
+            return 1u8
+        },
+    }
+    let fd = st.session.zsh.zptys[idx].master_fd
+    let param_opt: Option<osh.core.ByteStr> = if names.len() >= 2u64 && !names[1].is_empty() { .Some(names[1].clone()) } else { .None }
+    let pat_opt: Option<osh.core.ByteStr> = if names.len() >= 3u64 { .Some(names[2].clone()) } else { .None }
+    let acc = osh.core.ByteStr.empty()
+    let saw_eof = false
+    let saw_timeout = false
+    if pat_opt is .Some(pat) {
+        let attempts: u32 = 0u32
+        let max_attempts: u32 = if nonblock_test { 1u32 } else { 10u32 }
+        let wait_ms: i32 = if nonblock_test { 0 } else { 500 }
+        while attempts < max_attempts && acc.len() < 65536u64 {
+            let res = try { osh.sys.ShellExtOps.zpty_read_timeout(fd, 4096u64, wait_ms)? } catch { _ => osh.sys.ZptyReadResult.Eof }
+            match res {
+                .Data(chunk) => {
+                    acc.push_other(chunk)
+                    if zp_glob_match(pat.as_slice(), acc.as_slice(), false) { break }
+                },
+                .Eof => { saw_eof = true; break },
+                .Timeout => { saw_timeout = true },
+            }
+            attempts += 1u32
+        }
+    } else {
+        let first_ms: i32 = if nonblock_test { 0 } else { 2000 }
+        let first = try { osh.sys.ShellExtOps.zpty_read_timeout(fd, 4096u64, first_ms)? } catch { _ => osh.sys.ZptyReadResult.Eof }
+        match first {
+            .Data(chunk) => {
+                acc.push_other(chunk)
+                let drains: u32 = 0u32
+                while drains < 16u32 && acc.len() < 65536u64 {
+                    let more = try { osh.sys.ShellExtOps.zpty_read_timeout(fd, 4096u64, 40)? } catch { _ => osh.sys.ZptyReadResult.Eof }
+                    match more {
+                        .Data(c2) => acc.push_other(c2),
+                        .Eof => { saw_eof = true; break },
+                        .Timeout => break,
+                    }
+                    drains += 1u32
+                }
+            },
+            .Eof => saw_eof = true,
+            .Timeout => saw_timeout = true,
+        }
+    }
+    if acc.is_empty() {
+        if saw_eof { return 1u8 }
+        if saw_timeout { return 2u8 }
+        return 1u8
+    }
+    if param_opt is .Some(pv) {
+        return zsh_set_scalar_var(mut st, pv, move acc)
+    }
+    let _ = try { osh.sys.write_all(1, acc.as_slice())? } catch { _ => return 1u8 }
+    0u8
+}
+
+/// Zsh `zsh/zpty` builtin backed by `osh.sys.ShellExtOps`.
+pub fn builtin_zpty(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+    let mode_list = false
+    let mode_write = false
+    let mode_read = false
+    let mode_delete = false
+    let mode_test = false
+    let opt_echo = false
+    let opt_blocking = true
+    let opt_no_nl = false
+    let opt_multi = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            match s[j] {
+                'L' => mode_list = true,
+                'w' => mode_write = true,
+                'r' => mode_read = true,
+                'd' => mode_delete = true,
+                't' => mode_test = true,
+                'e' => opt_echo = true,
+                'b' => opt_blocking = true,
+                'n' => opt_no_nl = true,
+                'm' => opt_multi = true,
+                'q' => (),
+                _ => {
+                    osh.sys.write_stderr("${zpty_err_pfx(st)}bad option: -${zsh_byte_str(s[j])}\n")
+                    return 1u8
+                },
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    let rest: Vec<osh.core.ByteStr> = []
+    while idx < args.len() { rest.push(args[idx].clone()); idx += 1u64 }
+    if mode_delete { return zpty_do_delete(mut st, rest) }
+    if mode_write { return zpty_do_write(st, rest, opt_no_nl) }
+    if mode_read { return zpty_do_read(mut st, rest, mode_test, opt_multi) }
+    if mode_test {
+        if rest.len() == 0u64 { return 1u8 }
+        match zpty_find_idx(st, rest[0].as_slice()) {
+            .Some(zi) => {
+                let pid = st.session.zsh.zptys[zi].pid
+                let ws = try { osh.sys.ShellExtOps.zpty_poll_status(pid)? } catch { _ => return 1u8 }
+                return if ws is .Running { 0u8 } else { 1u8 }
+            },
+            .None => return 1u8,
+        }
+    }
+    if mode_list || rest.len() == 0u64 {
+        return zpty_list(st, mode_list)
+    }
+    if rest.len() < 2u64 {
+        osh.sys.write_stderr("${zpty_err_pfx(st)}not enough arguments\n")
+        return 1u8
+    }
+    let name = rest[0].clone()
+    if zpty_find_idx(st, name.as_slice()).is_some() {
+        osh.sys.write_stderr("${zpty_err_pfx(st)}command name already exists: ${name.to_str_lossy()}\n")
+        return 1u8
+    }
+    let argv: Vec<osh.core.ByteStr> = []
+    let ai: u64 = 1u64
+    while ai < rest.len() { argv.push(rest[ai].clone()); ai += 1u64 }
+    let path_val = st.core.scopes.get_str("PATH") ?? osh.core.ByteStr.empty()
+    if !argv[0].contains_byte('/') {
+        if zsh_find_in_path(path_val.as_slice(), argv[0].as_slice()).is_none() {
+            osh.sys.write_stderr("${zpty_err_pfx(st)}command not found: ${argv[0].to_str_lossy()}\n")
+            return 1u8
+        }
+    }
+    let sp = try {
+        osh.sys.ShellExtOps.zpty_spawn(argv)?
+    } catch {
+        e => {
+            osh.sys.write_stderr("${zpty_err_pfx(st)}can't open pseudo terminal: ${e.detail}\n")
+            return 1u8
+        },
+    }
+    let _ = try { osh.sys.ShellExtOps.zpty_set_echo(sp.master_fd, opt_echo)? } catch { _ => false }
+    let _ = try { osh.sys.ShellExtOps.zpty_set_blocking(sp.master_fd, opt_blocking)? } catch { _ => false }
+    let cmd_str = zpty_join_cmd(argv)
+    st.session.zsh.zptys.push(osh.state.ZptyEntry {
+        name: move name,
+        master_fd: sp.master_fd,
+        pid: sp.pid,
+        cmd: move cmd_str,
+        blocking: opt_blocking,
+        echo: opt_echo,
+    })
+    0u8
+}

@@ -463,7 +463,37 @@ pub fn split_zsh_full_dir_qual_ex(pat: [u8], q: [bool]) -> Option<([u8], bool, b
     .None
 }
 
-/// Evaluates Zsh `${(e)name}` (expanding `$var`, `${var}`, `$(cmd)`, and backticks) directly into `segs`.
+priv fn has_zsh_e_complex_expr(sb: [u8]) -> bool {
+    let k: u64 = 0u64
+    while k < sb.len {
+        if sb[k] == '`' { return true }
+        if sb[k] == '$' && k + 1u64 < sb.len {
+            if sb[k + 1u64] == '(' { return true }
+            if sb[k + 1u64] == '{' {
+                let j = k + 2u64
+                let depth: u64 = 1u64
+                while j < sb.len && depth > 0u64 {
+                    if sb[j] == '{' { depth += 1u64 } else if sb[j] == '}' { depth -= 1u64 }
+                    j += 1u64
+                }
+                if depth == 0u64 && j > k + 3u64 {
+                    let inner = sb[k + 2u64..j - 1u64]
+                    if !osh.core.is_valid_name(inner) {
+                        let all_digits = true
+                        for di in 0..inner.len {
+                            if inner[di] < '0' || inner[di] > '9' { all_digits = false; break }
+                        }
+                        if !all_digits { return true }
+                    }
+                }
+            }
+        }
+        k += 1u64
+    }
+    false
+}
+
+/// Evaluates Zsh `${(e)name}` (expanding `$var`, `${var}`, `${var:mod}`, `$(cmd)`, and backticks) directly into `segs`.
 pub fn try_eval_zsh_e_flag_segs(
     body: [u8],
     in_dquote: bool,
@@ -471,23 +501,25 @@ pub fn try_eval_zsh_e_flag_segs(
     mut segs: Vec<ExpSeg>,
 ) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     if body.len < 4u64 || body[0] != '(' { return false }
-    let (flags, used) = match parse_zsh_param_flags(body) { .Some(p) => p, .None => return false }
+    let (flags_in, used) = match parse_zsh_param_flags(body) { .Some(p) => p, .None => return false }
+    let flags = move flags_in
     if !flags.eval_vars { return false }
     let rest = body[used..body.len]
     let name = osh.core.ByteStr.from_bytes(rest)
     if !osh.core.is_valid_name(name.as_slice()) { return false }
     let src = match st.core.scopes.get_value(name) { .Some(v) => v, .None => return true }
     let sb = src.as_slice()
-    let has_cmd = false
-    for k in 0..sb.len {
-        if sb[k] == '`' || (sb[k] == '$' && k + 1u64 < sb.len && sb[k + 1u64] == '(') { has_cmd = true; break }
-    }
-    if !has_cmd { return false }
+    if !has_zsh_e_complex_expr(sb) { return false }
     let out = osh.core.ByteStr.empty()
     let ifs = st.get_ifs()
     let vals: Vec<osh.core.ByteStr> = []
     let i: u64 = 0u64
     while i < sb.len {
+        if sb[i] == '\\' && i + 1u64 < sb.len && (sb[i + 1u64] == '$' || sb[i + 1u64] == '`' || sb[i + 1u64] == '\\') {
+            out.push_byte(sb[i + 1u64])
+            i += 2u64
+            continue
+        }
         if sb[i] == '$' && i + 1u64 < sb.len && sb[i + 1u64] == '(' {
             let depth: u64 = 1u64
             let j = i + 2u64
@@ -506,6 +538,50 @@ pub fn try_eval_zsh_e_flag_segs(
                 } else { out.push_other(cv) }
                 i = j; continue
             }
+        } else if sb[i] == '$' && i + 1u64 < sb.len && sb[i + 1u64] == '{' {
+            let depth: u64 = 1u64
+            let j = i + 2u64
+            while j < sb.len && depth > 0u64 {
+                if sb[j] == '{' { depth += 1u64 } else if sb[j] == '}' { depth -= 1u64 }
+                j += 1u64
+            }
+            if depth == 0u64 {
+                let inner = sb[i + 2u64..j - 1u64]
+                if !osh.core.bytes_eq(inner, body) {
+                    let tmp: Vec<ExpSeg> = []
+                    if eval_zsh_raw_param_to_segs(inner, true, mut st, mut tmp) {
+                        for sg in tmp {
+                            if sg.field_break {
+                                if !in_dquote {
+                                    vals.push(std.mem.replace(mut out, osh.core.ByteStr.empty()))
+                                } else {
+                                    out.push_byte(' ')
+                                }
+                            } else if !sg.bytes.is_empty() {
+                                out.push_other(sg.bytes)
+                            }
+                        }
+                    } else if osh.core.is_valid_name(inner) {
+                        if st.core.scopes.get_value(osh.core.ByteStr.from_bytes(inner)) is .Some(vv) {
+                            out.push_other(vv)
+                        }
+                    }
+                }
+                i = j; continue
+            }
+        } else if sb[i] == '$' && i + 1u64 < sb.len && osh.core.is_name_start(sb[i + 1u64]) {
+            let j = i + 2u64
+            while j < sb.len && osh.core.is_name_cont(sb[j]) { j += 1u64 }
+            let vn = osh.core.ByteStr.from_bytes(sb[i + 1u64..j])
+            if st.core.scopes.get_value(vn) is .Some(vv) { out.push_other(vv) }
+            i = j; continue
+        } else if sb[i] == '$' && i + 1u64 < sb.len && sb[i + 1u64] >= '1' && sb[i + 1u64] <= '9' {
+            let j = i + 1u64
+            while j < sb.len && sb[j] >= '0' && sb[j] <= '9' { j += 1u64 }
+            let pp: Option<u64> = try { std.num.parse_u64(std.text.from_utf8_lossy(sb[i + 1u64..j]))? }
+            let pos = st.core.scopes.current_pos_params()
+            if pp is .Some(ix) && ix >= 1u64 && ix <= pos.len() { out.push_other(pos[ix - 1u64]) }
+            i = j; continue
         } else if sb[i] == '`' {
             let j = i + 1u64
             while j < sb.len && sb[j] != '`' { j += 1u64 }
@@ -524,6 +600,8 @@ pub fn try_eval_zsh_e_flag_segs(
         out.push_byte(sb[i]); i += 1u64
     }
     vals.push(move out)
+    flags.eval_vars = false
+    vals = apply_zsh_param_flags_to_list(move vals, flags, st)
     for k in 0..vals.len() {
         if k > 0u64 { segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true, star_break: false }) }
         if !vals[k].is_empty() { segs.push(ExpSeg { bytes: vals[k].clone(), quoted: in_dquote, split: false, field_break: false, star_break: false }) }
