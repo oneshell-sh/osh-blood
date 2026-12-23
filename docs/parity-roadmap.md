@@ -49,7 +49,14 @@ Closing a 21x scope gap requires 7 sequenced, verifiable waves. Each wave ends w
 
 ## Wave 6: Interactive Editor, Job Control & Formal Conformance
 - New `pkg/osh/zle` (raw mode, fd watch fairness, completion UI, syntax highlighting, history sync).
+  - **Known design constraints synced from Rust `osh`**:
+    - Under `alwayslastprompt` (default on), `compinit` / `_main_complete` must render through ZLE's structured multi-column/grouped overlay with arrow-key menu navigation instead of writing raw single-column stdout (only `setopt noalwayslastprompt` writes raw stdout; ref `osh/crates/osh-zle/src/completion/menu.rs`, `osh/crates/osh-builtins/src/comp/render.rs`, `osh/crates/osh/tests/pty_compinit_menu.rs`).
+    - `zle redisplay` must only redraw the prompt/line inline and must NOT clear the screen (`clear-screen`).
 - Full foreground/background job control and PTY test matrix.
+  - **Known gap synced from Rust `osh` (`herdr` `/proc/<pid>/stat` `tpgid` detection)**:
+    - Add `setpgid`/`getpgrp`/`tcsetpgrp`/`tcgetpgrp` to `pkg/osh/sys/osh_sys.c` and reset `SIGINT`/`SIGQUIT`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU` to `SIG_DFL` in `reset_signals_for_child()`.
+    - Initialize the interactive shell PGID and ignore job-control signals in `app/main.blood`'s interactive loop.
+    - Route normal external commands, `command <ext>`, `exec <ext>`, and `exec_pipeline` through a **single shared** foreground `setpgid` + `tcsetpgrp` handover + signal reset + TTY reclaim path (ref `osh/crates/osh-vm/src/vm/external.rs` `spawn_direct_fg`, `osh/crates/osh-builtins/src/system/lookup.rs`, `osh/crates/osh-vm/src/vm/step/exec_builtin.rs`, `osh/crates/osh/tests/pty_jobctl_tui.rs`).
 - All 7 TLA+ state machines conformed via `verify.Spec.conform` (`HistFileSync`, `FgJobControl`, `OsrDeoptBridge`, `ZleFdWatchFairness`, `PipeAboveStdio`, `FdTableLifecycle`, `JitCodeArenaLifecycle`).
 
 ## Wave 7: ARM64 Tier-2 JIT & String/Glob/Array Lowering

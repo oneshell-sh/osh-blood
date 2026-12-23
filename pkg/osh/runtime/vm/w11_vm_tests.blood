@@ -1,0 +1,135 @@
+namespace osh.vm
+
+priv fn make_w11_test_state(posix: bool) -> osh.state.ShellState {
+    let dialect: osh.core.DialectId = if posix { .Posix } else { .Bash }
+    let st = osh.state.ShellState.new(
+        dialect,
+        osh.core.ByteStr.from_str("./w11.tests"),
+        4242,
+        osh.core.ByteStr.from_str("/tmp"),
+    )
+    st.core.options.posix = posix
+    st
+}
+
+test "w11 negated pipeline does not trigger set -e" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_w11_test_state(false)
+        let rc = eval_script(mut st, """
+set -e
+! true
+r1=$$?
+! false
+r2=$$?
+after=yes
+""")
+        assert rc == 0u8
+        assert st.core.exit_requested.is_none()
+        assert st.core.scopes.get_str("r1").unwrap_or(osh.core.ByteStr.empty()).eq_str("1")
+        assert st.core.scopes.get_str("r2").unwrap_or(osh.core.ByteStr.empty()).eq_str("0")
+        assert st.core.scopes.get_str("after").unwrap_or(osh.core.ByteStr.empty()).eq_str("yes")
+    }
+}
+
+test "w11 bytecode omits CheckErrexit on negated pipeline" {
+    let u = try { osh.parse.parse_script("! true")? } catch { _ => osh.hir.HirUnit.new() }
+    let chunk = compile_hir(u, u.root)
+    let has_check = false
+    for op in chunk.ops {
+        if op is .CheckErrexit { has_check = true }
+    }
+    assert !has_check
+    let u2 = try { osh.parse.parse_script("true")? } catch { _ => osh.hir.HirUnit.new() }
+    let chunk2 = compile_hir(u2, u2.root)
+    let has_check2 = false
+    for op in chunk2.ops {
+        if op is .CheckErrexit { has_check2 = true }
+    }
+    assert has_check2
+}
+
+test "w11 is_noassign_var fast-rejects short names" {
+    assert !is_noassign_var(osh.core.ByteStr.from_str(""))
+    assert !is_noassign_var(osh.core.ByteStr.from_str("i"))
+    assert !is_noassign_var(osh.core.ByteStr.from_str("sum"))
+    assert !is_noassign_var(osh.core.ByteStr.from_str("PATH"))
+    assert is_noassign_var(osh.core.ByteStr.from_str("GROUPS"))
+    assert is_noassign_var(osh.core.ByteStr.from_str("FUNCNAME"))
+    assert is_noassign_var(osh.core.ByteStr.from_str("BASH_LINENO"))
+    assert is_noassign_var(osh.core.ByteStr.from_str("BASH_SOURCE"))
+}
+
+test "w11 exec_arith_cmd updates cur_line" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_w11_test_state(false)
+        let rc = eval_script(mut st, """
+x=1
+x=2
+(( x == 2 ))
+""")
+        assert rc == 0u8
+        assert st.core.cur_line == 3u32
+    }
+}
+
+test "w11 eval_script_smart expands aliases defined on earlier lines" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_w11_test_state(false)
+        let rc = eval_script(mut st, """
+shopt -s expand_aliases
+alias set_ok='res=ok
+res2=yes'
+set_ok
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("res").unwrap_or(osh.core.ByteStr.empty()).eq_str("ok")
+        assert st.core.scopes.get_str("res2").unwrap_or(osh.core.ByteStr.empty()).eq_str("yes")
+    }
+}
+
+test "w11 posix mode does not alias-expand reserved words" {
+    let st_posix = make_w11_test_state(true)
+    st_posix.core.shopt.expand_aliases = true
+    st_posix.core.aliases.insert(osh.core.ByteStr.from_str("for"), osh.core.ByteStr.from_str("echo"))
+    st_posix.core.aliases.insert(osh.core.ByteStr.from_str("al"), osh.core.ByteStr.from_str(" "))
+    let out_p = expand_aliases_in_source("al for foo in v", st_posix)
+    assert out_p.eq_str("  for foo in v")
+
+    let st_bash = make_w11_test_state(false)
+    st_bash.core.shopt.expand_aliases = true
+    st_bash.core.aliases.insert(osh.core.ByteStr.from_str("for"), osh.core.ByteStr.from_str("echo"))
+    st_bash.core.aliases.insert(osh.core.ByteStr.from_str("al"), osh.core.ByteStr.from_str(" "))
+    let out_b = expand_aliases_in_source("al for foo in v", st_bash)
+    assert out_b.eq_str("  echo foo in v")
+}
+
+test "w11 BASH_ALIASES validates alias names" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_w11_test_state(false)
+        assert is_valid_alias_name_vm("foo")
+        assert !is_valid_alias_name_vm(r"\$")
+        assert !is_valid_alias_name_vm("a/b")
+        assert !is_valid_alias_name_vm("")
+        let rc_ok = eval_script(mut st, "BASH_ALIASES[mya]='echo hi'")
+        assert rc_ok == 0u8
+        assert st.core.aliases.get_view(osh.core.ByteStr.from_str("mya")).is_some()
+        let rc_bad = eval_script(mut st, "BASH_ALIASES['\\$']=xx")
+        assert rc_bad == 1u8
+    }
+}
+
+test "w11 exec_type_builtin prints real body_src when present" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_w11_test_state(false)
+        let u = osh.hir.HirUnit.new()
+        let b = u.push_stmt(.Empty)
+        st.define_func(
+            osh.core.ByteStr.from_str("myfn"),
+            u,
+            b,
+            osh.core.ByteStr.from_str("{\n    echo hi\n}"),
+        )
+        let args: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("myfn")]
+        assert exec_type_builtin(args, st) == 0u8
+    }
+}

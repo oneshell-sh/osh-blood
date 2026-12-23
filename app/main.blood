@@ -37,6 +37,10 @@ pub fn main() -> u8 {
         st.core.options.posix = dialect is .Posix
         st.import_environ(osh.sys.FsOps.read_environ())
         let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("PWD"), cwd, true)? } catch { _ => () }
+        let uid_bs = osh.core.ByteStr.empty(); uid_bs.push_u64(osh.sys.ProcessOps.getuid().to_u64())
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("UID"), move uid_bs, false)? } catch { _ => () }
+        let euid_bs = osh.core.ByteStr.empty(); euid_bs.push_u64(osh.sys.ProcessOps.geteuid().to_u64())
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("EUID"), move euid_bs, false)? } catch { _ => () }
 
         let raw_args = std.os.args_bytes()
         let args: Vec<osh.core.ByteStr> = []
@@ -107,17 +111,14 @@ pub fn main() -> u8 {
             let bs = a.as_slice()
             if bs.len >= 2 && (bs[0] == '-' || bs[0] == '+') {
                 let enable = bs[0] == '-'
+                let want_cmd = false
                 let j: u64 = 1
                 while j < bs.len {
                     let ch = bs[j]
                     if ch == 'c' {
-                        if i + 1 >= args.len() {
-                            osh.sys.write_stderr("osh: -c: option requires an argument\n")
-                            return 2u8
-                        }
-                        cmd_str = .Some(args[i + 1].clone())
-                        i += 2
-                        break
+                        want_cmd = true
+                        j += 1
+                        continue
                     }
                     if ch == 'o' {
                         if i + 1 >= args.len() {
@@ -138,7 +139,15 @@ pub fn main() -> u8 {
                     }
                     j += 1
                 }
-                if cmd_str.is_some() { break }
+                if want_cmd {
+                    if i + 1 >= args.len() {
+                        osh.sys.write_stderr("osh: -c: option requires an argument\n")
+                        return 2u8
+                    }
+                    cmd_str = .Some(args[i + 1].clone())
+                    i += 2
+                    break
+                }
                 i += 1
             } else {
                 break
@@ -158,7 +167,7 @@ pub fn main() -> u8 {
                     i += 1
                 }
                 st.core.scopes.set_pos_params(move pos)
-                rc = osh.vm.eval_script(mut st, script.as_slice())
+                rc = eval_cmd_string(mut st, script.as_slice())
             },
             .None => {
                 if !read_stdin && i < args.len() {
@@ -304,7 +313,7 @@ priv fn has_open_heredoc(src: [u8]) -> bool {
                                 cmp_start += 1
                             }
                         }
-                        if osh.core.bytes_eq(src[cmp_start..lend], hd.delim.as_slice()) {
+                        if osh.core.bytes_eq(src[cmp_start..lend], hd.delim.as_slice()) || osh.parse.is_delim_before_paren(src[cmp_start..lend], hd.delim.as_slice()) {
                             matched = true
                             break
                         }
@@ -441,10 +450,81 @@ priv fn is_incomplete_parse_err(msg: str) -> bool {
         || osh.core.bytes_eq(mb, "unexpected token ''")
 }
 
+priv fn extract_src_line(src: [u8], target_line: u32) -> str {
+    let want: u32 = if target_line == 0u32 { 1u32 } else { target_line }
+    let line: u32 = 1u32
+    let start: u64 = 0u64
+    for i in 0..src.len {
+        if src[i] == '\n' {
+            if line == want { return std.text.from_utf8_lossy(src[start..i]) }
+            line += 1u32
+            start = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(src[start..src.len])
+}
+
+priv fn format_cli_syntax_error(st: osh.state.ShellState, src: [u8], diag: osh.core.Diag, is_dash_c: bool) -> str {
+    if !(st.core.options.dialect is .Bash) || st.core.options.interactive {
+        return "osh: syntax error: ${diag.format()}\n"
+    }
+    let arg0 = st.core.arg0.to_str_lossy()
+    let line_no = if diag.span.line == 0u32 { 1u32 } else { diag.span.line }
+    let pfx = if is_dash_c { "${arg0}: -c: line ${line_no}" } else { "${arg0}: line ${line_no}" }
+    let span_tok = if diag.span.start.to_u64() < diag.span.end.to_u64() && diag.span.end.to_u64() <= src.len {
+        std.text.from_utf8_lossy(src[diag.span.start.to_u64()..diag.span.end.to_u64()])
+    } else {
+        ""
+    }
+    let mb: [u8] = diag.msg
+    if osh.core.bytes_eq(mb, "invalid loop variable name") {
+        return "${arg0}: line ${line_no}: `${span_tok}': not a valid identifier\n"
+    }
+    if osh.core.bytes_eq(mb, "expected ')' to close subshell") || osh.core.bytes_eq(mb, "unterminated command substitution") {
+        let eof_line = count_lines(src)
+        if !is_dash_c && src.len > 0u64 && src[src.len - 1u64] == '\n' { eof_line += 1u32 }
+        let el = if eof_line > line_no { eof_line } else { line_no }
+        let epfx = if is_dash_c { "${arg0}: -c: line ${el}" } else { "${arg0}: line ${el}" }
+        return "${epfx}: unexpected EOF while looking for matching `)'\n"
+    }
+    let line_src = extract_src_line(src, line_no)
+    if bytes_starts_with(mb, "unexpected token '") && mb.len > 19u64 && mb[mb.len - 1u64] == '\'' {
+        let tok = std.text.from_utf8_lossy(mb[18u64..mb.len - 1u64])
+        return "${pfx}: syntax error near unexpected token `${tok}'\n${pfx}: `${line_src}'\n"
+    }
+    if osh.core.bytes_eq(mb, "expected 'in' in case statement") || osh.core.bytes_eq(mb, "expected loop variable name after 'for'") {
+        return "${pfx}: syntax error near unexpected token `${span_tok}'\n${pfx}: `${line_src}'\n"
+    }
+    "osh: syntax error: ${diag.format()}\n"
+}
+
+priv fn eval_cmd_string(
+    mut st: osh.state.ShellState,
+    src: [u8],
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let expanded = osh.vm.expand_aliases_in_source(src, st)
+    let unit = try {
+        osh.parse.parse_script(expanded.as_slice())?
+    } catch {
+        osh.parse.ParseError { diag } => {
+            osh.sys.write_stderr(format_cli_syntax_error(st, expanded.as_slice(), diag, true))
+            st.core.last_status = 2u8
+            return 2u8
+        },
+    }
+    exec_parsed_unit(unit, mut st)
+}
+
 priv fn exec_parsed_unit(
     unit: osh.hir.HirUnit,
     mut st: osh.state.ShellState,
 ) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if unit.warnings.len() > 0u64 {
+        let pfx = st.core.arg0.to_str_lossy()
+        for w in unit.warnings {
+            osh.sys.write_stderr("${pfx}: ${w.to_str_lossy()}\n")
+        }
+    }
     if st.core.options.noexec {
         return 0u8
     }
@@ -485,26 +565,68 @@ priv fn count_lines(src: [u8]) -> u32 {
     lines
 }
 
+priv fn shift_warning_line(msg: osh.core.ByteStr, delta: u32) -> osh.core.ByteStr {
+    if delta == 0u32 { return msg.clone() }
+    let s = msg.as_slice()
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    let in_delim = false
+    while i < s.len {
+        if !in_delim && bytes_starts_with(s[i..s.len], " (wanted `") {
+            in_delim = true
+        }
+        if !in_delim && bytes_starts_with(s[i..s.len], "line ") {
+            out.push_str("line ")
+            i += 5u64
+            let dstart = i
+            let val: u32 = 0u32
+            while i < s.len && s[i] >= '0' && s[i] <= '9' {
+                val = val * 10u32 + (s[i] - '0').to_u32()
+                i += 1u64
+            }
+            if i > dstart {
+                out.push_str("${val + delta}")
+            }
+        } else {
+            out.push_byte(s[i])
+            i += 1u64
+        }
+    }
+    move out
+}
+
 priv fn shift_unit_lines(mut unit: osh.hir.HirUnit, delta: u32, max_local_line: u32) {
     if delta == 0u32 && max_local_line == 0u32 { return }
     let n = unit.stmts.len()
     for i in 0..n {
-        if unit.stmts[i] is .Simple { assigns: _, words: _, redirs: _, line } {
-            if line > 0u32 {
-                let local_line = if max_local_line > 0u32 && line > max_local_line {
-                    max_local_line
-                } else {
-                    line
-                }
-                let new_line = local_line + delta
-                let cloned = osh.hir.clone_stmt(unit.stmts[i])
-                match cloned {
-                    .Simple { assigns, words, redirs, line: _ } => {
-                        unit.stmts[i] = .Simple { assigns, words, redirs, line: new_line }
-                    },
-                    _ => (),
-                }
+        let old_line: u32 = match unit.stmts[i] {
+            .Simple { line, .. } => line,
+            .ArithCmd { line, .. } => line,
+            _ => 0u32,
+        }
+        if old_line > 0u32 {
+            let local_line = if max_local_line > 0u32 && old_line > max_local_line {
+                max_local_line
+            } else {
+                old_line
             }
+            let new_line = local_line + delta
+            let cloned = osh.hir.clone_stmt(unit.stmts[i])
+            match cloned {
+                .Simple { assigns, words, redirs, line: _ } => {
+                    unit.stmts[i] = .Simple { assigns, words, redirs, line: new_line }
+                },
+                .ArithCmd { expr, redirs, line: _ } => {
+                    unit.stmts[i] = .ArithCmd { expr, redirs, line: new_line }
+                },
+                _ => (),
+            }
+        }
+    }
+    if delta > 0u32 && unit.warnings.len() > 0u64 {
+        for wi in 0..unit.warnings.len() {
+            let shifted = shift_warning_line(unit.warnings[wi].clone(), delta)
+            unit.warnings[wi] = move shifted
         }
     }
 }
@@ -513,15 +635,16 @@ priv fn eval_script_file(
     mut st: osh.state.ShellState,
     src: [u8],
 ) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    let may_use_aliases = (st.core.options.interactive || st.core.shopt.expand_aliases) && st.core.aliases.len() > 0
+    let line_by_line = (st.core.options.interactive || st.core.shopt.expand_aliases) && st.core.aliases.len() > 0
         || bytes_contains(src, "expand_aliases")
         || bytes_contains(src, "alias ")
-    if !may_use_aliases {
+        || bytes_contains(src, "<<")
+    if !line_by_line {
         match try { osh.parse.parse_script(src)? } {
             .Ok(unit) => return exec_parsed_unit(unit, mut st),
             .Err(osh.parse.ParseError { diag }) => {
-                if st.core.options.posix {
-                    osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
+                if st.core.options.posix || osh.core.bytes_eq(diag.msg, "unterminated command substitution") {
+                    osh.sys.write_stderr(format_cli_syntax_error(st, src, diag, false))
                     st.core.last_status = 2u8
                     return 2u8
                 }
@@ -608,9 +731,10 @@ priv fn eval_script_file(
                 st.core.cur_line = buf_start_line
                 rc = exec_parsed_unit(unit, mut st)
             },
-            .Err(_) => {
-                st.core.cur_line = buf_start_line
-                rc = osh.vm.eval_script(mut st, bs)
+            .Err(osh.parse.ParseError { diag }) => {
+                osh.sys.write_stderr(format_cli_syntax_error(st, bs, diag, false))
+                st.core.last_status = 2u8
+                rc = 2u8
             },
         }
     }

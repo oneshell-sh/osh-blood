@@ -30,10 +30,11 @@ pub fn extract_balanced_cmdsubst_res(raw: [u8], mut pos: u64) -> (osh.core.ByteS
     pos += 2 // skip `$(`, `<(`, or `>(`
     let start = pos
     let pdepth: u32 = 1
-    let pending_hd: Vec<(osh.core.ByteStr, bool)> = []
+    let pending_hd: Vec<CmdSubstHereDoc> = []
     let dline: u32 = 1
     let dcol: u32 = 1
     let dbuf = osh.core.ByteStr.empty()
+    let dwarnings: Vec<osh.core.ByteStr> = []
     while pos < raw.len {
         let ch = raw[pos]
         if ch == ')' {
@@ -65,10 +66,360 @@ pub fn extract_balanced_cmdsubst_res(raw: [u8], mut pos: u64) -> (osh.core.ByteS
             try_queue_cmdsubst_heredoc(raw, mut pos, mut dline, mut dcol, mut dbuf, mut pending_hd)
         } else if is_cmd && ch == '\n' && pending_hd.len() > 0 {
             pos += 1
-            let _ = drain_cmdsubst_heredocs(raw, mut pos, mut dline, mut dcol, mut dbuf, mut pending_hd)
+            let _ = drain_cmdsubst_heredocs(raw, mut pos, mut dline, mut dcol, mut dbuf, mut pending_hd, mut dwarnings)
         } else {
             pos += 1
         }
     }
     (osh.core.ByteStr.from_bytes(raw[start..pos]), false)
+}
+
+/// Returns true if `needle` occurs as a contiguous byte slice in `hay`.
+pub fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > hay.len { return false }
+    let limit = hay.len - needle.len + 1
+    for i in 0..limit {
+        if hay[i] == needle[0] {
+            let ok = true
+            for j in 1..needle.len {
+                if hay[i + j] != needle[j] {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+/// Formats a Bash-compatible heredoc-at-EOF warning (without script prefix or newline).
+pub fn format_heredoc_eof_warning(eof_line: u32, start_line: u32, delim: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.from_str("line ${eof_line}: warning: here-document at line ${start_line} delimited by end-of-file (wanted `")
+    out.push_slice(delim)
+    out.push_str("')")
+    move out
+}
+
+pub struct CmdSubstHereDoc {
+    pub delim: osh.core.ByteStr
+    pub strip_tabs: bool
+    pub start_line: u32
+}
+
+pub fn strip_heredoc_delim(raw: [u8]) -> (osh.core.ByteStr, bool) {
+    let out = osh.core.ByteStr.empty()
+    let quoted = false
+    let i: u64 = 0
+    while i < raw.len {
+        let c = raw[i]
+        if c == '\'' {
+            quoted = true
+            i += 1
+            while i < raw.len && raw[i] != '\'' {
+                out.push_byte(raw[i])
+                i += 1
+            }
+            if i < raw.len { i += 1 }
+        } else if c == '"' {
+            quoted = true
+            i += 1
+            while i < raw.len && raw[i] != '"' {
+                if raw[i] == '\\' && i + 1 < raw.len {
+                    out.push_byte(raw[i + 1])
+                    i += 2
+                } else {
+                    out.push_byte(raw[i])
+                    i += 1
+                }
+            }
+            if i < raw.len { i += 1 }
+        } else if c == '\\' && i + 1 < raw.len {
+            quoted = true
+            out.push_byte(raw[i + 1])
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    (move out, quoted)
+}
+
+pub fn read_heredoc_body(
+    src: [u8],
+    mut pos: u64,
+    mut line: u32,
+    mut col: u32,
+    delim: [u8],
+    strip_tabs: bool,
+    start_line: u32,
+    mut warnings: Vec<osh.core.ByteStr>,
+) -> osh.core.ByteStr fails { ParseError } {
+    let out = osh.core.ByteStr.empty()
+    while pos < src.len {
+        let lstart = pos
+        while pos < src.len && src[pos] != '\n' {
+            pos += 1
+        }
+        let lend = pos
+        let cmp_start = lstart
+        if strip_tabs {
+            while cmp_start < lend && src[cmp_start] == '\t' {
+                cmp_start += 1
+            }
+        }
+        let line_bytes = src[cmp_start..lend]
+        if pos < src.len && src[pos] == '\n' {
+            pos += 1
+            line += 1
+            col = 1
+        }
+        if osh.core.bytes_eq(line_bytes, delim) {
+            return move out
+        }
+        out.push_slice(line_bytes)
+        out.push_byte('\n')
+    }
+    let eof_line = if src.len > 0 && src[src.len - 1] == '\n' && line > start_line {
+        line - 1
+    } else {
+        line
+    }
+    warnings.push(format_heredoc_eof_warning(eof_line, start_line, delim))
+    move out
+}
+
+pub fn try_queue_cmdsubst_heredoc(
+    src: [u8],
+    mut pos: u64,
+    mut line: u32,
+    mut col: u32,
+    mut buf: osh.core.ByteStr,
+    mut pending: Vec<CmdSubstHereDoc>,
+) {
+    if src.len - pos < 2 || src[pos] != '<' || src[pos + 1] != '<' { return }
+    let hd_line = line
+    advance_byte(src, mut pos, mut line, mut col, mut buf)
+    advance_byte(src, mut pos, mut line, mut col, mut buf)
+    if pos < src.len && src[pos] == '<' {
+        advance_byte(src, mut pos, mut line, mut col, mut buf)
+        return
+    }
+    let strip_tabs = false
+    if pos < src.len && src[pos] == '-' {
+        strip_tabs = true
+        advance_byte(src, mut pos, mut line, mut col, mut buf)
+    }
+    while pos < src.len && (src[pos] == ' ' || src[pos] == '\t') {
+        advance_byte(src, mut pos, mut line, mut col, mut buf)
+    }
+    let raw_delim = osh.core.ByteStr.empty()
+    while pos < src.len {
+        let ch = src[pos]
+        if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || is_op_start(ch) { break }
+        if ch == '\\' && src.len - pos >= 2 {
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            raw_delim.push_byte('\\')
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            raw_delim.push_byte(src[pos - 1])
+        } else if ch == '\'' {
+            let dstart = pos
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            while pos < src.len && src[pos] != '\'' { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+            if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+            raw_delim.push_slice(src[dstart..pos])
+        } else if ch == '"' {
+            let dstart = pos
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+            while pos < src.len && src[pos] != '"' {
+                if src[pos] == '\\' && src.len - pos >= 2 { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+                if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+            }
+            if pos < src.len { advance_byte(src, mut pos, mut line, mut col, mut buf) }
+            raw_delim.push_slice(src[dstart..pos])
+        } else {
+            raw_delim.push_byte(ch)
+            advance_byte(src, mut pos, mut line, mut col, mut buf)
+        }
+    }
+    if !raw_delim.is_empty() {
+        let (delim, _) = strip_heredoc_delim(raw_delim.as_slice())
+        if !delim.is_empty() {
+            pending.push(CmdSubstHereDoc { delim: move delim, strip_tabs, start_line: hd_line })
+        }
+    }
+}
+
+pub fn is_delim_before_paren(line_bytes: [u8], delim: [u8]) -> bool {
+    match_delim_before_paren(line_bytes, delim).is_some()
+}
+
+priv fn match_delim_before_paren(line_bytes: [u8], delim: [u8]) -> Option<u64> {
+    if line_bytes.len <= delim.len { return .None }
+    if !osh.core.bytes_eq(line_bytes[0..delim.len], delim) { return .None }
+    let j = delim.len
+    while j < line_bytes.len && (line_bytes[j] == ' ' || line_bytes[j] == '\t') { j += 1 }
+    if j < line_bytes.len && line_bytes[j] == ')' { .Some(j) } else { .None }
+}
+
+pub fn drain_cmdsubst_heredocs(
+    src: [u8],
+    mut pos: u64,
+    mut line: u32,
+    mut col: u32,
+    mut buf: osh.core.ByteStr,
+    mut pending: Vec<CmdSubstHereDoc>,
+    mut warnings: Vec<osh.core.ByteStr>,
+) -> bool {
+    let hds = std.mem.take(mut pending)
+    for hd in hds {
+        let delim = hd.delim.as_slice()
+        let strip_tabs = hd.strip_tabs
+        let matched = false
+        while pos < src.len {
+            let lstart = pos
+            while pos < src.len && src[pos] != '\n' { pos += 1 }
+            let lend = pos
+            let cmp_start = lstart
+            if strip_tabs {
+                while cmp_start < lend && src[cmp_start] == '\t' { cmp_start += 1 }
+            }
+            let cmp = src[cmp_start..lend]
+            if osh.core.bytes_eq(cmp, delim) {
+                buf.push_slice(src[lstart..lend])
+                col += (lend - lstart).to_u32()
+                if pos < src.len && src[pos] == '\n' {
+                    advance_byte(src, mut pos, mut line, mut col, mut buf)
+                }
+                matched = true
+                break
+            }
+            if match_delim_before_paren(cmp, delim) is .Some(paren_off) {
+                warnings.push(format_heredoc_eof_warning(line, hd.start_line, delim))
+                let delim_end = cmp_start + delim.len
+                let paren_pos = cmp_start + paren_off
+                buf.push_slice(src[lstart..delim_end])
+                pos = paren_pos
+                col += (paren_pos - lstart).to_u32()
+                return true
+            }
+            buf.push_slice(src[lstart..lend])
+            col += (lend - lstart).to_u32()
+            if pos < src.len && src[pos] == '\n' {
+                advance_byte(src, mut pos, mut line, mut col, mut buf)
+            }
+        }
+        if !matched {
+            let eof_line = if src.len > 0 && src[src.len - 1] == '\n' && line > hd.start_line {
+                line - 1
+            } else {
+                line
+            }
+            warnings.push(format_heredoc_eof_warning(eof_line, hd.start_line, delim))
+        }
+    }
+    false
+}
+
+priv fn ends_with_word(s: [u8], kw: [u8]) -> bool {
+    if s.len < kw.len { return false }
+    let start = s.len - kw.len
+    if !osh.core.bytes_eq(s[start..s.len], kw) { return false }
+    if start == 0 { return true }
+    let prev = s[start - 1]
+    prev == ' ' || prev == '\t' || prev == ';' || prev == '&' || prev == '|' || prev == '('
+}
+
+priv fn func_line_suppresses_semi(ls: [u8]) -> bool {
+    if ls.len == 0 { return true }
+    if ls[0] == '#' { return true }
+    let last = ls[ls.len - 1]
+    if last == ';' || last == '&' || last == '|' || last == '{' || last == '(' {
+        return true
+    }
+    ends_with_word(ls, "then") || ends_with_word(ls, "do") ||
+    ends_with_word(ls, "else") || ends_with_word(ls, "elif") ||
+    ends_with_word(ls, "in")
+}
+
+/// Formats a captured function compound body to match Bash 5.3 `declare -f`.
+pub fn format_func_body_src(raw: [u8]) -> osh.core.ByteStr {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.len < 2 || trimmed[0] != '{' || trimmed[trimmed.len - 1] != '}' {
+        return osh.core.ByteStr.from_bytes(trimmed)
+    }
+    let inner = trimmed[1..trimmed.len - 1]
+    let lines: Vec<osh.core.ByteStr> = []
+    let pos: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    let cur = osh.core.ByteStr.empty()
+    while pos < inner.len {
+        let ch = inner[pos]
+        if in_sq {
+            cur.push_byte(ch)
+            if ch == '\'' { in_sq = false }
+            pos += 1
+        } else if in_dq {
+            if ch == '\\' && pos + 1 < inner.len {
+                cur.push_byte(ch)
+                cur.push_byte(inner[pos + 1])
+                pos += 2
+            } else {
+                cur.push_byte(ch)
+                if ch == '"' { in_dq = false }
+                pos += 1
+            }
+        } else if ch == '\\' && pos + 1 < inner.len {
+            cur.push_byte(ch)
+            cur.push_byte(inner[pos + 1])
+            pos += 2
+        } else if ch == '\n' {
+            let lt = trim_ascii_ws(cur.as_slice())
+            if lt.len > 0 {
+                lines.push(osh.core.ByteStr.from_bytes(lt))
+            }
+            cur = osh.core.ByteStr.empty()
+            pos += 1
+        } else {
+            if ch == '\'' { in_sq = true }
+            else if ch == '"' { in_dq = true }
+            cur.push_byte(ch)
+            pos += 1
+        }
+    }
+    let lt = trim_ascii_ws(cur.as_slice())
+    if lt.len > 0 {
+        lines.push(osh.core.ByteStr.from_bytes(lt))
+    }
+    let out = osh.core.ByteStr.from_str("{ \n")
+    for i in 0..lines.len() {
+        let ls = lines[i].as_slice()
+        out.push_str("    ")
+        let is_last = i + 1 == lines.len()
+        if is_last && ls.len > 0 && ls[ls.len - 1] == ';' {
+            out.push_slice(trim_ascii_ws(ls[0..ls.len - 1]))
+        } else {
+            out.push_slice(ls)
+            if !is_last && !func_line_suppresses_semi(ls) {
+                out.push_byte(';')
+            }
+        }
+        out.push_byte('\n')
+    }
+    out.push_byte('}')
+    move out
+}
+
+/// Extracts and formats the function body source slice consumed since `body_start`.
+pub fn slice_func_body_src(p: Parser, body_start: u64) -> osh.core.ByteStr {
+    let last_idx = if p.pos > 0 { p.pos - 1 } else { 0 }
+    let body_end = p.tokens[last_idx].span.end.to_u64()
+    if body_start < body_end && body_end <= p.src.len {
+        format_func_body_src(p.src[body_start..body_end])
+    } else {
+        osh.core.ByteStr.empty()
+    }
 }

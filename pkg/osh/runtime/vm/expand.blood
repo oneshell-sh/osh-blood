@@ -138,12 +138,11 @@ priv fn finalize_segs_to_fields(
     st: osh.state.ShellState,
 ) -> Vec<osh.core.ByteStr> needs { osh.sys.FsOps } {
     let fields = split_fields(segs, had_quoted, st)
-    if !(st.core.options.dialect is .Posix) {
+    if !(st.core.options.dialect is .Posix) && st.core.options.braceexpand {
         let braced: Vec<MaskedField> = []
         for f in fields {
             if f.bytes.contains_byte('{') {
-                let items = osh.pattern.expand_braces(f.bytes.as_slice(), f.quoted.view_of())
-                if items.len() > 1 {
+                if osh.pattern.expand_braces_for_word(f.bytes.as_slice(), f.quoted.view_of()) is .Some(items) {
                     for it in items {
                         braced.push(MaskedField { bytes: it.clone(), quoted: [] })
                     }
@@ -219,8 +218,19 @@ pub fn expand_parts(
     mut st: osh.state.ShellState,
     mut segs: Vec<ExpSeg>,
 ) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    expand_parts_split(u, parts, in_dquote, false, mut st, mut segs)
+}
+
+priv fn expand_parts_split(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    in_dquote: bool,
+    split_lit: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     for p in parts {
-        if !expand_one_part(u, p, in_dquote, mut st, mut segs) {
+        if !expand_one_part_split(u, p, in_dquote, split_lit, mut st, mut segs) {
             return false
         }
     }
@@ -234,8 +244,25 @@ priv fn expand_one_part(
     mut st: osh.state.ShellState,
     mut segs: Vec<ExpSeg>,
 ) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    expand_one_part_split(u, p, in_dquote, false, mut st, mut segs)
+}
+
+priv fn expand_one_part_split(
+    u: osh.hir.HirUnit,
+    p: osh.hir.WordPart,
+    in_dquote: bool,
+    split_lit: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     match p {
-        .Literal(b) => push_seg(mut segs, b.clone(), in_dquote),
+        .Literal(b) => {
+            if !in_dquote && split_lit {
+                push_seg_exp(mut segs, b.clone(), false)
+            } else {
+                push_seg(mut segs, b.clone(), in_dquote)
+            }
+        },
         .Quoted(b) => {
             // Keep empty quoted token visible by inserting an empty quoted marker.
             segs.push(ExpSeg { bytes: b.clone(), quoted: true, split: false, field_break: false })
@@ -246,7 +273,7 @@ priv fn expand_one_part(
                 .Param(pe) => is_at_list_param(u, pe),
                 _ => false,
             })
-            if !expand_parts(u, inner, true, mut st, mut segs) { return false }
+            if !expand_parts_split(u, inner, true, false, mut st, mut segs) { return false }
             if segs.len() == before && !is_only_at {
                 segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: true, split: false, field_break: false })
             }
@@ -288,6 +315,14 @@ priv fn expand_one_part(
     true
 }
 
+priv fn report_nounset(name: osh.core.ByteStr, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    osh.sys.write_stderr("${name.to_str_lossy()}: unbound variable\n")
+    st.core.last_status = 127u8
+    if !st.core.options.interactive {
+        st.core.exit_requested = .Some(127u8)
+    }
+}
+
 priv fn expand_param(
     u: osh.hir.HirUnit,
     pe: osh.hir.ParamExpand,
@@ -322,11 +357,7 @@ priv fn expand_param(
                 .Some(v) => push_seg_exp(mut segs, move v, in_dquote),
                 .None => {
                     if st.core.options.nounset {
-                        osh.sys.write_stderr("${pe.name.to_str_lossy()}: unbound variable\n")
-                        st.core.last_status = 127u8
-                        if !st.core.options.interactive {
-                            st.core.exit_requested = .Some(127u8)
-                        }
+                        report_nounset(pe.name, mut st)
                         return false
                     }
                 },
@@ -338,7 +369,16 @@ priv fn expand_param(
                 bs.push_u64(st.core.scopes.current_pos_params().len())
                 push_seg(mut segs, move bs, true)
             } else {
-                let n: u64 = match val_opt { .Some(v) => v.len(), .None => 0 }
+                let n: u64 = match val_opt {
+                    .Some(v) => v.len(),
+                    .None => {
+                        if st.core.options.nounset {
+                            report_nounset(pe.name, mut st)
+                            return false
+                        }
+                        0
+                    },
+                }
                 let bs = osh.core.ByteStr.empty()
                 bs.push_u64(n)
                 push_seg(mut segs, move bs, true)
@@ -352,7 +392,7 @@ priv fn expand_param(
             if use_def {
                 if pe.arg is .Some(aid) {
                     let w = u.words[aid.idx()]
-                    return expand_parts(u, w.parts, in_dquote, mut st, mut segs)
+                    return expand_parts_split(u, w.parts, in_dquote, !in_dquote, mut st, mut segs)
                 }
             } else if val_opt is .Some(v) {
                 push_seg_exp(mut segs, move v, in_dquote)
@@ -403,12 +443,21 @@ priv fn expand_param(
             if has_val {
                 if pe.arg is .Some(aid) {
                     let w = u.words[aid.idx()]
-                    return expand_parts(u, w.parts, in_dquote, mut st, mut segs)
+                    return expand_parts_split(u, w.parts, in_dquote, !in_dquote, mut st, mut segs)
                 }
             }
         },
         .TrimPrefix { longest } => {
-            let val = val_opt ?? osh.core.ByteStr.empty()
+            let val = match val_opt {
+                .Some(v) => v,
+                .None => {
+                    if st.core.options.nounset {
+                        report_nounset(pe.name, mut st)
+                        return false
+                    }
+                    osh.core.ByteStr.empty()
+                },
+            }
             let pat = match pe.arg {
                 .Some(aid) => match compile_pattern_word(u, aid, mut st) { .Some(x) => x, .None => return false },
                 .None => osh.pattern.compile_masked([], []),
@@ -424,7 +473,16 @@ priv fn expand_param(
             }
         },
         .TrimSuffix { longest } => {
-            let val = val_opt ?? osh.core.ByteStr.empty()
+            let val = match val_opt {
+                .Some(v) => v,
+                .None => {
+                    if st.core.options.nounset {
+                        report_nounset(pe.name, mut st)
+                        return false
+                    }
+                    osh.core.ByteStr.empty()
+                },
+            }
             let pat = match pe.arg {
                 .Some(aid) => match compile_pattern_word(u, aid, mut st) { .Some(x) => x, .None => return false },
                 .None => osh.pattern.compile_masked([], []),
@@ -451,7 +509,7 @@ priv fn expand_param(
     true
 }
 
-priv fn lookup_param(mut st: osh.state.ShellState, name: osh.core.ByteStr) -> Option<osh.core.ByteStr> needs { osh.sys.ProcessOps } {
+priv fn lookup_param(mut st: osh.state.ShellState, name: osh.core.ByteStr) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.ProcessOps } {
     if name.eq_str("?") {
         let b = osh.core.ByteStr.empty(); b.push_u64(st.core.last_status.to_u64()); return .Some(move b)
     }
@@ -469,7 +527,10 @@ priv fn lookup_param(mut st: osh.state.ShellState, name: osh.core.ByteStr) -> Op
         return .Some(osh.core.ByteStr.from_str(st.core.options.flag_string()))
     }
     if name.eq_str("0") {
-        return .Some(st.core.arg0.clone())
+        return match st.core.bash_argv0_override {
+            .Some(v) => .Some(v.clone()),
+            .None => .Some(st.core.arg0.clone()),
+        }
     }
     if name.eq_str("*") || name.eq_str("@") {
         let params = st.core.scopes.current_pos_params()
@@ -491,6 +552,9 @@ priv fn lookup_param(mut st: osh.state.ShellState, name: osh.core.ByteStr) -> Op
             }
             return .None
         }
+    }
+    if name.eq_str("GROUPS") {
+        return lookup_groups_first()
     }
     if lookup_dyn_var(mut st, name) is .Some(dv) {
         return .Some(move dv)
@@ -598,6 +662,9 @@ pub fn eval_cmd_subst(
         let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
         let _ = try { osh.sys.FdIo.set_cloexec(1, false)? } catch { _ => () }
         st.core.subshell_depth += 1
+        if !st.core.options.posix && !st.core.shopt.inherit_errexit {
+            st.core.options.errexit = false
+        }
         let rc = eval_script(mut st, src)
         osh.sys.ProcessOps.exit_raw(rc.to_i32())
     }

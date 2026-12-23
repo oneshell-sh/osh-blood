@@ -128,7 +128,115 @@ pub fn close_private_fds(st: osh.state.ShellState) needs { osh.sys.FdIo } {
 
 /// Returns true for Bash noassign dynamic variables (assignments silently ignored).
 pub fn is_noassign_var(name: osh.core.ByteStr) -> bool {
+    if name.len() < 6u64 { return false }
     name.eq_str("GROUPS") || name.eq_str("FUNCNAME") || name.eq_str("BASH_LINENO") || name.eq_str("BASH_SOURCE")
+}
+
+/// Returns true if `name` is a valid Bash alias name.
+pub fn is_valid_alias_name_vm(name: [u8]) -> bool {
+    if name.len == 0u64 { return false }
+    for i in 0..name.len {
+        let b = name[i]
+        if b == '/' || b == '$' || b == '`' || b == '=' || b == '\'' || b == '"' ||
+           b == '\\' || b == ' ' || b == '\t' || b == '\n' || b == '\r' ||
+           b == '|' || b == '&' || b == ';' || b == '(' || b == ')' ||
+           b == '<' || b == '>' {
+            return false
+        }
+    }
+    true
+}
+
+/// Handles `BASH_ALIASES[key]=value` assignments, validating alias names.
+pub fn exec_bash_aliases_assign(
+    u: osh.hir.HirUnit,
+    sub_wid: osh.hir.WordId,
+    val_wid: osh.hir.WordId,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let sub = expand_word_scalar(u, sub_wid, mut st) ?? return false
+    let val = expand_assign_value(u, val_wid, mut st) ?? return false
+    if !is_valid_alias_name_vm(sub.as_slice()) {
+        osh.sys.write_stderr("${diag_line_prefix(st)}`${sub.to_str_lossy()}': invalid alias name\n")
+        st.core.last_status = 1u8
+        return false
+    }
+    st.core.aliases.insert(move sub, move val)
+    true
+}
+
+/// Executes `command -v` (`long_print == false`) or `command -V` (`long_print == true`).
+pub fn exec_command_print(
+    long_print: bool,
+    cargv: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+    udp: bool,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let alias_active = st.core.options.interactive || st.core.shopt.expand_aliases
+    let found_any = false
+    for cname in cargv {
+        let cstr = cname.to_str_lossy()
+        let found = false
+        if alias_active {
+            if st.core.aliases.get_view(cname) is .Some(aval) {
+                found = true
+                if long_print {
+                    osh.sys.write_stdout("${cstr} is aliased to `${aval.to_str_lossy()}'\n")
+                } else {
+                    osh.sys.write_stdout("alias ${cstr}=${osh.core.posix_quote(aval.as_slice()).to_str_lossy()}\n")
+                }
+            }
+        }
+        if !found && is_shell_keyword(cstr) {
+            found = true
+            if long_print {
+                osh.sys.write_stdout("${cstr} is a shell keyword\n")
+            } else {
+                osh.sys.write_stdout("${cstr}\n")
+            }
+        }
+        if !found && st.core.functions.get_view(cname) is .Some(fe) {
+            found = true
+            if long_print {
+                if !fe.body_src.is_empty() {
+                    osh.sys.write_stdout("${cstr} is a function\n${cstr} () \n${fe.body_src.to_str_lossy()}\n")
+                } else {
+                    osh.sys.write_stdout("${cstr} is a function\n${cstr} () \n{\n    ...\n}\n")
+                }
+            } else {
+                osh.sys.write_stdout("${cstr}\n")
+            }
+        }
+        if !found && osh.builtins.lookup_builtin(cname.as_slice()) is .Some(bk) {
+            found = true
+            if long_print {
+                if st.core.options.posix && osh.builtins.is_special_builtin(bk) {
+                    osh.sys.write_stdout("${cstr} is a special shell builtin\n")
+                } else {
+                    osh.sys.write_stdout("${cstr} is a shell builtin\n")
+                }
+            } else {
+                osh.sys.write_stdout("${cstr}\n")
+            }
+        }
+        if !found {
+            if find_in_path(cname.as_slice(), st, udp) is .Some(p) {
+                found = true
+                if long_print {
+                    osh.sys.write_stdout("${cstr} is ${p.to_str_lossy()}\n")
+                } else {
+                    p.push_byte('\n')
+                    let _ = try { osh.sys.write_all(1, p.as_slice())? } catch { _ => () }
+                }
+            }
+        }
+        if found {
+            found_any = true
+        } else if long_print {
+            osh.sys.write_stderr("${diag_line_prefix(st)}command: ${cstr}: not found\n")
+        }
+    }
+    if found_any { 0u8 } else { 127u8 }
 }
 
 /// Executes the `type [-afptP] name [name ...]` builtin.
@@ -194,21 +302,29 @@ pub fn exec_type_builtin(
             }
             if !flag_all { stop = true }
         }
-        if !stop && !flag_force_path && !flag_nofunc && st.core.functions.contains(cname) {
+        if !stop && !flag_force_path && !flag_nofunc && st.core.functions.get_view(cname) is .Some(fe) {
             found = true
             if flag_type {
                 osh.sys.write_stdout("function\n")
             } else if !flag_path {
-                osh.sys.write_stdout("${cstr} is a function\n${cstr} () \n{\n    ...\n}\n")
+                if !fe.body_src.is_empty() {
+                    osh.sys.write_stdout("${cstr} is a function\n${cstr} () \n${fe.body_src.to_str_lossy()}\n")
+                } else {
+                    osh.sys.write_stdout("${cstr} is a function\n${cstr} () \n{\n    ...\n}\n")
+                }
             }
             if !flag_all { stop = true }
         }
-        if !stop && !flag_force_path && osh.builtins.lookup_builtin(cname.as_slice()).is_some() {
+        if !stop && !flag_force_path && osh.builtins.lookup_builtin(cname.as_slice()) is .Some(bk) {
             found = true
             if flag_type {
                 osh.sys.write_stdout("builtin\n")
             } else if !flag_path {
-                osh.sys.write_stdout("${cstr} is a shell builtin\n")
+                if st.core.options.posix && osh.builtins.is_special_builtin(bk) {
+                    osh.sys.write_stdout("${cstr} is a special shell builtin\n")
+                } else {
+                    osh.sys.write_stdout("${cstr} is a shell builtin\n")
+                }
             }
             if !flag_all { stop = true }
         }
@@ -385,4 +501,138 @@ pub fn eval_debug_trap_script(
         },
         _ => st.core.last_status,
     }
+}
+
+priv fn alias_bytes_starts(hay: [u8], needle: [u8]) -> bool {
+    if needle.len > hay.len { return false }
+    for i in 0..needle.len { if hay[i] != needle[i] { return false } }
+    true
+}
+
+priv fn alias_bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 || needle.len > hay.len { return false }
+    let limit = hay.len - needle.len + 1
+    for i in 0..limit {
+        if hay[i] == needle[0] && alias_bytes_starts(hay[i..hay.len], needle) { return true }
+    }
+    false
+}
+
+priv fn alias_is_blank_or_comment(src: [u8]) -> bool {
+    let i: u64 = 0
+    while i < src.len {
+        let b = src[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { i += 1; continue }
+        if b == '#' { while i < src.len && src[i] != '\n' { i += 1 }; continue }
+        return false
+    }
+    true
+}
+
+priv fn alias_ends_with_line_cont(src: [u8]) -> bool {
+    if src.len == 0 { return false }
+    let end = if src[src.len - 1] == '\n' { src.len - 1 } else { src.len }
+    let bs: u64 = 0
+    while end > bs && src[end - 1 - bs] == '\\' { bs += 1 }
+    (bs % 2u64) == 1u64
+}
+
+priv fn alias_is_incomplete_err(msg: str) -> bool {
+    let mb: [u8] = msg
+    alias_bytes_starts(mb, "unterminated ") || alias_bytes_starts(mb, "expected '")
+        || alias_bytes_starts(mb, "expected pattern") || osh.core.bytes_eq(mb, "unexpected token ''")
+}
+
+priv fn alias_run_unit(mut unit: osh.hir.HirUnit, mut st: osh.state.ShellState, delta: u32) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if delta > 0u32 {
+        for i in 0..unit.stmts.len() {
+            match osh.hir.clone_stmt(unit.stmts[i]) {
+                .Simple { assigns, words, redirs, line } if line > 0u32 => {
+                    unit.stmts[i] = .Simple { assigns, words, redirs, line: line + delta }
+                },
+                .ArithCmd { expr, redirs, line } if line > 0u32 => {
+                    unit.stmts[i] = .ArithCmd { expr, redirs, line: line + delta }
+                },
+                _ => (),
+            }
+        }
+    }
+    if st.core.options.noexec { return 0u8 }
+    let chunk = compile_hir(unit, unit.root)
+    match exec_bytecode(unit, chunk, mut st) {
+        .Some(.Exit(c)) => { st.core.exit_requested = .Some(c); st.core.last_status = c; c },
+        .Some(.Return(c)) => { st.core.last_status = c; c },
+        _ => st.core.last_status,
+    }
+}
+
+/// Evaluates `src`, switching to line-by-line parsing when `src` contains `alias` and newlines
+/// so `shopt -s expand_aliases` / `alias foo=...` take effect on subsequent lines.
+pub fn eval_script_smart(
+    mut st: osh.state.ShellState,
+    src: [u8],
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if !alias_bytes_contains(src, "\n") || (!alias_bytes_contains(src, "alias") && !(st.core.aliases.len() > 0 && (st.core.options.interactive || st.core.shopt.expand_aliases))) {
+        let expanded = expand_aliases_in_source(src, st)
+        let unit = try { osh.parse.parse_script(expanded.as_slice())? } catch {
+            osh.parse.ParseError { diag } => {
+                osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
+                st.core.last_status = 2u8
+                return 2u8
+            },
+        }
+        return alias_run_unit(mut unit, mut st, 0u32)
+    }
+    let rc: u8 = 0u8
+    let buf = osh.core.ByteStr.empty()
+    let pos: u64 = 0u64
+    let cur_line: u32 = 1u32
+    let start_line: u32 = 1u32
+    while pos < src.len {
+        let ls = pos
+        while pos < src.len && src[pos] != '\n' { pos += 1u64 }
+        let le = pos
+        if pos < src.len && src[pos] == '\n' { pos += 1u64 }
+        if buf.is_empty() { start_line = cur_line }
+        cur_line += 1u32
+        buf.push_slice(src[ls..le])
+        buf.push_byte('\n')
+        let bs = buf.as_slice()
+        if alias_is_blank_or_comment(bs) { buf = osh.core.ByteStr.empty(); continue }
+        if alias_ends_with_line_cont(bs) || alias_has_open_heredoc(bs) { continue }
+        let expanded = expand_aliases_in_source(bs, st)
+        let ebs = expanded.as_slice()
+        if alias_ends_with_line_cont(ebs) || alias_has_open_heredoc(ebs) { continue }
+        match try { osh.parse.parse_script(ebs)? } {
+            .Ok(unit) => {
+                st.core.cur_line = start_line
+                rc = alias_run_unit(mut unit, mut st, if start_line > 1u32 { start_line - 1u32 } else { 0u32 })
+                buf = osh.core.ByteStr.empty()
+                if st.core.exit_requested is .Some(ec) { return ec }
+            },
+            .Err(osh.parse.ParseError { diag }) => {
+                if alias_is_incomplete_err(diag.msg) { continue }
+                osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
+                st.core.last_status = 2u8
+                rc = 2u8
+                buf = osh.core.ByteStr.empty()
+                if st.core.options.posix { return 2u8 }
+            },
+        }
+    }
+    if !buf.is_empty() && st.core.exit_requested.is_none() && !alias_is_blank_or_comment(buf.as_slice()) {
+        let expanded = expand_aliases_in_source(buf.as_slice(), st)
+        match try { osh.parse.parse_script(expanded.as_slice())? } {
+            .Ok(unit) => {
+                st.core.cur_line = start_line
+                rc = alias_run_unit(mut unit, mut st, if start_line > 1u32 { start_line - 1u32 } else { 0u32 })
+            },
+            .Err(osh.parse.ParseError { diag }) => {
+                osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
+                st.core.last_status = 2u8
+                rc = 2u8
+            },
+        }
+    }
+    rc
 }
