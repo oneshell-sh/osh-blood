@@ -224,12 +224,28 @@ priv fn try_eval_zsh_arith_special_disp(
     raw: [u8],
     mut st: osh.state.ShellState,
 ) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } fails { ArithErr } {
-    if parse_zsh_arith_output_base(raw).is_some() { return .None }
+    if parse_zsh_arith_output_base(raw) is .Some(ob) {
+        if ob.group_size > 0u64 && ob.radix == 10i64 {
+            let expr = raw[ob.rest_start..raw.len]
+            if zsh_arith_is_float_expr(expr, st) || zsh_arith_has_sci_lit(expr) {
+                let v = eval_zsh_arith_f64_io(expr, mut st)?
+                return .Some(zsh_format_grouped_float(v, ob.group_size))
+            }
+        }
+        return .None
+    }
     let lo: u64 = 0u64
     let hi = raw.len
     while lo < hi && (raw[lo] == ' ' || raw[lo] == '\t' || raw[lo] == '\n') { lo += 1u64 }
     while hi > lo && (raw[hi - 1u64] == ' ' || raw[hi - 1u64] == '\t' || raw[hi - 1u64] == '\n') { hi -= 1u64 }
     let s = raw[lo..hi]
+    if st.session.zsh.get_opt("octalzeroes") && (zsh_arith_is_float_expr(s, st) || zsh_arith_has_sci_lit(s)) {
+        let rw = zsh_rewrite_octal_lits(s)
+        if !osh.core.bytes_eq(rw.as_slice(), s) {
+            let v = eval_zsh_arith_f64_io(rw.as_slice(), mut st)?
+            return .Some(format_zsh_arith_float_display(v))
+        }
+    }
     // Nested `$(( $((expr)) ))` -> evaluate inner arithmetic directly so `Inf`/`NaN` stay intact.
     if s.len >= 5u64 && s[0] == '$' && s[1] == '(' && s[2] == '(' && s[s.len - 2u64] == ')' && s[s.len - 1u64] == ')' {
         let d: i32 = 2
@@ -566,4 +582,75 @@ pub fn resolve_zsh_splice_bound(
         }
     }
     eval_cond_int(part, mut st)
+}
+
+/// Inserts `_` digit-group separators into integer digits (right-to-left) after an optional sign/prefix.
+pub fn zsh_insert_group_underscores(raw: [u8], group: u64) -> osh.core.ByteStr {
+    if group == 0u64 { return osh.core.ByteStr.from_bytes(raw) }
+    let pfx_end: u64 = 0u64
+    if pfx_end < raw.len && raw[pfx_end] == '-' { pfx_end += 1u64 }
+    if pfx_end + 1u64 < raw.len && raw[pfx_end] == '0' && (raw[pfx_end + 1u64] == 'x' || raw[pfx_end + 1u64] == 'X') {
+        pfx_end += 2u64
+    } else {
+        let h = pfx_end
+        while h < raw.len && raw[h] >= '0' && raw[h] <= '9' { h += 1u64 }
+        if h < raw.len && raw[h] == '#' { pfx_end = h + 1u64 }
+    }
+    let digits = raw[pfx_end..raw.len]
+    if digits.len <= group { return osh.core.ByteStr.from_bytes(raw) }
+    let out = osh.core.ByteStr.from_bytes(raw[0u64..pfx_end])
+    for i in 0u64..digits.len {
+        let rem = digits.len - i
+        if i > 0u64 && (rem % group) == 0u64 { out.push_byte('_') }
+        out.push_byte(digits[i])
+    }
+    move out
+}
+
+/// Formats a float with `_` grouping in both integer (right-to-left) and fractional (left-to-right) parts.
+pub fn zsh_format_grouped_float(v: f64, group: u64) -> osh.core.ByteStr {
+    let base = format_zsh_f64_for_var(v, false)
+    let bs = base.as_slice()
+    if group == 0u64 || v != v || (v - v) != 0.0 { return move base }
+    match base.find_byte('.', 0u64) {
+        .None => zsh_insert_group_underscores(bs, group),
+        .Some(dot) => {
+            let out = zsh_insert_group_underscores(bs[0u64..dot], group)
+            out.push_byte('.')
+            let frac = bs[dot + 1u64..bs.len]
+            for i in 0u64..frac.len {
+                if i > 0u64 && (i % group) == 0u64 { out.push_byte('_') }
+                out.push_byte(frac[i])
+            }
+            move out
+        },
+    }
+}
+
+/// Rewrites integer octal literals (`077`) to decimal (`63`) under Zsh `OCTAL_ZEROES` for `f64` eval.
+pub fn zsh_rewrite_octal_lits(raw: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == '0' && (i == 0u64 || !osh.core.is_name_cont(raw[i - 1u64])) {
+            let j = i + 1u64
+            let is_oct = j < raw.len && raw[j] >= '0' && raw[j] <= '7'
+            if is_oct {
+                let acc: i64 = 0i64
+                while j < raw.len && raw[j] >= '0' && raw[j] <= '7' {
+                    acc = acc * 8i64 + (raw[j] - '0').to_i64()
+                    j += 1u64
+                }
+                let ok_end = j >= raw.len || (raw[j] != '.' && raw[j] != 'e' && raw[j] != 'E' && raw[j] != '8' && raw[j] != '9' && !osh.core.is_name_cont(raw[j]))
+                if ok_end {
+                    out.push_i64(acc)
+                    i = j
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    move out
 }

@@ -719,6 +719,25 @@ int32_t osh_sys_signal_install(int32_t sig, int32_t action) {
     return 0;
 }
 
+int32_t osh_sys_sig_disposition(int32_t sig, int32_t *out_disp) {
+    if (out_disp == NULL) return EINVAL;
+    *out_disp = 0;
+    if (sig < 1 || sig > 63) return EINVAL;
+    struct sigaction old;
+    memset(&old, 0, sizeof(old));
+    if (sigaction(sig, NULL, &old) < 0) return errno;
+    if ((old.sa_flags & SA_SIGINFO) != 0) {
+        *out_disp = 2;
+    } else if (old.sa_handler == SIG_DFL) {
+        *out_disp = 0;
+    } else if (old.sa_handler == SIG_IGN) {
+        *out_disp = 1;
+    } else {
+        *out_disp = 2;
+    }
+    return 0;
+}
+
 uint64_t osh_sys_signal_take_pending(void) {
     return atomic_exchange_explicit(&g_pending_signals, 0, memory_order_acq_rel);
 }

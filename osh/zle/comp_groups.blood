@@ -1,0 +1,338 @@
+namespace osh.zle
+
+/// Completion candidate paired with a human-readable description (`_describe`).
+pub struct DescribedCompItem {
+    pub item: CompMenuItem
+    pub desc: osh.core.ByteStr
+}
+
+/// Logical completion group with description header and per-item descriptions.
+pub struct DescribedCompGroup {
+    pub name: osh.core.ByteStr
+    pub description: osh.core.ByteStr
+    pub separator: osh.core.ByteStr
+    pub items: Vec<DescribedCompItem>
+}
+
+priv fn cg_push_u64(mut out: osh.core.ByteStr, val: u64) {
+    if val == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let digits: Vec<u8> = []
+    let n = val
+    while n > 0u64 {
+        digits.push(((n % 10u64) + 48u64).to_u8())
+        n /= 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn cg_find_selected_sgr(rules: Vec<ListColorRule>) -> Option<osh.core.ByteStr> {
+    for r in rules {
+        if r.kind is .Selected {
+            return .Some(r.sgr.clone())
+        }
+    }
+    .None
+}
+
+priv fn cg_truncate_plain(bs: [u8], max_cols: u64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let used = 0u64
+    let i = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if is_utf8_cont(b) {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            if used >= max_cols { break }
+            out.push_byte(b)
+            used += 1u64
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Parses `ZLS_COLORS` when non-empty, otherwise falls back to `LS_COLORS`.
+pub fn list_colors_from_env(zls_colors: [u8], ls_colors: [u8]) -> Vec<ListColorRule> {
+    if zls_colors.len > 0u64 {
+        return parse_list_colors(zls_colors)
+    }
+    parse_list_colors(ls_colors)
+}
+
+/// Styles one completion label honoring `ma=`/`so=` selection rules in `list-colors`,
+/// falling back to `\x1b[7m...\x1b[0m` reverse video when selected.
+pub fn format_selected_item_styled(
+    disp: [u8],
+    is_sel: bool,
+    rules: Vec<ListColorRule>,
+    item: CompMenuItem,
+) -> osh.core.ByteStr {
+    if is_sel {
+        if cg_find_selected_sgr(rules) is .Some(ma_code) {
+            if !ma_code.is_empty() {
+                let out = osh.core.ByteStr.from_str("\x1b[")
+                out.push_other(ma_code)
+                out.push_byte('m')
+                out.push_slice(disp)
+                out.push_str("\x1b[0m")
+                return out
+            }
+        }
+        return format_colored_item(disp, true, .None)
+    }
+    let sgr = resolve_item_sgr(rules, item)
+    format_colored_item(disp, false, sgr)
+}
+
+/// Formats one aligned `_describe` row: `<styled_label><padding><separator><desc>`,
+/// clamped to `term_cols` visible columns with zero full-screen clear escapes.
+pub fn format_described_item_row(
+    entry: DescribedCompItem,
+    is_sel: bool,
+    label_width: u64,
+    separator: [u8],
+    rules: Vec<ListColorRule>,
+    term_cols: u64,
+) -> osh.core.ByteStr {
+    let max_cols = if term_cols == 0u64 { 80u64 } else { term_cols }
+    let raw_disp = if !entry.item.display.is_empty() {
+        entry.item.display.as_slice()
+    } else {
+        entry.item.insertion.as_slice()
+    }
+    let styled = format_selected_item_styled(raw_disp, is_sel, rules, entry.item)
+    let vis = visible_width(raw_disp)
+    let out = styled
+    if entry.desc.is_empty() {
+        return out
+    }
+    let target_w = if label_width > vis { label_width } else { vis }
+    let pad = target_w - vis
+    let used = vis
+    let p = 0u64
+    while p < pad && used < max_cols {
+        out.push_byte(' ')
+        used += 1u64
+        p += 1u64
+    }
+    if used >= max_cols {
+        return out
+    }
+    let sep = if separator.len == 0u64 {
+        osh.core.ByteStr.from_str(" -- ")
+    } else {
+        osh.core.ByteStr.from_bytes(separator)
+    }
+    let sep_vis = visible_width(sep.as_slice())
+    if used + sep_vis >= max_cols {
+        return out
+    }
+    out.push_other(sep)
+    used += sep_vis
+    let avail = max_cols - used
+    let desc_bs = entry.desc.as_slice()
+    if visible_width(desc_bs) <= avail {
+        out.push_slice(desc_bs)
+    } else {
+        out.push_other(cg_truncate_plain(desc_bs, avail))
+    }
+    out
+}
+
+priv fn cg_max_label_width(items: Vec<DescribedCompItem>) -> u64 {
+    let max_w = 0u64
+    for it in items {
+        let disp = if !it.item.display.is_empty() {
+            it.item.display.as_slice()
+        } else {
+            it.item.insertion.as_slice()
+        }
+        let w = visible_width(disp)
+        if w > max_w { max_w = w }
+    }
+    max_w
+}
+
+/// Renders one `DescribedCompGroup` inline with optional header, aligned descriptions,
+/// and a `max_rows` cap (emits `... (N more)` when truncated).
+pub fn layout_described_group(
+    group: DescribedCompGroup,
+    active_idx: Option<u64>,
+    header_tpl: [u8],
+    rules: Vec<ListColorRule>,
+    term_cols: u64,
+    max_rows: u64,
+) -> Vec<osh.core.ByteStr> {
+    let rows: Vec<osh.core.ByteStr> = []
+    let cap = if max_rows == 0u64 { 24u64 } else { max_rows }
+    let hdr_text = if !group.description.is_empty() {
+        group.description.as_slice()
+    } else {
+        group.name.as_slice()
+    }
+    if hdr_text.len > 0u64 && rows.len() < cap {
+        rows.push(format_group_header(hdr_text, header_tpl, rules))
+    }
+    let label_w = cg_max_label_width(group.items)
+    let total = group.items.len()
+    let i = 0u64
+    while i < total {
+        if rows.len() >= cap {
+            break
+        }
+        let remaining = total - i
+        if rows.len() + 1u64 == cap && remaining > 1u64 {
+            let notice = osh.core.ByteStr.from_str("... (")
+            cg_push_u64(mut notice, remaining)
+            notice.push_str(" more)")
+            rows.push(move notice)
+            break
+        }
+        let is_sel = match active_idx {
+            .Some(idx) => idx == i,
+            .None => false,
+        }
+        let entry = DescribedCompItem {
+            item: CompMenuItem {
+                insertion: group.items[i].item.insertion.clone(),
+                display: group.items[i].item.display.clone(),
+                is_dir: group.items[i].item.is_dir,
+                no_space: group.items[i].item.no_space,
+            },
+            desc: group.items[i].desc.clone(),
+        }
+        rows.push(format_described_item_row(
+            entry,
+            is_sel,
+            label_w,
+            group.separator.as_slice(),
+            rules,
+            term_cols,
+        ))
+        i += 1u64
+    }
+    rows
+}
+
+priv fn cg_order_group_indices(
+    groups: Vec<DescribedCompGroup>,
+    group_order: Vec<osh.core.ByteStr>,
+) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let used: Vec<bool> = []
+    let gi = 0u64
+    while gi < groups.len() {
+        used.push(false)
+        gi += 1u64
+    }
+    for want in group_order {
+        let i = 0u64
+        while i < groups.len() {
+            if !used[i] && groups[i].name == want {
+                used[i] = true
+                order.push(i)
+            }
+            i += 1u64
+        }
+    }
+    let j = 0u64
+    while j < groups.len() {
+        if !used[j] {
+            order.push(j)
+        }
+        j += 1u64
+    }
+    order
+}
+
+/// Renders multiple `DescribedCompGroup`s ordered by Zsh `group-order`, tracking a single
+/// flat active selection index and honoring `max_rows` strictly inline.
+pub fn layout_grouped_descriptions(
+    groups: Vec<DescribedCompGroup>,
+    group_order: Vec<osh.core.ByteStr>,
+    active_flat_idx: Option<u64>,
+    header_tpl: [u8],
+    rules: Vec<ListColorRule>,
+    term_cols: u64,
+    max_rows: u64,
+) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    let cap = if max_rows == 0u64 { 24u64 } else { max_rows }
+    let order = cg_order_group_indices(groups, group_order)
+    let flat_base = 0u64
+    for gidx in order {
+        if out.len() >= cap {
+            break
+        }
+        let g = DescribedCompGroup {
+            name: groups[gidx].name.clone(),
+            description: groups[gidx].description.clone(),
+            separator: groups[gidx].separator.clone(),
+            items: [],
+        }
+        let glen = groups[gidx].items.len()
+        for it in groups[gidx].items {
+            g.items.push(DescribedCompItem {
+                item: CompMenuItem {
+                    insertion: it.item.insertion.clone(),
+                    display: it.item.display.clone(),
+                    is_dir: it.item.is_dir,
+                    no_space: it.item.no_space,
+                },
+                desc: it.desc.clone(),
+            })
+        }
+        let local_sel: Option<u64> = match active_flat_idx {
+            .Some(fi) => {
+                if fi >= flat_base && fi < flat_base + glen {
+                    .Some(fi - flat_base)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+        let rem_rows = cap - out.len()
+        let grows = layout_described_group(g, local_sel, header_tpl, rules, term_cols, rem_rows)
+        for r in grows {
+            out.push(r.clone())
+        }
+        flat_base += glen
+    }
+    out
+}
+
+/// Converts described completion groups into `CompMenuGroup`s for `CompMenu.open_groups`.
+pub fn group_items_to_menu_groups(groups: Vec<DescribedCompGroup>) -> Vec<CompMenuGroup> {
+    let out: Vec<CompMenuGroup> = []
+    for g in groups {
+        let items: Vec<CompMenuItem> = []
+        let has_desc = false
+        for it in g.items {
+            if !it.desc.is_empty() { has_desc = true }
+            items.push(CompMenuItem {
+                insertion: it.item.insertion.clone(),
+                display: it.item.display.clone(),
+                is_dir: it.item.is_dir,
+                no_space: it.item.no_space,
+            })
+        }
+        let hdr = if !g.description.is_empty() { g.description.clone() } else { g.name.clone() }
+        out.push(CompMenuGroup {
+            header: hdr,
+            message: osh.core.ByteStr.empty(),
+            one_per_line: has_desc,
+            items: move items,
+        })
+    }
+    out
+}

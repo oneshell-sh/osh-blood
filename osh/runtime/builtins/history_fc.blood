@@ -1,0 +1,341 @@
+namespace osh.builtins
+
+priv const FC_USAGE: str = "fc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]\n"
+
+priv fn find_hist_prefix(spec: [u8], hist: Vec<osh.core.ByteStr>) -> Option<u64> {
+    let i = hist.len()
+    while i > 0u64 {
+        i -= 1u64
+        if hist[i].starts_with_bytes(spec) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn resolve_fc_idx_exact(spec: [u8], hist: Vec<osh.core.ByteStr>, base: u64) -> Option<u64> {
+    if parse_hist_i64(spec) is .Some(n) {
+        return resolve_hist_pos(n, hist.len(), base)
+    }
+    find_hist_prefix(spec, hist)
+}
+
+priv fn resolve_fc_idx_clamp(spec: [u8], hist: Vec<osh.core.ByteStr>, base: u64) -> Option<u64> {
+    let hlen = hist.len()
+    if hlen == 0u64 { return .None }
+    if parse_hist_i64(spec) is .Some(n) {
+        if n == 0i64 { return .Some(hlen - 1u64) }
+        let idx: i64 = if n > 0i64 {
+            n - base.to_i64()
+        } else {
+            hlen.to_i64() + n
+        }
+        if idx < 0i64 { return .Some(0u64) }
+        if idx >= hlen.to_i64() { return .Some(hlen - 1u64) }
+        return .Some(idx.to_u64())
+    }
+    find_hist_prefix(spec, hist)
+}
+
+priv fn replace_all_bytes(src: [u8], pat: [u8], rep: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    if pat.len == 0 {
+        out.push_slice(src)
+        return out
+    }
+    let i: u64 = 0u64
+    while i < src.len {
+        let matched = false
+        if i + pat.len <= src.len {
+            matched = true
+            let k: u64 = 0u64
+            while k < pat.len {
+                if src[i + k] != pat[k] { matched = false; break }
+                k += 1u64
+            }
+        }
+        if matched {
+            out.push_slice(rep)
+            i += pat.len
+        } else {
+            out.push_byte(src[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn pop_invoking_fc_entry(mut st: osh.state.ShellState) {
+    if !st.core.options.history { return }
+    let hlen = st.session.history.len()
+    if hlen == 0u64 { return }
+    let last = st.session.history[hlen - 1u64].as_slice()
+    let s: u64 = 0u64
+    while s < last.len && (last[s] == ' ' || last[s] == '\t') { s += 1u64 }
+    let e = s
+    while e < last.len && last[e] != ' ' && last[e] != '\t' && last[e] != ';' { e += 1u64 }
+    if e == s { return }
+    let w = osh.core.ByteStr.from_bytes(last[s..e])
+    let is_fc = w.eq_str("fc")
+    if !is_fc {
+        if st.core.aliases.get_view(w) is .Some(av) {
+            let ab = av.as_slice()
+            let j: u64 = 0u64
+            while j < ab.len && (ab[j] == ' ' || ab[j] == '\t') { j += 1u64 }
+            if j + 2u64 <= ab.len && ab[j] == 'f' && ab[j + 1u64] == 'c'
+                && (j + 2u64 == ab.len || ab[j + 2u64] == ' ' || ab[j + 2u64] == '\t') {
+                is_fc = true
+            }
+        }
+    }
+    if is_fc {
+        let _ = try { st.session.history.pop()? }
+        if st.session.history_file_count > st.session.history.len() {
+            st.session.history_file_count = st.session.history.len()
+        }
+    }
+}
+
+priv fn fc_list(
+    args: Vec<osh.core.ByteStr>,
+    idx: u64,
+    no_nums: bool,
+    reverse: bool,
+    mut st: osh.state.ShellState,
+) -> BuiltinOutcome needs { osh.sys.FdIo } {
+    pop_invoking_fc_entry(mut st)
+    let hlen = st.session.history.len()
+    if hlen == 0u64 {
+        if st.core.options.dialect == .Zsh && idx < args.len() {
+            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:fc:${st.core.cur_line}: event not found: ${args[idx].to_str_lossy()}\n")
+            return .Done(1u8)
+        }
+        return .Done(0u8)
+    }
+    let base = st.session.history_base
+    let first_idx: u64 = if hlen > 16u64 { hlen - 16u64 } else { 0u64 }
+    let last_idx: u64 = hlen - 1u64
+    if idx < args.len() {
+        first_idx = match resolve_fc_idx_clamp(args[idx].as_slice(), st.session.history, base) {
+            .Some(v) => v,
+            .None => {
+                osh.sys.write_stderr("${hist_err_pfx(st)}fc: no command found\n")
+                return .Done(1u8)
+            },
+        }
+        if idx + 1u64 < args.len() {
+            last_idx = match resolve_fc_idx_clamp(args[idx + 1u64].as_slice(), st.session.history, base) {
+                .Some(v) => v,
+                .None => {
+                    osh.sys.write_stderr("${hist_err_pfx(st)}fc: no command found\n")
+                    return .Done(1u8)
+                },
+            }
+        }
+    }
+    let lo = if first_idx <= last_idx { first_idx } else { last_idx }
+    let hi = if first_idx <= last_idx { last_idx } else { first_idx }
+    let rev = reverse != (first_idx > last_idx)
+    let out = osh.core.ByteStr.empty()
+    let count = hi - lo + 1u64
+    let step: u64 = 0u64
+    while step < count {
+        let i = if rev { hi - step } else { lo + step }
+        if !no_nums {
+            out.push_u64(base + i)
+        }
+        out.push_str("\t ")
+        out.push_other(st.session.history[i])
+        out.push_byte('\n')
+        step += 1u64
+    }
+    let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return .Done(1u8) }
+    .Done(0u8)
+}
+
+priv fn fc_subst(
+    args: Vec<osh.core.ByteStr>,
+    idx_in: u64,
+    mut st: osh.state.ShellState,
+) -> BuiltinOutcome needs { osh.sys.FdIo } {
+    pop_invoking_fc_entry(mut st)
+    let idx = idx_in
+    let pats: Vec<osh.core.ByteStr> = []
+    let reps: Vec<osh.core.ByteStr> = []
+    while idx < args.len() {
+        let a = args[idx]
+        if a.find_byte('=', 0) is .Some(eq) {
+            pats.push(a.slice(0u64, eq))
+            reps.push(a.slice(eq + 1u64, a.len()))
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+    let hlen = st.session.history.len()
+    if hlen == 0u64 {
+        osh.sys.write_stderr("${hist_err_pfx(st)}fc: no command found\n")
+        return .Done(1u8)
+    }
+    let target_idx = if idx < args.len() {
+        let sp = args[idx].as_slice()
+        if sp.len >= 2u64 && sp[0] == '-' && sp[1] == '0' && parse_hist_i64(sp) is .Some(0i64) {
+            osh.sys.write_stderr("${hist_err_pfx(st)}fc: no command found\n")
+            return .Done(1u8)
+        }
+        match resolve_fc_idx_clamp(sp, st.session.history, st.session.history_base) {
+            .Some(v) => v,
+            .None => {
+                osh.sys.write_stderr("${hist_err_pfx(st)}fc: no command found\n")
+                return .Done(1u8)
+            },
+        }
+    } else {
+        hlen - 1u64
+    }
+    let cmd = st.session.history[target_idx].clone()
+    let si: u64 = 0u64
+    while si < pats.len() {
+        cmd = replace_all_bytes(cmd.as_slice(), pats[si].as_slice(), reps[si].as_slice())
+        si += 1u64
+    }
+    let echoed = cmd.clone()
+    echoed.push_byte('\n')
+    let _ = try { osh.sys.write_all(2, echoed.as_slice())? } catch { _ => () }
+    st.session.history.push(cmd.clone())
+    .NeedEval(move cmd)
+}
+
+priv fn fc_edit_identity(
+    args: Vec<osh.core.ByteStr>,
+    idx: u64,
+    echo_stdout: bool,
+    mut st: osh.state.ShellState,
+) -> BuiltinOutcome needs { osh.sys.FdIo } {
+    pop_invoking_fc_entry(mut st)
+    let hlen = st.session.history.len()
+    if hlen == 0u64 {
+        osh.sys.write_stderr("${hist_err_pfx(st)}fc: no command found\n")
+        return .Done(1u8)
+    }
+    let base = st.session.history_base
+    let first_idx = hlen - 1u64
+    let last_idx = hlen - 1u64
+    if idx < args.len() {
+        first_idx = match resolve_fc_idx_clamp(args[idx].as_slice(), st.session.history, base) {
+            .Some(v) => v,
+            .None => {
+                osh.sys.write_stderr("${hist_err_pfx(st)}fc: history specification out of range\n")
+                return .Done(1u8)
+            },
+        }
+        last_idx = if idx + 1u64 < args.len() {
+            match resolve_fc_idx_clamp(args[idx + 1u64].as_slice(), st.session.history, base) {
+                .Some(v) => v,
+                .None => {
+                    osh.sys.write_stderr("${hist_err_pfx(st)}fc: history specification out of range\n")
+                    return .Done(1u8)
+                },
+            }
+        } else { first_idx }
+    }
+    let lo = if first_idx <= last_idx { first_idx } else { last_idx }
+    let hi = if first_idx <= last_idx { last_idx } else { first_idx }
+    let cmd = osh.core.ByteStr.empty()
+    let i = lo
+    while i <= hi {
+        if i > lo { cmd.push_byte('\n') }
+        cmd.push_other(st.session.history[i])
+        i += 1u64
+    }
+    let line = cmd.clone()
+    line.push_byte('\n')
+    if echo_stdout {
+        let _ = try { osh.sys.write_all(1, line.as_slice())? } catch { _ => () }
+    }
+    let _ = try { osh.sys.write_all(2, line.as_slice())? } catch { _ => () }
+    st.session.history.push(cmd.clone())
+    .NeedEval(move cmd)
+}
+
+/// Bash/POSIX `fc` builtin.
+pub fn builtin_fc(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> BuiltinOutcome needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let list_mode = false
+    let no_nums = false
+    let reverse = false
+    let subst_mode = false
+    let editor: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2 || s[0] != '-' { break }
+        if s[1] >= '0' && s[1] <= '9' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            let ch = s[j]
+            match ch {
+                'l' => list_mode = true,
+                'n' => no_nums = true,
+                'r' => reverse = true,
+                's' => subst_mode = true,
+                'p' if st.core.options.dialect == .Zsh => {
+                    let hi = idx + 1u64
+                    if hi + 1u64 < args.len() && parse_hist_i64(args[hi + 1u64].as_slice()).is_none() {
+                        osh.sys.write_stderr("fc: HISTSIZE must be an integer\n"); return .Done(1u8)
+                    }
+                    if hi + 2u64 < args.len() && parse_hist_i64(args[hi + 2u64].as_slice()).is_none() {
+                        osh.sys.write_stderr("fc: SAVEHIST must be an integer\n"); return .Done(1u8)
+                    }
+                    return .Done(0u8)
+                },
+                'e' => {
+                    if j + 1u64 < s.len {
+                        editor = .Some(osh.core.ByteStr.from_bytes(s[j + 1u64..s.len]))
+                        j = s.len
+                        break
+                    }
+                    idx += 1u64
+                    if idx >= args.len() {
+                        osh.sys.write_stderr("${hist_err_pfx(st)}fc: -e: option requires an argument\n${FC_USAGE}")
+                        return .Done(2u8)
+                    }
+                    editor = .Some(args[idx].clone())
+                    j = s.len
+                    break
+                },
+                _ => {
+                    let ch_bs = osh.core.ByteStr.empty()
+                    ch_bs.push_byte(ch)
+                    osh.sys.write_stderr("${hist_err_pfx(st)}fc: -${ch_bs.to_str_lossy()}: invalid option\n${FC_USAGE}")
+                    return .Done(2u8)
+                },
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    if subst_mode {
+        return fc_subst(args, idx, mut st)
+    }
+    if list_mode {
+        return fc_list(args, idx, no_nums, reverse, mut st)
+    }
+    if editor is .Some(ed) {
+        if ed.eq_str("-") { return fc_subst(args, idx, mut st) }
+        if ed.eq_str("cat") { return fc_edit_identity(args, idx, true, mut st) }
+        if ed.eq_str(":") || ed.eq_str("true") { return fc_edit_identity(args, idx, false, mut st) }
+    }
+    if idx < args.len() {
+        if resolve_fc_idx_exact(args[idx].as_slice(), st.session.history, st.session.history_base).is_none() {
+            osh.sys.write_stderr("${hist_err_pfx(st)}fc: history specification out of range\n")
+            return .Done(1u8)
+        }
+    }
+    if st.session.history.len() == 0u64 {
+        osh.sys.write_stderr("${hist_err_pfx(st)}fc: no command found\n")
+        return .Done(1u8)
+    }
+    .Done(0u8)
+}
