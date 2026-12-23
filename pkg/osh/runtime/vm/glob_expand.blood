@@ -1,0 +1,298 @@
+namespace osh.vm
+
+/// Maximum directory recursion depth for `**` (`shopt -s globstar`) traversal.
+priv const MAX_GLOBSTAR_DEPTH: u32 = 64u32
+
+priv struct GlobSeg {
+    bytes: osh.core.ByteStr
+    quoted: Vec<bool>
+    is_globstar: bool
+    has_meta: bool
+}
+
+/// Returns true if `pat_bytes` contains unquoted shell glob metacharacters.
+pub fn has_glob_meta(pat_bytes: [u8], quoted: [bool]) -> bool {
+    osh.pattern.compile_masked(pat_bytes, quoted).has_meta
+}
+
+priv fn has_extglob_meta(bs: [u8], qs: [bool]) -> bool {
+    if bs.len < 2 { return false }
+    for i in 0..(bs.len - 1) {
+        let q0 = if i < qs.len { qs[i] } else { false }
+        let q1 = if i + 1 < qs.len { qs[i + 1] } else { false }
+        if !q0 && !q1 && bs[i + 1] == '(' {
+            let c = bs[i]
+            if c == '?' || c == '*' || c == '+' || c == '@' || c == '!' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_globstar_seg(bs: [u8], qs: [bool]) -> bool {
+    if bs.len != 2 || bs[0] != '*' || bs[1] != '*' { return false }
+    let q0 = if qs.len > 0 { qs[0] } else { false }
+    let q1 = if qs.len > 1 { qs[1] } else { false }
+    !q0 && !q1
+}
+
+priv fn is_dot_or_dotdot(es: [u8]) -> bool {
+    (es.len == 1 && es[0] == '.') || (es.len == 2 && es[0] == '.' && es[1] == '.')
+}
+
+priv fn ascii_lower_bytes(xs: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(xs.len)
+    for i in 0..xs.len {
+        let c = xs[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    move out
+}
+
+priv fn path_exists_lstat(path: [u8]) -> bool needs { osh.sys.FsOps } {
+    try {
+        let _ = osh.sys.FsOps.lstat(path)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn is_real_dir_lstat(path: [u8]) -> bool needs { osh.sys.FsOps } {
+    try {
+        osh.sys.FsOps.lstat(path)?.is_dir()
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn is_dir_stat(path: [u8]) -> bool needs { osh.sys.FsOps } {
+    try {
+        osh.sys.FsOps.stat(path)?.is_dir()
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn join_glob_path(prefix: [u8], is_abs: bool, name: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(prefix.len + name.len + 1)
+    if is_abs {
+        if prefix.len == 0 {
+            out.push_byte('/')
+        } else {
+            out.push_slice(prefix)
+            out.push_byte('/')
+        }
+    } else if prefix.len > 0 {
+        out.push_slice(prefix)
+        out.push_byte('/')
+    }
+    out.push_slice(name)
+    move out
+}
+
+priv fn fs_dir_for_prefix(prefix: [u8], is_abs: bool) -> osh.core.ByteStr {
+    if prefix.len > 0 {
+        osh.core.ByteStr.from_bytes(prefix)
+    } else if is_abs {
+        osh.core.ByteStr.from_str("/")
+    } else {
+        osh.core.ByteStr.from_str(".")
+    }
+}
+
+priv fn with_trailing_slash(prefix: [u8], is_abs: bool) -> osh.core.ByteStr {
+    if prefix.len == 0 {
+        return osh.core.ByteStr.from_str(if is_abs { "/" } else { "./" })
+    }
+    let out = osh.core.ByteStr.with_capacity(prefix.len + 1)
+    out.push_slice(prefix)
+    out.push_byte('/')
+    move out
+}
+
+priv fn seg_matches(seg: GlobSeg, entry: [u8], shopt: osh.state.ShoptOptions) -> bool {
+    let match_dot = shopt.dotglob || (seg.bytes.len() > 0 && seg.bytes.byte_at(0) == '.')
+    if !match_dot && entry.len > 0 && entry[0] == '.' {
+        return false
+    }
+    if shopt.extglob {
+        return osh.pattern.extglob_match(seg.bytes.as_slice(), seg.quoted.view_of(), entry, shopt.nocaseglob)
+    }
+    if shopt.nocaseglob {
+        let lp = ascii_lower_bytes(seg.bytes.as_slice())
+        let le = ascii_lower_bytes(entry)
+        let pat = osh.pattern.compile_masked(lp.as_slice(), seg.quoted.view_of())
+        return osh.pattern.glob_match(pat, le.as_slice())
+    }
+    let pat = osh.pattern.compile_masked(seg.bytes.as_slice(), seg.quoted.view_of())
+    osh.pattern.glob_match(pat, entry)
+}
+
+priv fn split_glob_segs(
+    pat_bytes: [u8],
+    quoted: [bool],
+    shopt: osh.state.ShoptOptions,
+) -> (Vec<GlobSeg>, bool, bool, bool) {
+    let is_abs = pat_bytes.len > 0 && pat_bytes[0] == '/'
+    let trailing_slash = pat_bytes.len > 0 && pat_bytes[pat_bytes.len - 1] == '/'
+    let segs: Vec<GlobSeg> = []
+    let any_meta = false
+    let i: u64 = 0
+    while i < pat_bytes.len {
+        while i < pat_bytes.len && pat_bytes[i] == '/' {
+            i += 1
+        }
+        if i >= pat_bytes.len { break }
+        let start = i
+        while i < pat_bytes.len && pat_bytes[i] != '/' {
+            i += 1
+        }
+        let sb = pat_bytes[start..i]
+        let qs: Vec<bool> = []
+        for j in start..i {
+            qs.push(if j < quoted.len { quoted[j] } else { false })
+        }
+        let gs = shopt.globstar && is_globstar_seg(sb, qs.view_of())
+        if gs && segs.len() > 0 && segs[segs.len() - 1].is_globstar {
+            continue
+        }
+        let hm = gs || has_glob_meta(sb, qs.view_of()) || (shopt.extglob && has_extglob_meta(sb, qs.view_of()))
+        if hm { any_meta = true }
+        segs.push(GlobSeg {
+            bytes: osh.core.ByteStr.from_bytes(sb),
+            quoted: move qs,
+            is_globstar: gs,
+            has_meta: hm,
+        })
+    }
+    (move segs, is_abs, trailing_slash, any_meta)
+}
+
+priv fn walk_glob(
+    segs: Vec<GlobSeg>,
+    idx: u64,
+    prefix: [u8],
+    is_abs: bool,
+    trailing_slash: bool,
+    depth: u32,
+    shopt: osh.state.ShoptOptions,
+    mut out: Vec<osh.core.ByteStr>,
+) needs { osh.sys.FsOps } {
+    if idx >= segs.len() {
+        if trailing_slash {
+            let fs_dir = fs_dir_for_prefix(prefix, is_abs)
+            if is_dir_stat(fs_dir.as_slice()) {
+                out.push(with_trailing_slash(prefix, is_abs))
+            }
+        } else if prefix.len > 0 {
+            out.push(osh.core.ByteStr.from_bytes(prefix))
+        } else if is_abs {
+            out.push(osh.core.ByteStr.from_str("/"))
+        }
+        return
+    }
+    let seg = segs[idx]
+    let is_last = idx + 1 == segs.len()
+    if seg.is_globstar {
+        if !is_last {
+            walk_glob(segs, idx + 1, prefix, is_abs, trailing_slash, depth, shopt, mut out)
+        } else if depth == 0u32 && prefix.len > 0 {
+            if is_dir_stat(prefix) {
+                out.push(with_trailing_slash(prefix, is_abs))
+            }
+        }
+        if depth >= MAX_GLOBSTAR_DEPTH { return }
+        let fs_dir = fs_dir_for_prefix(prefix, is_abs)
+        let entries = try { osh.sys.FsOps.readdir(fs_dir.as_slice())? } catch { _ => return }
+        for ent in entries {
+            let es = ent.as_slice()
+            if is_dot_or_dotdot(es) { continue }
+            if !shopt.dotglob && es.len > 0 && es[0] == '.' { continue }
+            let child = join_glob_path(prefix, is_abs, es)
+            if is_last {
+                if trailing_slash {
+                    if is_real_dir_lstat(child.as_slice()) {
+                        out.push(with_trailing_slash(child.as_slice(), is_abs))
+                        walk_glob(segs, idx, child.as_slice(), is_abs, trailing_slash, depth + 1u32, shopt, mut out)
+                    }
+                } else {
+                    out.push(child.clone())
+                    if is_real_dir_lstat(child.as_slice()) {
+                        walk_glob(segs, idx, child.as_slice(), is_abs, trailing_slash, depth + 1u32, shopt, mut out)
+                    }
+                }
+            } else if is_real_dir_lstat(child.as_slice()) {
+                walk_glob(segs, idx, child.as_slice(), is_abs, trailing_slash, depth + 1u32, shopt, mut out)
+            }
+        }
+        return
+    }
+    if !seg.has_meta {
+        let child = join_glob_path(prefix, is_abs, seg.bytes.as_slice())
+        if is_last {
+            if trailing_slash {
+                if is_dir_stat(child.as_slice()) {
+                    out.push(with_trailing_slash(child.as_slice(), is_abs))
+                }
+            } else if path_exists_lstat(child.as_slice()) {
+                out.push(move child)
+            }
+        } else if is_dir_stat(child.as_slice()) {
+            walk_glob(segs, idx + 1, child.as_slice(), is_abs, trailing_slash, depth, shopt, mut out)
+        }
+        return
+    }
+    let fs_dir = fs_dir_for_prefix(prefix, is_abs)
+    let entries = try { osh.sys.FsOps.readdir(fs_dir.as_slice())? } catch { _ => return }
+    for ent in entries {
+        let es = ent.as_slice()
+        if is_dot_or_dotdot(es) { continue }
+        if !seg_matches(seg, es, shopt) { continue }
+        let child = join_glob_path(prefix, is_abs, es)
+        if is_last {
+            if trailing_slash {
+                if is_dir_stat(child.as_slice()) {
+                    out.push(with_trailing_slash(child.as_slice(), is_abs))
+                }
+            } else {
+                out.push(move child)
+            }
+        } else if is_dir_stat(child.as_slice()) {
+            walk_glob(segs, idx + 1, child.as_slice(), is_abs, trailing_slash, depth, shopt, mut out)
+        }
+    }
+}
+
+/// Expands a single field with multi-segment globbing and optional `globstar` (`**`).
+pub fn expand_glob_field(
+    pat_bytes: [u8],
+    quoted: [bool],
+    shopt: osh.state.ShoptOptions,
+) -> Vec<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    let (segs, is_abs, trailing_slash, any_meta) = split_glob_segs(pat_bytes, quoted, shopt)
+    if !any_meta || segs.len() == 0 {
+        return [osh.core.ByteStr.from_bytes(pat_bytes)]
+    }
+    let matches: Vec<osh.core.ByteStr> = []
+    walk_glob(segs, 0u64, [], is_abs, trailing_slash, 0u32, shopt, mut matches)
+    if matches.len() == 0 {
+        if shopt.nullglob {
+            return []
+        }
+        return [osh.core.ByteStr.from_bytes(pat_bytes)]
+    }
+    matches.sort()
+    let dedup: Vec<osh.core.ByteStr> = []
+    for m in matches {
+        if dedup.len() == 0 || !(dedup[dedup.len() - 1] == m) {
+            dedup.push(m.clone())
+        }
+    }
+    move dedup
+}

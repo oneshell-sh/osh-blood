@@ -88,8 +88,17 @@ pub fn exec_simple(
     sid: osh.hir.StmtId,
     mut st: osh.state.ShellState,
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    exec_simple_ex(u, sid, mut st, false)
+}
+
+priv fn exec_simple_ex(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+    exec_direct: bool,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let ps_mark = st.session.procsub_fds.len()
-    let (cf, keep_procsub) = exec_simple_inner(u, sid, mut st)
+    let (cf, keep_procsub) = exec_simple_inner(u, sid, mut st, exec_direct)
     if !keep_procsub {
         close_procsub_since(mut st, ps_mark, .None)
     }
@@ -100,6 +109,7 @@ priv fn exec_simple_inner(
     u: osh.hir.HirUnit,
     sid: osh.hir.StmtId,
     mut st: osh.state.ShellState,
+    exec_direct: bool,
 ) -> (Option<osh.builtins.ControlFlow>, bool) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let .Simple { assigns, words, redirs, line } = u.stmts[sid.idx()] else { return (.None, false) }
     if line > 0u32 { st.core.cur_line = line }
@@ -229,6 +239,12 @@ priv fn exec_simple_inner(
         return (run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false), false)
     }
     // 4. External command
+    if exec_direct {
+        let (rok, _) = apply_redirs(u, redirs, mut st, .None)
+        if !rok { osh.sys.ProcessOps.exit_raw(1) }
+        let code = exec_external_here(argv, extra_env, st, false)
+        osh.sys.ProcessOps.exit_raw(code.to_i32())
+    }
     let pid = try { osh.sys.ProcessOps.fork()? } catch {
         osh.sys.SysError { kind, .. } => {
             osh.sys.write_stderr("fork: ${kind.message()}\n")
@@ -247,78 +263,6 @@ priv fn exec_simple_inner(
     }
     st.core.last_status = wait_status_code(wres.status)
     (.None, false)
-}
-
-priv fn wait_status_code(ws: osh.sys.WaitStatus) -> u8 {
-    match ws {
-        .Exited(c) => c,
-        .Signaled(sig) => (128 + sig).to_u8(),
-        _ => 1u8,
-    }
-}
-
-priv fn parts_has_cmdsub(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>) -> bool {
-    for p in parts {
-        match p {
-            .CmdSubst(_) | .ProcSubst { .. } => return true,
-            .DoubleQuoted(inner) => if parts_has_cmdsub(u, inner) { return true },
-            .Param(pe) => {
-                if pe.arg is .Some(aw) && word_has_cmdsub(u, aw) { return true }
-                if pe.extra_arg is .Some(ew) && word_has_cmdsub(u, ew) { return true }
-                if pe.subscript is .Some(sw) && word_has_cmdsub(u, sw) { return true }
-            },
-            _ => (),
-        }
-    }
-    false
-}
-
-priv fn word_has_cmdsub(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> bool {
-    parts_has_cmdsub(u, u.words[wid.idx()].parts)
-}
-
-priv fn apply_temp_env(
-    extra_env: Vec<osh.core.ByteStr>,
-    persist_env: bool,
-    mut st: osh.state.ShellState,
-) -> Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> needs { osh.sys.FdIo } {
-    let saved_env: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> = []
-    for kv in extra_env {
-        if kv.find_byte('=', 0) is .Some(eq) {
-            let k = kv.slice(0, eq)
-            let v = kv.slice(eq + 1, kv.len())
-            if !persist_env {
-                let prev = st.core.scopes.get_value(k)
-                saved_env.push((k.clone(), move prev))
-            }
-            let _ = try { st.core.scopes.set_var(k, move v, persist_env || st.core.options.allexport)? } catch {
-                osh.state.VarError { name, msg } => {
-                    osh.sys.write_stderr("${name}: ${msg}\n")
-                },
-            }
-        }
-    }
-    saved_env
-}
-
-priv fn restore_temp_env(
-    saved_env: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)>,
-    mut st: osh.state.ShellState,
-) {
-    let si = saved_env.len()
-    while si > 0 {
-        si -= 1
-        let k = saved_env[si].0.clone()
-        let prev_opt = saved_env[si].1.clone()
-        match prev_opt {
-            .Some(pv) => {
-                let _ = try { st.core.scopes.set_var(k, move pv, st.core.options.allexport)? } catch { _ => () }
-            },
-            .None => {
-                let _ = try { st.core.scopes.unset_var(k)? } catch { _ => () }
-            },
-        }
-    }
 }
 
 priv fn run_builtin_with_redirs(
@@ -585,20 +529,21 @@ pub fn exec_pipeline(
     u: osh.hir.HirUnit,
     sid: osh.hir.StmtId,
     mut st: osh.state.ShellState,
-) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    let .Pipeline { stages, negated } = u.stmts[sid.idx()] else { return }
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let .Pipeline { stages, negated } = u.stmts[sid.idx()] else { return .None }
     let n = stages.len()
-    if n == 0 { return }
+    if n == 0 { return .None }
     if n == 1 {
         if negated {
             let old = st.core.suppress_errexit
             st.core.suppress_errexit = true
             let chunk = compile_hir(u, stages[0])
-            let _ = exec_bytecode(u, chunk, mut st)
+            let cf = exec_bytecode(u, chunk, mut st)
             st.core.suppress_errexit = old
             st.core.last_status = if st.core.last_status == 0u8 { 1u8 } else { 0u8 }
+            return cf
         }
-        return
+        return .None
     }
     let use_lastpipe = st.core.shopt.lastpipe && !st.core.options.monitor
     let fork_end = if use_lastpipe { n - 1 } else { n }
@@ -613,7 +558,7 @@ pub fn exec_pipeline(
         }
         let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
         if pid == 0 {
-            if prev_read is .Some(pr) {
+            if prev_read is .Some(pr) && pr != 0 {
                 let _ = try { osh.sys.FdIo.dup2(pr, 0)? } catch { _ => () }
                 let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
             }
@@ -645,13 +590,17 @@ pub fn exec_pipeline(
         if pid > 0 { pids.push(pid) }
     }
     let lp_code: u8 = 0u8
+    let lp_cf: Option<osh.builtins.ControlFlow> = .None
     if use_lastpipe {
         let lp_frame = SavedFdFrame.new()
-        let _ = try { save_target_fd(mut lp_frame, 0, mut st)? } catch { _ => () }
+        let lp_close_0 = false
         if prev_read is .Some(pr) {
             if pr != 0 {
+                let _ = try { save_target_fd(mut lp_frame, 0, mut st)? } catch { _ => () }
                 let _ = try { osh.sys.FdIo.dup2(pr, 0)? } catch { _ => () }
                 let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+            } else {
+                lp_close_0 = true
             }
         }
         let chunk = compile_hir(u, stages[n - 1])
@@ -661,9 +610,15 @@ pub fn exec_pipeline(
             .Some(.Return(c)) => c,
             _ => st.core.last_status,
         }
-        lp_frame.restore(mut st)
+        lp_cf = cf
+        if lp_close_0 {
+            let _ = try { osh.sys.FdIo.close(0)? } catch { _ => () }
+        } else {
+            lp_frame.restore(mut st)
+        }
     }
     finish_pipeline(pids, use_lastpipe, lp_code, negated, mut st)
+    lp_cf
 }
 
 pub fn exec_subshell(
@@ -707,6 +662,14 @@ pub fn exec_background(
             let _ = open_and_dup(0, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_RDONLY)
         }
         st.core.subshell_depth += 1
+        if st.core.traps.len() == 0u64 && u.stmts[sid.idx()] is .Simple { .. } {
+            let cf = exec_simple_ex(u, sid, mut st, true)
+            let code = match cf {
+                .Some(.Exit(c)) => c,
+                _ => st.core.last_status,
+            }
+            osh.sys.ProcessOps.exit_raw(code.to_i32())
+        }
         let chunk = compile_hir(u, sid)
         let cf = exec_bytecode(u, chunk, mut st)
         let code = match cf {

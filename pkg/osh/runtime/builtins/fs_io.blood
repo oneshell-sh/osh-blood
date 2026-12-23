@@ -119,7 +119,7 @@ priv fn is_ifs_byte(ifs: [u8], b: u8) -> bool {
 }
 
 priv fn is_ifs_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n'
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
 }
 
 @derive(Copy, Eq, Show)
@@ -188,18 +188,22 @@ priv fn parse_nonneg_int(s: [u8]) -> Option<i64> {
     if v < 0 { .None } else { .Some(v) }
 }
 
-priv fn split_ifs_fields(lb: [u8], ifs_s: [u8]) -> Vec<osh.core.ByteStr> {
+priv fn is_esc_at(escaped: [bool], idx: u64) -> bool {
+    idx < escaped.len && escaped[idx]
+}
+
+priv fn split_ifs_fields(lb: [u8], escaped: [bool], ifs_s: [u8]) -> Vec<osh.core.ByteStr> {
     let out: Vec<osh.core.ByteStr> = []
     let pos: u64 = 0
-    while pos < lb.len && is_ifs_byte(ifs_s, lb[pos]) && is_ifs_ws(lb[pos]) { pos += 1 }
+    while pos < lb.len && !is_esc_at(escaped, pos) && is_ifs_byte(ifs_s, lb[pos]) && is_ifs_ws(lb[pos]) { pos += 1 }
     while pos < lb.len {
         let start = pos
-        while pos < lb.len && !is_ifs_byte(ifs_s, lb[pos]) { pos += 1 }
+        while pos < lb.len && (is_esc_at(escaped, pos) || !is_ifs_byte(ifs_s, lb[pos])) { pos += 1 }
         out.push(osh.core.ByteStr.from_bytes(lb[start..pos]))
-        while pos < lb.len && is_ifs_byte(ifs_s, lb[pos]) && is_ifs_ws(lb[pos]) { pos += 1 }
-        if pos < lb.len && is_ifs_byte(ifs_s, lb[pos]) && !is_ifs_ws(lb[pos]) {
+        while pos < lb.len && !is_esc_at(escaped, pos) && is_ifs_byte(ifs_s, lb[pos]) && is_ifs_ws(lb[pos]) { pos += 1 }
+        if pos < lb.len && !is_esc_at(escaped, pos) && is_ifs_byte(ifs_s, lb[pos]) && !is_ifs_ws(lb[pos]) {
             pos += 1
-            while pos < lb.len && is_ifs_byte(ifs_s, lb[pos]) && is_ifs_ws(lb[pos]) { pos += 1 }
+            while pos < lb.len && !is_esc_at(escaped, pos) && is_ifs_byte(ifs_s, lb[pos]) && is_ifs_ws(lb[pos]) { pos += 1 }
         }
     }
     out
@@ -220,8 +224,29 @@ priv fn assign_read_var(
     } catch {
         osh.state.VarError { name: vname, msg } => {
             osh.sys.write_stderr("read: ${vname}: ${msg}\n")
-            1u8
+            2u8
         },
+    }
+}
+
+priv fn clear_read_targets(
+    mut st: osh.state.ShellState,
+    names: Vec<osh.core.ByteStr>,
+    array_var: Option<osh.core.ByteStr>,
+) needs { osh.sys.FdIo } {
+    if array_var is .Some(avar) {
+        if osh.core.is_valid_name(avar.as_slice()) {
+            let empty_elems: Vec<osh.core.ByteStr> = []
+            let _ = try { st.core.scopes.set_indexed_array(avar, empty_elems, false, false)? } catch { _ => () }
+        }
+        return
+    }
+    if names.len() == 0 {
+        let _ = assign_read_var(mut st, osh.core.ByteStr.from_str("REPLY"), osh.core.ByteStr.empty())
+        return
+    }
+    for nm in names {
+        let _ = assign_read_var(mut st, nm.clone(), osh.core.ByteStr.empty())
     }
 }
 
@@ -387,13 +412,6 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
         let _ = try { osh.sys.write_all(2, p.as_slice())? } catch { _ => () }
     }
 
-    if has_timeout {
-        let ready = try { osh.sys.FdIo.poll_readable(fd, timeout_ms)? } catch { _ => return 1u8 }
-        if !ready {
-            return 142u8
-        }
-    }
-
     let names: Vec<osh.core.ByteStr> = []
     while idx < args.len() {
         names.push(args[idx].clone())
@@ -401,7 +419,16 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
     }
     let default_reply = names.len() == 0 && array_var.is_none()
 
+    if has_timeout {
+        let ready = try { osh.sys.FdIo.poll_readable(fd, timeout_ms)? } catch { _ => return 1u8 }
+        if !ready {
+            clear_read_targets(mut st, names, array_var)
+            return 142u8
+        }
+    }
+
     let line = osh.core.ByteStr.empty()
+    let escaped: Vec<bool> = []
     let b1: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
     let got_eof = false
     let chars_read: u64 = 0
@@ -424,12 +451,14 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
             let ch2 = b1.byte(0)
             if ch2 != '\n' {
                 line.push_byte(ch2)
+                escaped.push(true)
                 chars_read += 1
             }
             continue
         }
         if !exact_n && ch == delim { break }
         line.push_byte(ch)
+        escaped.push(false)
         chars_read += 1
     }
 
@@ -437,9 +466,10 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
     let ifs = st.get_ifs()
     let ifs_s = ifs.as_slice()
     let lb = line.as_slice()
+    let esc_s = escaped.view_of()
 
     if array_var is .Some(avar) {
-        let fields = split_ifs_fields(lb, ifs_s)
+        let fields = split_ifs_fields(lb, esc_s, ifs_s)
         if !osh.core.is_valid_name(avar.as_slice()) {
             osh.sys.write_stderr("read: `${avar.to_str_lossy()}': not a valid identifier\n")
             return 1u8
@@ -456,36 +486,175 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
     }
 
     if default_reply {
-        if assign_read_var(mut st, osh.core.ByteStr.from_str("REPLY"), move line) != 0u8 { rc = 1u8 }
+        let r = assign_read_var(mut st, osh.core.ByteStr.from_str("REPLY"), move line)
+        if r != 0u8 { rc = r }
         return rc
     }
 
     let pos: u64 = 0
-    while pos < lb.len && is_ifs_byte(ifs_s, lb[pos]) && is_ifs_ws(lb[pos]) { pos += 1 }
+    while pos < lb.len && !is_esc_at(esc_s, pos) && is_ifs_byte(ifs_s, lb[pos]) && is_ifs_ws(lb[pos]) { pos += 1 }
     for ni in 0..names.len() {
         let is_last = ni + 1 == names.len()
         if is_last {
             let end = lb.len
-            while end > pos && is_ifs_byte(ifs_s, lb[end - 1]) && is_ifs_ws(lb[end - 1]) { end -= 1 }
+            while end > pos && !is_esc_at(esc_s, end - 1) && is_ifs_byte(ifs_s, lb[end - 1]) && is_ifs_ws(lb[end - 1]) { end -= 1 }
             let val = osh.core.ByteStr.from_bytes(lb[pos..end])
-            if assign_read_var(mut st, names[ni].clone(), move val) != 0u8 { rc = 1u8 }
+            let r = assign_read_var(mut st, names[ni].clone(), move val)
+            if r != 0u8 { rc = r; if r == 2u8 { break } }
         } else {
             let start = pos
-            while pos < lb.len && !is_ifs_byte(ifs_s, lb[pos]) { pos += 1 }
+            while pos < lb.len && (is_esc_at(esc_s, pos) || !is_ifs_byte(ifs_s, lb[pos])) { pos += 1 }
             let val = osh.core.ByteStr.from_bytes(lb[start..pos])
-            if assign_read_var(mut st, names[ni].clone(), move val) != 0u8 { rc = 1u8 }
-            while pos < lb.len && is_ifs_byte(ifs_s, lb[pos]) && is_ifs_ws(lb[pos]) { pos += 1 }
-            if pos < lb.len && is_ifs_byte(ifs_s, lb[pos]) && !is_ifs_ws(lb[pos]) {
+            let r = assign_read_var(mut st, names[ni].clone(), move val)
+            if r != 0u8 { rc = r; if r == 2u8 { break } }
+            while pos < lb.len && !is_esc_at(esc_s, pos) && is_ifs_byte(ifs_s, lb[pos]) && is_ifs_ws(lb[pos]) { pos += 1 }
+            if pos < lb.len && !is_esc_at(esc_s, pos) && is_ifs_byte(ifs_s, lb[pos]) && !is_ifs_ws(lb[pos]) {
                 pos += 1
-                while pos < lb.len && is_ifs_byte(ifs_s, lb[pos]) && is_ifs_ws(lb[pos]) { pos += 1 }
+                while pos < lb.len && !is_esc_at(esc_s, pos) && is_ifs_byte(ifs_s, lb[pos]) && is_ifs_ws(lb[pos]) { pos += 1 }
             }
         }
     }
     rc
 }
 
-pub fn builtin_wait(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.ProcessOps } {
-    if args.len() == 0 {
+priv fn wait_status_code(st: osh.sys.WaitStatus) -> u8 {
+    match st {
+        .Exited(c) => c,
+        .Signaled(sig) => (128 + sig).to_u8(),
+        _ => 0u8,
+    }
+}
+
+priv fn assign_wait_pid_var(mut st: osh.state.ShellState, pid_var: Option<osh.core.ByteStr>, pid: i32) {
+    if pid_var is .Some(pv) {
+        let bs = osh.core.ByteStr.empty()
+        bs.push_i64(pid.to_i64())
+        let _ = try { st.core.scopes.set_var(pv, move bs, st.core.options.allexport)? } catch { _ => () }
+    }
+}
+
+priv fn resolve_wait_target(a: osh.core.ByteStr, jobs: Vec<osh.state.JobEntry>) -> Option<i32> {
+    let s = a.as_slice()
+    if s.len > 0 && s[0] == '%' {
+        match resolve_job_spec(s, jobs) {
+            .Some(ji) => .Some(jobs[ji].pid),
+            .None => .None,
+        }
+    } else {
+        let pid = (std.num.parse_i64(a.to_str_lossy().trim()) ?? -1).to_i32()
+        if pid <= 0 { .None } else { .Some(pid) }
+    }
+}
+
+priv fn mark_job_done(mut st: osh.state.ShellState, pid: i32, code: u8) {
+    for i in 0..st.session.jobs.len() {
+        if st.session.jobs[i].pid == pid {
+            st.session.jobs[i].done = true
+            st.session.jobs[i].stopped = false
+            st.session.jobs[i].exit_code = code
+            return
+        }
+    }
+}
+
+pub fn builtin_wait(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let any_mode = false
+    let pid_var: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1; break }
+        if s.len < 2 || s[0] != '-' { break }
+        let j: u64 = 1
+        while j < s.len {
+            let ch = s[j]
+            match ch {
+                'n' => { any_mode = true; j += 1 },
+                'f' => { j += 1 },
+                'p' => {
+                    if j + 1 < s.len {
+                        pid_var = .Some(osh.core.ByteStr.from_bytes(s[j + 1..s.len]))
+                    } else if idx + 1 < args.len() {
+                        idx += 1
+                        pid_var = .Some(args[idx].clone())
+                    } else {
+                        osh.sys.write_stderr("wait: -p: option requires an argument\n")
+                        return 2u8
+                    }
+                    break
+                },
+                _ => {
+                    let ch_bs = osh.core.ByteStr.empty()
+                    ch_bs.push_byte(ch)
+                    osh.sys.write_stderr("wait: -${ch_bs.to_str_lossy()}: invalid option\n")
+                    return 2u8
+                },
+            }
+        }
+        idx += 1
+    }
+
+    if pid_var is .Some(pv) {
+        if !osh.core.is_valid_name(pv.as_slice()) {
+            osh.sys.write_stderr("wait: `${pv.to_str_lossy()}': not a valid identifier\n")
+            return 2u8
+        }
+        try {
+            st.core.scopes.unset_var(pv)?
+        } catch {
+            osh.state.VarError { name: vname, msg } => {
+                osh.sys.write_stderr("wait: ${vname}: ${msg}\n")
+                return 2u8
+            },
+        }
+    }
+
+    if any_mode {
+        let candidates: Set<i32> = Set.new()
+        let has_candidates = false
+        if idx >= args.len() {
+            for p in st.session.bg_pids {
+                if candidates.insert(p) { has_candidates = true }
+            }
+            for i in 0..st.session.jobs.len() {
+                if candidates.insert(st.session.jobs[i].pid) { has_candidates = true }
+            }
+        } else {
+            while idx < args.len() {
+                match resolve_wait_target(args[idx], st.session.jobs) {
+                    .Some(pid) => {
+                        if candidates.insert(pid) { has_candidates = true }
+                    },
+                    .None => osh.sys.write_stderr("wait: `${args[idx].to_str_lossy()}': not a pid or valid job spec\n"),
+                }
+                idx += 1
+            }
+        }
+        if !has_candidates { return 127u8 }
+        for i in 0..st.session.jobs.len() {
+            let j = st.session.jobs[i]
+            if j.done && candidates.contains(j.pid) {
+                let jpid = j.pid
+                let jcode = j.exit_code
+                assign_wait_pid_var(mut st, pid_var, jpid)
+                drop_job_by_pid(mut st, jpid)
+                return jcode
+            }
+        }
+        loop {
+            let res = try { osh.sys.ProcessOps.waitpid(-1, false)? } catch { _ => return 127u8 }
+            if res.pid <= 0 { return 127u8 }
+            let code = wait_status_code(res.status)
+            if candidates.contains(res.pid) {
+                assign_wait_pid_var(mut st, pid_var, res.pid)
+                drop_job_by_pid(mut st, res.pid)
+                return code
+            }
+            mark_job_done(mut st, res.pid, code)
+        }
+    }
+
+    if idx >= args.len() {
         let pids = std.mem.take(mut st.session.bg_pids)
         let waited: Set<i32> = Set.new()
         for pid in pids {
@@ -503,52 +672,38 @@ pub fn builtin_wait(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
         return 0u8
     }
     let last: u8 = 0u8
-    for a in args {
-        let s = a.as_slice()
-        let pid: i32 = -1
-        let cached_done: Option<u8> = .None
-        if s.len > 0 && s[0] == '%' {
-            match resolve_job_spec(s, st.session.jobs) {
-                .Some(ji) => {
-                    pid = st.session.jobs[ji].pid
-                    if st.session.jobs[ji].done {
-                        cached_done = .Some(st.session.jobs[ji].exit_code)
-                    }
-                },
-                .None => {
-                    last = 127u8
-                    continue
-                },
-            }
-        } else {
-            pid = (std.num.parse_i64(a.to_str_lossy().trim()) ?? -1).to_i32()
-            if pid <= 0 {
+    while idx < args.len() {
+        let pid = match resolve_wait_target(args[idx], st.session.jobs) {
+            .Some(p) => p,
+            .None => {
                 last = 127u8
+                idx += 1
                 continue
-            }
-            for i in 0..st.session.jobs.len() {
-                if st.session.jobs[i].pid == pid && st.session.jobs[i].done {
-                    cached_done = .Some(st.session.jobs[i].exit_code)
-                    break
-                }
+            },
+        }
+        let cached_done: Option<u8> = .None
+        for i in 0..st.session.jobs.len() {
+            if st.session.jobs[i].pid == pid && st.session.jobs[i].done {
+                cached_done = .Some(st.session.jobs[i].exit_code)
+                break
             }
         }
         if cached_done is .Some(c) {
             last = c
+            assign_wait_pid_var(mut st, pid_var, pid)
             drop_job_by_pid(mut st, pid)
+            idx += 1
             continue
         }
         let _ = try {
             let res = osh.sys.ProcessOps.waitpid(pid, false)?
-            last = match res.status {
-                .Exited(c) => c,
-                .Signaled(sig) => (128 + sig).to_u8(),
-                _ => 0u8,
-            }
+            last = wait_status_code(res.status)
+            assign_wait_pid_var(mut st, pid_var, pid)
         } catch {
             _ => last = 127u8,
         }
         drop_job_by_pid(mut st, pid)
+        idx += 1
     }
     last
 }

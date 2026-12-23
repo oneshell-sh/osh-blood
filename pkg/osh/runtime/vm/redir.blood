@@ -141,7 +141,7 @@ priv fn apply_one_redir(
     op: osh.hir.RedirOp,
     arg: osh.core.ByteStr,
     st: osh.state.ShellState,
-) -> bool needs { osh.sys.FdIo } {
+) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
     match op {
         .Read => open_and_dup(target_fd, arg, osh.sys.O_RDONLY),
         .Write => {
@@ -185,34 +185,63 @@ priv fn apply_one_redir(
             let _ = try { osh.sys.FdIo.set_cloexec(target_fd, false)? } catch { _ => () }
             true
         },
-        .HereDoc { .. } => {
-            let p = try { osh.sys.FdIo.pipe(false)? } catch {
-                osh.sys.SysError { kind, .. } => {
-                    osh.sys.write_stderr("heredoc pipe: ${kind.message()}\n")
-                    return false
-                },
-            }
-            let _ = try { osh.sys.write_all(p.write_fd, arg.as_slice())? } catch { _ => () }
-            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-            let ok = try {
-                if p.read_fd != target_fd {
-                    osh.sys.FdIo.dup2(p.read_fd, target_fd)?
-                    osh.sys.FdIo.close(p.read_fd)?
-                }
-                true
-            } catch {
-                osh.sys.SysError { kind, .. } => {
-                    osh.sys.write_stderr("heredoc dup2: ${kind.message()}\n")
-                    false
-                },
-            }
-            ok
+        .HereDoc { .. } => write_fd_bytes(target_fd, arg.as_slice(), "heredoc"),
+        .HereString => {
+            let payload = arg.clone()
+            payload.push_byte('\n')
+            write_fd_bytes(target_fd, payload.as_slice(), "herestring")
         },
-        .HereString => apply_here_string(target_fd, arg),
     }
 }
 
-priv fn open_and_dup(target_fd: i32, path: osh.core.ByteStr, flags: i32) -> bool needs { osh.sys.FdIo } {
+/// Writes `data` onto a pipe connected to `target_fd`. For payloads exceeding
+/// the portable 64 KiB pipe buffer, forks a writer child to avoid blocking.
+pub fn write_fd_bytes(
+    target_fd: i32,
+    data: [u8],
+    label: str,
+) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let p = try { osh.sys.FdIo.pipe(false)? } catch {
+        osh.sys.SysError { kind, .. } => {
+            osh.sys.write_stderr("${label} pipe: ${kind.message()}\n")
+            return false
+        },
+    }
+    if data.len > 60000 {
+        let pid = try { osh.sys.ProcessOps.fork()? } catch {
+            osh.sys.SysError { kind, .. } => {
+                let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+                osh.sys.write_stderr("${label} fork: ${kind.message()}\n")
+                return false
+            },
+        }
+        if pid == 0 {
+            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+            let _ = try { osh.sys.write_all(p.write_fd, data)? } catch { _ => () }
+            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+            osh.sys.ProcessOps.exit_raw(0)
+        }
+    } else {
+        let _ = try { osh.sys.write_all(p.write_fd, data)? } catch { _ => () }
+    }
+    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+    let ok = try {
+        if p.read_fd != target_fd {
+            osh.sys.FdIo.dup2(p.read_fd, target_fd)?
+            osh.sys.FdIo.close(p.read_fd)?
+        }
+        true
+    } catch {
+        osh.sys.SysError { kind, .. } => {
+            osh.sys.write_stderr("${label} dup2: ${kind.message()}\n")
+            false
+        },
+    }
+    ok
+}
+
+priv fn open_and_dup(target_fd: i32, path: osh.core.ByteStr, flags: i32) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
     let fd = try {
         osh.sys.FdIo.open(path.as_slice(), flags, 0o666u32)?
     } catch {
