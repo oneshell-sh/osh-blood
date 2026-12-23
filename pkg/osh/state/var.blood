@@ -18,16 +18,16 @@ pub struct VarAttrs {
 pub struct VarCell {
     pub value: osh.core.ByteStr
     pub attrs: VarAttrs
-    pub indexed_elems: Map<u64, osh.core.ByteStr>
-    pub assoc_elems: Map<osh.core.ByteStr, osh.core.ByteStr>
+    pub indexed_elems: Option<Map<u64, osh.core.ByteStr>>
+    pub assoc_elems: Option<Map<osh.core.ByteStr, osh.core.ByteStr>>
 }
 
 pub fn VarCell.empty(attrs: VarAttrs) -> VarCell {
     VarCell {
         value: osh.core.ByteStr.empty(),
         attrs,
-        indexed_elems: Map.new(),
-        assoc_elems: Map.new(),
+        indexed_elems: .None,
+        assoc_elems: .None,
     }
 }
 
@@ -35,8 +35,8 @@ pub fn VarCell.scalar(move value: osh.core.ByteStr, attrs: VarAttrs) -> VarCell 
     VarCell {
         value: move value,
         attrs,
-        indexed_elems: Map.new(),
-        assoc_elems: Map.new(),
+        indexed_elems: .None,
+        assoc_elems: .None,
     }
 }
 
@@ -51,29 +51,43 @@ pub struct VarError {
 pub struct ScopeFrame {
     pub vars: Map<osh.core.ByteStr, VarCell>
     pub pos_params: Vec<osh.core.ByteStr>
+    pub getopts_char_idx: u64 = 0u64
 }
 
 pub fn ScopeFrame.new() -> ScopeFrame {
-    ScopeFrame { vars: Map.new(), pos_params: [] }
+    ScopeFrame { vars: Map.new(), pos_params: [], getopts_char_idx: 0u64 }
 }
 
 /// Stacked shell variable scopes with global + function-local frames and positional params.
 pub struct ScopeStack {
     pub frames: Vec<ScopeFrame>
+    pub has_nameref: bool = false
 }
 
 pub fn ScopeStack.new() -> ScopeStack {
-    ScopeStack { frames: [ScopeFrame.new()] }
+    ScopeStack { frames: [ScopeFrame.new()], has_nameref: false }
 }
 
 pub fn ScopeStack.push_frame(mut st: ScopeStack, move pos_params: Vec<osh.core.ByteStr>) {
-    st.frames.push(ScopeFrame { vars: Map.new(), pos_params })
+    st.frames.push(ScopeFrame { vars: Map.new(), pos_params, getopts_char_idx: 0u64 })
 }
 
 pub fn ScopeStack.pop_frame(mut st: ScopeStack) {
     if st.frames.len() > 1 {
         let _ = try { st.frames.pop()? }
     }
+}
+
+/// Returns the innermost frame index containing `OPTIND`, or `0` if absent.
+pub fn ScopeStack.optind_frame_idx(st: ScopeStack) -> u64 {
+    let i = st.frames.len()
+    while i > 0 {
+        i -= 1
+        if st.frames[i].vars.contains(osh.core.ByteStr.from_str("OPTIND")) {
+            return i
+        }
+    }
+    0u64
 }
 
 pub fn ScopeStack.current_pos_params(st: ScopeStack) -> view Vec<osh.core.ByteStr> {
@@ -97,6 +111,9 @@ pub fn ScopeStack.lookup_cell_raw(st: ScopeStack, name: osh.core.ByteStr) -> Opt
 }
 
 pub fn ScopeStack.lookup_cell(st: ScopeStack, name: osh.core.ByteStr) -> Option<view VarCell> {
+    if !st.has_nameref {
+        return st.lookup_cell_raw(name)
+    }
     let target = st.resolve_nameref(name)
     st.lookup_cell_raw(target)
 }
@@ -105,14 +122,19 @@ pub fn ScopeStack.get_value(st: ScopeStack, name: osh.core.ByteStr) -> Option<os
     match st.lookup_cell(name) {
         .Some(cell) => {
             if cell.attrs.indexed {
-                match cell.indexed_elems.get_view(0u64) {
-                    .Some(v) => .Some(v.to_owned()),
+                match cell.indexed_elems {
+                    .Some(elems) => match elems.get_view(0u64) {
+                        .Some(v) => .Some(v.to_owned()),
+                        .None => .None,
+                    },
                     .None => .None,
                 }
             } else if cell.attrs.assoc {
-                let k0 = osh.core.ByteStr.from_str("0")
-                match cell.assoc_elems.get_view(k0) {
-                    .Some(v) => .Some(v.to_owned()),
+                match cell.assoc_elems {
+                    .Some(elems) => match elems.get_view(osh.core.ByteStr.from_str("0")) {
+                        .Some(v) => .Some(v.to_owned()),
+                        .None => .None,
+                    },
                     .None => .None,
                 }
             } else if cell.attrs.is_set {
@@ -138,10 +160,85 @@ pub fn ScopeStack.is_readonly_raw(st: ScopeStack, name: osh.core.ByteStr) -> boo
 }
 
 pub fn ScopeStack.is_readonly(st: ScopeStack, name: osh.core.ByteStr) -> bool {
+    if !st.has_nameref {
+        return st.is_readonly_raw(name)
+    }
     match st.lookup_cell(name) {
         .Some(cell) => cell.attrs.readonly,
         .None => false,
     }
+}
+
+priv fn set_var_raw(
+    mut st: ScopeStack,
+    target: osh.core.ByteStr,
+    move value: osh.core.ByteStr,
+    allexport: bool,
+) fails { VarError } {
+    let i = st.frames.len()
+    while i > 0 {
+        i -= 1
+        if st.frames[i].vars.index_of_opt(target) is .Some(slot) {
+            let old_attrs = st.frames[i].vars.values_view()[slot].attrs
+            if old_attrs.readonly {
+                fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+            }
+            if target.eq_str("OPTIND") {
+                st.frames[i].getopts_char_idx = 0u64
+            }
+            let new_attrs = VarAttrs {
+                exported: old_attrs.exported || allexport,
+                readonly: false,
+                is_set: true,
+                integer: old_attrs.integer,
+                lower: old_attrs.lower,
+                upper: old_attrs.upper,
+                nameref: old_attrs.nameref,
+                indexed: old_attrs.indexed,
+                assoc: old_attrs.assoc,
+            }
+            let xformed = if new_attrs.lower || new_attrs.upper {
+                apply_case_transform(move value, new_attrs)
+            } else {
+                move value
+            }
+            if !new_attrs.indexed && !new_attrs.assoc {
+                let vals = st.frames[i].vars.values_view_mut()
+                vals[slot].attrs = new_attrs
+                vals[slot].value = move xformed
+                return
+            }
+            if new_attrs.indexed {
+                let elems = match st.frames[i].vars.values_view()[slot].indexed_elems {
+                    .Some(m) => clone_indexed_map(m),
+                    .None => Map.new(),
+                }
+                elems.insert(0u64, xformed.clone())
+                let vals = st.frames[i].vars.values_view_mut()
+                vals[slot].value = move xformed
+                vals[slot].attrs = new_attrs
+                vals[slot].indexed_elems = .Some(move elems)
+                vals[slot].assoc_elems = .None
+            } else {
+                let elems = match st.frames[i].vars.values_view()[slot].assoc_elems {
+                    .Some(m) => clone_assoc_map(m),
+                    .None => Map.new(),
+                }
+                elems.insert(osh.core.ByteStr.from_str("0"), xformed.clone())
+                let vals = st.frames[i].vars.values_view_mut()
+                vals[slot].value = move xformed
+                vals[slot].attrs = new_attrs
+                vals[slot].indexed_elems = .None
+                vals[slot].assoc_elems = .Some(move elems)
+            }
+            return
+        }
+    }
+    if target.eq_str("OPTIND") {
+        st.frames[0].getopts_char_idx = 0u64
+    }
+    let attrs = VarAttrs { exported: allexport, readonly: false, is_set: true }
+    st.frames[0].vars.insert(target.clone(), VarCell.scalar(move value, attrs))
 }
 
 /// Sets a variable in the innermost frame where it already exists, or global scope if absent.
@@ -151,53 +248,12 @@ pub fn ScopeStack.set_var(
     move value: osh.core.ByteStr,
     allexport: bool,
 ) fails { VarError } {
-    let target = st.resolve_nameref(name)
-    if st.is_readonly_raw(target) {
-        fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+    if st.has_nameref {
+        let target = st.resolve_nameref(name)
+        set_var_raw(mut st, target, move value, allexport)?
+        return
     }
-    let i = st.frames.len()
-    while i > 0 {
-        i -= 1
-        if st.frames[i].vars.get_view(target) is .Some(old) {
-            let old_attrs = old.attrs
-            let new_attrs = VarAttrs {
-                exported: old_attrs.exported || allexport,
-                readonly: old_attrs.readonly,
-                is_set: true,
-                integer: old_attrs.integer,
-                lower: old_attrs.lower,
-                upper: old_attrs.upper,
-                nameref: old_attrs.nameref,
-                indexed: old_attrs.indexed,
-                assoc: old_attrs.assoc,
-            }
-            let xformed = apply_case_transform(move value, new_attrs)
-            if new_attrs.indexed {
-                let elems = clone_indexed_map(old.indexed_elems)
-                elems.insert(0u64, xformed.clone())
-                st.frames[i].vars.insert(target.clone(), VarCell {
-                    value: move xformed,
-                    attrs: new_attrs,
-                    indexed_elems: move elems,
-                    assoc_elems: Map.new(),
-                })
-            } else if new_attrs.assoc {
-                let elems = clone_assoc_map(old.assoc_elems)
-                elems.insert(osh.core.ByteStr.from_str("0"), xformed.clone())
-                st.frames[i].vars.insert(target.clone(), VarCell {
-                    value: move xformed,
-                    attrs: new_attrs,
-                    indexed_elems: Map.new(),
-                    assoc_elems: move elems,
-                })
-            } else {
-                st.frames[i].vars.insert(target.clone(), VarCell.scalar(move xformed, new_attrs))
-            }
-            return
-        }
-    }
-    let attrs = VarAttrs { exported: allexport, readonly: false, is_set: true }
-    st.frames[0].vars.insert(target.clone(), VarCell.scalar(move value, attrs))
+    set_var_raw(mut st, name, move value, allexport)?
 }
 
 /// Declares/updates a variable in the current (innermost) frame for `local`.
@@ -207,58 +263,75 @@ pub fn ScopeStack.set_local(
     move value: Option<osh.core.ByteStr>,
 ) fails { VarError } {
     let idx = st.frames.len() - 1
-    if st.frames[idx].vars.get_view(name) is .Some(existing) && existing.attrs.readonly {
-        fail VarError { name: name.to_str_lossy(), msg: "readonly variable" }
+    if st.frames[idx].vars.index_of_opt(name) is .Some(slot) {
+        let old_attrs = st.frames[idx].vars.values_view()[slot].attrs
+        if old_attrs.readonly {
+            fail VarError { name: name.to_str_lossy(), msg: "readonly variable" }
+        }
+        match move value {
+            .Some(v) => {
+                if name.eq_str("OPTIND") {
+                    st.frames[idx].getopts_char_idx = 0u64
+                }
+                let new_attrs = VarAttrs {
+                    exported: old_attrs.exported,
+                    readonly: false,
+                    is_set: true,
+                    integer: old_attrs.integer,
+                    lower: old_attrs.lower,
+                    upper: old_attrs.upper,
+                    nameref: old_attrs.nameref,
+                    indexed: old_attrs.indexed,
+                    assoc: old_attrs.assoc,
+                }
+                let xformed = if new_attrs.lower || new_attrs.upper {
+                    apply_case_transform(move v, new_attrs)
+                } else {
+                    move v
+                }
+                if new_attrs.indexed {
+                    let elems = match st.frames[idx].vars.values_view()[slot].indexed_elems {
+                        .Some(m) => clone_indexed_map(m),
+                        .None => Map.new(),
+                    }
+                    elems.insert(0u64, xformed.clone())
+                    let vals = st.frames[idx].vars.values_view_mut()
+                    vals[slot].value = move xformed
+                    vals[slot].attrs = new_attrs
+                    vals[slot].indexed_elems = .Some(move elems)
+                    vals[slot].assoc_elems = .None
+                } else if new_attrs.assoc {
+                    let elems = match st.frames[idx].vars.values_view()[slot].assoc_elems {
+                        .Some(m) => clone_assoc_map(m),
+                        .None => Map.new(),
+                    }
+                    elems.insert(osh.core.ByteStr.from_str("0"), xformed.clone())
+                    let vals = st.frames[idx].vars.values_view_mut()
+                    vals[slot].value = move xformed
+                    vals[slot].attrs = new_attrs
+                    vals[slot].indexed_elems = .None
+                    vals[slot].assoc_elems = .Some(move elems)
+                } else {
+                    let vals = st.frames[idx].vars.values_view_mut()
+                    vals[slot].value = move xformed
+                    vals[slot].attrs = new_attrs
+                }
+            },
+            .None => (),
+        }
+        return
     }
     match move value {
         .Some(v) => {
-            match st.frames[idx].vars.get_view(name) {
-                .Some(old) => {
-                    let new_attrs = VarAttrs {
-                        exported: old.attrs.exported,
-                        readonly: old.attrs.readonly,
-                        is_set: true,
-                        integer: old.attrs.integer,
-                        lower: old.attrs.lower,
-                        upper: old.attrs.upper,
-                        nameref: old.attrs.nameref,
-                        indexed: old.attrs.indexed,
-                        assoc: old.attrs.assoc,
-                    }
-                    let xformed = apply_case_transform(move v, new_attrs)
-                    if new_attrs.indexed {
-                        let elems = clone_indexed_map(old.indexed_elems)
-                        elems.insert(0u64, xformed.clone())
-                        st.frames[idx].vars.insert(name.clone(), VarCell {
-                            value: move xformed,
-                            attrs: new_attrs,
-                            indexed_elems: move elems,
-                            assoc_elems: Map.new(),
-                        })
-                    } else if new_attrs.assoc {
-                        let elems = clone_assoc_map(old.assoc_elems)
-                        elems.insert(osh.core.ByteStr.from_str("0"), xformed.clone())
-                        st.frames[idx].vars.insert(name.clone(), VarCell {
-                            value: move xformed,
-                            attrs: new_attrs,
-                            indexed_elems: Map.new(),
-                            assoc_elems: move elems,
-                        })
-                    } else {
-                        st.frames[idx].vars.insert(name.clone(), VarCell.scalar(move xformed, new_attrs))
-                    }
-                },
-                .None => {
-                    st.frames[idx].vars.insert(name.clone(), VarCell.scalar(move v, VarAttrs {}))
-                },
+            if name.eq_str("OPTIND") {
+                st.frames[idx].getopts_char_idx = 0u64
             }
+            st.frames[idx].vars.insert(name.clone(), VarCell.scalar(move v, VarAttrs {}))
         },
         .None => {
-            if !st.frames[idx].vars.contains(name) {
-                st.frames[idx].vars.insert(name.clone(), VarCell.empty(
-                    VarAttrs { exported: false, readonly: false, is_set: false },
-                ))
-            }
+            st.frames[idx].vars.insert(name.clone(), VarCell.empty(
+                VarAttrs { exported: false, readonly: false, is_set: false },
+            ))
         },
     }
 }
@@ -272,27 +345,20 @@ pub fn ScopeStack.set_attr(
     let i = st.frames.len()
     while i > 0 {
         i -= 1
-        if st.frames[i].vars.get_view(name) is .Some(cell) {
-            let new_attrs = VarAttrs {
-                exported: cell.attrs.exported || export_flag,
-                readonly: cell.attrs.readonly || readonly_flag,
-                is_set: cell.attrs.is_set,
-                integer: cell.attrs.integer,
-                lower: cell.attrs.lower,
-                upper: cell.attrs.upper,
-                nameref: cell.attrs.nameref,
-                indexed: cell.attrs.indexed,
-                assoc: cell.attrs.assoc,
+        if st.frames[i].vars.index_of_opt(name) is .Some(slot) {
+            st.frames[i].vars.with_value_mut(slot) { mut cell =>
+                cell.attrs = VarAttrs {
+                    exported: cell.attrs.exported || export_flag,
+                    readonly: cell.attrs.readonly || readonly_flag,
+                    is_set: cell.attrs.is_set,
+                    integer: cell.attrs.integer,
+                    lower: cell.attrs.lower,
+                    upper: cell.attrs.upper,
+                    nameref: cell.attrs.nameref,
+                    indexed: cell.attrs.indexed,
+                    assoc: cell.attrs.assoc,
+                }
             }
-            let val = cell.value.clone()
-            let idx_elems = clone_indexed_map(cell.indexed_elems)
-            let asc_elems = clone_assoc_map(cell.assoc_elems)
-            st.frames[i].vars.insert(name.clone(), VarCell {
-                value: move val,
-                attrs: new_attrs,
-                indexed_elems: move idx_elems,
-                assoc_elems: move asc_elems,
-            })
             return
         }
     }
@@ -301,19 +367,114 @@ pub fn ScopeStack.set_attr(
     ))
 }
 
-pub fn ScopeStack.unset_var(mut st: ScopeStack, name: osh.core.ByteStr) fails { VarError } {
-    let target = st.resolve_nameref(name)
-    if st.is_readonly_raw(target) {
-        fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
-    }
+priv fn unset_var_raw(mut st: ScopeStack, target: osh.core.ByteStr) fails { VarError } {
     let i = st.frames.len()
     while i > 0 {
         i -= 1
-        if st.frames[i].vars.contains(target) {
+        if st.frames[i].vars.get_view(target) is .Some(cell) {
+            if cell.attrs.readonly {
+                fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+            }
             let _ = st.frames[i].vars.remove(target)
             return
         }
     }
+}
+
+pub fn ScopeStack.unset_var(mut st: ScopeStack, name: osh.core.ByteStr) fails { VarError } {
+    if st.has_nameref {
+        let target = st.resolve_nameref(name)
+        unset_var_raw(mut st, target)?
+        return
+    }
+    unset_var_raw(mut st, name)?
+}
+
+/// Formats `declare -<flags>` flag string for variable attributes.
+pub fn format_declare_flags(a: VarAttrs) -> str {
+    let flags = ""
+    if a.indexed { flags.push("a") }
+    if a.assoc { flags.push("A") }
+    if a.integer { flags.push("i") }
+    if a.nameref { flags.push("n") }
+    if a.lower { flags.push("l") }
+    if a.readonly { flags.push("r") }
+    if a.upper { flags.push("u") }
+    if a.exported { flags.push("x") }
+    if flags.len() == 0 { "--" } else { "-${flags}" }
+}
+
+priv fn push_dq_escaped(mut out: osh.core.ByteStr, bs: [u8]) {
+    out.push_byte('"')
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == '\\' || b == '"' || b == '$' || b == '`' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+}
+
+/// Appends one `declare -p` output line (handles indexed/assoc arrays and scalars).
+pub fn append_declare_line(mut out: osh.core.ByteStr, name: osh.core.ByteStr, cell: VarCell) {
+    out.push_str("declare ")
+    out.push_str(format_declare_flags(cell.attrs))
+    out.push_byte(' ')
+    out.push_other(name)
+    if cell.attrs.indexed {
+        if !cell.attrs.is_set {
+            out.push_byte('\n')
+            return
+        }
+        out.push_str("=(")
+        if cell.indexed_elems is .Some(elems) {
+            let keys: Vec<u64> = []
+            for k in elems.keys_view() { keys.push(k) }
+            keys.sort()
+            for ki in 0..keys.len() {
+                if ki > 0 { out.push_byte(' ') }
+                let k = keys[ki]
+                out.push_byte('[')
+                out.push_u64(k)
+                out.push_str("]=")
+                if elems.get_view(k) is .Some(v) {
+                    push_dq_escaped(mut out, v.as_slice())
+                }
+            }
+        }
+        out.push_str(")\n")
+        return
+    }
+    if cell.attrs.assoc {
+        if !cell.attrs.is_set {
+            out.push_byte('\n')
+            return
+        }
+        out.push_str("=(")
+        if cell.assoc_elems is .Some(elems) {
+            let keys: Vec<osh.core.ByteStr> = []
+            for k in elems.keys_view() { keys.push(k.clone()) }
+            keys.sort()
+            for ki in 0..keys.len() {
+                if ki > 0 { out.push_byte(' ') }
+                let k = keys[ki]
+                out.push_byte('[')
+                out.push_other(k)
+                out.push_str("]=")
+                if elems.get_view(k) is .Some(v) {
+                    push_dq_escaped(mut out, v.as_slice())
+                }
+            }
+        }
+        out.push_str(")\n")
+        return
+    }
+    if cell.attrs.is_set {
+        out.push_byte('=')
+        out.push_other(osh.core.posix_quote(cell.value.as_slice()))
+    }
+    out.push_byte('\n')
 }
 
 /// Collects all exported `KEY=VALUE` entries (inner frames override outer frames).

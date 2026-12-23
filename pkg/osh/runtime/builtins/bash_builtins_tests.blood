@@ -26,9 +26,11 @@ layer MockReadFdIo: osh.sys.FdIo {
     fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 3 }
     fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 3, write_fd: 4 } }
     fn isatty(fd: i32) -> bool { fd == 9 }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
 }
 
 test "lookup_builtin recognizes bash builtins" {
+    assert lookup_builtin("source") is .Some(.Dot)
     assert lookup_builtin("declare") is .Some(.Declare)
     assert lookup_builtin("typeset") is .Some(.Declare)
     assert lookup_builtin("shopt") is .Some(.Shopt)
@@ -76,6 +78,7 @@ layer TtyFdIo: osh.sys.FdIo {
     fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 2 }
     fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 3, write_fd: 4 } }
     fn isatty(_fd: i32) -> bool { true }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
 }
 
 test "read -t returns 142 immediately on tty without blocking" {
@@ -164,5 +167,123 @@ test "pushd popd dirs manage dirstack and cwd" {
         assert st.session.logical_cwd.eq_str("/alpha/sub")
         assert builtin_dirs([bs("-c")], mut st) == 0u8
         assert st.core.dirstack.len() == 0
+    }
+}
+
+test "export and readonly support += append" {
+    provide { osh.sys.FdIo.Null } {
+        let st = mk_state("/")
+        assert builtin_export([bs("FOO=bar")], mut st) == 0u8
+        assert builtin_export([bs("FOO+=baz")], mut st) == 0u8
+        assert st.core.scopes.get_str("FOO") is .Some(v) && v.eq_str("barbaz")
+        assert st.core.scopes.lookup_cell(bs("FOO")) is .Some(c) && c.attrs.exported
+        assert builtin_export([bs("NEW+=hi")], mut st) == 0u8
+        assert st.core.scopes.get_str("NEW") is .Some(v2) && v2.eq_str("hi")
+        assert builtin_export([bs("+=bad")], mut st) == 1u8
+
+        assert builtin_readonly([bs("R=one")], mut st) == 0u8
+        assert builtin_readonly([bs("R+=two")], mut st) == 1u8
+        assert st.core.scopes.get_str("R") is .Some(rv) && rv.eq_str("one")
+
+        assert builtin_export([bs("M=alpha")], mut st) == 0u8
+        assert builtin_readonly([bs("M+=beta")], mut st) == 0u8
+        assert st.core.scopes.get_str("M") is .Some(mv) && mv.eq_str("alphabeta")
+        assert st.core.scopes.lookup_cell(bs("M")) is .Some(mc) && mc.attrs.readonly && mc.attrs.exported
+    }
+}
+
+test "getopts honors OPTERR=0 and handles empty or zero OPTIND" {
+    provide { osh.sys.FdIo.Null } {
+        let st = mk_state("/")
+        st.core.scopes.set_var(bs("OPTERR"), bs("0"), false)?
+        st.core.scopes.set_var(bs("OPTIND"), bs(""), false)?
+        assert builtin_getopts([bs("ab"), bs("opt"), bs("-c")], mut st) == 0u8
+        assert st.core.scopes.get_str("opt") is .Some(o) && o.eq_str("?")
+        assert st.core.scopes.get_str("OPTIND") is .Some(oi) && oi.eq_str("2")
+        assert st.core.scopes.get_str("OPTARG").is_none()
+
+        st.core.scopes.set_var(bs("OPTIND"), bs("0"), false)?
+        assert builtin_getopts([bs("ab"), bs("opt"), bs("-ab")], mut st) == 0u8
+        assert st.core.scopes.get_str("opt") is .Some(o1) && o1.eq_str("a")
+        assert st.core.scopes.get_str("OPTIND") is .Some(oi1) && oi1.eq_str("1")
+        assert builtin_getopts([bs("ab"), bs("opt"), bs("-ab")], mut st) == 0u8
+        assert st.core.scopes.get_str("opt") is .Some(o2) && o2.eq_str("b")
+        assert st.core.scopes.get_str("OPTIND") is .Some(oi2) && oi2.eq_str("2")
+        assert builtin_getopts([bs("ab"), bs("opt"), bs("-ab")], mut st) == 1u8
+    }
+}
+
+test "builtin_ulimit prints and validates limits" {
+    provide { osh.sys.FdIo.Null, osh.sys.ProcessOps.Null } {
+        let st = mk_state("/")
+        assert builtin_ulimit([bs("-n")], mut st) == 0u8
+        assert builtin_ulimit([bs("-H"), bs("-n")], mut st) == 0u8
+        assert builtin_ulimit([bs("-c")], mut st) == 0u8
+        assert builtin_ulimit([bs("-a")], mut st) == 0u8
+        assert builtin_ulimit([bs("-Sn"), bs("512")], mut st) == 0u8
+        assert builtin_ulimit([bs("-c"), bs("unlimited")], mut st) == 0u8
+        assert builtin_ulimit([bs("-n"), bs("badval")], mut st) == 1u8
+        assert builtin_ulimit([bs("-Z")], mut st) == 2u8
+    }
+}
+
+layer BufReadFdIo(data: osh.core.ByteStr): osh.sys.FdIo {
+    let pos: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { 3 }
+    fn close(_fd: i32) fails { osh.sys.SysError } {}
+    fn read(_fd: i32, mut buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        let s = data.as_slice()
+        pos.with { mut cur =>
+            if cur >= s.len || buf.len == 0 {
+                0u64
+            } else {
+                let rem = s.len - cur
+                let n = if buf.len < rem { buf.len } else { rem }
+                for i in 0..n {
+                    buf[i] = s[cur + i]
+                }
+                cur += n
+                n
+            }
+        }
+    }
+    fn write(_fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } { buf.len }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 5 }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 3, write_fd: 4 } }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } {
+        pos.with { cur => cur < data.len() }
+    }
+}
+
+test "builtin_mapfile reads delimited lines with -t -s -n -O -u" {
+    let st = mk_state("/")
+    provide { BufReadFdIo(bs("zero\none\ntwo\nthree\n")) } {
+        assert builtin_mapfile([bs("-t"), bs("-s"), bs("1"), bs("-n"), bs("2"), bs("-u"), bs("3"), bs("ARR")], mut st) == 0u8
+    }
+    assert st.core.scopes.array_len(bs("ARR")) == 2u64
+    assert st.core.scopes.get_indexed_elem(bs("ARR"), 0i64) is .Some(v0) && v0.eq_str("one")
+    assert st.core.scopes.get_indexed_elem(bs("ARR"), 1i64) is .Some(v1) && v1.eq_str("two")
+
+    provide { BufReadFdIo(bs("a|b|")) } {
+        assert builtin_mapfile([bs("-d"), bs("|"), bs("-O"), bs("5"), bs("-u"), bs("3"), bs("ARR")], mut st) == 0u8
+    }
+    assert st.core.scopes.get_indexed_elem(bs("ARR"), 0i64) is .Some(k0) && k0.eq_str("one")
+    assert st.core.scopes.get_indexed_elem(bs("ARR"), 5i64) is .Some(k5) && k5.eq_str("a|")
+    assert st.core.scopes.get_indexed_elem(bs("ARR"), 6i64) is .Some(k6) && k6.eq_str("b|")
+}
+
+test "read -t probes poll_readable for 0 and positive timeouts" {
+    let st = mk_state("/")
+    provide { BufReadFdIo(bs("hello\n")) } {
+        assert builtin_read([bs("-t"), bs("0")], mut st) == 0u8
+        assert builtin_read([bs("-t"), bs("0.25"), bs("word")], mut st) == 0u8
+        assert st.core.scopes.get_str("word") is .Some(w) && w.eq_str("hello")
+        assert builtin_read([bs("-t"), bs("0")], mut st) == 1u8
+        assert builtin_read([bs("-t"), bs("0.25"), bs("word2")], mut st) == 142u8
     }
 }

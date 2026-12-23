@@ -89,12 +89,28 @@ pub fn exec_simple(
     mut st: osh.state.ShellState,
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let .Simple { assigns, words, redirs, .. } = u.stmts[sid.idx()] else { return .None }
-    // Expand words first
+    // Expand words first (use assignment-mode tilde expansion for declaration builtins)
     let argv: Vec<osh.core.ByteStr> = []
-    for wid in words {
+    let is_decl = false
+    for wi in 0..words.len() {
+        let wid = words[wi]
+        if is_decl {
+            if split_decl_assign_parts(u.words[wid.idx()].parts) is .Some((prefix, rhs_parts)) {
+                match expand_assign_parts(u, rhs_parts, mut st) {
+                    .Some(rhs) => { prefix.push_other(rhs); argv.push(move prefix); continue },
+                    .None => {
+                        if st.core.exit_requested is .Some(ec) { return .Some(.Exit(ec)) }
+                        return .None
+                    },
+                }
+            }
+        }
         match expand_word_to_fields(u, wid, mut st) {
             .Some(fields) => {
                 for f in fields { argv.push(f.clone()) }
+                if wi == 0 && argv.len() == 1 {
+                    is_decl = is_decl_builtin(argv[0].as_slice())
+                }
             },
             .None => {
                 if st.core.exit_requested is .Some(ec) {
@@ -142,7 +158,8 @@ pub fn exec_simple(
     let extra_env: Vec<osh.core.ByteStr> = []
     for a in assigns {
         match expand_assign_value(u, a.value, mut st) {
-            .Some(val) => {
+            .Some(rhs) => {
+                let val = resolve_assign_rhs(a.name, move rhs, a.is_append, mut st)
                 let kv = a.name.clone()
                 kv.push_byte('=')
                 kv.push_other(val)
@@ -165,7 +182,7 @@ pub fn exec_simple(
     }
     // 2. Check shell functions
     if st.core.functions.contains(argv[0]) {
-        return run_function_with_redirs(u, argv, redirs, mut st)
+        return run_function_with_redirs(u, argv, extra_env, redirs, mut st)
     }
     // 3. Check regular builtins
     if osh.builtins.lookup_builtin(cmd_name) is .Some(bk) {
@@ -200,6 +217,50 @@ priv fn wait_status_code(ws: osh.sys.WaitStatus) -> u8 {
     }
 }
 
+priv fn apply_temp_env(
+    extra_env: Vec<osh.core.ByteStr>,
+    persist_env: bool,
+    mut st: osh.state.ShellState,
+) -> Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> needs { osh.sys.FdIo } {
+    let saved_env: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> = []
+    for kv in extra_env {
+        if kv.find_byte('=', 0) is .Some(eq) {
+            let k = kv.slice(0, eq)
+            let v = kv.slice(eq + 1, kv.len())
+            if !persist_env {
+                let prev = st.core.scopes.get_value(k)
+                saved_env.push((k.clone(), move prev))
+            }
+            let _ = try { st.core.scopes.set_var(k, move v, persist_env || st.core.options.allexport)? } catch {
+                osh.state.VarError { name, msg } => {
+                    osh.sys.write_stderr("${name}: ${msg}\n")
+                },
+            }
+        }
+    }
+    saved_env
+}
+
+priv fn restore_temp_env(
+    saved_env: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)>,
+    mut st: osh.state.ShellState,
+) {
+    let si = saved_env.len()
+    while si > 0 {
+        si -= 1
+        let k = saved_env[si].0.clone()
+        let prev_opt = saved_env[si].1.clone()
+        match prev_opt {
+            .Some(pv) => {
+                let _ = try { st.core.scopes.set_var(k, move pv, st.core.options.allexport)? } catch { _ => () }
+            },
+            .None => {
+                let _ = try { st.core.scopes.unset_var(k)? } catch { _ => () }
+            },
+        }
+    }
+}
+
 priv fn run_builtin_with_redirs(
     u: osh.hir.HirUnit,
     bk: osh.builtins.BuiltinKind,
@@ -224,40 +285,12 @@ priv fn run_builtin_with_redirs(
     }
     let args: Vec<osh.core.ByteStr> = []
     for i in 1..argv.len() { args.push(argv[i].clone()) }
-    // Apply prefix assignments for the builtin call (persist for special builtins, restore for regular ones).
+    // Apply prefix assignments (persist for special builtins, restore for regular ones).
     let persist_env = osh.builtins.is_special_builtin(bk)
-    let saved_env: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> = []
-    for kv in extra_env {
-        if kv.find_byte('=', 0) is .Some(eq) {
-            let k = kv.slice(0, eq)
-            let v = kv.slice(eq + 1, kv.len())
-            if !persist_env {
-                let prev = st.core.scopes.get_value(k)
-                saved_env.push((k.clone(), move prev))
-            }
-            let _ = try { st.core.scopes.set_var(k, move v, persist_env || st.core.options.allexport)? } catch {
-                osh.state.VarError { name, msg } => {
-                    osh.sys.write_stderr("${name}: ${msg}\n")
-                },
-            }
-        }
-    }
+    let saved_env = apply_temp_env(extra_env, persist_env, mut st)
     let outcome = osh.builtins.run_builtin(bk, args, mut st)
     if !persist_env {
-        let si = saved_env.len()
-        while si > 0 {
-            si -= 1
-            let k = saved_env[si].0.clone()
-            let prev_opt = saved_env[si].1.clone()
-            match prev_opt {
-                .Some(pv) => {
-                    let _ = try { st.core.scopes.set_var(k, move pv, st.core.options.allexport)? } catch { _ => () }
-                },
-                .None => {
-                    let _ = try { st.core.scopes.unset_var(k)? } catch { _ => () }
-                },
-            }
-        }
+        restore_temp_env(saved_env, mut st)
     }
     let cf: Option<osh.builtins.ControlFlow> = match outcome {
         .Done(code) => {
@@ -441,6 +474,7 @@ priv fn run_builtin_with_redirs(
 priv fn run_function_with_redirs(
     u: osh.hir.HirUnit,
     argv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
     redirs: Vec<osh.hir.RedirId>,
     mut st: osh.state.ShellState,
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
@@ -462,11 +496,13 @@ priv fn run_function_with_redirs(
     let fargs: Vec<osh.core.ByteStr> = []
     for i in 1..argv.len() { fargs.push(argv[i].clone()) }
     st.core.scopes.push_frame(fargs)
+    let saved_env = apply_temp_env(extra_env, false, mut st)
     st.core.func_depth += 1
     let chunk = compile_hir(entry_unit, entry_body)
     let cf = exec_bytecode(entry_unit, chunk, mut st)
     st.core.func_depth -= 1
     st.core.scopes.pop_frame()
+    restore_temp_env(saved_env, mut st)
     if f2 is .Some(fr) { fr.restore(mut st) }
     match cf {
         .Some(.Return(code)) => {

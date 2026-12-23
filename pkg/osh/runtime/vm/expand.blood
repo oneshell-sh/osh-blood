@@ -4,13 +4,19 @@ namespace osh.vm
 priv struct ExpSeg {
     bytes: osh.core.ByteStr
     quoted: bool
-    /// True if this segment originated from an explicit `"$@"` array boundary split.
+    split: bool
     field_break: bool
 }
 
 priv fn push_seg(mut segs: Vec<ExpSeg>, move bytes: osh.core.ByteStr, quoted: bool) {
     if !bytes.is_empty() {
-        segs.push(ExpSeg { bytes: move bytes, quoted, field_break: false })
+        segs.push(ExpSeg { bytes: move bytes, quoted, split: false, field_break: false })
+    }
+}
+
+priv fn push_seg_exp(mut segs: Vec<ExpSeg>, move bytes: osh.core.ByteStr, quoted: bool) {
+    if !bytes.is_empty() {
+        segs.push(ExpSeg { bytes: move bytes, quoted, split: !quoted, field_break: false })
     }
 }
 
@@ -22,16 +28,10 @@ pub fn expand_word_scalar(
 ) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let w = u.words[wid.idx()]
     let segs: Vec<ExpSeg> = []
-    if !expand_parts(u, w.parts, false, mut st, mut segs) {
-        return .None
-    }
+    if !expand_parts(u, w.parts, false, mut st, mut segs) { return .None }
     let out = osh.core.ByteStr.empty()
     for sg in segs {
-        if sg.field_break {
-            out.push_byte(' ')
-        } else {
-            out.push_other(sg.bytes)
-        }
+        if sg.field_break { out.push_byte(' ') } else { out.push_other(sg.bytes) }
     }
     .Some(move out)
 }
@@ -44,22 +44,23 @@ pub fn expand_assign_value(
     wid: osh.hir.WordId,
     mut st: osh.state.ShellState,
 ) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    let w = u.words[wid.idx()]
-    let n = w.parts.len()
-    if n == 0 {
-        return .Some(osh.core.ByteStr.empty())
-    }
-    if n == 1 {
-        if w.parts[0] is .Literal(b) {
-            if !b.contains_byte('~') {
-                return .Some(b.clone())
-            }
-        }
-    }
+    expand_assign_parts(u, u.words[wid.idx()].parts, mut st)
+}
+
+/// Expands assignment RHS word parts to a single scalar `ByteStr` with tilde expansion
+/// at position 0 and after every unquoted `:`, without splitting or globbing.
+pub fn expand_assign_parts(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let n = parts.len()
+    if n == 0 { return .Some(osh.core.ByteStr.empty()) }
+    if n == 1 && (parts[0] is .Literal(b) && !b.contains_byte('~')) { return .Some(b.clone()) }
     let segs: Vec<ExpSeg> = []
     let at_tilde_start = true
     for pi in 0..n {
-        let p = w.parts[pi]
+        let p = parts[pi]
         match p {
             .Literal(b) => {
                 let bs = b.as_slice()
@@ -146,34 +147,22 @@ pub fn compile_pattern_word(
     }
     let all_lit = true
     for p in w.parts {
-        if !(p is .Literal(_)) {
-            all_lit = false
-            break
-        }
+        if !(p is .Literal(_)) { all_lit = false; break }
     }
     if all_lit {
         let lit_out = osh.core.ByteStr.empty()
-        for p in w.parts {
-            if p is .Literal(b) { lit_out.push_other(b) }
-        }
+        for p in w.parts { if p is .Literal(b) { lit_out.push_other(b) } }
         return .Some(osh.pattern.compile_masked(lit_out.as_slice(), []))
     }
     let segs: Vec<ExpSeg> = []
-    if !expand_parts(u, w.parts, false, mut st, mut segs) {
-        return .None
-    }
+    if !expand_parts(u, w.parts, false, mut st, mut segs) { return .None }
     let all_unquoted = true
     for sg in segs {
-        if sg.field_break || sg.quoted {
-            all_unquoted = false
-            break
-        }
+        if sg.field_break || sg.quoted { all_unquoted = false; break }
     }
     let out = osh.core.ByteStr.empty()
     if all_unquoted {
-        for sg in segs {
-            out.push_other(sg.bytes)
-        }
+        for sg in segs { out.push_other(sg.bytes) }
         return .Some(osh.pattern.compile_masked(out.as_slice(), []))
     }
     let qmask: Vec<bool> = []
@@ -309,7 +298,7 @@ priv fn resolve_tilde_prefix(user: [u8], st: osh.state.ShellState) -> osh.core.B
     }
 }
 
-priv fn expand_parts(
+pub fn expand_parts(
     u: osh.hir.HirUnit,
     parts: Vec<osh.hir.WordPart>,
     in_dquote: bool,
@@ -335,7 +324,7 @@ priv fn expand_one_part(
         .Literal(b) => push_seg(mut segs, b.clone(), in_dquote),
         .Quoted(b) => {
             // Keep empty quoted token visible by inserting an empty quoted marker.
-            segs.push(ExpSeg { bytes: b.clone(), quoted: true, field_break: false })
+            segs.push(ExpSeg { bytes: b.clone(), quoted: true, split: false, field_break: false })
         },
         .DoubleQuoted(inner) => {
             let before = segs.len()
@@ -345,7 +334,7 @@ priv fn expand_one_part(
             })
             if !expand_parts(u, inner, true, mut st, mut segs) { return false }
             if segs.len() == before && !is_only_at {
-                segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: true, field_break: false })
+                segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: true, split: false, field_break: false })
             }
         },
         .Tilde(user) => {
@@ -356,7 +345,7 @@ priv fn expand_one_part(
         },
         .CmdSubst(raw) => {
             let out = eval_cmd_subst(raw.as_slice(), mut st)
-            push_seg(mut segs, move out, in_dquote)
+            push_seg_exp(mut segs, move out, in_dquote)
         },
         .Arith(aid) => {
             let val = try {
@@ -373,7 +362,7 @@ priv fn expand_one_part(
             }
             let bs = osh.core.ByteStr.empty()
             bs.push_i64(val)
-            push_seg(mut segs, move bs, in_dquote)
+            push_seg_exp(mut segs, move bs, in_dquote)
         },
         .ProcSubst { is_write, cmd } => {
             match expand_proc_subst(is_write, cmd.as_slice(), mut st) {
@@ -401,9 +390,9 @@ priv fn expand_param(
         let params = st.core.scopes.current_pos_params()
         for i in 0..params.len() {
             if i > 0 {
-                segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, field_break: true })
+                segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true })
             }
-            push_seg(mut segs, params[i].clone(), in_dquote)
+            push_seg_exp(mut segs, params[i].clone(), in_dquote)
         }
         return true
     }
@@ -411,7 +400,7 @@ priv fn expand_param(
     match pe.op {
         .Plain => {
             match val_opt {
-                .Some(v) => push_seg(mut segs, move v, in_dquote),
+                .Some(v) => push_seg_exp(mut segs, move v, in_dquote),
                 .None => {
                     if st.core.options.nounset {
                         osh.sys.write_stderr("${pe.name.to_str_lossy()}: unbound variable\n")
@@ -447,7 +436,7 @@ priv fn expand_param(
                     return expand_parts(u, w.parts, in_dquote, mut st, mut segs)
                 }
             } else if val_opt is .Some(v) {
-                push_seg(mut segs, move v, in_dquote)
+                push_seg_exp(mut segs, move v, in_dquote)
             }
         },
         .AssignDefault { colon } => {
@@ -461,9 +450,9 @@ priv fn expand_param(
                     .None => osh.core.ByteStr.empty(),
                 }
                 let _ = try { st.core.scopes.set_var(pe.name.clone(), val.clone(), st.core.options.allexport)? } catch { _ => () }
-                push_seg(mut segs, move val, in_dquote)
+                push_seg_exp(mut segs, move val, in_dquote)
             } else if val_opt is .Some(v) {
-                push_seg(mut segs, move v, in_dquote)
+                push_seg_exp(mut segs, move v, in_dquote)
             }
         },
         .ErrorIfUnset { colon } => {
@@ -484,7 +473,7 @@ priv fn expand_param(
                 return false
             }
             if val_opt is .Some(v) {
-                push_seg(mut segs, move v, in_dquote)
+                push_seg_exp(mut segs, move v, in_dquote)
             }
         },
         .UseAlt { colon } => {
@@ -511,8 +500,8 @@ priv fn expand_param(
                 osh.pattern.strip_prefix_shortest(pat, val.as_slice())
             }
             match cut {
-                .Some(idx) => push_seg(mut segs, val.slice(idx, val.len()), in_dquote),
-                .None => push_seg(mut segs, move val, in_dquote),
+                .Some(idx) => push_seg_exp(mut segs, val.slice(idx, val.len()), in_dquote),
+                .None => push_seg_exp(mut segs, move val, in_dquote),
             }
         },
         .TrimSuffix { longest } => {
@@ -527,8 +516,8 @@ priv fn expand_param(
                 osh.pattern.strip_suffix_shortest(pat, val.as_slice())
             }
             match cut {
-                .Some(idx) => push_seg(mut segs, val.slice(0, idx), in_dquote),
-                .None => push_seg(mut segs, move val, in_dquote),
+                .Some(idx) => push_seg_exp(mut segs, val.slice(0, idx), in_dquote),
+                .None => push_seg_exp(mut segs, move val, in_dquote),
             }
         },
         .Substr | .Replace { .. } | .CaseMod { .. } | .ArrayKeys | .Indirect => {
@@ -601,6 +590,7 @@ priv fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellSta
     let cur_q: Vec<bool> = []
     let cur_has_content = false
     let cur_had_quoted = false
+    let after_ws_flush = false
 
     for sg in segs {
         if sg.field_break {
@@ -612,9 +602,10 @@ priv fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellSta
                 cur_has_content = false
                 cur_had_quoted = false
             }
+            after_ws_flush = false
             continue
         }
-        if sg.quoted || no_split {
+        if !sg.split || no_split {
             if sg.quoted { cur_had_quoted = true }
             let bs = sg.bytes.as_slice()
             for i in 0..bs.len {
@@ -622,6 +613,7 @@ priv fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellSta
                 cur_q.push(sg.quoted)
                 cur_has_content = true
             }
+            if bs.len > 0 { after_ws_flush = false }
         } else {
             let bs = sg.bytes.as_slice()
             for i in 0..bs.len {
@@ -634,14 +626,19 @@ priv fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellSta
                         })
                         cur_has_content = false
                         cur_had_quoted = false
+                        after_ws_flush = is_ws_byte(b)
                     } else if !is_ws_byte(b) {
-                        // Preserve empty field on explicit non-whitespace IFS delimiter
-                        continue
+                        if after_ws_flush {
+                            after_ws_flush = false
+                        } else {
+                            out.push(MaskedField { bytes: osh.core.ByteStr.empty(), quoted: [] })
+                        }
                     }
                 } else {
                     cur_bytes.push_byte(b)
                     cur_q.push(false)
                     cur_has_content = true
+                    after_ws_flush = false
                 }
             }
         }

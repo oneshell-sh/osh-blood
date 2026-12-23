@@ -186,13 +186,200 @@ priv fn eval_cond_binary_scalar(
     }
 }
 
-/// Applies a single Bash/POSIX assignment (`=`, `+=`, `[sub]=`, `=(...)`, `+=(...)`).
-pub fn apply_bash_assign(
+priv fn int_to_bytestr(v: i64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    out.push_i64(v)
+    move out
+}
+
+priv fn eval_int_opt(opt: Option<osh.core.ByteStr>, mut st: osh.state.ShellState) -> i64 {
+    match opt { .Some(o) => eval_cond_int(o.as_slice(), mut st), .None => 0i64 }
+}
+
+/// Computes the effective value for an assignment (handling `is_append` and `-i` integer eval).
+pub fn resolve_assign_rhs(
+    name: osh.core.ByteStr,
+    move rhs: osh.core.ByteStr,
+    is_append: bool,
+    mut st: osh.state.ShellState,
+) -> osh.core.ByteStr {
+    let is_int = match st.core.scopes.lookup_cell(name) {
+        .Some(cell) => cell.attrs.integer,
+        .None => false,
+    }
+    let old_opt: Option<osh.core.ByteStr> = st.core.scopes.get_value(name)
+    if is_int {
+        let rv = eval_cond_int(rhs.as_slice(), mut st)
+        let nv = if is_append { eval_int_opt(old_opt, mut st) + rv } else { rv }
+        return int_to_bytestr(nv)
+    }
+    if is_append {
+        match old_opt {
+            .Some(ov) => { ov.push_other(rhs); return move ov },
+            .None => return rhs,
+        }
+    }
+    rhs
+}
+
+priv fn is_decl_builtin(name: [u8]) -> bool {
+    let s = std.text.from_utf8_lossy(name)
+    s == "export" || s == "readonly" || s == "local" || s == "declare" || s == "typeset"
+}
+
+pub fn split_decl_assign_parts(parts: Vec<osh.hir.WordPart>) -> Option<(osh.core.ByteStr, Vec<osh.hir.WordPart>)> {
+    if parts.len() == 0 { return .None }
+    let first = match parts[0] { .Literal(b) => b, _ => return .None }
+    let bs = first.as_slice()
+    let eq_pos: Option<u64> = .None
+    for i in 0..bs.len {
+        if bs[i] == '=' { eq_pos = .Some(i); break }
+    }
+    let eq = match eq_pos { .Some(p) => p, .None => return .None }
+    let name_end = if eq > 0 && bs[eq - 1] == '+' { eq - 1 } else { eq }
+    if !osh.core.is_valid_name(bs[0..name_end]) { return .None }
+    let prefix = osh.core.ByteStr.from_bytes(bs[0..eq + 1])
+    let rhs: Vec<osh.hir.WordPart> = []
+    if eq + 1 < bs.len { rhs.push(.Literal(osh.core.ByteStr.from_bytes(bs[eq + 1..bs.len]))) }
+    for pi in 1..parts.len() { rhs.push(osh.hir.clone_word_part(parts[pi])) }
+    .Some((move prefix, move rhs))
+}
+
+priv struct CompoundElem {
+    sub_parts: Vec<osh.hir.WordPart>
+    val_parts: Vec<osh.hir.WordPart>
+    is_append: bool
+}
+
+priv fn parse_compound_elem(parts: Vec<osh.hir.WordPart>) -> Option<CompoundElem> {
+    if parts.len() == 0 { return .None }
+    let p0 = match parts[0] { .Literal(b) if b.len() > 0 && b.byte_at(0) == '[' => b, _ => return .None }
+    let depth: i32 = 1
+    let close_pi: u64 = 0
+    let close_pos: u64 = 0
+    let found = false
+    for pi in 0..parts.len() {
+        if parts[pi] is .Literal(lb) {
+            let bs = lb.as_slice()
+            let start: u64 = if pi == 0 { 1 } else { 0 }
+            for i in start..bs.len {
+                if bs[i] == '[' { depth += 1 }
+                else if bs[i] == ']' {
+                    depth -= 1
+                    if depth == 0 { close_pi = pi; close_pos = i; found = true; break }
+                }
+            }
+            if found { break }
+        }
+    }
+    if !found { return .None }
+    let tail_lit = match parts[close_pi] { .Literal(lb) => lb, _ => return .None }
+    let tbs = tail_lit.as_slice()
+    let is_append = false
+    let val_off: u64 = 0
+    if close_pos + 1 < tbs.len && tbs[close_pos + 1] == '=' {
+        val_off = close_pos + 2
+    } else if close_pos + 2 < tbs.len && tbs[close_pos + 1] == '+' && tbs[close_pos + 2] == '=' {
+        is_append = true; val_off = close_pos + 3
+    } else {
+        return .None
+    }
+    let sub_parts: Vec<osh.hir.WordPart> = []
+    if close_pi == 0 {
+        if close_pos > 1 { sub_parts.push(.Literal(osh.core.ByteStr.from_bytes(tbs[1..close_pos]))) }
+    } else {
+        let b0 = p0.as_slice()
+        if b0.len > 1 { sub_parts.push(.Literal(osh.core.ByteStr.from_bytes(b0[1..b0.len]))) }
+        for pi in 1..close_pi { sub_parts.push(osh.hir.clone_word_part(parts[pi])) }
+        if close_pos > 0 { sub_parts.push(.Literal(osh.core.ByteStr.from_bytes(tbs[0..close_pos]))) }
+    }
+    if sub_parts.len() == 0 { return .None }
+    let val_parts: Vec<osh.hir.WordPart> = []
+    if val_off < tbs.len { val_parts.push(.Literal(osh.core.ByteStr.from_bytes(tbs[val_off..tbs.len]))) }
+    for pi in (close_pi + 1)..parts.len() { val_parts.push(osh.hir.clone_word_part(parts[pi])) }
+    .Some(CompoundElem { sub_parts: move sub_parts, val_parts: move val_parts, is_append })
+}
+
+priv fn expand_parts_scalar(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let segs: Vec<ExpSeg> = []
+    if !expand_parts(u, parts, false, mut st, mut segs) { return .None }
+    let out = osh.core.ByteStr.empty()
+    for sg in segs { if sg.field_break { out.push_byte(' ') } else { out.push_other(sg.bytes) } }
+    .Some(move out)
+}
+
+priv fn clear_assoc_array(name: osh.core.ByteStr, mut st: osh.state.ShellState) fails { osh.state.VarError } {
+    let target = st.core.scopes.resolve_nameref(name)
+    if st.core.scopes.is_readonly_raw(target) {
+        fail osh.state.VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+    }
+    let frame_idx: u64 = 0
+    let fi = st.core.scopes.frames.len()
+    while fi > 0 {
+        fi -= 1
+        if st.core.scopes.frames[fi].vars.contains(target) { frame_idx = fi; break }
+    }
+    let b = match st.core.scopes.frames[frame_idx].vars.get_view(target) {
+        .Some(old) => old.attrs,
+        .None => osh.state.VarAttrs {},
+    }
+    let attrs = osh.state.VarAttrs {
+        exported: b.exported, readonly: b.readonly, is_set: true,
+        integer: b.integer, lower: b.lower, upper: b.upper,
+        nameref: false, indexed: false, assoc: true,
+    }
+    st.core.scopes.frames[frame_idx].vars.insert(target.clone(), osh.state.VarCell.empty(attrs))
+}
+
+priv fn store_elem(
+    name: osh.core.ByteStr,
+    sub: osh.core.ByteStr,
+    move rhs: osh.core.ByteStr,
+    is_assoc: bool,
+    is_int: bool,
+    is_append: bool,
+    mut st: osh.state.ShellState,
+) -> i64 fails { osh.state.VarError } {
+    if is_assoc {
+        if is_int {
+            let rv = eval_cond_int(rhs.as_slice(), mut st)
+            let nv = if is_append { eval_int_opt(st.core.scopes.get_assoc_elem(name, sub), mut st) + rv } else { rv }
+            st.core.scopes.set_assoc_elem(name.clone(), sub, int_to_bytestr(nv), false)?
+        } else {
+            st.core.scopes.set_assoc_elem(name.clone(), sub, move rhs, is_append)?
+        }
+        return 0i64
+    }
+    let idx = eval_cond_int(sub.as_slice(), mut st)
+    if is_int {
+        let rv = eval_cond_int(rhs.as_slice(), mut st)
+        let nv = if is_append { eval_int_opt(st.core.scopes.get_indexed_elem(name, idx), mut st) + rv } else { rv }
+        st.core.scopes.set_indexed_elem(name.clone(), idx, int_to_bytestr(nv), false)?
+    } else {
+        st.core.scopes.set_indexed_elem(name.clone(), idx, move rhs, is_append)?
+    }
+    idx
+}
+
+priv fn apply_compound_assign(
     u: osh.hir.HirUnit,
     a: osh.hir.Assign,
+    item_wids: Vec<osh.hir.WordId>,
     mut st: osh.state.ShellState,
 ) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    if a.array_items is .Some(item_wids) {
+    let (is_assoc, is_int) = match st.core.scopes.lookup_cell(a.name) {
+        .Some(cell) => (cell.attrs.assoc, cell.attrs.integer),
+        .None => (false, false),
+    }
+    let has_keyed = false
+    for wid in item_wids {
+        if parse_compound_elem(u.words[wid.idx()].parts).is_some() { has_keyed = true; break }
+    }
+    if !has_keyed && !is_int && !is_assoc {
         let items: Vec<osh.core.ByteStr> = []
         for wid in item_wids {
             match expand_word_to_fields(u, wid, mut st) {
@@ -211,26 +398,69 @@ pub fn apply_bash_assign(
             },
         }
     }
-    let val = match expand_assign_value(u, a.value, mut st) {
-        .Some(v) => v,
-        .None => return false,
+    try {
+        let next_idx: i64 = 0
+        if is_assoc {
+            if !a.is_append { clear_assoc_array(a.name.clone(), mut st)? }
+        } else if !a.is_append {
+            st.core.scopes.set_indexed_array(a.name.clone(), [], false, false)?
+        } else {
+            for k in st.core.scopes.array_keys(a.name) {
+                let kv = eval_cond_int(k.as_slice(), mut st) + 1
+                if kv > next_idx { next_idx = kv }
+            }
+        }
+        for wid in item_wids {
+            match parse_compound_elem(u.words[wid.idx()].parts) {
+                .Some(elem) => {
+                    let sub = expand_parts_scalar(u, elem.sub_parts, mut st) ?? return false
+                    let rhs = expand_assign_parts(u, elem.val_parts, mut st) ?? return false
+                    let idx = store_elem(a.name, sub, move rhs, is_assoc, is_int, elem.is_append, mut st)?
+                    if !is_assoc { next_idx = idx + 1 }
+                },
+                .None => {
+                    let fs = expand_word_to_fields(u, wid, mut st) ?? return false
+                    for f in fs {
+                        let fv = if is_int { int_to_bytestr(eval_cond_int(f.as_slice(), mut st)) } else { f.clone() }
+                        if is_assoc {
+                            let k = int_to_bytestr(next_idx)
+                            st.core.scopes.set_assoc_elem(a.name.clone(), k, move fv, false)?
+                        } else {
+                            st.core.scopes.set_indexed_elem(a.name.clone(), next_idx, move fv, false)?
+                        }
+                        next_idx += 1
+                    }
+                },
+            }
+        }
+        true
+    } catch {
+        osh.state.VarError { name, msg } => {
+            osh.sys.write_stderr("${name}: ${msg}\n")
+            st.core.last_status = 1u8
+            false
+        },
+    }
+}
+
+/// Applies a single Bash/POSIX assignment (`=`, `+=`, `[sub]=`, `=(...)`, `+=(...)`).
+pub fn apply_bash_assign(
+    u: osh.hir.HirUnit,
+    a: osh.hir.Assign,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if a.array_items is .Some(item_wids) {
+        return apply_compound_assign(u, a, item_wids, mut st)
+    }
+    let val = expand_assign_value(u, a.value, mut st) ?? return false
+    let (is_assoc, is_indexed, is_int) = match st.core.scopes.lookup_cell(a.name) {
+        .Some(cell) => (cell.attrs.assoc, cell.attrs.indexed, cell.attrs.integer),
+        .None => (false, false, false),
     }
     if a.subscript is .Some(sub_wid) {
-        let sub = match expand_word_scalar(u, sub_wid, mut st) {
-            .Some(s) => s,
-            .None => return false,
-        }
-        let is_assoc = match st.core.scopes.lookup_cell(a.name) {
-            .Some(cell) => cell.attrs.assoc,
-            .None => false,
-        }
+        let sub = expand_word_scalar(u, sub_wid, mut st) ?? return false
         try {
-            if is_assoc {
-                st.core.scopes.set_assoc_elem(a.name.clone(), sub, move val, a.is_append)?
-            } else {
-                let idx = eval_cond_int(sub.as_slice(), mut st)
-                st.core.scopes.set_indexed_elem(a.name.clone(), idx, move val, a.is_append)?
-            }
+            let _ = store_elem(a.name, sub, move val, is_assoc, is_int, a.is_append, mut st)?
             return true
         } catch {
             osh.state.VarError { name, msg } => {
@@ -241,7 +471,16 @@ pub fn apply_bash_assign(
         }
     }
     try {
-        if a.is_append {
+        if is_int {
+            let nv = resolve_assign_rhs(a.name, move val, a.is_append, mut st)
+            if a.is_append && is_indexed {
+                st.core.scopes.set_indexed_elem(a.name.clone(), 0i64, move nv, false)?
+            } else if a.is_append && is_assoc {
+                st.core.scopes.set_assoc_elem(a.name.clone(), osh.core.ByteStr.from_str("0"), move nv, false)?
+            } else {
+                st.core.scopes.set_var(a.name.clone(), move nv, st.core.options.allexport)?
+            }
+        } else if a.is_append {
             st.core.scopes.append_scalar(a.name.clone(), move val, st.core.options.allexport)?
         } else {
             st.core.scopes.set_var(a.name.clone(), move val, st.core.options.allexport)?
@@ -251,9 +490,7 @@ pub fn apply_bash_assign(
         osh.state.VarError { name, msg } => {
             osh.sys.write_stderr("${name}: ${msg}\n")
             st.core.last_status = 127u8
-            if !st.core.options.interactive {
-                st.core.exit_requested = .Some(127u8)
-            }
+            if !st.core.options.interactive { st.core.exit_requested = .Some(127u8) }
             false
         },
     }
@@ -322,11 +559,14 @@ pub fn expand_proc_subst(
     .Some(move path)
 }
 
-priv fn apply_case_mod(val: [u8], upper: bool, all: bool) -> osh.core.ByteStr {
+priv fn apply_case_mod(val: [u8], upper: bool, all: bool, pat: Option<osh.pattern.GlobPattern>) -> osh.core.ByteStr {
     let out = osh.core.ByteStr.with_capacity(val.len)
     for i in 0..val.len {
         let c = val[i]
-        let do_mod = all || i == 0
+        let do_mod = (all || i == 0) && match pat {
+            .Some(p) => osh.pattern.glob_match(p, val[i..i + 1]),
+            .None => true,
+        }
         if do_mod && upper && c >= 'a' && c <= 'z' {
             out.push_byte(c - 32u8)
         } else if do_mod && !upper && c >= 'A' && c <= 'Z' {
@@ -371,7 +611,7 @@ pub fn expand_bash_param(
                 },
                 .None => vlen,
             }
-            push_seg(mut segs, val.slice(start.to_u64(), end_i.to_u64()), in_dquote)
+            push_seg_exp(mut segs, val.slice(start.to_u64(), end_i.to_u64()), in_dquote)
             true
         },
         .Replace { all, anchor } => {
@@ -384,20 +624,24 @@ pub fn expand_bash_param(
                 .None => osh.core.ByteStr.empty(),
             }
             let res = osh.pattern.pattern_replace(pat, val.as_slice(), repl.as_slice(), all, anchor)
-            push_seg(mut segs, move res, in_dquote)
+            push_seg_exp(mut segs, move res, in_dquote)
             true
         },
         .CaseMod { upper, all } => {
-            push_seg(mut segs, apply_case_mod(val.as_slice(), upper, all), in_dquote)
+            let pat: Option<osh.pattern.GlobPattern> = match pe.arg {
+                .Some(aw) => match compile_pattern_word(u, aw, mut st) { .Some(x) => .Some(x), .None => return false },
+                .None => .None,
+            }
+            push_seg_exp(mut segs, apply_case_mod(val.as_slice(), upper, all, pat), in_dquote)
             true
         },
         .ArrayKeys => {
             let keys = st.core.scopes.array_keys(pe.name)
             for i in 0..keys.len() {
                 if i > 0 {
-                    segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, field_break: true })
+                    segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true })
                 }
-                push_seg(mut segs, keys[i].clone(), in_dquote)
+                push_seg_exp(mut segs, keys[i].clone(), in_dquote)
             }
             true
         },
@@ -405,7 +649,7 @@ pub fn expand_bash_param(
             match st.core.scopes.get_value(pe.name) {
                 .Some(target_name) => {
                     if lookup_param(st, target_name) is .Some(tv) {
-                        push_seg(mut segs, move tv, in_dquote)
+                        push_seg_exp(mut segs, move tv, in_dquote)
                     }
                 },
                 .None => (),
@@ -454,9 +698,9 @@ pub fn expand_array_subscript(
         let keys = st.core.scopes.array_keys(pe.name)
         for i in 0..keys.len() {
             if i > 0 {
-                segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, field_break: true })
+                segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true })
             }
-            push_seg(mut segs, keys[i].clone(), in_dquote)
+            push_seg_exp(mut segs, keys[i].clone(), in_dquote)
         }
         return true
     }
@@ -474,9 +718,9 @@ pub fn expand_array_subscript(
         } else {
             for i in 0..vals.len() {
                 if i > 0 {
-                    segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, field_break: true })
+                    segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true })
                 }
-                push_seg(mut segs, vals[i].clone(), in_dquote)
+                push_seg_exp(mut segs, vals[i].clone(), in_dquote)
             }
         }
         return true
@@ -492,7 +736,7 @@ pub fn expand_array_subscript(
         st.core.scopes.get_indexed_elem(pe.name, idx)
     }
     if elem is .Some(v) {
-        push_seg(mut segs, move v, in_dquote)
+        push_seg_exp(mut segs, move v, in_dquote)
     }
     true
 }

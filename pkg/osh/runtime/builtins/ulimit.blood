@@ -1,0 +1,348 @@
+namespace osh.builtins
+
+priv fn rlimit_scale(res_code: i32) -> u64 {
+    match res_code {
+        0 | 1 | 2 | 4 | 7 => 1024u64,
+        _ => 1u64,
+    }
+}
+
+priv fn rlimit_label(res_code: i32) -> str {
+    match res_code {
+        0 => "core file size              (blocks, -c) ",
+        1 => "data seg size               (kbytes, -d) ",
+        2 => "file size                   (blocks, -f) ",
+        3 => "open files                          (-n) ",
+        4 => "stack size                  (kbytes, -s) ",
+        5 => "cpu time                   (seconds, -t) ",
+        6 => "max user processes                  (-u) ",
+        _ => "virtual memory              (kbytes, -v) ",
+    }
+}
+
+priv fn format_rlimit_value(raw: u64, res_code: i32) -> str {
+    if raw == osh.sys.RLIM_INFINITY_U64 {
+        return "unlimited"
+    }
+    let scaled = raw / rlimit_scale(res_code)
+    let bs = osh.core.ByteStr.empty()
+    bs.push_u64(scaled)
+    bs.to_str_lossy()
+}
+
+priv fn parse_rlimit_value(arg: [u8], res_code: i32, cur: osh.sys.RlimitPair) -> Option<u64> {
+    let s = std.text.from_utf8_lossy(arg).trim()
+    if s == "unlimited" {
+        return .Some(osh.sys.RLIM_INFINITY_U64)
+    }
+    if s == "soft" {
+        return .Some(cur.soft)
+    }
+    if s == "hard" {
+        return .Some(cur.hard)
+    }
+    let parsed: Option<u64> = try { std.num.parse_u64(s)? }
+    let n = match parsed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let scale = rlimit_scale(res_code)
+    if scale > 1u64 && n > osh.sys.RLIM_INFINITY_U64 / scale {
+        return .Some(osh.sys.RLIM_INFINITY_U64)
+    }
+    .Some(n * scale)
+}
+
+priv fn print_single_rlimit(res_code: i32, use_hard: bool, with_label: bool) -> u8 needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let pair = match try { osh.sys.ProcessOps.getrlimit(res_code)? } {
+        .Ok(p) => p,
+        .Err(err) => {
+            osh.sys.write_stderr("ulimit: cannot get limit: ${err.kind.message()}\n")
+            return 1u8
+        },
+    }
+    let val = if use_hard { pair.hard } else { pair.soft }
+    let line = if with_label {
+        "${rlimit_label(res_code)}${format_rlimit_value(val, res_code)}\n"
+    } else {
+        "${format_rlimit_value(val, res_code)}\n"
+    }
+    osh.sys.write_stdout(line)
+    0u8
+}
+
+/// POSIX / Bash `ulimit [-H|-S] [-a|-c|-d|-f|-n|-s|-t|-u|-v] [limit]`.
+pub fn builtin_ulimit(args: Vec<osh.core.ByteStr>, mut _st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let hard_flag = false
+    let soft_flag = false
+    let show_all = false
+    let res_code: i32 = 2
+    let idx: u64 = 0
+
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1; break }
+        if s.len < 2 || s[0] != '-' { break }
+        for j in 1..s.len {
+            let ch = s[j]
+            match ch {
+                'H' => hard_flag = true,
+                'S' => soft_flag = true,
+                'a' => show_all = true,
+                'c' => res_code = 0,
+                'd' => res_code = 1,
+                'f' => res_code = 2,
+                'n' => res_code = 3,
+                's' => res_code = 4,
+                't' => res_code = 5,
+                'u' => res_code = 6,
+                'v' => res_code = 7,
+                _ => {
+                    let ch_bs = osh.core.ByteStr.empty()
+                    ch_bs.push_byte(ch)
+                    osh.sys.write_stderr("ulimit: -${ch_bs.to_str_lossy()}: invalid option\n")
+                    return 2u8
+                },
+            }
+        }
+        idx += 1
+    }
+
+    if show_all {
+        let use_hard = hard_flag && !soft_flag
+        let rc: u8 = 0u8
+        let codes: [i32; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+        for code in codes {
+            if print_single_rlimit(code, use_hard, true) != 0u8 {
+                rc = 1u8
+            }
+        }
+        return rc
+    }
+
+    if idx >= args.len() {
+        let use_hard = hard_flag && !soft_flag
+        return print_single_rlimit(res_code, use_hard, false)
+    }
+
+    let cur = match try { osh.sys.ProcessOps.getrlimit(res_code)? } {
+        .Ok(p) => p,
+        .Err(err) => {
+            osh.sys.write_stderr("ulimit: cannot get limit: ${err.kind.message()}\n")
+            return 1u8
+        },
+    }
+    let val_bs = args[idx]
+    let new_val = match parse_rlimit_value(val_bs.as_slice(), res_code, cur) {
+        .Some(v) => v,
+        .None => {
+            osh.sys.write_stderr("ulimit: ${val_bs.to_str_lossy()}: invalid number\n")
+            return 1u8
+        },
+    }
+    let set_soft = soft_flag || !hard_flag
+    let set_hard = hard_flag || !soft_flag
+    let target_soft = if set_soft { new_val } else { cur.soft }
+    let target_hard = if set_hard { new_val } else { cur.hard }
+    try {
+        osh.sys.ProcessOps.setrlimit(res_code, target_soft, target_hard)?
+        0u8
+    } catch {
+        osh.sys.SysError { kind, .. } => {
+            osh.sys.write_stderr("ulimit: cannot modify limit: ${kind.message()}\n")
+            1u8
+        },
+    }
+}
+
+priv fn take_mapfile_opt_arg(
+    args: Vec<osh.core.ByteStr>,
+    mut idx: u64,
+    flag_pos: u64,
+    flag_ch: u8,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo } {
+    let s = args[idx].as_slice()
+    if flag_pos + 1 < s.len {
+        return .Some(osh.core.ByteStr.from_bytes(s[flag_pos + 1..s.len]))
+    }
+    if idx + 1 >= args.len() {
+        let ch_bs = osh.core.ByteStr.empty()
+        ch_bs.push_byte(flag_ch)
+        osh.sys.write_stderr("mapfile: -${ch_bs.to_str_lossy()}: option requires an argument\n")
+        return .None
+    }
+    idx += 1
+    .Some(args[idx].clone())
+}
+
+priv fn parse_mapfile_u64(v: osh.core.ByteStr, msg: str) -> Option<u64> needs { osh.sys.FdIo } {
+    let txt = v.to_str_lossy().trim()
+    let parsed: Option<u64> = try { std.num.parse_u64(txt)? }
+    match parsed {
+        .Some(n) => .Some(n),
+        .None => {
+            osh.sys.write_stderr("mapfile: ${v.to_str_lossy()}: ${msg}\n")
+            .None
+        },
+    }
+}
+
+/// Bash `mapfile` / `readarray` builtin (`-t`, `-d delim`, `-n count`, `-s count`, `-O origin`, `-u fd`).
+pub fn builtin_mapfile(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let strip_delim = false
+    let delim: u8 = '\n'
+    let max_count: u64 = 0u64
+    let skip_count: u64 = 0u64
+    let origin: u64 = 0u64
+    let has_origin = false
+    let fd: i32 = 0
+    let idx: u64 = 0
+
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1; break }
+        if s.len < 2 || s[0] != '-' { break }
+        let j: u64 = 1
+        while j < s.len {
+            let ch = s[j]
+            match ch {
+                't' => { strip_delim = true; j += 1 },
+                'd' => {
+                    match take_mapfile_opt_arg(args, mut idx, j, ch) {
+                        .Some(v) => delim = if v.len() == 0 { 0u8 } else { v.byte_at(0) },
+                        .None => return 2u8,
+                    }
+                    break
+                },
+                'n' => {
+                    let v = match take_mapfile_opt_arg(args, mut idx, j, ch) {
+                        .Some(x) => x,
+                        .None => return 2u8,
+                    }
+                    match parse_mapfile_u64(v, "invalid count argument") {
+                        .Some(n) => max_count = n,
+                        .None => return 1u8,
+                    }
+                    break
+                },
+                's' => {
+                    let v = match take_mapfile_opt_arg(args, mut idx, j, ch) {
+                        .Some(x) => x,
+                        .None => return 2u8,
+                    }
+                    match parse_mapfile_u64(v, "invalid count argument") {
+                        .Some(n) => skip_count = n,
+                        .None => return 1u8,
+                    }
+                    break
+                },
+                'O' => {
+                    let v = match take_mapfile_opt_arg(args, mut idx, j, ch) {
+                        .Some(x) => x,
+                        .None => return 2u8,
+                    }
+                    match parse_mapfile_u64(v, "invalid array origin argument") {
+                        .Some(n) => {
+                            origin = n
+                            has_origin = true
+                        },
+                        .None => return 1u8,
+                    }
+                    break
+                },
+                'u' => {
+                    let v = match take_mapfile_opt_arg(args, mut idx, j, ch) {
+                        .Some(x) => x,
+                        .None => return 2u8,
+                    }
+                    match parse_mapfile_u64(v, "invalid file descriptor specification") {
+                        .Some(n) => fd = n.to_i32(),
+                        .None => return 1u8,
+                    }
+                    break
+                },
+                _ => {
+                    let ch_bs = osh.core.ByteStr.empty()
+                    ch_bs.push_byte(ch)
+                    osh.sys.write_stderr("mapfile: -${ch_bs.to_str_lossy()}: invalid option\n")
+                    return 2u8
+                },
+            }
+        }
+        idx += 1
+    }
+
+    let name = if idx < args.len() {
+        args[idx].clone()
+    } else {
+        osh.core.ByteStr.from_str("MAPFILE")
+    }
+    if !osh.core.is_valid_name(name.as_slice()) {
+        osh.sys.write_stderr("mapfile: `${name.to_str_lossy()}': not a valid identifier\n")
+        return 1u8
+    }
+    if !osh.sys.FdIo.fd_valid(fd) {
+        osh.sys.write_stderr("mapfile: ${fd}: invalid file descriptor\n")
+        return 1u8
+    }
+
+    let b1: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
+    let skipped: u64 = 0u64
+    let eof = false
+    while skipped < skip_count && !eof {
+        let got_any = false
+        loop {
+            let n = try { osh.sys.FdIo.read(fd, mut b1.slice_mut(0, 1))? } catch { _ => 0u64 }
+            if n == 0 {
+                eof = true
+                break
+            }
+            got_any = true
+            if b1.byte(0) == delim { break }
+        }
+        if !got_any { break }
+        skipped += 1u64
+    }
+
+    let lines: Vec<osh.core.ByteStr> = []
+    while !eof && (max_count == 0u64 || lines.len() < max_count) {
+        let line = osh.core.ByteStr.empty()
+        let got_delim = false
+        loop {
+            let n = try { osh.sys.FdIo.read(fd, mut b1.slice_mut(0, 1))? } catch { _ => 0u64 }
+            if n == 0 {
+                eof = true
+                break
+            }
+            let ch = b1.byte(0)
+            if ch == delim {
+                got_delim = true
+                break
+            }
+            line.push_byte(ch)
+        }
+        if eof && line.len() == 0 && !got_delim {
+            break
+        }
+        if got_delim && !strip_delim {
+            line.push_byte(delim)
+        }
+        lines.push(move line)
+    }
+
+    try {
+        if has_origin {
+            for k in 0..lines.len() {
+                st.core.scopes.set_indexed_elem(name.clone(), (origin + k).to_i64(), lines[k].clone(), false)?
+            }
+        } else {
+            st.core.scopes.set_indexed_array(name, lines, false, false)?
+        }
+        0u8
+    } catch {
+        osh.state.VarError { name: vname, msg } => {
+            osh.sys.write_stderr("mapfile: ${vname}: ${msg}\n")
+            1u8
+        },
+    }
+}

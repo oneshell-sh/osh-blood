@@ -14,12 +14,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -252,6 +254,109 @@ int32_t osh_sys_pipe(int32_t cloexec, int32_t *out_r, int32_t *out_w) {
 
 int32_t osh_sys_isatty(int32_t fd) {
     return isatty(fd) ? 1 : 0;
+}
+
+int32_t osh_sys_poll_readable(int32_t fd, int32_t timeout_ms, int32_t *out_ready) {
+    if (out_ready == NULL) return EINVAL;
+    *out_ready = 0;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    pfd.revents = 0;
+    int rc;
+    for (;;) {
+        rc = poll(&pfd, 1, timeout_ms);
+        if (rc < 0 && errno == EINTR) {
+            if (atomic_load_explicit(&g_pending_signals, memory_order_acquire) != 0) {
+                return EINTR;
+            }
+            continue;
+        }
+        break;
+    }
+    if (rc < 0) return errno;
+    *out_ready = (rc > 0) ? 1 : 0;
+    return 0;
+}
+
+static int translate_rlimit_resource(int32_t res_code, int *out_res) {
+    switch (res_code) {
+        case 0:
+#ifdef RLIMIT_CORE
+            *out_res = RLIMIT_CORE; return 0;
+#else
+            return ENOTSUP;
+#endif
+        case 1:
+#ifdef RLIMIT_DATA
+            *out_res = RLIMIT_DATA; return 0;
+#else
+            return ENOTSUP;
+#endif
+        case 2:
+#ifdef RLIMIT_FSIZE
+            *out_res = RLIMIT_FSIZE; return 0;
+#else
+            return ENOTSUP;
+#endif
+        case 3:
+#ifdef RLIMIT_NOFILE
+            *out_res = RLIMIT_NOFILE; return 0;
+#else
+            return ENOTSUP;
+#endif
+        case 4:
+#ifdef RLIMIT_STACK
+            *out_res = RLIMIT_STACK; return 0;
+#else
+            return ENOTSUP;
+#endif
+        case 5:
+#ifdef RLIMIT_CPU
+            *out_res = RLIMIT_CPU; return 0;
+#else
+            return ENOTSUP;
+#endif
+        case 6:
+#ifdef RLIMIT_NPROC
+            *out_res = RLIMIT_NPROC; return 0;
+#else
+            return ENOTSUP;
+#endif
+        case 7:
+#ifdef RLIMIT_AS
+            *out_res = RLIMIT_AS; return 0;
+#else
+            return ENOTSUP;
+#endif
+        default:
+            return EINVAL;
+    }
+}
+
+int32_t osh_sys_getrlimit(int32_t res_code, uint64_t *out_soft, uint64_t *out_hard) {
+    if (out_soft == NULL || out_hard == NULL) return EINVAL;
+    *out_soft = 0;
+    *out_hard = 0;
+    int res = 0;
+    int err = translate_rlimit_resource(res_code, &res);
+    if (err != 0) return err;
+    struct rlimit rl;
+    if (getrlimit(res, &rl) < 0) return errno;
+    *out_soft = (rl.rlim_cur == RLIM_INFINITY) ? UINT64_MAX : (uint64_t)rl.rlim_cur;
+    *out_hard = (rl.rlim_max == RLIM_INFINITY) ? UINT64_MAX : (uint64_t)rl.rlim_max;
+    return 0;
+}
+
+int32_t osh_sys_setrlimit(int32_t res_code, uint64_t soft, uint64_t hard) {
+    int res = 0;
+    int err = translate_rlimit_resource(res_code, &res);
+    if (err != 0) return err;
+    struct rlimit rl;
+    rl.rlim_cur = (soft == UINT64_MAX) ? RLIM_INFINITY : (rlim_t)soft;
+    rl.rlim_max = (hard == UINT64_MAX) ? RLIM_INFINITY : (rlim_t)hard;
+    if (setrlimit(res, &rl) < 0) return errno;
+    return 0;
 }
 
 int32_t osh_sys_fork(int32_t *out_pid) {
