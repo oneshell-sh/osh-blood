@@ -485,6 +485,12 @@ pub fn apply_bash_assign(
         } else {
             st.core.scopes.set_var(a.name.clone(), move val, st.core.options.allexport)?
         }
+        if a.name.eq_str("BASH_ARGV0") {
+            if st.core.scopes.get_value(a.name) is .Some(v) {
+                st.core.bash_argv0_override = .Some(v.clone())
+                st.core.arg0 = v
+            }
+        }
         true
     } catch {
         osh.state.VarError { name, msg } => {
@@ -557,6 +563,7 @@ pub fn expand_proc_subst(
         let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
         p.read_fd
     }
+    st.core.last_bg_pid = pid
     st.session.bg_pids.push(pid)
     st.session.procsub_fds.push(keep_fd)
     let path = osh.core.ByteStr.from_str("/dev/fd/")
@@ -564,26 +571,7 @@ pub fn expand_proc_subst(
     .Some(move path)
 }
 
-priv fn apply_case_mod(val: [u8], upper: bool, all: bool, pat: Option<osh.pattern.GlobPattern>) -> osh.core.ByteStr {
-    let out = osh.core.ByteStr.with_capacity(val.len)
-    for i in 0..val.len {
-        let c = val[i]
-        let do_mod = (all || i == 0) && match pat {
-            .Some(p) => osh.pattern.glob_match(p, val[i..i + 1]),
-            .None => true,
-        }
-        if do_mod && upper && c >= 'a' && c <= 'z' {
-            out.push_byte(c - 32u8)
-        } else if do_mod && !upper && c >= 'A' && c <= 'Z' {
-            out.push_byte(c + 32u8)
-        } else {
-            out.push_byte(c)
-        }
-    }
-    out
-}
-
-/// Evaluates Wave 2 Bash parameter operations (`Substr`, `Replace`, `CaseMod`, `ArrayKeys`, `Indirect`, subscripted `Plain`/`Length`).
+/// Evaluates Wave 2 Bash parameter operations (`Substr`, `Replace`, `CaseMod`, `CaseToggle`, `ArrayKeys`, `Indirect`).
 pub fn expand_bash_param(
     u: osh.hir.HirUnit,
     pe: osh.hir.ParamExpand,
@@ -640,6 +628,14 @@ pub fn expand_bash_param(
             push_seg_exp(mut segs, apply_case_mod(val.as_slice(), upper, all, pat), in_dquote)
             true
         },
+        .CaseToggle { all } => {
+            let pat: Option<osh.pattern.GlobPattern> = match pe.arg {
+                .Some(aw) => match compile_pattern_word(u, aw, mut st) { .Some(x) => .Some(x), .None => return false },
+                .None => .None,
+            }
+            push_seg_exp(mut segs, apply_case_toggle(val.as_slice(), all, pat), in_dquote)
+            true
+        },
         .ArrayKeys => {
             let keys = st.core.scopes.array_keys(pe.name)
             for i in 0..keys.len() {
@@ -653,7 +649,7 @@ pub fn expand_bash_param(
         .Indirect => {
             match st.core.scopes.get_value(pe.name) {
                 .Some(target_name) => {
-                    if lookup_param(st, target_name) is .Some(tv) {
+                    if lookup_param(mut st, target_name) is .Some(tv) {
                         push_seg_exp(mut segs, move tv, in_dquote)
                     }
                 },
@@ -663,85 +659,4 @@ pub fn expand_bash_param(
         },
         _ => true,
     }
-}
-
-/// Evaluates a subscripted array expansion (`${a[i]}`, `${a[@]}`, `${a[*]}`, `${#a[@]}`).
-pub fn expand_array_subscript(
-    u: osh.hir.HirUnit,
-    pe: osh.hir.ParamExpand,
-    sub_wid: osh.hir.WordId,
-    in_dquote: bool,
-    mut st: osh.state.ShellState,
-    mut segs: Vec<ExpSeg>,
-) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    let sub = match expand_word_scalar(u, sub_wid, mut st) {
-        .Some(s) => s,
-        .None => return false,
-    }
-    let is_all = sub.eq_str("@") || sub.eq_str("*")
-    if pe.op is .Length {
-        let bs = osh.core.ByteStr.empty()
-        if is_all {
-            bs.push_u64(st.core.scopes.array_len(pe.name))
-        } else {
-            let is_assoc = match st.core.scopes.lookup_cell(pe.name) {
-                .Some(cell) => cell.attrs.assoc,
-                .None => false,
-            }
-            let ev = if is_assoc {
-                st.core.scopes.get_assoc_elem(pe.name, sub)
-            } else {
-                let idx = eval_cond_int(sub.as_slice(), mut st)
-                st.core.scopes.get_indexed_elem(pe.name, idx)
-            }
-            bs.push_u64(match ev { .Some(v) => v.len(), .None => 0u64 })
-        }
-        push_seg(mut segs, move bs, true)
-        return true
-    }
-    if pe.op is .ArrayKeys {
-        let keys = st.core.scopes.array_keys(pe.name)
-        for i in 0..keys.len() {
-            if i > 0 {
-                segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true })
-            }
-            push_seg_exp(mut segs, keys[i].clone(), in_dquote)
-        }
-        return true
-    }
-    if is_all {
-        let vals = st.core.scopes.array_values(pe.name)
-        if sub.eq_str("*") && in_dquote {
-            let ifs = st.get_ifs()
-            let sep: u8 = if ifs.is_empty() { 0u8 } else { ifs.byte_at(0) }
-            let joined = osh.core.ByteStr.empty()
-            for i in 0..vals.len() {
-                if i > 0 && !ifs.is_empty() { joined.push_byte(sep) }
-                joined.push_other(vals[i])
-            }
-            push_seg(mut segs, move joined, true)
-        } else {
-            for i in 0..vals.len() {
-                if i > 0 {
-                    segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true })
-                }
-                push_seg_exp(mut segs, vals[i].clone(), in_dquote)
-            }
-        }
-        return true
-    }
-    let is_assoc = match st.core.scopes.lookup_cell(pe.name) {
-        .Some(cell) => cell.attrs.assoc,
-        .None => false,
-    }
-    let elem = if is_assoc {
-        st.core.scopes.get_assoc_elem(pe.name, sub)
-    } else {
-        let idx = eval_cond_int(sub.as_slice(), mut st)
-        st.core.scopes.get_indexed_elem(pe.name, idx)
-    }
-    if elem is .Some(v) {
-        push_seg_exp(mut segs, move v, in_dquote)
-    }
-    true
 }

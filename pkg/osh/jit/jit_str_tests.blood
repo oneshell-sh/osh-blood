@@ -348,3 +348,131 @@ test "conservatively rejects unescaped glob metacharacters in trim and case" {
     let wsid2 = u2.push_stmt(.While { cond: cond2, body: s_bad_case, is_until: false, redirs: [] })
     assert analyze_while_loop(u2, wsid2) is .None
 }
+
+priv fn make_repeated_str(ch: u8, count: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count { buf.push_byte(ch) }
+    osh.core.ByteStr.from_std_bytes(move buf).to_str_lossy()
+}
+
+test "str edge cases: empty input, empty lit, long pattern, self-trim, and >=8B / disp32 literals" {
+    let long_pre = "PREFIX_LONGER_THAN_EIGHT_"
+    let long_suf = "_SUFFIX_OVER_EIGHT_BYTES"
+    let disp32_pat = make_repeated_str('Z', 135u64)
+
+    // 1. In-place self-assignment `a=${a#pre}` and `a=${a%suf}` across 3 iterations
+    let u = osh.hir.HirUnit.new()
+    let cond = mk_str_lt_cond(mut u, "i", "3")
+    let s1 = mk_str_assign(mut u, "a", mk_str_trim(mut u, "a", false, false, mk_str_lit(mut u, "ab_")))
+    let s2 = mk_str_assign(mut u, "b", mk_str_trim(mut u, "b", true, false, mk_str_lit(mut u, "_xy")))
+    let s3 = mk_str_assign(mut u, "c", mk_str_trim(mut u, "c", false, false, mk_str_lit(mut u, "")))
+    let s4 = mk_str_assign(mut u, "d", mk_str_trim(mut u, "d", true, false, mk_str_lit(mut u, "")))
+    let s5 = mk_str_assign(mut u, "e", mk_str_trim(mut u, "e", false, false, mk_str_lit(mut u, long_pre)))
+    let s6 = mk_str_assign(mut u, "f", mk_str_trim(mut u, "f", true, false, mk_str_lit(mut u, long_suf)))
+    let s7 = mk_str_assign(mut u, "g", mk_str_trim(mut u, "g", false, false, mk_str_lit(mut u, disp32_pat)))
+    let s8 = mk_str_assign(mut u, "h", mk_str_trim(mut u, "h", true, false, mk_str_lit(mut u, disp32_pat)))
+    let si = mk_inc_assign(mut u, "i", 1i64)
+    let body = u.push_stmt(.List {
+        items: [
+            osh.hir.ListItem { stmt: s1, background: false },
+            osh.hir.ListItem { stmt: s2, background: false },
+            osh.hir.ListItem { stmt: s3, background: false },
+            osh.hir.ListItem { stmt: s4, background: false },
+            osh.hir.ListItem { stmt: s5, background: false },
+            osh.hir.ListItem { stmt: s6, background: false },
+            osh.hir.ListItem { stmt: s7, background: false },
+            osh.hir.ListItem { stmt: s8, background: false },
+            osh.hir.ListItem { stmt: si, background: false },
+        ],
+    })
+    let wsid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    let .Some(plan) = analyze_while_loop(u, wsid) else { assert false; return }
+
+    let init_slots: Vec<i64> = []
+    for _ in 0..plan.mir.num_slots.to_u64() { init_slots.push(0i64) }
+    let init_strs: Vec<osh.core.ByteStr> = []
+    let disp32_in_pre = osh.core.ByteStr.from_str(disp32_pat)
+    disp32_in_pre.push_str("tail")
+    let disp32_in_suf = osh.core.ByteStr.from_str("head")
+    disp32_in_suf.push_str(disp32_pat)
+    for sv in plan.str_vars {
+        if sv.name.eq_str("a") { init_strs.push(sbstr("ab_ab_END")) }
+        else if sv.name.eq_str("b") { init_strs.push(sbstr("START_xy_xy")) }
+        else if sv.name.eq_str("c") { init_strs.push(sbstr("")) }
+        else if sv.name.eq_str("d") { init_strs.push(sbstr("keep")) }
+        else if sv.name.eq_str("e") { init_strs.push(sbstr("short")) }
+        else if sv.name.eq_str("f") { init_strs.push(sbstr("PREFIX_LONGER_THAN_EIGHT_mid_SUFFIX_OVER_EIGHT_BYTES")) }
+        else if sv.name.eq_str("g") { init_strs.push(disp32_in_pre.clone()) }
+        else if sv.name.eq_str("h") { init_strs.push(disp32_in_suf.clone()) }
+        else { init_strs.push(sbstr("")) }
+    }
+
+    let mir_res = run_mir_ref_with_strs(plan.mir, init_slots, init_strs, plan.str_vars, 10_000u64)
+    assert mir_res.exit is .Ok
+    assert mir_res.strs[str_var_idx(plan, "a")].eq_str("END")
+    assert mir_res.strs[str_var_idx(plan, "b")].eq_str("START")
+    assert mir_res.strs[str_var_idx(plan, "c")].eq_str("")
+    assert mir_res.strs[str_var_idx(plan, "d")].eq_str("keep")
+    assert mir_res.strs[str_var_idx(plan, "e")].eq_str("short")
+    assert mir_res.strs[str_var_idx(plan, "f")].eq_str("PREFIX_LONGER_THAN_EIGHT_mid")
+    assert mir_res.strs[str_var_idx(plan, "g")].eq_str("tail")
+    assert mir_res.strs[str_var_idx(plan, "h")].eq_str("head")
+
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        let (nat_exit, nat_dirty, nat_slots, nat_strs) = exec_native_with_strs(plan, init_slots, init_strs)
+        assert nat_exit is .Ok
+        assert nat_dirty == mir_res.dirty_mask
+        assert nat_slots[int_slot_of(plan, "i")] == 3i64
+        for k in 0..plan.str_vars.len() {
+            assert nat_strs[k] == mir_res.strs[k]
+        }
+    }
+
+    // 2. Empty input, empty literal, and multi-pattern case arm (`""|long_pre*`)
+    let inputs: Vec<str> = ["", "PREFIX_LONGER_THAN_EIGHT_x", "x_SUFFIX_OVER_EIGHT_BYTES", "zzz"]
+    let expect_acc: Vec<i64> = [1i64, 1i64, 2i64, 3i64]
+    for ti in 0..inputs.len() {
+        let u2 = osh.hir.HirUnit.new()
+        let c2 = mk_str_lt_cond(mut u2, "i", "2")
+        let arm1 = u2.push_case_arm(osh.hir.CaseArm {
+            patterns: [mk_str_lit(mut u2, ""), mk_str_lit(mut u2, "${long_pre}*")],
+            body: mk_inc_assign(mut u2, "acc", 1i64),
+        })
+        let arm2 = u2.push_case_arm(osh.hir.CaseArm {
+            patterns: [mk_str_lit(mut u2, "*${long_suf}")],
+            body: mk_inc_assign(mut u2, "acc", 2i64),
+        })
+        let arm3 = u2.push_case_arm(osh.hir.CaseArm {
+            patterns: [mk_str_lit(mut u2, "*")],
+            body: mk_inc_assign(mut u2, "acc", 3i64),
+        })
+        let sc = u2.push_stmt(.Case {
+            subject: mk_str_param(mut u2, "x"),
+            arms: [arm1, arm2, arm3],
+            redirs: [],
+        })
+        let si2 = mk_inc_assign(mut u2, "i", 1i64)
+        let b2 = u2.push_stmt(.List {
+            items: [
+                osh.hir.ListItem { stmt: sc, background: false },
+                osh.hir.ListItem { stmt: si2, background: false },
+            ],
+        })
+        let w2 = u2.push_stmt(.While { cond: c2, body: b2, is_until: false, redirs: [] })
+        let .Some(p2) = analyze_while_loop(u2, w2) else { assert false; return }
+        let sl2: Vec<i64> = []
+        for _ in 0..p2.mir.num_slots.to_u64() { sl2.push(0i64) }
+        let st2: Vec<osh.core.ByteStr> = [sbstr(inputs[ti])]
+        let mr2 = run_mir_ref_with_strs(p2.mir, sl2, st2, p2.str_vars, 10_000u64)
+        assert mr2.exit is .Ok
+        assert mr2.slots[int_slot_of(p2, "acc")] == expect_acc[ti] * 2i64
+        provide { JitSysRaw, JitRuntime.Live } {
+            if !JitRuntime.arch_supported() { return }
+            let (ne, nd, ns, _) = exec_native_with_strs(p2, sl2, st2)
+            assert ne is .Ok
+            assert nd == mr2.dirty_mask
+            assert ns[int_slot_of(p2, "acc")] == expect_acc[ti] * 2i64
+        }
+    }
+}

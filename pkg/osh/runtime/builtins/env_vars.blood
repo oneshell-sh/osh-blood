@@ -1,26 +1,277 @@
 namespace osh.builtins
 
+/// One element parsed from a compound array literal `(...)`.
+struct ArrayLitElem {
+    key: Option<osh.core.ByteStr>
+    val: osh.core.ByteStr
+}
+
+pub fn is_compound_array_literal(rhs: [u8]) -> bool {
+    rhs.len >= 2 && rhs[0] == '(' && rhs[rhs.len - 1] == ')'
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn read_quoted_into(inner: [u8], mut i: u64, mut out: osh.core.ByteStr) {
+    let q = inner[i]
+    i += 1
+    if q == '\'' {
+        while i < inner.len && inner[i] != '\'' {
+            out.push_byte(inner[i])
+            i += 1
+        }
+        if i < inner.len { i += 1 }
+    } else {
+        while i < inner.len && inner[i] != '"' {
+            if inner[i] == '\\' && i + 1 < inner.len {
+                let nxt = inner[i + 1]
+                if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' {
+                    out.push_byte(nxt)
+                    i += 2
+                    continue
+                }
+            }
+            out.push_byte(inner[i])
+            i += 1
+        }
+        if i < inner.len { i += 1 }
+    }
+}
+
+priv fn parse_compound_array_literal(rhs: [u8]) -> Vec<ArrayLitElem> {
+    let out: Vec<ArrayLitElem> = []
+    if !is_compound_array_literal(rhs) { return out }
+    let inner = rhs[1..rhs.len - 1]
+    let i: u64 = 0
+    while i < inner.len {
+        while i < inner.len && is_ascii_ws(inner[i]) { i += 1 }
+        if i >= inner.len { break }
+        let key: Option<osh.core.ByteStr> = .None
+        if inner[i] == '[' {
+            let scan = i + 1
+            let kbuf = osh.core.ByteStr.empty()
+            let found_close = false
+            while scan < inner.len {
+                let b = inner[scan]
+                if b == ']' {
+                    found_close = true
+                    break
+                } else if b == '\'' || b == '"' {
+                    read_quoted_into(inner, mut scan, mut kbuf)
+                } else if b == '\\' && scan + 1 < inner.len {
+                    kbuf.push_byte(inner[scan + 1])
+                    scan += 2
+                } else {
+                    kbuf.push_byte(b)
+                    scan += 1
+                }
+            }
+            if found_close && scan + 1 < inner.len && inner[scan + 1] == '=' {
+                key = .Some(move kbuf)
+                i = scan + 2
+            }
+        }
+        let vbuf = osh.core.ByteStr.empty()
+        while i < inner.len && !is_ascii_ws(inner[i]) {
+            let b = inner[i]
+            if b == '\'' || b == '"' {
+                read_quoted_into(inner, mut i, mut vbuf)
+            } else if b == '\\' && i + 1 < inner.len {
+                vbuf.push_byte(inner[i + 1])
+                i += 2
+            } else {
+                vbuf.push_byte(b)
+                i += 1
+            }
+        }
+        out.push(ArrayLitElem { key, val: move vbuf })
+    }
+    out
+}
+
+priv fn find_max_idx_key(m: Map<u64, osh.core.ByteStr>) -> Option<u64> {
+    let found = false
+    let mk: u64 = 0u64
+    for k in m.keys_view() {
+        if !found || k > mk { mk = k; found = true }
+    }
+    if found { .Some(mk) } else { .None }
+}
+
+priv fn apply_case_bs(move val: osh.core.ByteStr, attrs: osh.state.VarAttrs) -> osh.core.ByteStr {
+    if !attrs.lower && !attrs.upper { return val }
+    osh.state.apply_case_transform(move val, attrs)
+}
+
+pub fn assign_compound_array_in_frame(
+    mut st: osh.state.ShellState,
+    frame_idx: u64,
+    name: osh.core.ByteStr,
+    rhs: [u8],
+    is_append: bool,
+    attrs_in: osh.state.VarAttrs,
+) {
+    let elems_lit = parse_compound_array_literal(rhs)
+    let use_assoc = attrs_in.assoc
+    let new_attrs = osh.state.VarAttrs {
+        exported: attrs_in.exported,
+        readonly: attrs_in.readonly,
+        is_set: true,
+        integer: attrs_in.integer,
+        lower: attrs_in.lower,
+        upper: attrs_in.upper,
+        nameref: false,
+        indexed: !use_assoc,
+        assoc: use_assoc,
+    }
+    if use_assoc {
+        let map: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+        if is_append {
+            if st.core.scopes.frames[frame_idx].vars.get_view(name) is .Some(old) {
+                if old.assoc_elems is .Some(m) {
+                    map = osh.state.clone_assoc_map(m)
+                }
+            }
+        }
+        for el in elems_lit {
+            if el.key is .Some(k) {
+                map.insert(k.clone(), apply_case_bs(el.val.clone(), new_attrs))
+            }
+        }
+        let zero = match map.get_view(osh.core.ByteStr.from_str("0")) {
+            .Some(v) => v.to_owned(),
+            .None => osh.core.ByteStr.empty(),
+        }
+        st.core.scopes.frames[frame_idx].vars.insert(name.clone(), osh.state.VarCell {
+            value: move zero,
+            attrs: new_attrs,
+            indexed_elems: .None,
+            assoc_elems: .Some(move map),
+        })
+        return
+    }
+    let map: Map<u64, osh.core.ByteStr> = Map.new()
+    let next_idx: u64 = 0u64
+    if is_append {
+        if st.core.scopes.frames[frame_idx].vars.get_view(name) is .Some(old) {
+            if old.attrs.indexed {
+                if old.indexed_elems is .Some(m) {
+                    map = osh.state.clone_indexed_map(m)
+                }
+                next_idx = match find_max_idx_key(map) {
+                    .Some(mk) => mk + 1u64,
+                    .None => 0u64,
+                }
+            } else if old.attrs.is_set && !old.attrs.assoc {
+                map.insert(0u64, old.value.clone())
+                next_idx = 1u64
+            }
+        }
+    }
+    for el in elems_lit {
+        let target_k: u64 = match el.key {
+            .Some(k) => {
+                let raw = std.num.parse_i64(k.to_str_lossy().trim()) ?? 0i64
+                if raw >= 0i64 {
+                    raw.to_u64()
+                } else {
+                    match find_max_idx_key(map) {
+                        .Some(mk) => {
+                            let res = mk.to_i64() + 1i64 + raw
+                            if res >= 0i64 { res.to_u64() } else { 0u64 }
+                        },
+                        .None => 0u64,
+                    }
+                }
+            },
+            .None => next_idx,
+        }
+        map.insert(target_k, apply_case_bs(el.val.clone(), new_attrs))
+        next_idx = target_k + 1u64
+    }
+    let zero = match map.get_view(0u64) {
+        .Some(v) => v.to_owned(),
+        .None => osh.core.ByteStr.empty(),
+    }
+    st.core.scopes.frames[frame_idx].vars.insert(name.clone(), osh.state.VarCell {
+        value: move zero,
+        attrs: new_attrs,
+        indexed_elems: .Some(move map),
+        assoc_elems: .None,
+    })
+}
+
+priv fn find_var_frame(st: osh.state.ShellState, name: osh.core.ByteStr) -> u64 {
+    let i = st.core.scopes.frames.len()
+    while i > 0 {
+        i -= 1
+        if st.core.scopes.frames[i].vars.contains(name) {
+            return i
+        }
+    }
+    0u64
+}
+
+priv fn merge_attr_flags(
+    old: osh.state.VarAttrs,
+    export_flag: bool,
+    unexport_flag: bool,
+    readonly_flag: bool,
+    indexed_flag: bool,
+    assoc_flag: bool,
+    nameref_flag: bool,
+) -> osh.state.VarAttrs {
+    osh.state.VarAttrs {
+        exported: if unexport_flag { false } else { old.exported || export_flag },
+        readonly: old.readonly || readonly_flag,
+        is_set: old.is_set,
+        integer: old.integer,
+        lower: old.lower,
+        upper: old.upper,
+        nameref: old.nameref || nameref_flag,
+        indexed: if indexed_flag { true } else if assoc_flag { false } else { old.indexed },
+        assoc: if assoc_flag { true } else if indexed_flag { false } else { old.assoc },
+    }
+}
+
 priv fn apply_attr_arg(
     mut st: osh.state.ShellState,
     a: [u8],
     cmd_name: str,
     export_flag: bool,
+    unexport_flag: bool,
     readonly_flag: bool,
+    indexed_flag: bool,
+    assoc_flag: bool,
+    nameref_flag: bool,
 ) -> u8 needs { osh.sys.FdIo } {
     if a.len > 0 && osh.core.ByteStr.from_bytes(a).find_byte('=', 0) is .Some(eq) {
         let is_append = eq > 0 && a[eq - 1] == '+'
-        let name_end = if is_append { eq - 1 } else { eq }
-        let k = osh.core.ByteStr.from_bytes(a[0..name_end])
+        let k = osh.core.ByteStr.from_bytes(a[0..(if is_append { eq - 1 } else { eq })])
         let rhs = osh.core.ByteStr.from_bytes(a[eq + 1..a.len])
         if !osh.core.is_valid_name(k.as_slice()) {
             osh.sys.write_stderr("${cmd_name}: not a valid identifier\n")
             return 1u8
         }
+        let fidx = find_var_frame(st, k)
+        let old_attrs = osh.state.VarAttrs { is_set: false }
+        if st.core.scopes.frames[fidx].vars.get_view(k) is .Some(old) { old_attrs = old.attrs }
+        if old_attrs.readonly {
+            osh.sys.write_stderr("${cmd_name}: ${k.to_str_lossy()}: readonly variable\n")
+            return 1u8
+        }
+        if nameref_flag { st.core.scopes.has_nameref = true }
+        if is_compound_array_literal(rhs.as_slice()) {
+            let new_assoc = if assoc_flag { true } else if indexed_flag { false } else { old_attrs.assoc }
+            let attrs = merge_attr_flags(old_attrs, export_flag || st.core.options.allexport, unexport_flag, readonly_flag, !new_assoc, new_assoc, false)
+            attrs.is_set = true
+            assign_compound_array_in_frame(mut st, fidx, k, rhs.as_slice(), is_append, attrs)
+            return 0u8
+        }
         let v = if is_append {
-            let cur = match st.core.scopes.get_value(k) {
-                .Some(prev) => prev,
-                .None => osh.core.ByteStr.empty(),
-            }
+            let cur = st.core.scopes.get_value(k) ?? osh.core.ByteStr.empty()
             cur.push_other(rhs)
             move cur
         } else {
@@ -28,7 +279,12 @@ priv fn apply_attr_arg(
         }
         try {
             st.core.scopes.set_var(k.clone(), move v, st.core.options.allexport)?
-            st.core.scopes.set_attr(k, export_flag, readonly_flag)
+            let target_f = find_var_frame(st, k)
+            if st.core.scopes.frames[target_f].vars.index_of_opt(k) is .Some(slot) {
+                st.core.scopes.frames[target_f].vars.with_value_mut(slot) { mut cell =>
+                    cell.attrs = merge_attr_flags(cell.attrs, export_flag, unexport_flag, readonly_flag, indexed_flag, assoc_flag, nameref_flag)
+                }
+            }
             0u8
         } catch {
             osh.state.VarError { name, msg } => {
@@ -41,65 +297,127 @@ priv fn apply_attr_arg(
             osh.sys.write_stderr("${cmd_name}: not a valid identifier\n")
             return 1u8
         }
-        st.core.scopes.set_attr(osh.core.ByteStr.from_bytes(a), export_flag, readonly_flag)
+        let k = osh.core.ByteStr.from_bytes(a)
+        let fidx = find_var_frame(st, k)
+        if nameref_flag { st.core.scopes.has_nameref = true }
+        if st.core.scopes.frames[fidx].vars.index_of_opt(k) is .Some(slot) {
+            st.core.scopes.frames[fidx].vars.with_value_mut(slot) { mut cell =>
+                cell.attrs = merge_attr_flags(cell.attrs, export_flag, unexport_flag, readonly_flag, indexed_flag, assoc_flag, nameref_flag)
+            }
+        } else {
+            st.core.scopes.frames[0].vars.insert(k.clone(), osh.state.VarCell.empty(
+                merge_attr_flags(osh.state.VarAttrs { is_set: false }, export_flag, unexport_flag, readonly_flag, indexed_flag, assoc_flag, nameref_flag),
+            ))
+        }
         0u8
     }
 }
 
-pub fn builtin_export(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
-    if args.len() == 0 || (args.len() == 1 && args[0].eq_str("-p")) {
-        let names = st.core.scopes.exported_names()
+priv fn run_export_or_readonly(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+    is_export: bool,
+) -> u8 needs { osh.sys.FdIo } {
+    let cmd_name = if is_export { "export" } else { "readonly" }
+    let print_mode = false
+    let func_mode = false
+    let indexed_flag = false
+    let assoc_flag = false
+    let n_flag = false
+    let idx: u64 = 0
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1; break }
+        if s.len < 2 || s[0] != '-' { break }
+        for j in 1..s.len {
+            match s[j] {
+                'p' => print_mode = true,
+                'f' => func_mode = true,
+                'a' => indexed_flag = true,
+                'A' => assoc_flag = true,
+                'n' => n_flag = true,
+                _ => {
+                    let ch = osh.core.ByteStr.empty()
+                    ch.push_byte(s[j])
+                    osh.sys.write_stderr("${cmd_name}: -${ch.to_str_lossy()}: invalid option\n")
+                    return 2u8
+                },
+            }
+        }
+        idx += 1
+    }
+
+    if func_mode {
+        if idx >= args.len() {
+            let fnames: Vec<osh.core.ByteStr> = []
+            for k in st.core.functions.keys_view() { fnames.push(k.clone()) }
+            fnames.sort()
+            let out = osh.core.ByteStr.empty()
+            for fn_name in fnames {
+                out.push_str(if is_export { "declare -fx " } else { "declare -fr " })
+                out.push_other(fn_name)
+                out.push_byte('\n')
+            }
+            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+            return 0u8
+        }
+        let rc: u8 = 0u8
+        while idx < args.len() {
+            if !st.core.functions.contains(args[idx]) {
+                osh.sys.write_stderr("${cmd_name}: ${args[idx].to_str_lossy()}: not a function\n")
+                rc = 1u8
+            }
+            idx += 1
+        }
+        return rc
+    }
+
+    if args.len() == 0 || (print_mode && idx >= args.len()) {
+        let names = if is_export { st.core.scopes.exported_names() } else { st.core.scopes.readonly_names() }
         let out = osh.core.ByteStr.empty()
         for name in names {
-            out.push_str("export ")
-            out.push_other(name)
-            if st.core.scopes.get_value(name) is .Some(v) {
-                out.push_byte('=')
-                out.push_other(osh.core.posix_quote(v.as_slice()))
+            if st.core.options.posix {
+                out.push_str(cmd_name)
+                out.push_byte(' ')
+                out.push_other(name)
+                if st.core.scopes.get_value(name) is .Some(v) {
+                    out.push_byte('=')
+                    out.push_other(osh.core.posix_quote(v.as_slice()))
+                }
+                out.push_byte('\n')
+            } else if st.core.scopes.lookup_cell_raw(name) is .Some(cell) {
+                osh.state.append_declare_line(mut out, name, cell)
             }
-            out.push_byte('\n')
         }
         let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
         return 0u8
     }
-    let i: u64 = 0
-    if args[0].eq_str("--") { i = 1 }
+
     let rc: u8 = 0u8
-    while i < args.len() {
-        if apply_attr_arg(mut st, args[i].as_slice(), "export", true, false) != 0u8 {
-            rc = 1u8
-        }
-        i += 1
+    while idx < args.len() {
+        let ok = apply_attr_arg(
+            mut st,
+            args[idx].as_slice(),
+            cmd_name,
+            is_export && !n_flag,
+            is_export && n_flag,
+            !is_export,
+            indexed_flag,
+            assoc_flag,
+            !is_export && n_flag,
+        )
+        if ok != 0u8 { rc = 1u8 }
+        idx += 1
     }
     rc
 }
 
+pub fn builtin_export(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    run_export_or_readonly(args, mut st, true)
+}
+
 pub fn builtin_readonly(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
-    if args.len() == 0 || (args.len() == 1 && args[0].eq_str("-p")) {
-        let names = st.core.scopes.readonly_names()
-        let out = osh.core.ByteStr.empty()
-        for name in names {
-            out.push_str("readonly ")
-            out.push_other(name)
-            if st.core.scopes.get_value(name) is .Some(v) {
-                out.push_byte('=')
-                out.push_other(osh.core.posix_quote(v.as_slice()))
-            }
-            out.push_byte('\n')
-        }
-        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
-        return 0u8
-    }
-    let i: u64 = 0
-    if args[0].eq_str("--") { i = 1 }
-    let rc: u8 = 0u8
-    while i < args.len() {
-        if apply_attr_arg(mut st, args[i].as_slice(), "readonly", false, true) != 0u8 {
-            rc = 1u8
-        }
-        i += 1
-    }
-    rc
+    run_export_or_readonly(args, mut st, false)
 }
 
 pub fn builtin_unset(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
@@ -131,23 +449,87 @@ pub fn builtin_unset(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) 
 }
 
 pub fn builtin_local(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let idx: u64 = 0
+    let indexed_flag = false
+    let assoc_flag = false
+    let readonly_flag = false
+    let export_flag = false
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1; break }
+        if s.len < 2 || s[0] != '-' { break }
+        for j in 1..s.len {
+            match s[j] {
+                'a' => indexed_flag = true,
+                'A' => assoc_flag = true,
+                'r' => readonly_flag = true,
+                'x' => export_flag = true,
+                _ => break,
+            }
+        }
+        idx += 1
+    }
+    let fidx = st.core.scopes.frames.len() - 1
     let rc: u8 = 0u8
-    for arg in args {
+    while idx < args.len() {
+        let arg = args[idx]
         let a = arg.as_slice()
         if arg.find_byte('=', 0) is .Some(eq) {
-            let k = osh.core.ByteStr.from_bytes(a[0..eq])
-            let v = osh.core.ByteStr.from_bytes(a[eq + 1..a.len])
-            try {
-                st.core.scopes.set_local(k, .Some(move v))?
-            } catch {
-                osh.state.VarError { name, msg } => {
-                    osh.sys.write_stderr("local: ${name}: ${msg}\n")
+            let is_append = eq > 0 && a[eq - 1] == '+'
+            let k = osh.core.ByteStr.from_bytes(a[0..(if is_append { eq - 1 } else { eq })])
+            let rhs = osh.core.ByteStr.from_bytes(a[eq + 1..a.len])
+            if is_compound_array_literal(rhs.as_slice()) {
+                let old_ro = match st.core.scopes.frames[fidx].vars.get_view(k) {
+                    .Some(c) => c.attrs.readonly,
+                    .None => false,
+                }
+                if old_ro {
+                    osh.sys.write_stderr("local: ${k.to_str_lossy()}: readonly variable\n")
                     rc = 1u8
-                },
+                } else {
+                    assign_compound_array_in_frame(mut st, fidx, k, rhs.as_slice(), is_append, osh.state.VarAttrs {
+                        exported: export_flag,
+                        readonly: readonly_flag,
+                        is_set: true,
+                        indexed: !assoc_flag,
+                        assoc: assoc_flag,
+                    })
+                }
+            } else {
+                let v = if is_append {
+                    let cur = match st.core.scopes.frames[fidx].vars.get_view(k) {
+                        .Some(prev) => prev.value.clone(),
+                        .None => osh.core.ByteStr.empty(),
+                    }
+                    cur.push_other(rhs)
+                    move cur
+                } else {
+                    move rhs
+                }
+                try {
+                    st.core.scopes.set_local(k.clone(), .Some(move v))?
+                    if readonly_flag || export_flag {
+                        st.core.scopes.set_attr(k, export_flag, readonly_flag)
+                    }
+                } catch {
+                    osh.state.VarError { name, msg } => {
+                        osh.sys.write_stderr("local: ${name}: ${msg}\n")
+                        rc = 1u8
+                    },
+                }
             }
         } else {
             try {
                 st.core.scopes.set_local(arg.clone(), .None)?
+                if indexed_flag || assoc_flag || readonly_flag || export_flag {
+                    st.core.scopes.declare_var(arg.clone(), osh.state.VarAttrs {
+                        exported: export_flag,
+                        readonly: readonly_flag,
+                        is_set: false,
+                        indexed: indexed_flag,
+                        assoc: assoc_flag,
+                    }, true, false)
+                }
             } catch {
                 osh.state.VarError { name, msg } => {
                     osh.sys.write_stderr("local: ${name}: ${msg}\n")
@@ -155,6 +537,7 @@ pub fn builtin_local(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) 
                 },
             }
         }
+        idx += 1
     }
     rc
 }

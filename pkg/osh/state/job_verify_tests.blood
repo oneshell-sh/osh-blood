@@ -1,0 +1,352 @@
+namespace osh.state
+
+/// Bounded formal model of `JobTableLifecycle` using Blood's built-in `pkg/verify`.
+/// Models a 2-slot shell job table with spawning (`&`), stopping (`SIGTSTP`),
+/// killing (`kill`), reaping (`wait`/`fg`), and detaching (`disown`), enforcing:
+/// - `bounded_live_count`: live slot count never exceeds table capacity (2)
+/// - `unique_monotonic_ids`: every live job ID is unique, `>= 1`, `< next_id`, and never reused
+/// - `no_double_reap`: no job ID is reaped more than once via `wait`/`fg`
+/// - `no_reap_disowned`: a disowned job is removed from the table and never reaped
+@derive(Copy, Eq, Hash, Show)
+pub enum JobPhase {
+    Empty
+    Running
+    Stopped
+    Done
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct JobTableState {
+    p0: JobPhase
+    id0: u8
+    p1: JobPhase
+    id1: u8
+    next_id: u8
+    live_count: u8
+    reaped_mask: u8
+    disowned_mask: u8
+    double_reap: bool
+    reaped_disowned: bool
+    capacity_overflow: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum JobAct {
+    Spawn
+    Stop(u8)
+    Kill(u8)
+    WaitReap(u8)
+    FgReap(u8)
+    Disown(u8)
+}
+
+@derive(Copy, Eq)
+pub struct JobTableModel {
+    reuse_job_id: bool
+    allow_double_reap: bool
+    disown_keeps_entry: bool
+    skip_capacity_guard: bool
+}
+
+priv const MAX_JOB_SLOTS: u8 = 2u8
+priv const MAX_JOB_ID: u8 = 3u8
+
+priv fn id_bit(id: u8) -> u8 {
+    1u8 << id
+}
+
+priv fn has_id(mask: u8, id: u8) -> bool {
+    id > 0u8 && id < 8u8 && (mask & id_bit(id)) != 0u8
+}
+
+priv fn slot_phase(s: JobTableState, slot: u8) -> JobPhase {
+    if slot == 0u8 { s.p0 } else { s.p1 }
+}
+
+priv fn slot_id(s: JobTableState, slot: u8) -> u8 {
+    if slot == 0u8 { s.id0 } else { s.id1 }
+}
+
+priv fn set_slot(s: JobTableState, slot: u8, phase: JobPhase, id: u8) -> JobTableState {
+    if slot == 0u8 {
+        JobTableState { p0: phase, id0: id, ..s }
+    } else {
+        JobTableState { p1: phase, id1: id, ..s }
+    }
+}
+
+priv fn find_free_slot(s: JobTableState) -> Option<u8> {
+    if s.p0 is .Empty { .Some(0u8) }
+    else if s.p1 is .Empty { .Some(1u8) }
+    else { .None }
+}
+
+priv fn count_occupied(s: JobTableState) -> u8 {
+    let n: u8 = 0u8
+    if !(s.p0 is .Empty) { n += 1u8 }
+    if !(s.p1 is .Empty) { n += 1u8 }
+    n
+}
+
+impl verify.Model<JobTableState, JobAct> for JobTableModel {
+    fn init(_m: Self, mut out: Vec<JobTableState>) {
+        out.push(JobTableState {
+            p0: .Empty,
+            id0: 0u8,
+            p1: .Empty,
+            id1: 0u8,
+            next_id: 1u8,
+            live_count: 0u8,
+            reaped_mask: 0u8,
+            disowned_mask: 0u8,
+            double_reap: false,
+            reaped_disowned: false,
+            capacity_overflow: false,
+        })
+    }
+
+    fn actions(m: Self, s: JobTableState, mut out: Vec<JobAct>) {
+        let has_free = find_free_slot(s).is_some()
+        if s.next_id <= MAX_JOB_ID && (has_free || m.skip_capacity_guard) {
+            out.push(.Spawn)
+        }
+        let slot: u8 = 0u8
+        while slot < MAX_JOB_SLOTS {
+            match slot_phase(s, slot) {
+                .Empty => (),
+                .Running => {
+                    out.push(.Stop(slot))
+                    out.push(.Kill(slot))
+                    out.push(.WaitReap(slot))
+                    out.push(.FgReap(slot))
+                    out.push(.Disown(slot))
+                },
+                .Stopped => {
+                    out.push(.Kill(slot))
+                    out.push(.FgReap(slot))
+                    out.push(.Disown(slot))
+                },
+                .Done => {
+                    out.push(.WaitReap(slot))
+                    out.push(.FgReap(slot))
+                    out.push(.Disown(slot))
+                },
+            }
+            slot += 1u8
+        }
+    }
+
+    fn step(m: Self, s: JobTableState, a: JobAct) -> Option<JobTableState> {
+        match a {
+            .Spawn => {
+                if s.next_id > MAX_JOB_ID { return .None }
+                let free = find_free_slot(s)
+                if free is .None {
+                    if !m.skip_capacity_guard { return .None }
+                    return .Some(JobTableState {
+                        live_count: s.live_count + 1u8,
+                        capacity_overflow: true,
+                        ..s
+                    })
+                }
+                let .Some(slot) = free else { return .None }
+                let new_id = s.next_id
+                let next_id = if m.reuse_job_id { s.next_id } else { s.next_id + 1u8 }
+                let s2 = set_slot(s, slot, .Running, new_id)
+                .Some(JobTableState {
+                    next_id,
+                    live_count: s.live_count + 1u8,
+                    ..s2
+                })
+            },
+            .Stop(slot) => {
+                if slot >= MAX_JOB_SLOTS || !(slot_phase(s, slot) is .Running) { return .None }
+                let id = slot_id(s, slot)
+                .Some(set_slot(s, slot, .Stopped, id))
+            },
+            .Kill(slot) => {
+                if slot >= MAX_JOB_SLOTS { return .None }
+                let ph = slot_phase(s, slot)
+                if !(ph is .Running | .Stopped) { return .None }
+                let id = slot_id(s, slot)
+                .Some(set_slot(s, slot, .Done, id))
+            },
+            .WaitReap(slot) => {
+                if slot >= MAX_JOB_SLOTS { return .None }
+                let ph = slot_phase(s, slot)
+                if !(ph is .Running | .Done) { return .None }
+                let id = slot_id(s, slot)
+                let dbl = s.double_reap || has_id(s.reaped_mask, id)
+                let rdis = s.reaped_disowned || has_id(s.disowned_mask, id)
+                let rmask = s.reaped_mask | id_bit(id)
+                if m.allow_double_reap && ph is .Done {
+                    // Mutant: forgets to free the Done slot after reaping it.
+                    .Some(JobTableState {
+                        reaped_mask: rmask,
+                        double_reap: dbl,
+                        reaped_disowned: rdis,
+                        ..s
+                    })
+                } else {
+                    let s2 = set_slot(s, slot, .Empty, 0u8)
+                    .Some(JobTableState {
+                        live_count: s.live_count - 1u8,
+                        reaped_mask: rmask,
+                        double_reap: dbl,
+                        reaped_disowned: rdis,
+                        ..s2
+                    })
+                }
+            },
+            .FgReap(slot) => {
+                if slot >= MAX_JOB_SLOTS { return .None }
+                if slot_phase(s, slot) is .Empty { return .None }
+                let id = slot_id(s, slot)
+                let dbl = s.double_reap || has_id(s.reaped_mask, id)
+                let rdis = s.reaped_disowned || has_id(s.disowned_mask, id)
+                let rmask = s.reaped_mask | id_bit(id)
+                let s2 = set_slot(s, slot, .Empty, 0u8)
+                .Some(JobTableState {
+                    live_count: s.live_count - 1u8,
+                    reaped_mask: rmask,
+                    double_reap: dbl,
+                    reaped_disowned: rdis,
+                    ..s2
+                })
+            },
+            .Disown(slot) => {
+                if slot >= MAX_JOB_SLOTS { return .None }
+                if slot_phase(s, slot) is .Empty { return .None }
+                let id = slot_id(s, slot)
+                let dmask = s.disowned_mask | id_bit(id)
+                if m.disown_keeps_entry {
+                    // Mutant: marks job disowned but leaves its slot live.
+                    .Some(JobTableState { disowned_mask: dmask, ..s })
+                } else {
+                    let s2 = set_slot(s, slot, .Empty, 0u8)
+                    .Some(JobTableState {
+                        live_count: s.live_count - 1u8,
+                        disowned_mask: dmask,
+                        ..s2
+                    })
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: JobTableState, mut broken: Vec<verify.FailureId>) {
+        // 1. Live count matches occupied slots and never exceeds table capacity.
+        let occ = count_occupied(s)
+        if s.capacity_overflow || s.live_count > MAX_JOB_SLOTS || s.live_count != occ {
+            broken.push(verify.FailureId.invariant("bounded_live_count", .Custom("capacity-exceeded")))
+        }
+        // 2. Live job IDs are >= 1, < next_id, and mutually distinct.
+        let id_bad = false
+        if !(s.p0 is .Empty) && (s.id0 == 0u8 || s.id0 >= s.next_id) {
+            id_bad = true
+        }
+        if !(s.p1 is .Empty) && (s.id1 == 0u8 || s.id1 >= s.next_id) {
+            id_bad = true
+        }
+        if !(s.p0 is .Empty) && !(s.p1 is .Empty) && s.id0 == s.id1 {
+            id_bad = true
+        }
+        if id_bad {
+            broken.push(verify.FailureId.invariant("unique_monotonic_ids", .Custom("duplicate-or-invalid-id")))
+        }
+        // 3. No job ID may be reaped more than once.
+        if s.double_reap {
+            broken.push(verify.FailureId.invariant("no_double_reap", .Custom("double-reap")))
+        }
+        // 4. No disowned job may ever be reaped by wait/fg.
+        if s.reaped_disowned {
+            broken.push(verify.FailureId.invariant("no_reap_disowned", .Custom("reaped-disowned")))
+        }
+    }
+}
+
+impl verify.Named<JobAct> for JobTableModel {
+    fn action_name(_m: Self, a: JobAct) -> str {
+        match a {
+            .Spawn => "spawn",
+            .Stop(_) => "stop",
+            .Kill(_) => "kill",
+            .WaitReap(_) => "wait_reap",
+            .FgReap(_) => "fg_reap",
+            .Disown(_) => "disown",
+        }
+    }
+}
+
+test "JobTableLifecycle model proved exhaustive" {
+    let model = JobTableModel {
+        reuse_job_id: false,
+        allow_double_reap: false,
+        disown_keeps_entry: false,
+        skip_capacity_guard: false,
+    }
+    let sp = verify.spec<JobTableModel, JobTableState, JobAct>(model)
+    let res = sp.try_explore(verify.ExploreOptions { name: "job_table_lifecycle", deadlock: false })
+    res.verdict.assert_proved()
+    match res.verdict {
+        verify.Proof.Proved {
+            stats: verify.ProofStats.Graph { states, edges, depth, .. },
+            ..
+        } => {
+            assert states == 159u64
+            assert edges == 787u64
+            assert depth == 7u32
+        },
+        _ => assert false,
+    }
+}
+
+test "JobTableLifecycle negative-control mutants are caught" {
+    let m1 = JobTableModel {
+        reuse_job_id: true,
+        allow_double_reap: false,
+        disown_keeps_entry: false,
+        skip_capacity_guard: false,
+    }
+    let r1 = verify.spec<JobTableModel, JobTableState, JobAct>(m1)
+        .try_explore(verify.ExploreOptions { name: "mut_job_id_reuse" })
+    verify.breaks("reuse_job_id", r1.verdict, verify.BreakOptions {
+        op: .Some("unique_monotonic_ids"),
+    }).assert_caught()
+
+    let m2 = JobTableModel {
+        reuse_job_id: false,
+        allow_double_reap: true,
+        disown_keeps_entry: false,
+        skip_capacity_guard: false,
+    }
+    let r2 = verify.spec<JobTableModel, JobTableState, JobAct>(m2)
+        .try_explore(verify.ExploreOptions { name: "mut_double_reap" })
+    verify.breaks("allow_double_reap", r2.verdict, verify.BreakOptions {
+        op: .Some("no_double_reap"),
+    }).assert_caught()
+
+    let m3 = JobTableModel {
+        reuse_job_id: false,
+        allow_double_reap: false,
+        disown_keeps_entry: true,
+        skip_capacity_guard: false,
+    }
+    let r3 = verify.spec<JobTableModel, JobTableState, JobAct>(m3)
+        .try_explore(verify.ExploreOptions { name: "mut_disown_keeps_entry" })
+    verify.breaks("disown_keeps_entry", r3.verdict, verify.BreakOptions {
+        op: .Some("no_reap_disowned"),
+    }).assert_caught()
+
+    let m4 = JobTableModel {
+        reuse_job_id: false,
+        allow_double_reap: false,
+        disown_keeps_entry: false,
+        skip_capacity_guard: true,
+    }
+    let r4 = verify.spec<JobTableModel, JobTableState, JobAct>(m4)
+        .try_explore(verify.ExploreOptions { name: "mut_capacity_overflow" })
+    verify.breaks("skip_capacity_guard", r4.verdict, verify.BreakOptions {
+        op: .Some("bounded_live_count"),
+    }).assert_caught()
+}

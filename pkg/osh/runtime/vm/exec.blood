@@ -101,7 +101,8 @@ priv fn exec_simple_inner(
     sid: osh.hir.StmtId,
     mut st: osh.state.ShellState,
 ) -> (Option<osh.builtins.ControlFlow>, bool) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    let .Simple { assigns, words, redirs, .. } = u.stmts[sid.idx()] else { return (.None, false) }
+    let .Simple { assigns, words, redirs, line } = u.stmts[sid.idx()] else { return (.None, false) }
+    if line > 0u32 { st.core.cur_line = line }
     // Expand words first (use assignment-mode tilde expansion for declaration builtins
     // and, outside POSIX mode, for assignment-shaped ordinary command arguments).
     let argv: Vec<osh.core.ByteStr> = []
@@ -356,10 +357,17 @@ priv fn run_builtin_with_redirs(
             st.core.last_status = code
             if code != 0u8 && osh.builtins.is_special_builtin(bk) && !under_command && !st.core.options.interactive {
                 match bk {
-                    .Shift | .Set | .Unset | .Export | .Readonly | .Trap => {
+                    .Shift | .Set | .Unset | .Trap => {
                         st.core.exit_requested = .Some(code)
                         if f2 is .Some(fr) { fr.restore(mut st) }
                         return .Some(.Exit(code))
+                    },
+                    .Export | .Readonly => {
+                        if st.core.options.posix {
+                            st.core.exit_requested = .Some(code)
+                            if f2 is .Some(fr) { fr.restore(mut st) }
+                            return .Some(.Exit(code))
+                        }
                     },
                     _ => (),
                 }
@@ -592,9 +600,11 @@ pub fn exec_pipeline(
         }
         return
     }
+    let use_lastpipe = st.core.shopt.lastpipe && !st.core.options.monitor
+    let fork_end = if use_lastpipe { n - 1 } else { n }
     let pids: Vec<i32> = []
     let prev_read: Option<i32> = .None
-    for i in 0..n {
+    for i in 0..fork_end {
         let is_last = i + 1 == n
         let next_pipe: Option<osh.sys.PipeFds> = if !is_last {
             try { .Some(osh.sys.FdIo.pipe(false)?) } catch { _ => .None }
@@ -634,27 +644,26 @@ pub fn exec_pipeline(
         }
         if pid > 0 { pids.push(pid) }
     }
-    let last_code: u8 = 0u8
-    let any_fail: u8 = 0u8
-    let pstat: Vec<osh.core.ByteStr> = []
-    for p in pids {
-        let wres = try { osh.sys.ProcessOps.waitpid(p, false)? } catch {
-            _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
+    let lp_code: u8 = 0u8
+    if use_lastpipe {
+        let lp_frame = SavedFdFrame.new()
+        let _ = try { save_target_fd(mut lp_frame, 0, mut st)? } catch { _ => () }
+        if prev_read is .Some(pr) {
+            if pr != 0 {
+                let _ = try { osh.sys.FdIo.dup2(pr, 0)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+            }
         }
-        let c = wait_status_code(wres.status)
-        if c != 0u8 { any_fail = c }
-        last_code = c
-        let cb = osh.core.ByteStr.empty()
-        cb.push_u64(c.to_u64())
-        pstat.push(move cb)
+        let chunk = compile_hir(u, stages[n - 1])
+        let cf = exec_bytecode(u, chunk, mut st)
+        lp_code = match cf {
+            .Some(.Exit(c)) => { st.core.exit_requested = .Some(c); c },
+            .Some(.Return(c)) => c,
+            _ => st.core.last_status,
+        }
+        lp_frame.restore(mut st)
     }
-    let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("PIPESTATUS"), pstat, false, false)? } catch { _ => () }
-    let raw = if st.core.options.pipefail && any_fail != 0u8 { any_fail } else { last_code }
-    st.core.last_status = if negated {
-        if raw == 0u8 { 1u8 } else { 0u8 }
-    } else {
-        raw
-    }
+    finish_pipeline(pids, use_lastpipe, lp_code, negated, mut st)
 }
 
 pub fn exec_subshell(
@@ -708,6 +717,7 @@ pub fn exec_background(
     }
     st.core.last_bg_pid = pid
     st.session.bg_pids.push(pid)
+    register_bg_job(u, sid, pid, mut st)
     st.core.last_status = 0u8
 }
 

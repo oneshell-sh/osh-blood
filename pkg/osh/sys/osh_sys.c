@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -443,6 +444,25 @@ int32_t osh_sys_getpid(void) {
 
 int32_t osh_sys_getppid(void) {
     return (int32_t)getppid();
+}
+
+int32_t osh_sys_clock_realtime_us(int64_t *out_sec, int64_t *out_usec) {
+    if (out_sec == NULL || out_usec == NULL) return EINVAL;
+    *out_sec = 0;
+    *out_usec = 0;
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) < 0) return errno;
+    *out_sec = (int64_t)tv.tv_sec;
+    *out_usec = (int64_t)tv.tv_usec;
+    return 0;
+}
+
+uint32_t osh_sys_getuid(void) {
+    return (uint32_t)getuid();
+}
+
+uint32_t osh_sys_geteuid(void) {
+    return (uint32_t)geteuid();
 }
 
 int32_t osh_sys_umask(uint32_t mask, int32_t set_new, uint32_t *out_old) {

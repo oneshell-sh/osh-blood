@@ -1,0 +1,569 @@
+namespace osh.vm
+
+priv fn apply_case_mod(val: [u8], upper: bool, all: bool, pat: Option<osh.pattern.GlobPattern>) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(val.len)
+    for i in 0..val.len {
+        let c = val[i]
+        let do_mod = (all || i == 0) && match pat {
+            .Some(p) => osh.pattern.glob_match(p, val[i..i + 1]),
+            .None => true,
+        }
+        if do_mod && upper && c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+        } else if do_mod && !upper && c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out
+}
+
+priv fn apply_case_toggle(val: [u8], all: bool, pat: Option<osh.pattern.GlobPattern>) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(val.len)
+    for i in 0..val.len {
+        let c = val[i]
+        let do_mod = (all || i == 0) && match pat {
+            .Some(p) => osh.pattern.glob_match(p, val[i..i + 1]),
+            .None => true,
+        }
+        if do_mod && c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+        } else if do_mod && c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out
+}
+
+priv enum CompiledElemOp {
+    TrimPrefix { pat: osh.pattern.GlobPattern, longest: bool }
+    TrimSuffix { pat: osh.pattern.GlobPattern, longest: bool }
+    Replace { pat: osh.pattern.GlobPattern, repl: osh.core.ByteStr, all: bool, anchor: u8 }
+    CaseMod { upper: bool, all: bool, pat: Option<osh.pattern.GlobPattern> }
+    CaseToggle { all: bool, pat: Option<osh.pattern.GlobPattern> }
+}
+
+priv fn compile_elem_op(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    mut st: osh.state.ShellState,
+) -> Option<Option<CompiledElemOp>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    match pe.op {
+        .TrimPrefix { longest } => {
+            let pat = match pe.arg {
+                .Some(aw) => compile_pattern_word(u, aw, mut st)?,
+                .None => osh.pattern.compile_masked([], []),
+            }
+            .Some(.Some(.TrimPrefix { pat, longest }))
+        },
+        .TrimSuffix { longest } => {
+            let pat = match pe.arg {
+                .Some(aw) => compile_pattern_word(u, aw, mut st)?,
+                .None => osh.pattern.compile_masked([], []),
+            }
+            .Some(.Some(.TrimSuffix { pat, longest }))
+        },
+        .Replace { all, anchor } => {
+            let pat = match pe.arg {
+                .Some(aw) => compile_pattern_word(u, aw, mut st)?,
+                .None => osh.pattern.compile_masked([], []),
+            }
+            let repl = match pe.extra_arg {
+                .Some(ew) => expand_word_scalar(u, ew, mut st)?,
+                .None => osh.core.ByteStr.empty(),
+            }
+            .Some(.Some(.Replace { pat, repl: move repl, all, anchor }))
+        },
+        .CaseMod { upper, all } => {
+            let pat: Option<osh.pattern.GlobPattern> = match pe.arg {
+                .Some(aw) => .Some(compile_pattern_word(u, aw, mut st)?),
+                .None => .None,
+            }
+            .Some(.Some(.CaseMod { upper, all, pat }))
+        },
+        .CaseToggle { all } => {
+            let pat: Option<osh.pattern.GlobPattern> = match pe.arg {
+                .Some(aw) => .Some(compile_pattern_word(u, aw, mut st)?),
+                .None => .None,
+            }
+            .Some(.Some(.CaseToggle { all, pat }))
+        },
+        _ => .Some(.None),
+    }
+}
+
+priv fn apply_elem_op(op: CompiledElemOp, move val: osh.core.ByteStr) -> osh.core.ByteStr {
+    match op {
+        .TrimPrefix { pat, longest } => {
+            let cut = if longest {
+                osh.pattern.strip_prefix_longest(pat, val.as_slice())
+            } else {
+                osh.pattern.strip_prefix_shortest(pat, val.as_slice())
+            }
+            match cut {
+                .Some(idx) => val.slice(idx, val.len()),
+                .None => val,
+            }
+        },
+        .TrimSuffix { pat, longest } => {
+            let cut = if longest {
+                osh.pattern.strip_suffix_longest(pat, val.as_slice())
+            } else {
+                osh.pattern.strip_suffix_shortest(pat, val.as_slice())
+            }
+            match cut {
+                .Some(idx) => val.slice(0, idx),
+                .None => val,
+            }
+        },
+        .Replace { pat, repl, all, anchor } => {
+            osh.pattern.pattern_replace(pat, val.as_slice(), repl.as_slice(), all, anchor)
+        },
+        .CaseMod { upper, all, pat } => apply_case_mod(val.as_slice(), upper, all, pat),
+        .CaseToggle { all, pat } => apply_case_toggle(val.as_slice(), all, pat),
+    }
+}
+
+priv fn push_array_values(
+    vals: Vec<osh.core.ByteStr>,
+    is_star: bool,
+    in_dquote: bool,
+    st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) {
+    if is_star && in_dquote {
+        let ifs = st.get_ifs()
+        let sep: u8 = if ifs.is_empty() { 0u8 } else { ifs.byte_at(0) }
+        let joined = osh.core.ByteStr.empty()
+        for i in 0..vals.len() {
+            if i > 0 && !ifs.is_empty() { joined.push_byte(sep) }
+            joined.push_other(vals[i])
+        }
+        push_seg(mut segs, move joined, true)
+    } else {
+        for i in 0..vals.len() {
+            if i > 0 {
+                segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true })
+            }
+            push_seg_exp(mut segs, vals[i].clone(), in_dquote)
+        }
+    }
+}
+
+priv fn eval_slice_bounds(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    mut st: osh.state.ShellState,
+) -> Option<(i64, Option<u64>)> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let off_raw = match pe.arg {
+        .Some(aw) => expand_word_scalar(u, aw, mut st)?,
+        .None => osh.core.ByteStr.from_str("0"),
+    }
+    let off = eval_cond_int(off_raw.as_slice(), mut st)
+    let len_opt: Option<u64> = match pe.extra_arg {
+        .Some(ew) => {
+            let lraw = expand_word_scalar(u, ew, mut st)?
+            let lval = eval_cond_int(lraw.as_slice(), mut st)
+            if lval < 0i64 {
+                osh.sys.write_stderr("${pe.name.to_str_lossy()}: substring expression < 0\n")
+                st.core.last_status = 1u8
+                return .None
+            }
+            .Some(lval.to_u64())
+        },
+        .None => .None,
+    }
+    .Some((off, len_opt))
+}
+
+/// Evaluates `${@:off[:len]}` and `${*:off[:len]}` positional parameter slicing.
+pub fn expand_pos_params_slice(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let (off, len_opt) = match eval_slice_bounds(u, pe, mut st) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    let params = st.core.scopes.current_pos_params()
+    let total = params.len().to_i64() + 1i64
+    let start = if off < 0i64 { total + off } else { off }
+    if start < 0i64 || start >= total {
+        return true
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    let taken: u64 = 0u64
+    let idx = start
+    while idx < total {
+        if len_opt is .Some(lim) && taken >= lim { break }
+        if idx == 0i64 {
+            let arg0 = match st.core.bash_argv0_override {
+                .Some(ov) => ov.clone(),
+                .None => st.core.arg0.clone(),
+            }
+            out.push(move arg0)
+        } else {
+            out.push(params[(idx - 1i64).to_u64()].clone())
+        }
+        taken += 1u64
+        idx += 1i64
+    }
+    push_array_values(out, pe.name.eq_str("*"), in_dquote, st, mut segs)
+    true
+}
+
+priv fn expand_array_slice(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    is_star: bool,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let (off, len_opt) = match eval_slice_bounds(u, pe, mut st) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    let vals = st.core.scopes.array_values(pe.name)
+    if vals.len() == 0u64 { return true }
+    let is_indexed = match st.core.scopes.lookup_cell(pe.name) {
+        .Some(cell) => cell.attrs.indexed,
+        .None => false,
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    let taken: u64 = 0u64
+    if is_indexed {
+        let keys = st.core.scopes.array_keys(pe.name)
+        if keys.len() == 0u64 { return true }
+        let last_k = eval_cond_int(keys[keys.len() - 1u64].as_slice(), mut st)
+        let start_k = if off < 0i64 { last_k + 1i64 + off } else { off }
+        if start_k < 0i64 { return true }
+        for i in 0..keys.len() {
+            if i >= vals.len() { break }
+            if len_opt is .Some(lim) && taken >= lim { break }
+            let k = eval_cond_int(keys[i].as_slice(), mut st)
+            if k >= start_k {
+                out.push(vals[i].clone())
+                taken += 1u64
+            }
+        }
+    } else {
+        let vlen = vals.len().to_i64()
+        let start = if off < 0i64 { vlen + off } else { off }
+        if start < 0i64 || start >= vlen { return true }
+        let idx = start.to_u64()
+        while idx < vals.len() {
+            if len_opt is .Some(lim) && taken >= lim { break }
+            out.push(vals[idx].clone())
+            taken += 1u64
+            idx += 1u64
+        }
+    }
+    push_array_values(out, is_star, in_dquote, st, mut segs)
+    true
+}
+
+/// Evaluates a subscripted array expansion (`${a[i]}`, `${a[@]}`, `${a[*]}`, `${#a[@]}`, slicing, broadcast ops).
+pub fn expand_array_subscript(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    sub_wid: osh.hir.WordId,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let sub = match expand_word_scalar(u, sub_wid, mut st) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let is_star = sub.eq_str("*")
+    let is_all = sub.eq_str("@") || is_star
+    if pe.op is .Length {
+        let bs = osh.core.ByteStr.empty()
+        if is_all {
+            bs.push_u64(st.core.scopes.array_len(pe.name))
+        } else {
+            let is_assoc = match st.core.scopes.lookup_cell(pe.name) {
+                .Some(cell) => cell.attrs.assoc,
+                .None => false,
+            }
+            let ev = if is_assoc {
+                st.core.scopes.get_assoc_elem(pe.name, sub)
+            } else {
+                let idx = eval_cond_int(sub.as_slice(), mut st)
+                st.core.scopes.get_indexed_elem(pe.name, idx)
+            }
+            bs.push_u64(match ev { .Some(v) => v.len(), .None => 0u64 })
+        }
+        push_seg(mut segs, move bs, true)
+        return true
+    }
+    if pe.op is .ArrayKeys {
+        let keys = st.core.scopes.array_keys(pe.name)
+        push_array_values(keys, is_star, in_dquote, st, mut segs)
+        return true
+    }
+    if is_all {
+        if pe.op is .Substr {
+            return expand_array_slice(u, pe, is_star, in_dquote, mut st, mut segs)
+        }
+        match compile_elem_op(u, pe, mut st) {
+            .None => return false,
+            .Some(.Some(cop)) => {
+                let vals = st.core.scopes.array_values(pe.name)
+                let out: Vec<osh.core.ByteStr> = []
+                for v in vals {
+                    out.push(apply_elem_op(cop, v.clone()))
+                }
+                push_array_values(out, is_star, in_dquote, st, mut segs)
+                return true
+            },
+            .Some(.None) => {
+                let vals = st.core.scopes.array_values(pe.name)
+                push_array_values(vals, is_star, in_dquote, st, mut segs)
+                return true
+            },
+        }
+    }
+    let is_assoc = match st.core.scopes.lookup_cell(pe.name) {
+        .Some(cell) => cell.attrs.assoc,
+        .None => false,
+    }
+    let elem = if is_assoc {
+        st.core.scopes.get_assoc_elem(pe.name, sub)
+    } else {
+        let idx = eval_cond_int(sub.as_slice(), mut st)
+        st.core.scopes.get_indexed_elem(pe.name, idx)
+    }
+    match pe.op {
+        .Plain => {
+            if elem is .Some(v) {
+                push_seg_exp(mut segs, move v, in_dquote)
+            }
+            true
+        },
+        .TrimPrefix { .. } | .TrimSuffix { .. } => {
+            match compile_elem_op(u, pe, mut st) {
+                .None => false,
+                .Some(.Some(cop)) => {
+                    let v = elem ?? osh.core.ByteStr.empty()
+                    push_seg_exp(mut segs, apply_elem_op(cop, v), in_dquote)
+                    true
+                },
+                .Some(.None) => true,
+            }
+        },
+        .Substr | .Replace { .. } | .CaseMod { .. } | .CaseToggle { .. } | .Indirect => {
+            expand_bash_param(u, pe, elem, in_dquote, mut st, mut segs)
+        },
+        _ => {
+            if elem is .Some(v) {
+                push_seg_exp(mut segs, move v, in_dquote)
+            }
+            true
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn next_random(mut st: osh.state.ShellState) -> u64 {
+    let s = st.core.rand_state * 1103515245u64 + 12345u64
+    st.core.rand_state = s
+    (s >> 16) & 0x7fffu64
+}
+
+/// Resolves dynamic Bash shell variables (`BASHPID`, `BASH_ARGV0`, `BASH_SUBSHELL`, `LINENO`, `RANDOM`).
+pub fn lookup_dyn_var(
+    mut st: osh.state.ShellState,
+    name: osh.core.ByteStr,
+) -> Option<osh.core.ByteStr> needs { osh.sys.ProcessOps } {
+    if name.eq_str("BASHPID") {
+        let b = osh.core.ByteStr.empty()
+        b.push_i64(osh.sys.ProcessOps.getpid().to_i64())
+        return .Some(move b)
+    }
+    if name.eq_str("BASH_ARGV0") {
+        return match st.core.bash_argv0_override {
+            .Some(ov) => .Some(ov.clone()),
+            .None => .Some(st.core.arg0.clone()),
+        }
+    }
+    if name.eq_str("BASH_SUBSHELL") {
+        let b = osh.core.ByteStr.empty()
+        b.push_u64(st.core.subshell_depth.to_u64())
+        return .Some(move b)
+    }
+    if name.eq_str("LINENO") {
+        let b = osh.core.ByteStr.empty()
+        b.push_u64(st.core.cur_line.to_u64())
+        return .Some(move b)
+    }
+    if name.eq_str("RANDOM") {
+        let b = osh.core.ByteStr.empty()
+        b.push_u64(next_random(mut st))
+        return .Some(move b)
+    }
+    if name.eq_str("SECONDS") {
+        let now = osh.sys.ProcessOps.clock_realtime_us()
+        let elapsed = if now.sec >= st.core.start_epoch_sec { now.sec - st.core.start_epoch_sec } else { 0i64 }
+        let b = osh.core.ByteStr.empty()
+        b.push_i64(elapsed)
+        return .Some(move b)
+    }
+    if name.eq_str("EPOCHSECONDS") {
+        let now = osh.sys.ProcessOps.clock_realtime_us()
+        let b = osh.core.ByteStr.empty()
+        b.push_i64(now.sec)
+        return .Some(move b)
+    }
+    if name.eq_str("EPOCHREALTIME") {
+        let now = osh.sys.ProcessOps.clock_realtime_us()
+        let b = osh.core.ByteStr.empty()
+        b.push_i64(now.sec)
+        b.push_byte('.')
+        let u = if now.usec < 0 { 0i64 } else { now.usec % 1000000i64 }
+        let pad: i64 = 100000i64
+        while pad > 1i64 && u < pad {
+            b.push_byte('0')
+            pad /= 10i64
+        }
+        b.push_i64(u)
+        return .Some(move b)
+    }
+    if name.eq_str("UID") {
+        let b = osh.core.ByteStr.empty()
+        b.push_u64(osh.sys.ProcessOps.getuid().to_u64())
+        return .Some(move b)
+    }
+    if name.eq_str("EUID") {
+        let b = osh.core.ByteStr.empty()
+        b.push_u64(osh.sys.ProcessOps.geteuid().to_u64())
+        return .Some(move b)
+    }
+    .None
+}
+
+priv fn format_bg_cmd(u: osh.hir.HirUnit, sid: osh.hir.StmtId) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    if u.stmts[sid.idx()] is .Simple { words, .. } {
+        for wi in 0..words.len() {
+            if wi > 0u64 { out.push_byte(' ') }
+            for p in u.words[words[wi].idx()].parts {
+                match p {
+                    .Literal(b) | .Quoted(b) => out.push_other(b),
+                    _ => (),
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return osh.core.ByteStr.from_str("job")
+    }
+    out
+}
+
+/// Registers a background job in `st.session.jobs` using the next unused job ID (`>= 1`).
+pub fn register_bg_job(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    pid: i32,
+    mut st: osh.state.ShellState,
+) {
+    let next_id: u32 = 1u32
+    for j in st.session.jobs {
+        if j.id >= next_id { next_id = j.id + 1u32 }
+    }
+    let cmd = format_bg_cmd(u, sid)
+    st.session.jobs.push(osh.state.JobEntry { id: next_id, pid, cmd: move cmd })
+}
+
+/// Fast-path for `$(< file)` command substitution without forking a subshell.
+/// Returns `.None` when `src` is not a pure single `< file` redirection.
+pub fn try_read_cmd_subst(
+    src: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let i: u64 = 0u64
+    while i < src.len && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
+        i += 1u64
+    }
+    if i >= src.len || src[i] != '<' { return .None }
+    if i + 1u64 < src.len {
+        let nxt = src[i + 1u64]
+        if nxt == '<' || nxt == '(' || nxt == '&' || nxt == '>' { return .None }
+    }
+    let unit = match try { osh.parse.parse_script(src)? } {
+        .Ok(u) => u,
+        .Err(_) => return .None,
+    }
+    let .Simple { assigns, words, redirs, .. } = unit.stmts[unit.root.idx()] else { return .None }
+    if assigns.len() > 0u64 || words.len() > 0u64 || redirs.len() != 1u64 { return .None }
+    let r = unit.redirs[redirs[0].idx()]
+    if !(r.op is .Read) { return .None }
+    match r.fd {
+        .None | .Some(0) => (),
+        _ => return .None,
+    }
+    let path = match expand_word_scalar(unit, r.target, mut st) {
+        .Some(p) => p,
+        .None => {
+            st.core.last_status = 1u8
+            return .Some(osh.core.ByteStr.empty())
+        },
+    }
+    let fd = try { osh.sys.FdIo.open(path.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
+        osh.sys.SysError { kind, .. } => {
+            osh.sys.write_stderr("${path.to_str_lossy()}: ${kind.message()}\n")
+            st.core.last_status = 1u8
+            return .Some(osh.core.ByteStr.empty())
+        },
+    }
+    let out = try { osh.sys.read_all(fd)? } catch { _ => osh.core.ByteStr.empty() }
+    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+    st.core.last_status = 0u8
+    .Some(out.strip_trailing_newlines())
+}
+
+/// Waits on forked pipeline stages, appends optional `lastpipe` status, and updates `PIPESTATUS` and `last_status`.
+pub fn finish_pipeline(
+    pids: Vec<i32>,
+    use_lastpipe: bool,
+    lp_code: u8,
+    negated: bool,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.ProcessOps } {
+    let last_code: u8 = 0u8
+    let any_fail: u8 = 0u8
+    let pstat: Vec<osh.core.ByteStr> = []
+    for p in pids {
+        let wres = try { osh.sys.ProcessOps.waitpid(p, false)? } catch {
+            _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
+        }
+        let c = wait_status_code(wres.status)
+        if c != 0u8 { any_fail = c }
+        last_code = c
+        let cb = osh.core.ByteStr.empty()
+        cb.push_u64(c.to_u64())
+        pstat.push(move cb)
+    }
+    if use_lastpipe {
+        if lp_code != 0u8 { any_fail = lp_code }
+        last_code = lp_code
+        let cb = osh.core.ByteStr.empty()
+        cb.push_u64(lp_code.to_u64())
+        pstat.push(move cb)
+    }
+    let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("PIPESTATUS"), pstat, false, false)? } catch { _ => () }
+    let raw = if st.core.options.pipefail && any_fail != 0u8 { any_fail } else { last_code }
+    st.core.last_status = if negated {
+        if raw == 0u8 { 1u8 } else { 0u8 }
+    } else {
+        raw
+    }
+}

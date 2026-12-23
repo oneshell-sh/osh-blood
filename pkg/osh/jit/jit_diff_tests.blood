@@ -341,3 +341,287 @@ test "differential: raw MIR == opt MIR == native x86-64 JIT" {
         tracker.assert_all()
     }
 }
+
+priv struct MirStrDiffCase {
+    func: MirFunc
+    str_vars: Vec<OsrStrVar>
+    init_slots: Vec<i64>
+    init_strs: Vec<osh.core.ByteStr>
+    pre_lit: osh.core.ByteStr
+    suf_lit: osh.core.ByteStr
+    case_lits: Vec<osh.core.ByteStr>
+    case_modes: Vec<StrMatchMode>
+    inplace_pre: bool
+}
+
+priv fn draw_str_bytes(mut t: std.Tape, max_len: u64) -> osh.core.ByteStr {
+    let alpha: [u8; 6] = ['a', 'b', 'c', '_', 'x', 'Z']
+    let n = t.uint_span(0u64, max_len)
+    let out = osh.core.ByteStr.empty()
+    for _ in 0..n {
+        out.push_byte(alpha[t.pick(6u64)])
+    }
+    out
+}
+
+priv fn draw_match_mode(mut t: std.Tape) -> StrMatchMode {
+    match t.pick(3u64) {
+        0u64 => .Exact,
+        1u64 => .Prefix,
+        _ => .Suffix,
+    }
+}
+
+priv fn gen_str_lit_biased(mut t: std.Tape, src: osh.core.ByteStr) -> osh.core.ByteStr {
+    match t.pick(5u64) {
+        0u64 => osh.core.ByteStr.empty(),
+        1u64 => {
+            if src.is_empty() { osh.core.ByteStr.from_str("abc_def_ghi") }
+            else {
+                let take = t.uint_span(1u64, src.len())
+                src.slice(0u64, take)
+            }
+        },
+        2u64 => {
+            if src.is_empty() { osh.core.ByteStr.from_str("xyz_123_456") }
+            else {
+                let take = t.uint_span(1u64, src.len())
+                src.slice(src.len() - take, src.len())
+            }
+        },
+        3u64 => {
+            // Force >= 8 byte pattern (often longer than input).
+            let out = osh.core.ByteStr.from_str("long_pat_")
+            out.push_other(draw_str_bytes(mut t, 6u64))
+            out
+        },
+        _ => draw_str_bytes(mut t, 5u64),
+    }
+}
+
+priv fn gen_mir_str_case(mut t: std.Tape) -> MirStrDiffCase {
+    // Slots: 0,1 = v (input, read-only or in-place target), 2,3 = a (trimmed), 4 = hit_code, 5 = dirty_flag
+    let str_vars: Vec<OsrStrVar> = [
+        OsrStrVar { name: osh.core.ByteStr.from_str("v"), ptr_slot: 0u16, len_slot: 1u16 },
+        OsrStrVar { name: osh.core.ByteStr.from_str("a"), ptr_slot: 2u16, len_slot: 3u16 },
+    ]
+    let v_in = match t.pick(5u64) {
+        0u64 => osh.core.ByteStr.empty(),
+        1u64 => osh.core.ByteStr.from_str("long_pat_ab_mid_long_pat_xy"),
+        _ => draw_str_bytes(mut t, 18u64),
+    }
+    let a_in = draw_str_bytes(mut t, 8u64)
+    let init_strs: Vec<osh.core.ByteStr> = [v_in.clone(), a_in]
+    let init_slots: Vec<i64> = [0i64, 0i64, 0i64, 0i64, -1i64, 0i64]
+
+    let pre_lit = gen_str_lit_biased(mut t, v_in)
+    let suf_lit = gen_str_lit_biased(mut t, v_in)
+    let inplace_pre = t.bool()
+
+    let f = MirFunc.new()
+    f.num_slots = 6u16
+    let b_entry = f.new_block()
+    let b_arm0 = f.new_block()
+    let b_chk1 = f.new_block()
+    let b_arm1 = f.new_block()
+    let b_chk2 = f.new_block()
+    let b_arm2 = f.new_block()
+    let b_def = f.new_block()
+    let b_exit = f.new_block()
+
+    let pre_idx = f.intern_str_lit(pre_lit.clone())
+    let suf_idx = f.intern_str_lit(suf_lit.clone())
+
+    // Load `v`, trim prefix (optionally in-place back into `v` slots 0,1), then trim suffix into `a` (slots 2,3).
+    let vp = f.new_vreg()
+    let vl = f.new_vreg()
+    let tp = f.new_vreg()
+    let tl = f.new_vreg()
+    f.emit(b_entry, .LoadSlot { dst: vp, slot: 0u16 })
+    f.emit(b_entry, .LoadSlot { dst: vl, slot: 1u16 })
+    f.emit(b_entry, .StrTrimPrefixLit { dst_ptr: tp, dst_len: tl, src_ptr: vp, src_len: vl, lit_idx: pre_idx })
+    if inplace_pre {
+        f.emit(b_entry, .StoreSlot { slot: 0u16, src: tp })
+        f.emit(b_entry, .StoreSlot { slot: 1u16, src: tl })
+    }
+
+    let sp = f.new_vreg()
+    let sl = f.new_vreg()
+    let ap = f.new_vreg()
+    let al = f.new_vreg()
+    if inplace_pre {
+        f.emit(b_entry, .LoadSlot { dst: sp, slot: 0u16 })
+        f.emit(b_entry, .LoadSlot { dst: sl, slot: 1u16 })
+        f.emit(b_entry, .StrTrimSuffixLit { dst_ptr: ap, dst_len: al, src_ptr: sp, src_len: sl, lit_idx: suf_idx })
+    } else {
+        f.emit(b_entry, .StrTrimSuffixLit { dst_ptr: ap, dst_len: al, src_ptr: tp, src_len: tl, lit_idx: suf_idx })
+    }
+    f.emit(b_entry, .StoreSlot { slot: 2u16, src: ap })
+    f.emit(b_entry, .StoreSlot { slot: 3u16, src: al })
+
+    // 3-arm `case` dispatch on trimmed `a` covering randomized Exact/Prefix/Suffix + default arm.
+    let case_lits: Vec<osh.core.ByteStr> = []
+    let case_modes: Vec<StrMatchMode> = []
+    for _ in 0..3u64 {
+        case_lits.push(gen_str_lit_biased(mut t, v_in))
+        case_modes.push(draw_match_mode(mut t))
+    }
+
+    let m0 = f.new_vreg()
+    let l0 = f.intern_str_lit(case_lits[0].clone())
+    f.emit(b_entry, .StrMatchLit { dst: m0, src_ptr: ap, src_len: al, lit_idx: l0, mode: case_modes[0] })
+    f.set_term(b_entry, .CondBr { cond: m0, then_bb: b_arm0, else_bb: b_chk1 })
+
+    let c1 = f.new_vreg()
+    let d1 = f.new_vreg()
+    f.emit(b_arm0, .ConstI64 { dst: c1, val: 10i64 })
+    f.emit(b_arm0, .StoreSlot { slot: 4u16, src: c1 })
+    f.emit(b_arm0, .ConstI64 { dst: d1, val: 1i64 })
+    f.emit(b_arm0, .StoreSlot { slot: 5u16, src: d1 })
+    f.set_term(b_arm0, .Br { target: b_exit })
+
+    let a1p = f.new_vreg()
+    let a1l = f.new_vreg()
+    let m1 = f.new_vreg()
+    let l1 = f.intern_str_lit(case_lits[1].clone())
+    f.emit(b_chk1, .LoadSlot { dst: a1p, slot: 2u16 })
+    f.emit(b_chk1, .LoadSlot { dst: a1l, slot: 3u16 })
+    f.emit(b_chk1, .StrMatchLit { dst: m1, src_ptr: a1p, src_len: a1l, lit_idx: l1, mode: case_modes[1] })
+    f.set_term(b_chk1, .CondBr { cond: m1, then_bb: b_arm1, else_bb: b_chk2 })
+
+    let c2 = f.new_vreg()
+    f.emit(b_arm1, .ConstI64 { dst: c2, val: 20i64 })
+    f.emit(b_arm1, .StoreSlot { slot: 4u16, src: c2 })
+    f.set_term(b_arm1, .Br { target: b_exit })
+
+    let a2p = f.new_vreg()
+    let a2l = f.new_vreg()
+    let m2 = f.new_vreg()
+    let l2 = f.intern_str_lit(case_lits[2].clone())
+    f.emit(b_chk2, .LoadSlot { dst: a2p, slot: 2u16 })
+    f.emit(b_chk2, .LoadSlot { dst: a2l, slot: 3u16 })
+    f.emit(b_chk2, .StrMatchLit { dst: m2, src_ptr: a2p, src_len: a2l, lit_idx: l2, mode: case_modes[2] })
+    f.set_term(b_chk2, .CondBr { cond: m2, then_bb: b_arm2, else_bb: b_def })
+
+    let c3 = f.new_vreg()
+    f.emit(b_arm2, .ConstI64 { dst: c3, val: 30i64 })
+    f.emit(b_arm2, .StoreSlot { slot: 4u16, src: c3 })
+    f.set_term(b_arm2, .Br { target: b_exit })
+
+    let cd = f.new_vreg()
+    f.emit(b_def, .ConstI64 { dst: cd, val: 99i64 })
+    f.emit(b_def, .StoreSlot { slot: 4u16, src: cd })
+    f.set_term(b_def, .Br { target: b_exit })
+
+    f.set_term(b_exit, .RetOk)
+    f.cond_write_mask = 1u64 << 5u64
+    recompute_masks(mut f)
+    MirStrDiffCase { func: f, str_vars, init_slots, init_strs, pre_lit, suf_lit, case_lits, case_modes, inplace_pre }
+}
+
+priv fn bytes_has_prefix(s: [u8], pre: [u8]) -> bool {
+    if pre.len > s.len { return false }
+    for i in 0..pre.len {
+        if s[i] != pre[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_has_suffix(s: [u8], suf: [u8]) -> bool {
+    if suf.len > s.len { return false }
+    let off = s.len - suf.len
+    for i in 0..suf.len {
+        if s[off + i] != suf[i] { return false }
+    }
+    true
+}
+
+priv fn exec_native_str_mir(
+    f: MirFunc,
+    str_vars: Vec<OsrStrVar>,
+    init_slots: Vec<i64>,
+    init_strs: Vec<osh.core.ByteStr>,
+) -> (JitExitCode, u64, Vec<i64>, Vec<osh.core.ByteStr>) needs { JitRuntime } {
+    let code = compile_x64(f)
+    let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+    defer arena.release_all()
+    let addr = try { arena.publish(code.view_of())? } catch {
+        JitError { .. } => return (.DeoptOther(-9), 0u64, init_slots.clone(), init_strs.clone()),
+    }
+    let pinned: Vec<osh.core.ByteStr> = []
+    for k in 0..str_vars.len() {
+        pinned.push(init_strs[k].clone())
+    }
+    let slots = init_slots.clone()
+    for k in 0..str_vars.len() {
+        let sv = str_vars[k]
+        let s = pinned[k]
+        slots[sv.ptr_slot.to_u64()] = JitRuntime.slice_ptr(s.as_slice()).to_i64()
+        slots[sv.len_slot.to_u64()] = s.len().to_i64()
+    }
+    let dirty: u64 = 0u64
+    let n = slots.len()
+    let rc = JitRuntime.invoke_i64(addr, mut slots.slice_mut(0u64, n), mut dirty, 0u64)
+    let out_strs: Vec<osh.core.ByteStr> = []
+    for k in 0..str_vars.len() {
+        let sv = str_vars[k]
+        let ptr = slots[sv.ptr_slot.to_u64()]
+        let len = slots[sv.len_slot.to_u64()]
+        if len <= 0i64 || ptr == 0i64 {
+            out_strs.push(osh.core.ByteStr.empty())
+        } else {
+            let ulen = len.to_u64()
+            let buf = std.bytes.Bytes.zeroed(ulen)
+            JitRuntime.read_slice(ptr.to_u64(), ulen, mut buf.slice_mut(0u64, ulen))
+            out_strs.push(osh.core.ByteStr.from_std_bytes(move buf))
+        }
+    }
+    let _ = pinned.len()
+    (rc, dirty, move slots, move out_strs)
+}
+
+test "differential: string-slice raw MIR == opt MIR == native x86-64 JIT" {
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        let tracker = verify.ReachTracker.new()
+        tracker.expect(.Sometimes, "prefix_matched")
+        tracker.expect(.Sometimes, "prefix_missed")
+        tracker.expect(.Sometimes, "suffix_matched")
+        tracker.expect(.Sometimes, "suffix_missed")
+        tracker.expect(.Sometimes, "case_hit")
+        tracker.expect(.Sometimes, "case_default")
+        tracker.expect(.Sometimes, "dirty_writeback")
+
+        verify.property(verify.TrialOptions { trials: 180u64, name: "str_jit_3way" }) { mut t =>
+            let c = gen_mir_str_case(mut t)
+            let raw_res = run_mir_ref_with_strs(c.func, c.init_slots.clone(), c.init_strs.clone(), c.str_vars, DIFF_STEP_LIMIT)
+            let opt_f = c.func.clone()
+            optimize_mir(mut opt_f)
+            let opt_res = run_mir_ref_with_strs(opt_f, c.init_slots.clone(), c.init_strs.clone(), c.str_vars, DIFF_STEP_LIMIT)
+            if raw_res != opt_res { return false }
+
+            let (nat_exit, nat_dirty, nat_slots, nat_strs) = exec_native_str_mir(opt_f, c.str_vars, c.init_slots, c.init_strs)
+
+            let pre_ok = !c.pre_lit.is_empty() && bytes_has_prefix(c.init_strs[0].as_slice(), c.pre_lit.as_slice())
+            let after_pre = if pre_ok { c.init_strs[0].slice(c.pre_lit.len(), c.init_strs[0].len()) } else { c.init_strs[0].clone() }
+            let suf_ok = !c.suf_lit.is_empty() && bytes_has_suffix(after_pre.as_slice(), c.suf_lit.as_slice())
+            let hit_code = nat_slots[4]
+
+            let _ = tracker.sometimes("prefix_matched", pre_ok)
+            let _ = tracker.sometimes("prefix_missed", !c.pre_lit.is_empty() && !pre_ok)
+            let _ = tracker.sometimes("suffix_matched", suf_ok)
+            let _ = tracker.sometimes("suffix_missed", !c.suf_lit.is_empty() && !suf_ok)
+            let _ = tracker.sometimes("case_hit", hit_code == 10i64 || hit_code == 20i64 || hit_code == 30i64)
+            let _ = tracker.sometimes("case_default", hit_code == 99i64)
+            let _ = tracker.sometimes("dirty_writeback", (nat_dirty & (1u64 << 5u64)) != 0u64)
+
+            if nat_exit != opt_res.exit || nat_dirty != opt_res.dirty_mask { return false }
+            if nat_slots[4] != opt_res.slots[4] || nat_slots[5] != opt_res.slots[5] { return false }
+            if nat_strs[0] != opt_res.strs[0] || nat_strs[1] != opt_res.strs[1] { return false }
+            // Non-inplace `v` (slots 0,1) must stay clean in dirty_mask.
+            if !c.inplace_pre && (nat_dirty & 0b0011u64) != 0u64 { return false }
+            true
+        }
+        tracker.assert_all()
+    }
+}
