@@ -1,0 +1,168 @@
+namespace osh.vm
+
+priv fn assoc_dyn_state(posix: bool) -> osh.state.ShellState {
+    let dialect: osh.core.DialectId = if posix { .Posix } else { .Bash }
+    let st = osh.state.ShellState.new(
+        dialect,
+        osh.core.ByteStr.from_str("./assoc_dyn.tests"),
+        8282,
+        osh.core.ByteStr.from_str("/tmp"),
+    )
+    st.core.options.posix = posix
+    st
+}
+
+priv struct AssocDynCapture {
+    stdout: osh.core.ByteStr
+    stderr: osh.core.ByteStr
+}
+
+priv fn AssocDynCapture.new() -> AssocDynCapture {
+    AssocDynCapture {
+        stdout: osh.core.ByteStr.empty(),
+        stderr: osh.core.ByteStr.empty(),
+    }
+}
+
+priv fn assoc_dyn_write(inner: std.sync.Mutex<AssocDynCapture>, fd: i32, buf: [u8]) {
+    inner.with { mut c =>
+        if fd == 1 { c.stdout.push_slice(buf) }
+        else if fd == 2 { c.stderr.push_slice(buf) }
+    }
+}
+
+priv fn assoc_dyn_stdout(inner: std.sync.Mutex<AssocDynCapture>) -> str {
+    inner.with { c => c.stdout.to_str_lossy() }
+}
+
+priv fn assoc_dyn_stderr(inner: std.sync.Mutex<AssocDynCapture>) -> str {
+    inner.with { c => c.stderr.to_str_lossy() }
+}
+
+priv layer AssocDynFd(cap: Shared<std.sync.Mutex<AssocDynCapture>>): osh.sys.FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { 5 }
+    fn close(_fd: i32) fails { osh.sys.SysError } { () }
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0u64 }
+    fn write(fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        cap.with { inner => assoc_dyn_write(inner, fd, buf) }
+        buf.len
+    }
+    fn dup2(_old_fd: i32, _new_fd: i32) fails { osh.sys.SysError } { () }
+    fn dup_above(_old_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 8, write_fd: 9 } }
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } { () }
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 2 }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+priv fn assoc_dyn_out(cap: Shared<std.sync.Mutex<AssocDynCapture>>) -> str {
+    cap.with { inner => assoc_dyn_stdout(inner) }
+}
+
+priv fn assoc_dyn_err(cap: Shared<std.sync.Mutex<AssocDynCapture>>) -> str {
+    cap.with { inner => assoc_dyn_stderr(inner) }
+}
+
+test "assoc_dyn bash 5.3 arith expansion error format strips line prefix and preserves posix" {
+    let cap: Shared<std.sync.Mutex<AssocDynCapture>> = Shared.new(std.sync.Mutex.new(AssocDynCapture.new()))
+    provide { AssocDynFd(cap), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = assoc_dyn_state(false)
+        let rc = eval_script(mut st, """
+echo $$(( 44 / 0 ))
+div_rc=$$?
+echo $$(( 3425#56 ))
+base_rc=$$?
+""")
+        assert rc == 0u8
+        assert st.core.exit_requested.is_none()
+        assert st.core.scopes.get_str("div_rc") is .Some(v) && v.eq_str("1")
+        assert st.core.scopes.get_str("base_rc") is .Some(v) && v.eq_str("1")
+        let err = assoc_dyn_err(cap)
+        assert err.contains("44 / 0: division by 0")
+        assert err.contains("3425#56: invalid arithmetic base (error token is \"3425#56\")")
+        assert !err.contains("line 1:1:")
+    }
+    std.sync.Shared.release_mutex(move cap)
+
+    let pcap: Shared<std.sync.Mutex<AssocDynCapture>> = Shared.new(std.sync.Mutex.new(AssocDynCapture.new()))
+    provide { AssocDynFd(pcap), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let pst = assoc_dyn_state(true)
+        let prc = eval_script(mut pst, "echo $$(( 44 / 0 ))\n")
+        assert prc == 127u8
+        assert pst.core.exit_requested is .Some(127u8)
+        let perr = assoc_dyn_err(pcap)
+        assert perr.contains("arithmetic error: division by 0")
+    }
+    std.sync.Shared.release_mutex(move pcap)
+}
+
+test "assoc_dyn BASH_ALIASES live reads match assoc2.sub" {
+    let cap: Shared<std.sync.Mutex<AssocDynCapture>> = Shared.new(std.sync.Mutex.new(AssocDynCapture.new()))
+    provide { AssocDynFd(cap), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = assoc_dyn_state(false)
+        let rc = eval_script(mut st, """
+empty_cnt=$${#BASH_ALIASES[@]}
+alias foo=/usr/sbin/foo
+alias qux='/usr/local/bin/qux -l'
+keys1="$${!BASH_ALIASES[@]}"
+cnt1=$${#BASH_ALIASES[@]}
+foo_val="$${BASH_ALIASES[foo]}"
+foo_len=$${#BASH_ALIASES[foo]}
+miss_def="$${BASH_ALIASES[nope]:-fallback}"
+printf '<%s>\n' $${BASH_ALIASES[@]}
+BASH_ALIASES[blat]='cd /blat ; echo $$PWD'
+BASH_ALIASES[sh]='/bin/bash --login -o posix'
+keys2="$${!BASH_ALIASES[@]}"
+star2="$${BASH_ALIASES[*]}"
+if [[ -v BASH_ALIASES[blat] ]]; then has_blat=yes; fi
+printf '[%s]\n' "$${BASH_ALIASES[@]}"
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("empty_cnt") is .Some(v) && v.eq_str("0")
+        assert st.core.scopes.get_str("keys1") is .Some(v) && v.eq_str("foo qux")
+        assert st.core.scopes.get_str("cnt1") is .Some(v) && v.eq_str("2")
+        assert st.core.scopes.get_str("foo_val") is .Some(v) && v.eq_str("/usr/sbin/foo")
+        assert st.core.scopes.get_str("foo_len") is .Some(v) && v.eq_str("13")
+        assert st.core.scopes.get_str("miss_def") is .Some(v) && v.eq_str("fallback")
+        assert st.core.scopes.get_str("keys2") is .Some(v) && v.eq_str("blat foo qux sh")
+        assert st.core.scopes.get_str("has_blat") is .Some(v) && v.eq_str("yes")
+        assert st.core.scopes.get_str("star2") is .Some(v) && v.eq_str("cd /blat ; echo $$PWD /usr/sbin/foo /usr/local/bin/qux -l /bin/bash --login -o posix")
+        let out = assoc_dyn_out(cap)
+        assert out.contains("</usr/sbin/foo>\n</usr/local/bin/qux>\n<-l>\n")
+        assert out.contains("[cd /blat ; echo $$PWD]\n[/usr/sbin/foo]\n[/usr/local/bin/qux -l]\n[/bin/bash --login -o posix]\n")
+    }
+    std.sync.Shared.release_mutex(move cap)
+}
+
+test "assoc_dyn BASH_CMDS live reads from cmd_hash" {
+    let cap: Shared<std.sync.Mutex<AssocDynCapture>> = Shared.new(std.sync.Mutex.new(AssocDynCapture.new()))
+    provide { AssocDynFd(cap), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = assoc_dyn_state(false)
+        st.session.cmd_hash.insert(osh.core.ByteStr.from_str("foo"), osh.core.ByteStr.from_str("/usr/sbin/foo"))
+        st.session.cmd_hash.insert(osh.core.ByteStr.from_str("qux"), osh.core.ByteStr.from_str("/usr/local/bin/qux"))
+        let rc = eval_script(mut st, """
+keys1="$${!BASH_CMDS[@]}"
+vals1="$${BASH_CMDS[@]}"
+cnt1=$${#BASH_CMDS[@]}
+BASH_CMDS[blat]=/sbin/blat
+BASH_CMDS[sh]=/bin/sh
+keys2="$${!BASH_CMDS[*]}"
+vals2="$${BASH_CMDS[*]}"
+blat_val="$${BASH_CMDS[blat]}"
+blat_len=$${#BASH_CMDS[blat]}
+if [[ -v BASH_CMDS[blat] ]]; then has_blat=yes; fi
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("keys1") is .Some(v) && v.eq_str("foo qux")
+        assert st.core.scopes.get_str("vals1") is .Some(v) && v.eq_str("/usr/sbin/foo /usr/local/bin/qux")
+        assert st.core.scopes.get_str("cnt1") is .Some(v) && v.eq_str("2")
+        assert st.core.scopes.get_str("keys2") is .Some(v) && v.eq_str("blat foo qux sh")
+        assert st.core.scopes.get_str("vals2") is .Some(v) && v.eq_str("/sbin/blat /usr/sbin/foo /usr/local/bin/qux /bin/sh")
+        assert st.core.scopes.get_str("blat_val") is .Some(v) && v.eq_str("/sbin/blat")
+        assert st.core.scopes.get_str("blat_len") is .Some(v) && v.eq_str("10")
+        assert st.core.scopes.get_str("has_blat") is .Some(v) && v.eq_str("yes")
+    }
+    std.sync.Shared.release_mutex(move cap)
+}

@@ -1,0 +1,155 @@
+namespace osh.vm
+
+priv fn make_vm_test_state(posix: bool) -> osh.state.ShellState {
+    let st = osh.state.ShellState.new(
+        if posix { .Posix } else { .Bash },
+        osh.core.ByteStr.from_str("./t.sh"),
+        5150,
+        osh.core.ByteStr.from_str("/"),
+    )
+    st.core.options.posix = posix
+    st
+}
+
+test "arith error formatting strips line prefix outside posix mode" {
+    assert strip_arith_line_prefix("line 1:1: operand expected") == "operand expected"
+    assert strip_arith_line_prefix("line 12:34: division by 0") == "division by 0"
+    assert strip_arith_line_prefix("division by 0") == "division by 0"
+
+    let st_bash = make_vm_test_state(false)
+    st_bash.core.cur_line = 34u32
+    assert format_arith_err(st_bash, "x / 0", "line 1:1: division by 0") == "./t.sh: line 34: x / 0: division by 0\n"
+    assert format_let_err(st_bash, "0 - \"\"", "line 1:1: operand expected") == "./t.sh: line 34: let: 0 - \"\": operand expected\n"
+
+    let u = osh.hir.HirUnit.new()
+    let expr = u.push_arith(.Raw(osh.core.ByteStr.from_str("a[\"\"]=24")))
+    assert format_arith_cmd_err_checked(u, expr, "line 1:1: `a[]': not a valid identifier", st_bash) == "./t.sh: line 34: ((: `a[]': not a valid identifier\n"
+
+    let st_posix = make_vm_test_state(true)
+    st_posix.core.cur_line = 34u32
+    assert format_arith_err(st_posix, "x / 0", "line 1:1: division by 0") == "arithmetic error: line 1:1: division by 0\n"
+    assert format_let_err(st_posix, "x / 0", "line 1:1: division by 0") == "let: line 1:1: division by 0\n"
+}
+
+test "arith quoted subscript normalization and bad array subscript rewrite" {
+    let n1 = normalize_arith_quoted_subscripts("a[\" \"]=16").unwrap_or(osh.core.ByteStr.empty())
+    assert n1.eq_str("a[ ]=16")
+    let n2 = normalize_arith_quoted_subscripts("a[\"\"]=20").unwrap_or(osh.core.ByteStr.empty())
+    assert n2.eq_str("a[ ]=20")
+    assert normalize_arith_quoted_subscripts("a[]=24").is_none()
+    assert normalize_arith_quoted_subscripts("0 - \"\"").is_none()
+    assert rewrite_arith_bad_sub_msg("a[]=24", "line 1:1: bad array subscript") == "`a[]': not a valid identifier"
+    assert rewrite_arith_bad_sub_msg("a[*]=24", "line 1:1: bad array subscript") == "line 1:1: bad array subscript"
+}
+
+test "arith10 quoted subscripts and blank let expressions" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_vm_test_state(false)
+        let rc = eval_script(mut st, """
+declare -a a
+(( a[\\" \\"]=16 ))
+v16=$${a[0]}
+(( a[\\"\\"]=20 ))
+v20=$${a[0]}
+let "a[\\" \\"]"=18
+v18=$${a[0]}
+let 'a[""]=26'
+v26=$${a[0]}
+let ''
+rc_empty=$$?
+let ' '
+rc_space=$$?
+(( a[""]=24 ))
+rc_bad=$$?
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("v16").unwrap_or(osh.core.ByteStr.empty()).eq_str("16")
+        assert st.core.scopes.get_str("v20").unwrap_or(osh.core.ByteStr.empty()).eq_str("20")
+        assert st.core.scopes.get_str("v18").unwrap_or(osh.core.ByteStr.empty()).eq_str("18")
+        assert st.core.scopes.get_str("v26").unwrap_or(osh.core.ByteStr.empty()).eq_str("26")
+        assert st.core.scopes.get_str("rc_empty").unwrap_or(osh.core.ByteStr.empty()).eq_str("1")
+        assert st.core.scopes.get_str("rc_space").unwrap_or(osh.core.ByteStr.empty()).eq_str("1")
+        assert st.core.scopes.get_str("rc_bad").unwrap_or(osh.core.ByteStr.empty()).eq_str("1")
+    }
+}
+
+test "comsub5 alias expansion inside double-quoted command substitutions" {
+    let st = make_vm_test_state(false)
+    st.core.shopt.expand_aliases = true
+    st.core.aliases.insert(osh.core.ByteStr.from_str("switch"), osh.core.ByteStr.from_str("case"))
+    st.core.aliases.insert(osh.core.ByteStr.from_str("nest"), osh.core.ByteStr.from_str("("))
+    st.core.aliases.insert(osh.core.ByteStr.from_str("short"), osh.core.ByteStr.from_str("echo ok 8 )"))
+    st.core.aliases.insert(osh.core.ByteStr.from_str("let"), osh.core.ByteStr.from_str("let --"))
+
+    assert expand_aliases_in_source("echo \"$( switch foo in foo) echo ok 3;; esac )\"", st).eq_str("echo \"$( case foo in foo) echo ok 3;; esac )\"")
+    assert expand_aliases_in_source("echo \"$( switch foo in (foo) echo ok 5;; esac )\"", st).eq_str("echo \"$( case foo in (foo) echo ok 5;; esac )\"")
+    assert expand_aliases_in_source("echo \"$( nest echo ok 7 ) )\"", st).eq_str("echo \"$( ( echo ok 7 ) )\"")
+    assert expand_aliases_in_source("echo \"$( short \"", st).eq_str("echo \"$( echo ok 8 ) \"")
+    assert expand_aliases_in_source(": $(let '1 == 1')", st).eq_str(": $(\\let -- '1 == 1')")
+    assert expand_aliases_in_source(": \"$(let '1 == 1')\"", st).eq_str(": \"$(\\let -- '1 == 1')\"")
+    assert expand_aliases_in_source("let '1 == 1'", st).eq_str("let -- '1 == 1'")
+}
+
+test "record_history_entry honors options HISTCONTROL HISTIGNORE cmdhist and HISTSIZE" {
+    let st = make_vm_test_state(false)
+    record_history_entry(mut st, "echo off\n")
+    assert st.session.history.len() == 0u64
+
+    st.core.options.history = true
+    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("HISTCONTROL"), osh.core.ByteStr.from_str("ignoreboth"), false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("HISTIGNORE"), osh.core.ByteStr.from_str("&:history*:fc*"), false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("HISTSIZE"), osh.core.ByteStr.from_str("3"), false)? } catch { _ => () }
+
+    record_history_entry(mut st, " echo hidden\n")
+    record_history_entry(mut st, "history -a\n")
+    record_history_entry(mut st, "fc -nl\n")
+    record_history_entry(mut st, "   \n")
+    assert st.session.history.len() == 0u64
+
+    record_history_entry(mut st, "echo one\n")
+    record_history_entry(mut st, "echo one\n")
+    assert st.session.history.len() == 1u64
+
+    record_history_entry(mut st, "for x in 1 2\ndo\n\t:\ndone\n")
+    assert st.session.history.len() == 2u64
+    assert st.session.history[1].eq_str("for x in 1 2; do :; done")
+
+    record_history_entry(mut st, "echo three\n")
+    record_history_entry(mut st, "echo four\n")
+    assert st.session.history.len() == 3u64
+    assert st.session.history_base == 2u64
+    assert st.session.history[0].eq_str("for x in 1 2; do :; done")
+    assert st.session.history[2].eq_str("echo four")
+
+    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("HISTCONTROL"), osh.core.ByteStr.from_str("erasedups"), false)? } catch { _ => () }
+    record_history_entry(mut st, "echo three\n")
+    assert st.session.history.len() == 3u64
+    assert st.session.history[2].eq_str("echo three")
+
+    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("HISTSIZE"), osh.core.ByteStr.from_str("0"), false)? } catch { _ => () }
+    record_history_entry(mut st, "echo cleared\n")
+    assert st.session.history.len() == 0u64
+}
+
+test "assoc compound unkeyed word and empty subscript assign are skipped" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_vm_test_state(false)
+        let rc = eval_script(mut st, """
+declare -Ai chaff
+chaff=( [zero]=1+4 [one]=3+7 four )
+z=$${chaff[zero]}
+o=$${chaff[one]}
+n=$${#chaff[@]}
+declare -A wheat=([six]=6)
+wheat[$$unset]=bad
+rc_empty=$$?
+wn=$${#wheat[@]}
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("z").unwrap_or(osh.core.ByteStr.empty()).eq_str("5")
+        assert st.core.scopes.get_str("o").unwrap_or(osh.core.ByteStr.empty()).eq_str("10")
+        assert st.core.scopes.get_str("n").unwrap_or(osh.core.ByteStr.empty()).eq_str("2")
+        assert st.core.scopes.get_str("rc_empty").unwrap_or(osh.core.ByteStr.empty()).eq_str("1")
+        assert st.core.scopes.get_str("wn").unwrap_or(osh.core.ByteStr.empty()).eq_str("1")
+    }
+}

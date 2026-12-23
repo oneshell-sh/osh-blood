@@ -1,0 +1,732 @@
+namespace osh.builtins
+
+priv const COMPLETE_USAGE: str = "complete: usage: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]\n"
+priv const COMPOPT_USAGE: str = "compopt: usage: compopt [-o|+o option] [-DEI] [name ...]\n"
+priv const COMPGEN_USAGE: str = "compgen: usage: compgen [-V varname] [-abcdefgjksuv] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [word]\n"
+
+priv fn comp_err_pfx(st: osh.state.ShellState) -> str {
+    if !st.core.options.interactive && st.core.cur_line > 0u32 {
+        "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: "
+    } else {
+        ""
+    }
+}
+
+priv fn is_valid_compopt_name(opt: str) -> bool {
+    match opt {
+        "bashdefault" | "default" | "dirnames" | "filenames" |
+        "noquote" | "nosort" | "nospace" | "plusdirs" => true,
+        _ => false,
+    }
+}
+
+priv fn is_valid_compgen_action(action: str) -> bool {
+    match action {
+        "alias" | "arrayvar" | "binding" | "builtin" | "command" |
+        "directory" | "disabled" | "enabled" | "export" | "file" |
+        "function" | "group" | "helptopic" | "hostname" | "job" |
+        "keyword" | "running" | "service" | "setopt" | "shopt" |
+        "signal" | "stopped" | "user" | "variable" => true,
+        _ => false,
+    }
+}
+
+priv fn byte_to_str(b: u8) -> str {
+    let bs = osh.core.ByteStr.empty()
+    bs.push_byte(b)
+    bs.to_str_lossy()
+}
+
+priv fn comp_bad_opt(st: osh.state.ShellState, builtin: str, usage: str, ch: u8) -> u8 needs { osh.sys.FdIo } {
+    osh.sys.write_stderr("${comp_err_pfx(st)}${builtin}: -${byte_to_str(ch)}: invalid option\n${usage}")
+    2u8
+}
+
+priv fn take_comp_opt_arg(
+    st: osh.state.ShellState,
+    builtin: str,
+    usage: str,
+    args: Vec<osh.core.ByteStr>,
+    mut idx: u64,
+    flag_pos: u64,
+    flag_ch: u8,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo } {
+    let s = args[idx].as_slice()
+    if flag_pos + 1 < s.len {
+        return .Some(osh.core.ByteStr.from_bytes(s[flag_pos + 1..s.len]))
+    }
+    if idx + 1 >= args.len() {
+        osh.sys.write_stderr("${comp_err_pfx(st)}${builtin}: -${byte_to_str(flag_ch)}: option requires an argument\n${usage}")
+        return .None
+    }
+    idx += 1
+    .Some(args[idx].clone())
+}
+
+priv fn check_compopt_name(st: osh.state.ShellState, builtin: str, opt: str) -> bool needs { osh.sys.FdIo } {
+    if is_valid_compopt_name(opt) { return true }
+    osh.sys.write_stderr("${comp_err_pfx(st)}${builtin}: ${opt}: invalid option name\n")
+    false
+}
+
+priv fn new_comp_spec() -> osh.state.CompSpec {
+    osh.state.CompSpec {
+        options: [],
+        actions: [],
+        short_flags: osh.core.ByteStr.empty(),
+    }
+}
+
+priv fn clone_opt_bs(opt: Option<osh.core.ByteStr>) -> Option<osh.core.ByteStr> {
+    match opt { .Some(v) => .Some(v.clone()), .None => .None }
+}
+
+priv fn clone_comp_spec(s: osh.state.CompSpec) -> osh.state.CompSpec {
+    let opts: Vec<osh.core.ByteStr> = []
+    for o in s.options { opts.push(o.clone()) }
+    let acts: Vec<osh.core.ByteStr> = []
+    for a in s.actions { acts.push(a.clone()) }
+    osh.state.CompSpec {
+        options: move opts,
+        actions: move acts,
+        short_flags: s.short_flags.clone(),
+        globpat: clone_opt_bs(s.globpat),
+        wordlist: clone_opt_bs(s.wordlist),
+        func_name: clone_opt_bs(s.func_name),
+        command: clone_opt_bs(s.command),
+        filterpat: clone_opt_bs(s.filterpat),
+        prefix: clone_opt_bs(s.prefix),
+        suffix: clone_opt_bs(s.suffix),
+    }
+}
+
+priv fn add_unique_comp_opt(mut opts: Vec<osh.core.ByteStr>, opt: osh.core.ByteStr) {
+    let ob = opt.as_slice()
+    for i in 0..opts.len() {
+        if opts[i].eq_slice(ob) { return }
+    }
+    opts.push(opt.clone())
+    opts.sort()
+}
+
+priv fn remove_comp_opt(mut opts: Vec<osh.core.ByteStr>, opt: [u8]) {
+    let out: Vec<osh.core.ByteStr> = []
+    for i in 0..opts.len() {
+        if !opts[i].eq_slice(opt) { out.push(opts[i].clone()) }
+    }
+    opts = move out
+}
+
+priv fn add_unique_short_flag(mut flags: osh.core.ByteStr, ch: u8) {
+    if flags.contains_byte(ch) { return }
+    let bs = flags.as_slice()
+    let next = osh.core.ByteStr.with_capacity(bs.len + 1u64)
+    let inserted = false
+    for i in 0..bs.len {
+        if !inserted && ch < bs[i] { next.push_byte(ch); inserted = true }
+        next.push_byte(bs[i])
+    }
+    if !inserted { next.push_byte(ch) }
+    flags = move next
+}
+
+priv fn is_comp_safe_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+    b == '_' || b == '-' || b == '.' || b == '/' || b == ':' || b == ','
+}
+
+priv fn push_comp_quoted(mut out: osh.core.ByteStr, raw: [u8]) {
+    let safe = raw.len > 0u64
+    if safe {
+        for i in 0..raw.len {
+            if !is_comp_safe_byte(raw[i]) { safe = false; break }
+        }
+    }
+    if safe { out.push_slice(raw); return }
+    out.push_byte('\'')
+    for i in 0..raw.len {
+        if raw[i] == '\'' { out.push_str("'\\''") } else { out.push_byte(raw[i]) }
+    }
+    out.push_byte('\'')
+}
+
+priv fn format_comp_spec(mut out: osh.core.ByteStr, spec: view osh.state.CompSpec, name: Option<osh.core.ByteStr>, sflag: str) {
+    out.push_str("complete")
+    for opt in spec.options { out.push_str(" -o "); out.push_slice(opt.as_slice()) }
+    let sf = spec.short_flags.as_slice()
+    for i in 0..sf.len { out.push_str(" -"); out.push_byte(sf[i]) }
+    for act in spec.actions { out.push_str(" -A "); push_comp_quoted(mut out, act.as_slice()) }
+    if spec.globpat is .Some(v) { out.push_str(" -G "); push_comp_quoted(mut out, v.as_slice()) }
+    if spec.wordlist is .Some(v) { out.push_str(" -W "); push_comp_quoted(mut out, v.as_slice()) }
+    if spec.func_name is .Some(v) { out.push_str(" -F "); push_comp_quoted(mut out, v.as_slice()) }
+    if spec.command is .Some(v) { out.push_str(" -C "); push_comp_quoted(mut out, v.as_slice()) }
+    if spec.filterpat is .Some(v) { out.push_str(" -X "); push_comp_quoted(mut out, v.as_slice()) }
+    if spec.prefix is .Some(v) { out.push_str(" -P "); push_comp_quoted(mut out, v.as_slice()) }
+    if spec.suffix is .Some(v) { out.push_str(" -S "); push_comp_quoted(mut out, v.as_slice()) }
+    if !sflag.is_empty() { out.push_byte(' '); out.push_str(sflag) }
+    if name is .Some(n) { out.push_byte(' '); push_comp_quoted(mut out, n.as_slice()) }
+    out.push_byte('\n')
+}
+
+priv fn print_all_comp_specs(st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let out = osh.core.ByteStr.empty()
+    let names: Vec<osh.core.ByteStr> = []
+    for k in st.session.comp_specs.keys_view() { names.push(k.clone()) }
+    names.sort()
+    for n in names {
+        if st.session.comp_specs.get_view(n) is .Some(spec) {
+            format_comp_spec(mut out, spec, .Some(n.clone()), "")
+        }
+    }
+    if st.session.comp_default is .Some(spec) { format_comp_spec(mut out, spec, .None, "-D") }
+    if st.session.comp_empty is .Some(spec) { format_comp_spec(mut out, spec, .None, "-E") }
+    if st.session.comp_initial is .Some(spec) { format_comp_spec(mut out, spec, .None, "-I") }
+    if out.len() > 0u64 {
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    }
+    0u8
+}
+
+priv fn print_special_slot(mut out: osh.core.ByteStr, slot: Option<osh.state.CompSpec>, label: str, pfx: str) -> u8 needs { osh.sys.FdIo } {
+    match slot {
+        .Some(spec) => { format_comp_spec(mut out, spec, .None, label); 0u8 },
+        .None => { osh.sys.write_stderr("${pfx}complete: ${label}: no completion specification\n"); 1u8 },
+    }
+}
+
+priv fn print_selected_comp_specs(
+    st: osh.state.ShellState,
+    want_d: bool,
+    want_e: bool,
+    want_i: bool,
+    names: Vec<osh.core.ByteStr>,
+) -> u8 needs { osh.sys.FdIo } {
+    if names.len() == 0u64 && !want_d && !want_e && !want_i { return print_all_comp_specs(st) }
+    let out = osh.core.ByteStr.empty()
+    let rc: u8 = 0u8
+    let pfx = comp_err_pfx(st)
+    if want_d && print_special_slot(mut out, st.session.comp_default, "-D", pfx) != 0u8 { rc = 1u8 }
+    if want_e && print_special_slot(mut out, st.session.comp_empty, "-E", pfx) != 0u8 { rc = 1u8 }
+    if want_i && print_special_slot(mut out, st.session.comp_initial, "-I", pfx) != 0u8 { rc = 1u8 }
+    for n in names {
+        match st.session.comp_specs.get_view(n) {
+            .Some(spec) => format_comp_spec(mut out, spec, .Some(n.clone()), ""),
+            .None => { osh.sys.write_stderr("${pfx}complete: ${n.to_str_lossy()}: no completion specification\n"); rc = 1u8 },
+        }
+    }
+    if out.len() > 0u64 {
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    }
+    rc
+}
+
+priv fn remove_special_slot(mut slot: Option<osh.state.CompSpec>, label: str, pfx: str) -> u8 needs { osh.sys.FdIo } {
+    if slot is .Some(_) { slot = .None; 0u8 }
+    else { osh.sys.write_stderr("${pfx}complete: ${label}: no completion specification\n"); 1u8 }
+}
+
+priv fn remove_comp_specs(
+    mut st: osh.state.ShellState,
+    want_d: bool,
+    want_e: bool,
+    want_i: bool,
+    names: Vec<osh.core.ByteStr>,
+) -> u8 needs { osh.sys.FdIo } {
+    if names.len() == 0u64 && !want_d && !want_e && !want_i {
+        st.session.comp_specs = Map.new()
+        st.session.comp_default = .None
+        st.session.comp_empty = .None
+        st.session.comp_initial = .None
+        return 0u8
+    }
+    let rc: u8 = 0u8
+    let pfx = comp_err_pfx(st)
+    if want_d && remove_special_slot(mut st.session.comp_default, "-D", pfx) != 0u8 { rc = 1u8 }
+    if want_e && remove_special_slot(mut st.session.comp_empty, "-E", pfx) != 0u8 { rc = 1u8 }
+    if want_i && remove_special_slot(mut st.session.comp_initial, "-I", pfx) != 0u8 { rc = 1u8 }
+    for n in names {
+        if st.session.comp_specs.remove(n).is_none() {
+            osh.sys.write_stderr("${pfx}complete: ${n.to_str_lossy()}: no completion specification\n")
+            rc = 1u8
+        }
+    }
+    rc
+}
+
+priv fn set_spec_field(mut spec: osh.state.CompSpec, ch: u8, move val: osh.core.ByteStr) {
+    match ch {
+        'G' => spec.globpat = .Some(move val),
+        'W' => spec.wordlist = .Some(move val),
+        'F' => spec.func_name = .Some(move val),
+        'C' => spec.command = .Some(move val),
+        'X' => spec.filterpat = .Some(move val),
+        'P' => spec.prefix = .Some(move val),
+        _ => spec.suffix = .Some(move val),
+    }
+}
+
+/// Bash `complete` builtin.
+pub fn builtin_complete(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    if args.len() == 0u64 { return print_all_comp_specs(st) }
+    let spec = new_comp_spec()
+    let has_spec = false
+    let print_mode = false
+    let remove_mode = false
+    let want_d = false
+    let want_e = false
+    let want_i = false
+    let idx: u64 = 0u64
+
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            let ch = s[j]
+            match ch {
+                'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'j' | 'k' | 's' | 'u' | 'v' => {
+                    add_unique_short_flag(mut spec.short_flags, ch); has_spec = true; j += 1u64
+                },
+                'p' => { print_mode = true; j += 1u64 },
+                'r' => { remove_mode = true; j += 1u64 },
+                'D' => { want_d = true; j += 1u64 },
+                'E' => { want_e = true; j += 1u64 },
+                'I' => { want_i = true; j += 1u64 },
+                'o' => {
+                    let opt = match take_comp_opt_arg(st, "complete", COMPLETE_USAGE, args, mut idx, j, ch) {
+                        .Some(v) => v, .None => return 2u8,
+                    }
+                    if !check_compopt_name(st, "complete", opt.to_str_lossy()) { return 2u8 }
+                    add_unique_comp_opt(mut spec.options, opt)
+                    has_spec = true
+                    break
+                },
+                'A' => {
+                    let act = match take_comp_opt_arg(st, "complete", COMPLETE_USAGE, args, mut idx, j, ch) {
+                        .Some(v) => v, .None => return 2u8,
+                    }
+                    let act_s = act.to_str_lossy()
+                    if !is_valid_compgen_action(act_s) {
+                        osh.sys.write_stderr("${comp_err_pfx(st)}complete: ${act_s}: invalid action name\n")
+                        return 2u8
+                    }
+                    spec.actions.push(move act)
+                    has_spec = true
+                    break
+                },
+                'G' | 'W' | 'F' | 'C' | 'X' | 'P' | 'S' => {
+                    let val = match take_comp_opt_arg(st, "complete", COMPLETE_USAGE, args, mut idx, j, ch) {
+                        .Some(v) => v, .None => return 2u8,
+                    }
+                    set_spec_field(mut spec, ch, move val)
+                    has_spec = true
+                    break
+                },
+                _ => return comp_bad_opt(st, "complete", COMPLETE_USAGE, ch),
+            }
+        }
+        idx += 1u64
+    }
+
+    let names: Vec<osh.core.ByteStr> = []
+    while idx < args.len() { names.push(args[idx].clone()); idx += 1u64 }
+    let any_target = want_d || want_e || want_i
+    if remove_mode { return remove_comp_specs(mut st, want_d, want_e, want_i, names) }
+    if print_mode || (!has_spec && (names.len() > 0u64 || !any_target)) {
+        return print_selected_comp_specs(st, want_d, want_e, want_i, names)
+    }
+    if names.len() > 0u64 || any_target {
+        if want_d { st.session.comp_default = .Some(clone_comp_spec(spec)) }
+        if want_e { st.session.comp_empty = .Some(clone_comp_spec(spec)) }
+        if want_i { st.session.comp_initial = .Some(clone_comp_spec(spec)) }
+        for n in names { st.session.comp_specs.insert(n.clone(), clone_comp_spec(spec)) }
+        return 0u8
+    }
+    osh.sys.write_stderr(COMPLETE_USAGE)
+    2u8
+}
+
+priv struct CompOptUpdate {
+    opt: osh.core.ByteStr
+    enable: bool
+}
+
+priv fn apply_compopt_updates(mut opts: Vec<osh.core.ByteStr>, updates: Vec<CompOptUpdate>) {
+    for u in updates {
+        if u.enable { add_unique_comp_opt(mut opts, u.opt.clone()) }
+        else { remove_comp_opt(mut opts, u.opt.as_slice()) }
+    }
+}
+
+priv fn compopt_special_slot(
+    mut slot: Option<osh.state.CompSpec>,
+    updates: Vec<CompOptUpdate>,
+    label: str,
+    pfx: str,
+) -> u8 needs { osh.sys.FdIo } {
+    let updated: Option<osh.state.CompSpec> = match slot {
+        .Some(spec) => {
+            let next = clone_comp_spec(spec)
+            apply_compopt_updates(mut next.options, updates)
+            .Some(move next)
+        },
+        .None => .None,
+    }
+    match updated {
+        .Some(next) => { slot = .Some(move next); 0u8 },
+        .None => {
+            osh.sys.write_stderr("${pfx}compopt: ${label}: no completion specification\n")
+            1u8
+        },
+    }
+}
+
+/// Bash `compopt [-o|+o option] [-DEI] [name ...]`.
+pub fn builtin_compopt(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let updates: Vec<CompOptUpdate> = []
+    let want_d = false
+    let want_e = false
+    let want_i = false
+    let idx: u64 = 0u64
+
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || (s[0] != '-' && s[0] != '+') { break }
+        let is_plus = s[0] == '+'
+        let j: u64 = 1u64
+        while j < s.len {
+            let ch = s[j]
+            match ch {
+                'o' => {
+                    let opt = match take_comp_opt_arg(st, "compopt", COMPOPT_USAGE, args, mut idx, j, ch) {
+                        .Some(v) => v, .None => return 2u8,
+                    }
+                    if !check_compopt_name(st, "compopt", opt.to_str_lossy()) { return 2u8 }
+                    updates.push(CompOptUpdate { opt: move opt, enable: !is_plus })
+                    break
+                },
+                'D' if !is_plus => { want_d = true; j += 1u64 },
+                'E' if !is_plus => { want_e = true; j += 1u64 },
+                'I' if !is_plus => { want_i = true; j += 1u64 },
+                _ => return comp_bad_opt(st, "compopt", COMPOPT_USAGE, ch),
+            }
+        }
+        idx += 1u64
+    }
+
+    let names: Vec<osh.core.ByteStr> = []
+    while idx < args.len() { names.push(args[idx].clone()); idx += 1u64 }
+    let pfx = comp_err_pfx(st)
+    if names.len() == 0u64 && !want_d && !want_e && !want_i {
+        osh.sys.write_stderr("${pfx}compopt: not currently executing completion function\n")
+        return 1u8
+    }
+    let rc: u8 = 0u8
+    if want_d && compopt_special_slot(mut st.session.comp_default, updates, "-D", pfx) != 0u8 { rc = 1u8 }
+    if want_e && compopt_special_slot(mut st.session.comp_empty, updates, "-E", pfx) != 0u8 { rc = 1u8 }
+    if want_i && compopt_special_slot(mut st.session.comp_initial, updates, "-I", pfx) != 0u8 { rc = 1u8 }
+    for n in names {
+        match st.session.comp_specs.index_of_opt(n) {
+            .Some(slot) => {
+                st.session.comp_specs.with_value_mut(slot) { mut spec =>
+                    apply_compopt_updates(mut spec.options, updates)
+                }
+            },
+            .None => {
+                osh.sys.write_stderr("${pfx}compopt: ${n.to_str_lossy()}: no completion specification\n")
+                rc = 1u8
+            },
+        }
+    }
+    rc
+}
+
+priv fn all_compgen_builtin_names() -> Vec<str> {
+    [
+        ".", ":", "[", "alias", "bg", "bind", "break", "builtin", "caller", "cd",
+        "command", "compgen", "complete", "compopt", "continue", "declare", "dirs", "disown", "echo", "enable",
+        "eval", "exec", "exit", "export", "false", "fc", "fg", "getopts", "hash", "help",
+        "history", "jobs", "kill", "let", "local", "logout", "mapfile", "popd", "printf", "pushd",
+        "pwd", "read", "readarray", "readonly", "return", "set", "shift", "shopt", "source", "suspend",
+        "test", "times", "trap", "true", "type", "typeset", "ulimit", "umask", "unalias", "unset", "wait",
+    ]
+}
+
+priv fn all_compgen_keywords() -> Vec<str> {
+    [
+        "if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until",
+        "do", "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc",
+    ]
+}
+
+priv fn all_compgen_signals() -> Vec<str> {
+    [
+        "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE",
+        "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGCHLD",
+        "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ",
+        "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS",
+    ]
+}
+
+priv fn collect_compgen_vars(st: osh.state.ShellState, mut out: Vec<osh.core.ByteStr>) {
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let fi = st.core.scopes.frames.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        for k in st.core.scopes.frames[fi].vars.keys_view() {
+            if seen.insert(k.clone()) { out.push(k.clone()) }
+        }
+    }
+}
+
+priv fn split_compgen_wordlist(wl: [u8], ifs: [u8], mut out: Vec<osh.core.ByteStr>) {
+    let i: u64 = 0u64
+    while i < wl.len {
+        while i < wl.len && slice_has_byte(ifs, wl[i]) { i += 1u64 }
+        if i >= wl.len { break }
+        let start = i
+        while i < wl.len && !slice_has_byte(ifs, wl[i]) { i += 1u64 }
+        out.push(osh.core.ByteStr.from_bytes(wl[start..i]))
+    }
+}
+
+priv fn slice_has_byte(xs: [u8], b: u8) -> bool {
+    for i in 0..xs.len {
+        if xs[i] == b { return true }
+    }
+    false
+}
+
+priv fn collect_fs_candidates(word: [u8], dirs_only: bool, mut out: Vec<osh.core.ByteStr>) needs { osh.sys.FsOps } {
+    let last_slash: Option<u64> = .None
+    for i in 0..word.len {
+        if word[i] == '/' { last_slash = .Some(i) }
+    }
+    let dir_path = osh.core.ByteStr.empty()
+    let prefix = osh.core.ByteStr.empty()
+    let base_start: u64 = 0u64
+    match last_slash {
+        .None => dir_path.push_byte('.'),
+        .Some(0u64) => { dir_path.push_byte('/'); prefix.push_byte('/'); base_start = 1u64 },
+        .Some(pos) => { dir_path.push_slice(word[0..pos]); prefix.push_slice(word[0..pos + 1u64]); base_start = pos + 1u64 },
+    }
+    let entries = try { osh.sys.FsOps.readdir(dir_path.as_slice())? } catch { _ => return }
+    let base_has_dot = base_start < word.len && word[base_start] == '.'
+    for ent in entries {
+        if !base_has_dot && (ent.eq_str(".") || ent.eq_str("..")) { continue }
+        let full = osh.core.ByteStr.with_capacity(prefix.len() + ent.len())
+        full.push_other(prefix)
+        full.push_other(ent)
+        if word.len > 0u64 && !full.starts_with_bytes(word) { continue }
+        if dirs_only {
+            let st_res = try { osh.sys.FsOps.stat(full.as_slice())? } catch { _ => continue }
+            if !st_res.is_dir() { continue }
+        }
+        out.push(move full)
+    }
+}
+
+priv fn compgen_filter_allows(filter_opt: Option<osh.core.ByteStr>, cand: [u8]) -> bool {
+    let fp = match filter_opt { .Some(v) => v, .None => return true }
+    let raw = fp.as_slice()
+    let invert = raw.len > 0u64 && raw[0] == '!'
+    let pat = if invert { raw[1..raw.len] } else { raw }
+    let quoted: Vec<bool> = []
+    for _i in 0..pat.len { quoted.push(false) }
+    let matched = osh.pattern.extglob_match(pat, quoted.view_of(), cand, false)
+    if invert { matched } else { !matched }
+}
+
+priv fn run_compgen(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let want_aliases = false; let want_builtins = false; let want_commands = false
+    let want_dirs = false; let want_disabled = false; let want_enabled = false
+    let want_exports = false; let want_files = false; let want_funcs = false
+    let want_helptopics = false; let want_jobs = false; let want_keywords = false
+    let want_running = false; let want_setopts = false; let want_shopts = false
+    let want_signals = false; let want_stopped = false; let want_vars = false
+    let wordlists: Vec<osh.core.ByteStr> = []
+    let prefix = osh.core.ByteStr.empty()
+    let suffix = osh.core.ByteStr.empty()
+    let filter_pat: Option<osh.core.ByteStr> = .None
+    let var_target: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            let ch = s[j]
+            match ch {
+                'a' => { want_aliases = true; j += 1u64 },
+                'b' => { want_builtins = true; j += 1u64 },
+                'c' => { want_commands = true; j += 1u64 },
+                'd' => { want_dirs = true; j += 1u64 },
+                'e' => { want_exports = true; j += 1u64 },
+                'f' => { want_files = true; j += 1u64 },
+                'j' => { want_jobs = true; j += 1u64 },
+                'k' => { want_keywords = true; j += 1u64 },
+                'v' => { want_vars = true; j += 1u64 },
+                'g' | 's' | 'u' => { j += 1u64 },
+                'V' => {
+                    let vn = match take_comp_opt_arg(st, "compgen", COMPGEN_USAGE, args, mut idx, j, ch) {
+                        .Some(v) => v, .None => return 2u8,
+                    }
+                    if !osh.core.is_valid_name(vn.as_slice()) {
+                        osh.sys.write_stderr("${comp_err_pfx(st)}compgen: `${vn.to_str_lossy()}': not a valid identifier\n")
+                        return 2u8
+                    }
+                    var_target = .Some(move vn); break
+                },
+                'W' => {
+                    match take_comp_opt_arg(st, "compgen", COMPGEN_USAGE, args, mut idx, j, ch) {
+                        .Some(w) => wordlists.push(move w), .None => return 2u8,
+                    }
+                    break
+                },
+                'P' => {
+                    match take_comp_opt_arg(st, "compgen", COMPGEN_USAGE, args, mut idx, j, ch) {
+                        .Some(p) => prefix = move p, .None => return 2u8,
+                    }
+                    break
+                },
+                'S' => {
+                    match take_comp_opt_arg(st, "compgen", COMPGEN_USAGE, args, mut idx, j, ch) {
+                        .Some(sf) => suffix = move sf, .None => return 2u8,
+                    }
+                    break
+                },
+                'X' => {
+                    match take_comp_opt_arg(st, "compgen", COMPGEN_USAGE, args, mut idx, j, ch) {
+                        .Some(x) => filter_pat = .Some(move x), .None => return 2u8,
+                    }
+                    break
+                },
+                'o' => {
+                    let opt = match take_comp_opt_arg(st, "compgen", COMPGEN_USAGE, args, mut idx, j, ch) {
+                        .Some(v) => v, .None => return 2u8,
+                    }
+                    if !check_compopt_name(st, "compgen", opt.to_str_lossy()) { return 2u8 }
+                    break
+                },
+                'G' | 'F' | 'C' => {
+                    match take_comp_opt_arg(st, "compgen", COMPGEN_USAGE, args, mut idx, j, ch) {
+                        .Some(_) => (), .None => return 2u8,
+                    }
+                    break
+                },
+                'A' => {
+                    let act = match take_comp_opt_arg(st, "compgen", COMPGEN_USAGE, args, mut idx, j, ch) {
+                        .Some(v) => v, .None => return 2u8,
+                    }
+                    let act_s = act.to_str_lossy()
+                    match act_s {
+                        "alias" => want_aliases = true,
+                        "builtin" => want_builtins = true,
+                        "command" => want_commands = true,
+                        "directory" => want_dirs = true,
+                        "disabled" => want_disabled = true,
+                        "enabled" => want_enabled = true,
+                        "export" => want_exports = true,
+                        "file" => want_files = true,
+                        "function" => want_funcs = true,
+                        "helptopic" => want_helptopics = true,
+                        "job" => want_jobs = true,
+                        "keyword" => want_keywords = true,
+                        "running" => want_running = true,
+                        "setopt" => want_setopts = true,
+                        "shopt" => want_shopts = true,
+                        "signal" => want_signals = true,
+                        "stopped" => want_stopped = true,
+                        "variable" => want_vars = true,
+                        _ => {
+                            if !is_valid_compgen_action(act_s) {
+                                osh.sys.write_stderr("${comp_err_pfx(st)}compgen: ${act_s}: invalid action name\n")
+                                return 2u8
+                            }
+                        },
+                    }
+                    break
+                },
+                _ => return comp_bad_opt(st, "compgen", COMPGEN_USAGE, ch),
+            }
+        }
+        idx += 1u64
+    }
+
+    let empty_b: [u8] = ""
+    let word: [u8] = if idx < args.len() { args[idx].as_slice() } else { empty_b }
+    let cands: Vec<osh.core.ByteStr> = []
+    let ifs = st.get_ifs()
+    for wl in wordlists { split_compgen_wordlist(wl.as_slice(), ifs.as_slice(), mut cands) }
+    if want_builtins || want_commands || want_enabled {
+        for name in all_compgen_builtin_names() {
+            let nb = osh.core.ByteStr.from_str(name)
+            if !st.session.disabled_builtins.contains(nb) { cands.push(move nb) }
+        }
+    }
+    if want_disabled {
+        for name in all_compgen_builtin_names() {
+            let nb = osh.core.ByteStr.from_str(name)
+            if st.session.disabled_builtins.contains(nb) { cands.push(move nb) }
+        }
+    }
+    if want_keywords || want_commands {
+        for kw in all_compgen_keywords() { cands.push(osh.core.ByteStr.from_str(kw)) }
+    }
+    if want_helptopics { for t in all_help_topic_names() { cands.push(osh.core.ByteStr.from_str(t)) } }
+    if want_setopts { for o in all_set_o_names() { cands.push(osh.core.ByteStr.from_str(o)) } }
+    if want_shopts { for o in all_shopt_names() { cands.push(osh.core.ByteStr.from_str(o)) } }
+    if want_jobs || want_running || want_stopped {
+        for je in st.session.jobs {
+            let inc = want_jobs || (want_running && !je.stopped && !je.done) || (want_stopped && je.stopped)
+            if inc && je.cmd.len() > 0u64 { cands.push(je.cmd.clone()) }
+        }
+    }
+    if want_signals { for sig in all_compgen_signals() { cands.push(osh.core.ByteStr.from_str(sig)) } }
+    if want_aliases || want_commands {
+        let al_names: Vec<osh.core.ByteStr> = []
+        for k in st.core.aliases.keys_view() { al_names.push(k.clone()) }
+        al_names.sort()
+        for k in al_names { cands.push(k.clone()) }
+    }
+    if want_funcs || want_commands { for k in st.core.functions.keys_view() { cands.push(k.clone()) } }
+    if want_vars { collect_compgen_vars(st, mut cands) }
+    else if want_exports { for k in st.core.scopes.exported_names() { cands.push(k.clone()) } }
+    if want_files || want_dirs { collect_fs_candidates(word, want_dirs && !want_files, mut cands) }
+
+    let matches: Vec<osh.core.ByteStr> = []
+    for c in cands {
+        if word.len > 0u64 && !c.starts_with_bytes(word) { continue }
+        if !compgen_filter_allows(clone_opt_bs(filter_pat), c.as_slice()) { continue }
+        let item = osh.core.ByteStr.with_capacity(prefix.len() + c.len() + suffix.len())
+        item.push_other(prefix); item.push_other(c); item.push_other(suffix)
+        matches.push(move item)
+    }
+
+    let matched = matches.len() > 0u64
+    match var_target {
+        .Some(target) => {
+            let _ = try { st.core.scopes.set_indexed_array(target, matches, false, false)? } catch {
+                osh.state.VarError { name: vname, msg } => {
+                    osh.sys.write_stderr("${comp_err_pfx(st)}compgen: ${vname}: ${msg}\n")
+                    return 1u8
+                },
+            }
+        },
+        .None => {
+            if matched {
+                let out = osh.core.ByteStr.empty()
+                for m in matches { out.push_other(m); out.push_byte('\n') }
+                let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+            }
+        },
+    }
+    if matched { 0u8 } else { 1u8 }
+}

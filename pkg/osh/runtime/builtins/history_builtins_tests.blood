@@ -1,0 +1,336 @@
+namespace osh.builtins
+
+priv fn hb_bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv fn hb_state() -> osh.state.ShellState {
+    let st = osh.state.ShellState.new(.Bash, hb_bs("./history.tests"), 123, hb_bs("/tmp"))
+    st.core.options.posix = false
+    st.core.options.interactive = false
+    st.core.cur_line = 17u32
+    st
+}
+
+struct HbMockState {
+    out: osh.core.ByteStr
+    err: osh.core.ByteStr
+    files: Map<osh.core.ByteStr, osh.core.ByteStr>
+    open_path: osh.core.ByteStr
+    open_buf: osh.core.ByteStr
+    open_pos: u64
+    open_flags: i32
+}
+
+priv fn HbMockState.new() -> HbMockState {
+    HbMockState {
+        out: osh.core.ByteStr.empty(),
+        err: osh.core.ByteStr.empty(),
+        files: Map.new(),
+        open_path: osh.core.ByteStr.empty(),
+        open_buf: osh.core.ByteStr.empty(),
+        open_pos: 0u64,
+        open_flags: 0,
+    }
+}
+
+priv fn hb_clear(inner: std.sync.Mutex<HbMockState>) {
+    inner.with { mut b =>
+        b.out = osh.core.ByteStr.empty()
+        b.err = osh.core.ByteStr.empty()
+    }
+}
+
+priv fn hb_out(inner: std.sync.Mutex<HbMockState>) -> str {
+    let s = ""
+    inner.with { b => s = b.out.to_str_lossy() }
+    s
+}
+
+priv fn hb_err(inner: std.sync.Mutex<HbMockState>) -> str {
+    let s = ""
+    inner.with { b => s = b.err.to_str_lossy() }
+    s
+}
+
+priv fn hb_put_file(inner: std.sync.Mutex<HbMockState>, path: str, content: str) {
+    inner.with { mut b =>
+        b.files.insert(hb_bs(path), hb_bs(content))
+    }
+}
+
+priv fn hb_get_file(inner: std.sync.Mutex<HbMockState>, path: str) -> str {
+    let s = ""
+    inner.with { b =>
+        if b.files.get_view(hb_bs(path)) is .Some(v) {
+            s = v.to_str_lossy()
+        }
+    }
+    s
+}
+
+priv fn hb_mock_open(inner: std.sync.Mutex<HbMockState>, path: [u8], flags: i32) -> bool {
+    let p = osh.core.ByteStr.from_bytes(path)
+    let ok = true
+    inner.with { mut b =>
+        b.open_path = p.clone()
+        b.open_flags = flags
+        b.open_pos = 0u64
+        if flags == osh.sys.O_RDONLY {
+            match b.files.get_view(p) {
+                .Some(v) => b.open_buf = v.to_owned(),
+                .None => ok = false,
+            }
+        } else if (flags & osh.sys.O_APPEND) != 0 {
+            b.open_buf = match b.files.get_view(p) {
+                .Some(v) => v.to_owned(),
+                .None => osh.core.ByteStr.empty(),
+            }
+        } else {
+            b.open_buf = osh.core.ByteStr.empty()
+        }
+    }
+    ok
+}
+
+priv fn hb_mock_close(inner: std.sync.Mutex<HbMockState>, fd: i32) {
+    if fd == 3 {
+        inner.with { mut b =>
+            if b.open_flags != osh.sys.O_RDONLY {
+                b.files.insert(b.open_path.clone(), b.open_buf.clone())
+            }
+        }
+    }
+}
+
+priv fn hb_mock_read(inner: std.sync.Mutex<HbMockState>, fd: i32, mut buf: [u8]) -> u64 {
+    if fd != 3 { return 0u64 }
+    let n: u64 = 0u64
+    inner.with { mut b =>
+        let src = b.open_buf.as_slice()
+        if b.open_pos < src.len {
+            let rem = src.len - b.open_pos
+            n = if rem < buf.len { rem } else { buf.len }
+            let i: u64 = 0u64
+            while i < n {
+                buf[i] = src[b.open_pos + i]
+                i += 1u64
+            }
+            b.open_pos += n
+        }
+    }
+    n
+}
+
+priv fn hb_mock_write(inner: std.sync.Mutex<HbMockState>, fd: i32, buf: [u8]) {
+    inner.with { mut b =>
+        if fd == 1 {
+            b.out.push_slice(buf)
+        } else if fd == 2 {
+            b.err.push_slice(buf)
+        } else if fd == 3 {
+            b.open_buf.push_slice(buf)
+        }
+    }
+}
+
+priv layer HbMockFdIo(state: Shared<std.sync.Mutex<HbMockState>>): osh.sys.FdIo {
+    fn open(path: [u8], flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } {
+        let ok = true
+        state.with { inner => ok = hb_mock_open(inner, path, flags) }
+        if !ok { fail osh.sys.SysError { kind: .NotFound, code: 2, detail: "mock" } }
+        3
+    }
+    fn close(fd: i32) fails { osh.sys.SysError } {
+        state.with { inner => hb_mock_close(inner, fd) }
+    }
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        let n: u64 = 0u64
+        state.with { inner => n = hb_mock_read(inner, fd, mut buf) }
+        n
+    }
+    fn write(fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        state.with { inner => hb_mock_write(inner, fd, buf) }
+        buf.len
+    }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 3 }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 3, write_fd: 4 } }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+test "history_builtins option errors, -s, -p, -c, -d, and listing" {
+    let m = Shared.new(std.sync.Mutex.new(HbMockState.new()))
+    provide { HbMockFdIo(m), osh.sys.FsOps.Null } {
+        let st = hb_state()
+        assert builtin_history([hb_bs("-x")], mut st) == 2u8
+        let e1 = ""; m.with { inner => e1 = hb_err(inner) }
+        assert e1 == "./history.tests: line 17: history: -x: invalid option\nhistory: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]\n"
+
+        m.with { inner => hb_clear(inner) }
+        assert builtin_history([hb_bs("-r"), hb_bs("-w"), hb_bs("/dev/null")], mut st) == 1u8
+        let e2 = ""; m.with { inner => e2 = hb_err(inner) }
+        assert e2 == "./history.tests: line 17: history: cannot use more than one of -anrw\n"
+
+        assert builtin_history([hb_bs("-s"), hb_bs("echo"), hb_bs("a")], mut st) == 0u8
+        assert builtin_history([hb_bs("-s"), hb_bs("echo b")], mut st) == 0u8
+        assert builtin_history([hb_bs("-s"), hb_bs("echo c")], mut st) == 0u8
+        assert builtin_history([hb_bs("-s"), hb_bs("echo d")], mut st) == 0u8
+        assert builtin_history([hb_bs("-s"), hb_bs("echo e")], mut st) == 0u8
+
+        m.with { inner => hb_clear(inner) }
+        assert builtin_history([hb_bs("2")], mut st) == 0u8
+        let o1 = ""; m.with { inner => o1 = hb_out(inner) }
+        assert o1 == "    4  echo d\n    5  echo e\n"
+
+        m.with { inner => hb_clear(inner) }
+        assert builtin_history([hb_bs("-p"), hb_bs("foo"), hb_bs("bar")], mut st) == 0u8
+        let o2 = ""; m.with { inner => o2 = hb_out(inner) }
+        assert o2 == "foo\nbar\n"
+        assert st.session.history.len() == 5u64
+
+        // -d range and negative offset
+        assert builtin_history([hb_bs("-d"), hb_bs("2-4")], mut st) == 0u8
+        assert st.session.history.len() == 2u64
+        assert builtin_history([hb_bs("-d"), hb_bs("-1")], mut st) == 0u8
+        assert st.session.history.len() == 1u64
+        assert st.session.history[0].eq_str("echo a")
+
+        // Out of range and invalid number diagnostics
+        m.with { inner => hb_clear(inner) }
+        assert builtin_history([hb_bs("-d"), hb_bs("72")], mut st) == 1u8
+        let e3 = ""; m.with { inner => e3 = hb_err(inner) }
+        assert e3 == "./history.tests: line 17: history: 72: history position out of range\n"
+
+        m.with { inner => hb_clear(inner) }
+        assert builtin_history([hb_bs("-d"), hb_bs("5-0xaf")], mut st) == 1u8
+        let e4 = ""; m.with { inner => e4 = hb_err(inner) }
+        assert e4 == "./history.tests: line 17: history: 5-0xaf: history position out of range\n"
+
+        m.with { inner => hb_clear(inner) }
+        assert builtin_history([hb_bs("-d"), hb_bs("@42")], mut st) == 1u8
+        let e5 = ""; m.with { inner => e5 = hb_err(inner) }
+        assert e5 == "./history.tests: line 17: history: @42: invalid number\n"
+
+        assert builtin_history([hb_bs("-c")], mut st) == 0u8
+        assert st.session.history.len() == 0u64
+        assert st.session.history_file_count == 0u64
+    }
+    std.sync.Shared.release_mutex(move m)
+}
+
+test "history_builtins -r -w -a -n file persistence" {
+    let m = Shared.new(std.sync.Mutex.new(HbMockState.new()))
+    provide { HbMockFdIo(m), osh.sys.FsOps.Null } {
+        let st = hb_state()
+        let _ = try { st.core.scopes.set_var(hb_bs("HISTFILE"), hb_bs("/tmp/hist"), false)? } catch { _ => () }
+        m.with { inner => hb_put_file(inner, "/tmp/hist", "one\ntwo\n") }
+
+        assert builtin_history([hb_bs("-r")], mut st) == 0u8
+        assert st.session.history.len() == 2u64
+        assert st.session.history_file_count == 2u64
+
+        assert builtin_history([hb_bs("-s"), hb_bs("three")], mut st) == 0u8
+        assert builtin_history([hb_bs("-a")], mut st) == 0u8
+        let f1 = ""; m.with { inner => f1 = hb_get_file(inner, "/tmp/hist") }
+        assert f1 == "one\ntwo\nthree\n"
+
+        m.with { inner => hb_put_file(inner, "/tmp/hist", "one\ntwo\nthree\nfour\n") }
+        assert builtin_history([hb_bs("-n")], mut st) == 0u8
+        assert st.session.history.len() == 4u64
+        assert st.session.history[3].eq_str("four")
+
+        assert builtin_history([hb_bs("-w"), hb_bs("/tmp/hist2")], mut st) == 0u8
+        let f2 = ""; m.with { inner => f2 = hb_get_file(inner, "/tmp/hist2") }
+        assert f2 == "one\ntwo\nthree\nfour\n"
+    }
+    std.sync.Shared.release_mutex(move m)
+}
+
+test "history_builtins fc -l -nlr -s and errors" {
+    let m = Shared.new(std.sync.Mutex.new(HbMockState.new()))
+    provide { HbMockFdIo(m), osh.sys.FsOps.Null } {
+        let st = hb_state()
+        assert builtin_fc([hb_bs("-v")], mut st) is .Done(2u8)
+        let e1 = ""; m.with { inner => e1 = hb_err(inner) }
+        assert e1 == "./history.tests: line 17: fc: -v: invalid option\nfc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]\n"
+
+        st.session.history = [hb_bs("ls"), hb_bs("echo aa ab ac")]
+        m.with { inner => hb_clear(inner) }
+        assert builtin_fc([hb_bs("-l")], mut st) is .Done(0u8)
+        let o1 = ""; m.with { inner => o1 = hb_out(inner) }
+        assert o1 == "1\t ls\n2\t echo aa ab ac\n"
+
+        m.with { inner => hb_clear(inner) }
+        assert builtin_fc([hb_bs("-nlr")], mut st) is .Done(0u8)
+        let o2 = ""; m.with { inner => o2 = hb_out(inner) }
+        assert o2 == "\t echo aa ab ac\n\t ls\n"
+
+        m.with { inner => hb_clear(inner) }
+        match builtin_fc([hb_bs("-s"), hb_bs("a=x"), hb_bs("echo")], mut st) {
+            .NeedEval(cmd) => assert cmd.eq_str("echo xx xb xc"),
+            _ => assert false,
+        }
+        let e2 = ""; m.with { inner => e2 = hb_err(inner) }
+        assert e2 == "echo xx xb xc\n"
+        assert st.session.history.len() == 3u64
+
+        m.with { inner => hb_clear(inner) }
+        assert builtin_fc([hb_bs("-s"), hb_bs("zz")], mut st) is .Done(1u8)
+        let e3 = ""; m.with { inner => e3 = hb_err(inner) }
+        assert e3 == "./history.tests: line 17: fc: no command found\n"
+
+        m.with { inner => hb_clear(inner) }
+        assert builtin_fc([hb_bs("-0")], mut st) is .Done(1u8)
+        let e4 = ""; m.with { inner => e4 = hb_err(inner) }
+        assert e4 == "./history.tests: line 17: fc: history specification out of range\n"
+    }
+    std.sync.Shared.release_mutex(move m)
+}
+
+test "history_builtins alias -p, enable names, and declare unbalanced subscript" {
+    let m = Shared.new(std.sync.Mutex.new(HbMockState.new()))
+    provide { HbMockFdIo(m) } {
+        let st = hb_state()
+        assert builtin_alias([hb_bs("morealias=more")], mut st) == 0u8
+        assert builtin_alias([hb_bs("q=a'b")], mut st) == 0u8
+
+        m.with { inner => hb_clear(inner) }
+        assert builtin_alias([hb_bs("-p")], mut st) == 0u8
+        let o1 = ""; m.with { inner => o1 = hb_out(inner) }
+        assert o1 == "alias morealias='more'\nalias q='a'\\''b'\n"
+
+        m.with { inner => hb_clear(inner) }
+        assert builtin_alias([hb_bs("morealias")], mut st) == 0u8
+        let o2 = ""; m.with { inner => o2 = hb_out(inner) }
+        assert o2 == "alias morealias='more'\n"
+
+        // all_builtin_names includes complete, compopt, fc, history
+        m.with { inner => hb_clear(inner) }
+        assert builtin_enable([], mut st) == 0u8
+        let o3 = ""; m.with { inner => o3 = hb_out(inner) }
+        let s3 = o3
+        assert s3.contains("enable complete\n")
+        assert s3.contains("enable compopt\n")
+        assert s3.contains("enable fc\n")
+        assert s3.contains("enable history\n")
+
+        // Unbalanced subscript in declare (assoc5.sub:26 / assoc9.sub:154)
+        m.with { inner => hb_clear(inner) }
+        st.session.decl_cmd_is_typeset = false
+        assert builtin_declare([hb_bs("myarray[foo[bar]=bleh")], mut st) == 1u8
+        let e1 = ""; m.with { inner => e1 = hb_err(inner) }
+        assert e1 == "./history.tests: line 17: declare: `myarray[foo[bar]=bleh': not a valid identifier\n"
+
+        m.with { inner => hb_clear(inner) }
+        st.session.decl_cmd_is_typeset = true
+        assert builtin_declare([hb_bs("foo[foo]bar]=bax")], mut st) == 1u8
+        let e2 = ""; m.with { inner => e2 = hb_err(inner) }
+        assert e2 == "./history.tests: line 17: typeset: `foo[foo]bar]=bax': not a valid identifier\n"
+    }
+    std.sync.Shared.release_mutex(move m)
+}
