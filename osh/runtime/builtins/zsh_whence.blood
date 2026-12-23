@@ -36,13 +36,105 @@ priv fn zsh_suffix_ext(name: [u8]) -> Option<osh.core.ByteStr> {
     .None
 }
 
-/// Zsh `whence` builtin (`whence [-vcwpfa] name ...`).
-pub fn builtin_whence(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+/// Normalizes `.`, `..`, and repeated `/` segments without dereferencing symlinks.
+priv fn zsh_norm_path(path: [u8]) -> osh.core.ByteStr {
+    let is_abs = path.len > 0u64 && path[0] == '/'
+    let parts: Vec<osh.core.ByteStr> = []
+    let i: u64 = 0u64
+    while i < path.len {
+        while i < path.len && path[i] == '/' { i += 1u64 }
+        let start = i
+        while i < path.len && path[i] != '/' { i += 1u64 }
+        if i == start { break }
+        let seg = path[start..i]
+        if osh.core.bytes_eq(seg, ".") { continue }
+        if osh.core.bytes_eq(seg, "..") {
+            if parts.len() > 0u64 && !parts[parts.len() - 1u64].eq_str("..") {
+                let _ = try { let _ = parts.pop()?; true } catch { _ => false }
+            } else if !is_abs {
+                parts.push(osh.core.ByteStr.from_str(".."))
+            }
+            continue
+        }
+        parts.push(osh.core.ByteStr.from_bytes(seg))
+    }
+    let out = osh.core.ByteStr.empty()
+    if is_abs { out.push_byte('/') }
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        if pi > 0u64 { out.push_byte('/') }
+        out.push_other(parts[pi])
+        pi += 1u64
+    }
+    if out.is_empty() { osh.core.ByteStr.from_str(".") } else { move out }
+}
+
+priv fn zsh_dirname(path: [u8]) -> osh.core.ByteStr {
+    let last: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < path.len {
+        if path[i] == '/' { last = .Some(i) }
+        i += 1u64
+    }
+    match last {
+        .None => osh.core.ByteStr.from_str("."),
+        .Some(0u64) => osh.core.ByteStr.from_str("/"),
+        .Some(pos) => osh.core.ByteStr.from_bytes(path[0..pos]),
+    }
+}
+
+/// Resolves symlinks along `path` (`-s` prints `first -> last`, `-S` prints full chain).
+/// Returns `.None` on symlink loops or chains exceeding 40 hops.
+priv fn zsh_resolve_symlinks(path: osh.core.ByteStr, full_chain: bool) -> Option<osh.core.ByteStr> needs { osh.sys.ShellExtOps } {
+    let cur = path.clone()
+    let chain: Vec<osh.core.ByteStr> = [cur.clone()]
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let _ = seen.insert(cur.clone())
+    let steps: u32 = 0u32
+    while steps < 40u32 {
+        let target = try { osh.sys.ShellExtOps.readlink(cur.as_slice())? } catch { _ => break }
+        if target.is_empty() { break }
+        let joined = if target.byte_at(0u64) == '/' {
+            move target
+        } else {
+            let d = zsh_dirname(cur.as_slice())
+            if !d.eq_str("/") { d.push_byte('/') }
+            d.push_other(target)
+            move d
+        }
+        let next = zsh_norm_path(joined.as_slice())
+        if !seen.insert(next.clone()) { return .None }
+        chain.push(next.clone())
+        cur = move next
+        steps += 1u32
+    }
+    if steps >= 40u32 { return .None }
+    if chain.len() == 1u64 { return .Some(move cur) }
+    if full_chain {
+        let out = osh.core.ByteStr.empty()
+        let ci: u64 = 0u64
+        while ci < chain.len() {
+            if ci > 0u64 { out.push_str(" -> ") }
+            out.push_other(chain[ci])
+            ci += 1u64
+        }
+        return .Some(move out)
+    }
+    let out = chain[0].clone()
+    out.push_str(" -> ")
+    out.push_other(chain[chain.len() - 1u64])
+    .Some(move out)
+}
+
+/// Zsh `whence` builtin (`whence [-vcwpfasSmx] name ...`).
+pub fn builtin_whence(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
     let verbose = false
     let csh_fmt = false
     let word_only = false
     let path_only = false
     let all_hits = false
+    let resolve_short = false
+    let resolve_chain = false
     let idx: u64 = 0u64
     while idx < args.len() {
         let a = args[idx]
@@ -57,7 +149,9 @@ pub fn builtin_whence(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> 
                 'w' => word_only = true,
                 'p' => path_only = true,
                 'a' => all_hits = true,
-                'f' | 's' | 'm' | 'x' => (),
+                's' => resolve_short = true,
+                'S' => resolve_chain = true,
+                'f' | 'm' | 'x' => (),
                 _ => {
                     osh.sys.write_stderr("${zsh_err_pfx(st)}whence: bad option: -${zsh_byte_str(s[j])}\n")
                     return 1u8
@@ -112,11 +206,18 @@ pub fn builtin_whence(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> 
         }
         if (!found || all_hits) {
             if zsh_find_in_path(path_val.as_slice(), name.as_slice()) is .Some(p) {
-                found = true
-                if word_only { out.push_other(name); out.push_str(": command\n") }
-                else if csh_fmt { out.push_other(p); out.push_byte('\n') }
-                else if verbose { out.push_other(name); out.push_str(" is "); out.push_other(p); out.push_byte('\n') }
-                else { out.push_other(p); out.push_byte('\n') }
+                let disp_opt: Option<osh.core.ByteStr> = if (resolve_short || resolve_chain) && !word_only {
+                    zsh_resolve_symlinks(p, resolve_chain)
+                } else {
+                    .Some(p)
+                }
+                if disp_opt is .Some(disp) {
+                    found = true
+                    if word_only { out.push_other(name); out.push_str(": command\n") }
+                    else if csh_fmt { out.push_other(disp); out.push_byte('\n') }
+                    else if verbose { out.push_other(name); out.push_str(" is "); out.push_other(disp); out.push_byte('\n') }
+                    else { out.push_other(disp); out.push_byte('\n') }
+                }
             }
         }
         if !path_only && (!found || all_hits) {
@@ -162,7 +263,7 @@ priv fn which_expand_tabs(src: [u8], width: u64) -> osh.core.ByteStr {
 }
 
 /// Zsh `which` builtin (`whence -c`, printing full function bodies with optional `-x N`).
-pub fn builtin_which(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+pub fn builtin_which(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
     let all_hits = false
     let path_only = false
     let tab_width: Option<u64> = .None
@@ -189,7 +290,7 @@ pub fn builtin_which(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u
                 }
                 tab_width = .Some(w)
                 break
-            } else if ch == 'f' || ch == 's' || ch == 'm' || ch == 'w' || ch == 'c' || ch == 'v' {
+            } else if ch == 'f' || ch == 's' || ch == 'S' || ch == 'm' || ch == 'w' || ch == 'c' || ch == 'v' {
                 ()
             } else {
                 osh.sys.write_stderr("${zsh_err_pfx(st)}which: bad option: -${zsh_byte_str(ch)}\n")

@@ -1,0 +1,229 @@
+namespace osh.zle
+
+priv const MAX_VI_PUT_REPEAT: u64 = 1000u64
+
+priv fn vr_is_linewise(text: [u8]) -> bool {
+    text.len > 0u64 && text[text.len - 1u64] == '\n'
+}
+
+/// Inserts register `reg` using Vi linewise semantics when its contents end with `\n`
+/// (opening a line below for `after == true` or above for `after == false`), or falls
+/// back to charwise `ViRegisters.put_register` otherwise.
+pub fn vi_put_register_linewise(
+    mut regs: ViRegisters,
+    mut buf: LineBuffer,
+    reg: u8,
+    after: bool,
+) -> bool {
+    regs.selected = .None
+    let text = match regs.get(reg) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if text.is_empty() { return false }
+    let tslice = text.as_slice()
+    if !vr_is_linewise(tslice) {
+        return regs.put_register(mut buf, reg, after)
+    }
+    let bs = buf.text_str()
+    let bslice = bs.as_slice()
+    let insert_at: u64 = if after {
+        let le = line_end_at(bslice, buf.cursor)
+        if le < bslice.len {
+            le + 1u64
+        } else {
+            // Append newline separator if current last line lacks one.
+            let payload = osh.core.ByteStr.from_str("\n")
+            payload.push_slice(tslice[0..(tslice.len - 1u64)])
+            buf.checkpoint()
+            buf.replace_range(le, le, payload.as_slice())
+            buf.cursor = le + 1u64
+            return true
+        }
+    } else {
+        line_start_at(bslice, buf.cursor)
+    }
+    buf.checkpoint()
+    buf.replace_range(insert_at, insert_at, tslice)
+    buf.cursor = insert_at
+    true
+}
+
+/// Repeats a charwise or linewise register put `count` times (capped at 1000).
+pub fn vi_put_register_repeat(
+    mut regs: ViRegisters,
+    mut buf: LineBuffer,
+    reg: u8,
+    after: bool,
+    count: u64,
+) -> bool {
+    if count == 0u64 { return false }
+    if regs.get(reg) is .None { return false }
+    let n = if count > MAX_VI_PUT_REPEAT { MAX_VI_PUT_REPEAT } else { count }
+    let any = false
+    let i = 0u64
+    while i < n {
+        if vi_put_register_linewise(mut regs, mut buf, reg, after) {
+            any = true
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    any
+}
+
+/// Yanks the logical line containing `buf.cursor` (with trailing `\n`) into `regs` and `kill_ring`.
+pub fn vi_yank_line_into_register(
+    mut regs: ViRegisters,
+    mut kill_ring: KillRing,
+    buf: LineBuffer,
+) -> bool {
+    if buf.is_empty() { return false }
+    let bs = buf.text_str()
+    let bslice = bs.as_slice()
+    let ls = line_start_at(bslice, buf.cursor)
+    let le = line_end_at(bslice, buf.cursor)
+    let line = osh.core.ByteStr.from_bytes(bslice[ls..le])
+    line.push_byte('\n')
+    regs.record_yank(line.as_slice())
+    kill_ring.push(line.as_slice())
+    true
+}
+
+priv fn vr_escape_preview(bs: [u8], mut out: osh.core.ByteStr) {
+    for b in bs {
+        if b == '\n' { out.push_str("^J") }
+        else if b == '\r' { out.push_str("^M") }
+        else if b == '\t' { out.push_str("^I") }
+        else if b == 0x1Bu8 { out.push_str("^[") }
+        else { out.push_byte(b) }
+    }
+}
+
+/// Formats populated Vi registers (`"`, `0`..`9`, `a`..`z`, `+`, `*`) into `:reg` lines.
+pub fn vi_format_registers(regs: ViRegisters) -> Vec<osh.core.ByteStr> {
+    let order: Vec<u8> = ['"', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']
+    let c: u8 = 'a'
+    while c <= 'z' {
+        order.push(c)
+        c += 1u8
+    }
+    order.push('+')
+    order.push('*')
+    let out: Vec<osh.core.ByteStr> = []
+    for r in order {
+        if regs.get(r) is .Some(val) {
+            let line = osh.core.ByteStr.from_str("\"")
+            line.push_byte(r)
+            line.push_str("   ")
+            vr_escape_preview(val.as_slice(), mut line)
+            out.push(move line)
+        }
+    }
+    out
+}
+
+/// Reason recorded when marking the inline prompt renderer dirty.
+@derive(Copy, Eq, Show)
+pub enum RedrawReason {
+    PromptChange
+    BufferEdit
+    Resize
+    StatusMessage
+    Invalidate
+    ModeSwitch
+    AsyncWatch
+}
+
+priv fn vr_fnv1a_64(bs: [u8]) -> u64 {
+    let h1: u64 = 2166136261u64 % 1000000007u64
+    let h2: u64 = 1315423911u64 % 1000000009u64
+    for b in bs {
+        let x = b.to_u64()
+        h1 = ((h1 ^ x) * 16777619u64) % 1000000007u64
+        h2 = ((h2 * 131u64) + x) % 1000000009u64
+    }
+    (h1 << 32u64) | h2
+}
+
+/// Pure non-FFI inline prompt-redraw state tracker coalescing redundant redisplays
+/// while honoring `Invalidate` row resets without ever emitting `\x1b[2J`/`\x1b[H`.
+pub struct InlineRedrawState {
+    pub dirty: bool
+    pub force_row_reset: bool
+    pub last_cols: u64
+    pub last_prompt_hash: u64
+    pub last_line_hash: u64
+    pub last_cursor: u64
+    pub last_reason: RedrawReason
+    pub redraw_count: u64
+    pub skipped_count: u64
+}
+
+pub fn InlineRedrawState.new() -> InlineRedrawState {
+    InlineRedrawState {
+        dirty: true,
+        force_row_reset: false,
+        last_cols: 0u64,
+        last_prompt_hash: 0u64,
+        last_line_hash: 0u64,
+        last_cursor: 0u64,
+        last_reason: .PromptChange,
+        redraw_count: 0u64,
+        skipped_count: 0u64,
+    }
+}
+
+/// Marks the inline display dirty; `.Invalidate` also schedules a row-tracking reset.
+pub fn InlineRedrawState.mark_dirty(mut s: InlineRedrawState, reason: RedrawReason) {
+    s.dirty = true
+    s.last_reason = reason
+    if reason == .Invalidate {
+        s.force_row_reset = true
+    }
+}
+
+/// Returns `true` when prompt, buffer, cursor, terminal width, or invalidation state changed.
+pub fn InlineRedrawState.should_redraw(
+    s: InlineRedrawState,
+    prompt: [u8],
+    line: [u8],
+    cursor: u64,
+    cols: u64,
+) -> bool {
+    if s.dirty || s.force_row_reset || cols != s.last_cols || cursor != s.last_cursor {
+        return true
+    }
+    vr_fnv1a_64(prompt) != s.last_prompt_hash || vr_fnv1a_64(line) != s.last_line_hash
+}
+
+/// Renders an inline snapshot only when state changed, skipping redundant redraws.
+/// Guarantees zero `\x1b[2J` or `\x1b[H` sequences.
+pub fn InlineRedrawState.render_if_needed(
+    mut s: InlineRedrawState,
+    mut e: ZleEditor,
+    cols: u64,
+) -> Option<std.bytes.Bytes> {
+    let eff_cols = if cols == 0u64 { e.config.default_cols } else { cols }
+    let frame = e.current_frame(eff_cols)
+    let pbs = frame.prompt.as_slice()
+    let lbs = frame.line.as_slice()
+    let need = s.should_redraw(pbs, lbs, frame.cursor_byte, eff_cols)
+    if !need {
+        s.skipped_count += 1u64
+        return .None
+    }
+    if s.force_row_reset {
+        e.renderer.reset()
+    }
+    let out = e.render_inline_snapshot(eff_cols)
+    s.dirty = false
+    s.force_row_reset = false
+    s.last_cols = eff_cols
+    s.last_prompt_hash = vr_fnv1a_64(pbs)
+    s.last_line_hash = vr_fnv1a_64(lbs)
+    s.last_cursor = frame.cursor_byte
+    s.redraw_count += 1u64
+    .Some(out)
+}
