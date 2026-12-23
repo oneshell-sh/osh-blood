@@ -9,6 +9,10 @@ echo "=== [0/7] Static layer DAG & FFI boundary check ==="
 check_forbidden() {
   local dir="$1"
   local pattern="$2"
+  if [ ! -d "$dir" ]; then
+    echo "MISSING DIR: $dir"
+    exit 1
+  fi
   local hits
   hits="$(rg -n "$pattern" "$dir" --glob '*.blood' --glob '!*_tests.blood' | rg -v ':[0-9]+:[[:space:]]*//' || true)"
   if [ -n "$hits" ]; then
@@ -35,18 +39,9 @@ check_forbidden "app" 'extern service|\bffi:'
 bad_names=""
 while IFS= read -r f; do
   base="$(basename "$f")"
-  case "$base" in
-    *_tests.blood)
-      if [[ "$base" =~ ^(w(1[7-9]|[2-9][0-9])_|wave[0-9]+|codex|challenger|audit_wave|phase[0-9]+) ]]; then
-        bad_names+="$f (new wave/temp test name)"$'\n'
-      fi
-      ;;
-    *)
-      if [[ "$base" =~ ^(w[0-9]+_|wave[0-9]+|codex|challenger|audit_wave|phase[0-9]+) ]]; then
-        bad_names+="$f (wave/temp production name)"$'\n'
-      fi
-      ;;
-  esac
+  if [[ "$base" =~ ^(w[0-9]+_|wave[0-9]+|codex|challenger|audit_wave|phase[0-9]+) ]]; then
+    bad_names+="$f"$'\n'
+  fi
 done < <(find app pkg -name '*.blood' | sort)
 if [ -n "$bad_names" ]; then
   echo "FILENAME HYGIENE VIOLATION (use domain-based filenames):"

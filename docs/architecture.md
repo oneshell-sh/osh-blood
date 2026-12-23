@@ -1,25 +1,31 @@
 # `osh-blood` Architecture
 
-`osh-blood` is a 10-package Blood workspace implementing a layered POSIX `sh` vertical slice of OneShell (`osh`) with a pure-Blood Tier-2 x86-64 OSR JIT (`osh.jit`).
+`osh-blood` is a **4+1 package** Blood workspace (`osh`, `osh.sys`, `osh.jit`, `osh.runtime`, `osh-cli`) implementing a layered POSIX `sh` and Bash 5.3 vertical slice of OneShell (`osh`) with a pure-Blood Tier-2 x86-64 OSR JIT (`osh.jit`).
 
 ## Workspace Layout and Dependency DAG
 
 ```text
 osh-blood/
-├── workspace.blood        # Pins toolchain "0.0.19" and lists all 10 members
-├── app/                   # Thin multicall CLI (`osh`, `sh`, `dash`) wiring Live layers
+├── workspace.blood        # Pins toolchain "0.0.19" and lists the 4+1 packages
+├── app/                   # Thin multicall CLI (`osh`, `sh`, `dash`, `bash`) wiring Live layers
+│   ├── main.blood
+│   └── cli_args.blood     # GNU long options, -O/+O, SHELLOPTS/BASHOPTS startup helpers
 ├── pkg/
-│   ├── osh-core/          # Binary-safe ByteStr, Symbol/Interner, ShellOptions, Span/Diag, posix_quote
-│   ├── osh-sys/           # FFI boundary #1: osh_sys.c + Typed Effect services + Live & Null layers
-│   ├── osh-hir/           # Arena-backed HirUnit, branded IDs, structural verifier
-│   ├── osh-pattern/       # Pure-Blood iterative binary-safe POSIX glob & prefix/suffix stripper
-│   ├── osh-parse/         # Lexer (heredocs, balanced quoting), word parser, arith parser, POSIX grammar
-│   ├── osh-state/         # ScopeStack, PrivateFdTable, ShellState, pkg/verify FdTableLifecycle model
-│   ├── osh-jit/           # FFI boundary #2: MIR, 4 opt passes, HIR OSR lowerer, x64 encoder/codegen, osh_jit.c W^X CodeArena, 2 verify models
-│   ├── osh-builtins/      # Static enum-dispatched POSIX builtins returning BuiltinOutcome
-│   └── osh-vm/            # Tier-1 statement bytecode compiler/VM, OSR bridge, expansion, arith, redir, pipelines
+│   └── osh/
+│       ├── package.blood  # Package `osh`: core, hir, pattern, parse, state (pure + pkg/verify)
+│       ├── core/          # Binary-safe ByteStr, Symbol/Interner, ShellOptions, Span/Diag, posix_quote
+│       ├── hir/           # Arena-backed HirUnit, branded IDs, structural verifier
+│       ├── pattern/       # Pure-Blood iterative binary-safe glob, extglob, ERE (pkg/regex), trim
+│       ├── parse/         # Lexer, word/arith/cond/histexpand parsers, func_fmt, POSIX/Bash grammar
+│       ├── state/         # ScopeStack, PrivateFdTable, ShellState, assoc/array/history/comp state, FdTableLifecycle model
+│       ├── sys/           # Package `osh.sys` (FFI #1): osh_sys.c + Typed Effect services + Live & Null layers
+│       ├── jit/           # Package `osh.jit` (FFI #2): MIR, 4 opt passes, HIR OSR lowerer, x64 encoder/codegen, osh_jit.c W^X CodeArena, 2 verify models
+│       └── runtime/       # Package `osh.runtime`: static DAG-checked builtins + vm
+│           ├── builtins/  # Static enum-dispatched POSIX/Bash builtins returning BuiltinOutcome (zero osh.vm/osh.jit imports)
+│           └── vm/        # Tier-1 statement bytecode compiler/VM, OSR bridge, expansion, arith, redir, pipelines, coproc, JobTableLifecycle model
 ├── scripts/
-│   └── diff-posix.sh      # 65-case differential suite comparing ./osh-blood (JIT on & off) vs /bin/sh
+│   ├── check-parity-gate.sh # 7-step release gate (DAG/FFI/hygiene, check, test, build, smoke, diff-posix, rust-posix, bash focus)
+│   └── diff-posix.sh        # 65-case differential suite comparing ./osh-blood (JIT on & off) vs /bin/sh
 └── docs/
     └── architecture.md
 ```
@@ -59,7 +65,7 @@ flowchart BT
     app --> vm
 ```
 
-Only `pkg/osh/sys` (FFI #1) and `pkg/osh/jit` (FFI #2) declare `ffi` and link C11 shims. The other 8 packages have zero FFI declarations and zero `std.Unsafe` usage. `osh.jit` does not depend on `osh.sys` or `osh.state`.
+Only `pkg/osh/sys` (FFI #1) and `pkg/osh/jit` (FFI #2) declare `ffi` and link C11 shims. All other modules have zero FFI declarations and zero `std.Unsafe` usage. `osh.jit` does not depend on `osh.sys` or `osh.state`. Internal layer edges inside `osh` and `osh.runtime` (including zero `osh.vm`/`osh.jit` imports in `pkg/osh/runtime/builtins/`) are statically enforced by `scripts/check-parity-gate.sh` `[0/7]`.
 
 ## Tier-2 Pure-Blood x86-64 OSR JIT (`pkg/osh/jit`)
 
@@ -67,7 +73,7 @@ Only `pkg/osh/sys` (FFI #1) and `pkg/osh/jit` (FFI #2) declare `ffi` and link C1
 - **4 optimization passes (`opt.blood`).** Read-only loop-invariant slot hoisting into block 0, constant folding and algebraic simplification (`@overflow(wrap)`), copy propagation with intra-block redundant `LoadSlot` elimination, and DCE (preserving `StoreSlot`, `DivMod`, `Safepoint`).
 - **x86-64 encoder and codegen (`x64.blood`, `codegen_x64.blood`).** Pure-Blood encoder modeled on MIT-licensed `anomalyco/blood/compiler/asm/x64.blood` with full ModRM/SIB handling and `rel32` backpatching. Promotes up to 6 loop slots into `r15`/`r8`/`r9`/`r10`/`rsi`/`rdi`, accumulates dirty slot bits in `rbx`, checks `pending_sig_ptr` at every loop header (`Safepoint`), and guards `rhs == 0` / `INT64_MIN / -1` before `idiv`.
 - **W^X page-sealed `CodeArena` (`osh_jit.c`, `arena.blood`).** Linux allocates `PROT_NONE`, publishes fresh pages `PROT_NONE -> RW -> RX` with `0xCC` trap padding, and never remaps published pages back to writable. macOS uses `MAP_JIT` with `pthread_jit_write_protect_np` and `sys_icache_invalidate`. Exposed behind the `JitRuntime` service (`JitRuntime.Live` and pure `JitRuntime.Disabled`).
-- **OSR bridge (`pkg/osh/vm/osr.blood`).** Triggers after `OSR_THRESHOLD = 32` header hits (unless `OSH_NO_JIT=1`, `xtrace`/`verbose`/`noexec`/`allexport`, or active traps). Validates `readonly` and `nounset` before entry, commits only slots set in `dirty_mask`, and deopts cleanly back to Tier-1 on division-by-zero or pending signal.
+- **OSR bridge (`pkg/osh/runtime/vm/osr.blood`).** Triggers after `OSR_THRESHOLD = 32` header hits (unless `OSH_NO_JIT=1`, `xtrace`/`verbose`/`noexec`/`allexport`, or active traps). Validates `readonly` and `nounset` before entry, commits only slots set in `dirty_mask`, and deopts cleanly back to Tier-1 on division-by-zero or pending signal.
 
 ## Blood-vs-Rust Architectural Mapping
 
@@ -78,7 +84,7 @@ Only `pkg/osh/sys` (FFI #1) and `pkg/osh/jit` (FFI #2) declare `ffi` and link C1
 | Unsafe / C isolation | `osh-sys` + `osh-jit` | `pkg/osh/sys/osh_sys.c` + `pkg/osh/jit/osh_jit.c` |
 | Builtin dispatch seam | `&mut dyn EvalHost<W>` callbacks | `BuiltinKind` + `BuiltinOutcome` enum (no closures, no `osh.builtins -> osh.vm` edge) |
 | Tier-2 JIT backend | `osh-forge-*` (`109k`L Rust) | Pure-Blood MIR + `x64.blood` encoder (`~1.9k`L Blood + `130`L C11) |
-| Formal verification | 7 TLA+ specs / `everystate` | 3 built-in `pkg/verify` models + 8 `verify.breaks` mutants, 2 real-impl `Spec.conform` proofs, 3-way JIT differential + `ReachTracker`, 8 PBT suites |
+| Formal verification | 7 TLA+ specs / `everystate` | 4 built-in `pkg/verify` models (`FdTableLifecycle`, `JitCodeArenaLifecycle`, `OsrDeoptBridge`, `JobTableLifecycle`) + 12 `verify.breaks` mutants, 2 real-impl `Spec.conform` proofs, 3-way JIT differential + `ReachTracker`, 8 PBT suites |
 
 ## Functional Requirements to Design Parameters Matrix
 

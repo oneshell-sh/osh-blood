@@ -469,3 +469,126 @@ pub fn format_func_body_src_impl(raw: [u8]) -> osh.core.ByteStr {
     if !suffix.is_empty() { out.push_byte(' '); out.push_other(suffix) }
     move out
 }
+
+/// Tracks a heredoc started inside a closed `$(...)` without a body before `)`.
+pub struct LiftedCmdSubstHd {
+    pub tok_idx: u64
+    pub delim: osh.core.ByteStr
+    pub strip_tabs: bool
+    pub start_line: u32
+}
+
+/// Scans a closed `$(...)` slice for any `<<` / `<<-` heredoc not terminated before `)`.
+/// Emits Bash 5.3's `warning: command substitution: N unterminated here-document` and
+/// appends descriptors to `lifted`.
+pub fn collect_unterminated_cmdsubst_hds(
+    word_bytes: [u8],
+    tok_idx: u64,
+    start_line: u32,
+    end_line: u32,
+    mut lifted: Vec<LiftedCmdSubstHd>,
+    mut warnings: Vec<osh.core.ByteStr>,
+) {
+    let cs_pos: u64 = 0
+    while cs_pos + 1 < word_bytes.len && !(word_bytes[cs_pos] == '$' && word_bytes[cs_pos + 1] == '(') {
+        cs_pos += 1
+    }
+    if cs_pos + 1 >= word_bytes.len || (cs_pos + 2 < word_bytes.len && word_bytes[cs_pos + 2] == '(') { return }
+    let inner = word_bytes[cs_pos + 2..word_bytes.len]
+    let pending: Vec<CmdSubstHereDoc> = []
+    let pos: u64 = 0
+    let line = start_line
+    let col: u32 = 1
+    let dummy = osh.core.ByteStr.empty()
+    let dwarn: Vec<osh.core.ByteStr> = []
+    let in_sq = false; let in_dq = false
+    while pos < inner.len {
+        let ch = inner[pos]
+        if in_sq {
+            if ch == '\'' { in_sq = false }
+            if ch == '\n' { line += 1 }
+            pos += 1; continue
+        }
+        if ch == '\\' && pos + 1 < inner.len {
+            if inner[pos + 1] == '\n' { line += 1 }
+            pos += 2; continue
+        }
+        if ch == '\'' && !in_dq { in_sq = true; pos += 1; continue }
+        if ch == '"' { in_dq = !in_dq; pos += 1; continue }
+        if ch == '<' && pos + 1 < inner.len && inner[pos + 1] == '<' && !in_dq {
+            try_queue_cmdsubst_heredoc(inner, mut pos, mut line, mut col, mut dummy, mut pending)
+            continue
+        }
+        if ch == '\n' {
+            pos += 1; line += 1; col = 1
+            if pending.len() > 0 {
+                let _ = drain_cmdsubst_heredocs(inner, mut pos, mut line, mut col, mut dummy, mut pending, mut dwarn)
+            }
+            continue
+        }
+        pos += 1
+    }
+    if pending.len() == 0 { return }
+    let count = pending.len()
+    let noun = if count == 1 { "here-document" } else { "here-documents" }
+    warnings.push(osh.core.ByteStr.from_str("line ${end_line}: warning: command substitution: ${count} unterminated ${noun}"))
+    for hd in pending {
+        lifted.push(LiftedCmdSubstHd {
+            tok_idx,
+            delim: hd.delim.clone(),
+            strip_tabs: hd.strip_tabs,
+            start_line: hd.start_line,
+        })
+    }
+}
+
+/// Drains lifted command-substitution heredocs at the enclosing newline and splices
+/// their bodies right before the closing `)` in the originating token.
+pub fn drain_lifted_cmdsubst_hds(
+    src: [u8],
+    mut pos: u64,
+    mut line: u32,
+    mut col: u32,
+    mut tokens: Vec<Token>,
+    mut lifted: Vec<LiftedCmdSubstHd>,
+    mut warnings: Vec<osh.core.ByteStr>,
+) {
+    let items = std.mem.take(mut lifted)
+    for hd in items {
+        let body = osh.core.ByteStr.empty()
+        let matched = false
+        let delim = hd.delim.as_slice()
+        while pos < src.len {
+            let lstart = pos
+            while pos < src.len && src[pos] != '\n' { pos += 1 }
+            let lend = pos
+            let cmp_start = lstart
+            if hd.strip_tabs {
+                while cmp_start < lend && src[cmp_start] == '\t' { cmp_start += 1 }
+            }
+            let has_nl = pos < src.len && src[pos] == '\n'
+            if has_nl { pos += 1; line += 1; col = 1 }
+            if osh.core.bytes_eq(src[cmp_start..lend], delim) {
+                matched = true
+                break
+            }
+            body.push_slice(src[cmp_start..lend])
+            body.push_byte('\n')
+        }
+        if !matched {
+            let eof_line = if src.len > 0 && src[src.len - 1] == '\n' && line > hd.start_line { line - 1 } else { line }
+            warnings.push(format_heredoc_eof_warning(eof_line, hd.start_line, delim))
+        }
+        if hd.tok_idx < tokens.len() {
+            let old = tokens[hd.tok_idx].text.as_slice()
+            if old.len >= 3 && old[old.len - 1] == ')' {
+                let nb = osh.core.ByteStr.from_bytes(old[0..old.len - 1])
+                nb.push_byte('\n')
+                nb.push_other(body)
+                nb.push_slice(delim)
+                nb.push_str("\n)")
+                tokens[hd.tok_idx].text = move nb
+            }
+        }
+    }
+}
