@@ -12,8 +12,11 @@ pub fn exec_external_here(
     use_default_path: bool,
 ) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     if argv.len() == 0 { return 0u8 }
-    let prog = argv[0].as_slice()
-    let path = match find_in_path(prog, st, use_default_path) {
+    if st.core.options.restricted && argv[0].contains_byte('/') {
+        osh.sys.write_stderr("${diag_line_prefix(st)}${argv[0].to_str_lossy()}: restricted: cannot specify `/' in command names\n")
+        return 1u8
+    }
+    let path = match resolve_exec_path(argv[0], st, use_default_path) {
         .Some(p) => p,
         .None => {
             osh.sys.write_stderr("${diag_line_prefix(st)}${argv[0].to_str_lossy()}: command not found\n")
@@ -131,23 +134,14 @@ priv fn exec_simple_inner(
     if argv.len() == 0 {
         return (exec_assign_only(u, assigns, redirs, mut st), false)
     }
-    // Print xtrace if enabled
-    if st.core.options.xtrace {
-        let ps4 = st.core.scopes.get_str("PS4") ?? osh.core.ByteStr.from_str("+ ")
-        let trace = ps4
-        let first = true
-        for arg in argv {
-            if !first { trace.push_byte(' ') }
-            first = false
-            trace.push_other(osh.core.posix_quote_if_needed(arg.as_slice()))
-        }
-        trace.push_byte('\n')
-        let _ = try { osh.sys.write_all(2, trace.as_slice())? } catch { _ => () }
-    }
     // Expand prefix assignments into temporary overlay pairs
     let extra_env: Vec<osh.core.ByteStr> = []
     if assigns.len() > 0 {
         for a in assigns {
+            if st.core.options.restricted && is_restricted_readonly_var(a.name) {
+                fail_restricted_var(a.name, mut st)
+                return (.None, false)
+            }
             match expand_assign_value(u, a.value, mut st) {
                 .Some(rhs) => {
                     let val = resolve_assign_rhs(a.name, move rhs, a.is_append, mut st)
@@ -164,6 +158,14 @@ priv fn exec_simple_inner(
                 },
             }
         }
+    }
+    // Print xtrace if enabled (prefix assignments first, matching Bash)
+    if st.core.options.xtrace {
+        for kv in extra_env { emit_xtrace_kv(kv, st) }
+        emit_xtrace_argv(argv, st)
+    }
+    if argv[0].eq_str("time") && !st.core.functions.contains(argv[0]) {
+        return (exec_time_cmd(u, argv, extra_env, redirs, mut st), false)
     }
     let cmd_name = argv[0].as_slice()
     let bk_opt = osh.builtins.lookup_builtin(cmd_name)
@@ -209,6 +211,62 @@ priv fn exec_simple_inner(
     (.None, false)
 }
 
+priv fn exec_time_cmd(
+    u: osh.hir.HirUnit,
+    argv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
+    redirs: Vec<osh.hir.RedirId>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let idx: u64 = 1u64
+    let posix_fmt = false
+    let negated = false
+    while idx < argv.len() {
+        let a = argv[idx]
+        if a.eq_str("time") { idx += 1u64 }
+        else if a.eq_str("-p") { posix_fmt = true; idx += 1u64 }
+        else if a.eq_str("!") { negated = !negated; idx += 1u64 }
+        else if a.eq_str("--") { idx += 1u64; break }
+        else { break }
+    }
+    let t0 = osh.sys.ProcessOps.clock_realtime_us()
+    let cf: Option<osh.builtins.ControlFlow> = .None
+    if idx >= argv.len() {
+        st.core.last_status = 0u8
+    } else {
+        let sub_argv: Vec<osh.core.ByteStr> = []
+        for j in idx..argv.len() { sub_argv.push(argv[j].clone()) }
+        let bk_opt = osh.builtins.lookup_builtin(sub_argv[0].as_slice())
+        if bk_opt is .Some(bk) {
+            cf = run_builtin_with_redirs(u, bk, sub_argv, extra_env, redirs, mut st, false, false)
+        } else if st.core.functions.contains(sub_argv[0]) {
+            cf = run_function_with_redirs(u, sub_argv, extra_env, redirs, mut st)
+        } else {
+            let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
+            if pid == 0 {
+                let (rok, _) = apply_redirs(u, redirs, mut st, .None)
+                if !rok { osh.sys.ProcessOps.exit_raw(1) }
+                let code = exec_external_here(sub_argv, extra_env, st, false)
+                osh.sys.ProcessOps.exit_raw(code.to_i32())
+            }
+            if pid > 0 {
+                let wres = try { osh.sys.ProcessOps.waitpid(pid, false)? } catch { _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) } }
+                st.core.last_status = wait_status_code(wres.status)
+            } else {
+                st.core.last_status = 1u8
+            }
+        }
+    }
+    if negated {
+        st.core.last_status = if st.core.last_status == 0u8 { 1u8 } else { 0u8 }
+    }
+    let t1 = osh.sys.ProcessOps.clock_realtime_us()
+    let real_us = (t1.sec - t0.sec) * 1000000i64 + (t1.usec - t0.usec)
+    let report = format_time_report(real_us, posix_fmt, st)
+    let _ = try { osh.sys.write_all(2, report.as_slice())? } catch { _ => () }
+    cf
+}
+
 priv fn run_builtin_with_redirs(
     u: osh.hir.HirUnit,
     bk: osh.builtins.BuiltinKind,
@@ -247,12 +305,7 @@ priv fn run_builtin_with_redirs(
             st.core.last_status = code
             if code != 0u8 && osh.builtins.is_special_builtin(bk) && !under_command && !st.core.options.interactive {
                 match bk {
-                    .Set | .Unset | .Trap => {
-                        st.core.exit_requested = .Some(code)
-                        if f2 is .Some(fr) { fr.restore(mut st) }
-                        return .Some(.Exit(code))
-                    },
-                    .Shift | .Export | .Readonly => {
+                    .Set | .Unset | .Trap | .Shift | .Export | .Readonly => {
                         if st.core.options.posix {
                             st.core.exit_requested = .Some(code)
                             if f2 is .Some(fr) { fr.restore(mut st) }
@@ -303,6 +356,12 @@ priv fn run_builtin_with_redirs(
             .None
         },
         .NeedSource { path, args: sargs } => {
+            if st.core.options.restricted && path.contains_byte('/') {
+                osh.sys.write_stderr("${diag_line_prefix(st)}.: ${path.to_str_lossy()}: restricted\n")
+                st.core.last_status = 1u8
+                if f2 is .Some(fr) { fr.restore(mut st) }
+                return .None
+            }
             let resolved: Option<osh.core.ByteStr> = if path.contains_byte('/') {
                 .Some(path.clone())
             } else {
@@ -352,10 +411,22 @@ priv fn run_builtin_with_redirs(
             .None
         },
         .NeedExec { argv: eargv } => {
+            if st.core.options.restricted {
+                osh.sys.write_stderr("${diag_line_prefix(st)}exec: restricted\n")
+                st.core.last_status = 1u8
+                if f2 is .Some(fr) { fr.restore(mut st) }
+                return .None
+            }
             let code = exec_external_here(eargv, extra_env, st, false)
             .Some(.Exit(code))
         },
         .NeedCommand { use_default_path: udp, mode, argv: cargv } => {
+            if st.core.options.restricted && udp {
+                osh.sys.write_stderr("${diag_line_prefix(st)}command: -p: restricted\n")
+                st.core.last_status = 1u8
+                if f2 is .Some(fr) { fr.restore(mut st) }
+                return .None
+            }
             match mode {
                 .ShortPrint => {
                     st.core.last_status = exec_command_print(false, cargv, st, udp)

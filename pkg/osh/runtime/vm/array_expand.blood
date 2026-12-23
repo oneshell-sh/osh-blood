@@ -41,7 +41,7 @@ priv fn apply_case_toggle(val: [u8], all: bool, pat: Option<osh.pattern.GlobPatt
 priv enum CompiledElemOp {
     TrimPrefix { pat: osh.pattern.GlobPattern, longest: bool }
     TrimSuffix { pat: osh.pattern.GlobPattern, longest: bool }
-    Replace { pat: osh.pattern.GlobPattern, repl: osh.core.ByteStr, all: bool, anchor: u8 }
+    Replace { pat: osh.pattern.GlobPattern, repl: osh.core.ByteStr, qmask: Vec<bool>, patsub: bool, all: bool, anchor: u8 }
     CaseMod { upper: bool, all: bool, pat: Option<osh.pattern.GlobPattern> }
     CaseToggle { all: bool, pat: Option<osh.pattern.GlobPattern> }
 }
@@ -71,11 +71,23 @@ priv fn compile_elem_op(
                 .Some(aw) => compile_pattern_word(u, aw, mut st)?,
                 .None => osh.pattern.compile_masked([], []),
             }
-            let repl = match pe.extra_arg {
-                .Some(ew) => expand_word_scalar(u, ew, mut st)?,
-                .None => osh.core.ByteStr.empty(),
+            let patsub = is_patsub_replacement(st)
+            if patsub {
+                let (repl, qmask) = match pe.extra_arg {
+                    .Some(ew) => expand_word_masked(u, ew, mut st)?,
+                    .None => {
+                        let empty_q: Vec<bool> = []
+                        (osh.core.ByteStr.empty(), move empty_q)
+                    },
+                }
+                .Some(.Some(.Replace { pat, repl: move repl, qmask: move qmask, patsub: true, all, anchor }))
+            } else {
+                let repl = match pe.extra_arg {
+                    .Some(ew) => expand_word_scalar(u, ew, mut st)?,
+                    .None => osh.core.ByteStr.empty(),
+                }
+                .Some(.Some(.Replace { pat, repl: move repl, qmask: [], patsub: false, all, anchor }))
             }
-            .Some(.Some(.Replace { pat, repl: move repl, all, anchor }))
         },
         .CaseMod { upper, all } => {
             let pat: Option<osh.pattern.GlobPattern> = match pe.arg {
@@ -119,8 +131,12 @@ priv fn apply_elem_op(op: CompiledElemOp, move val: osh.core.ByteStr) -> osh.cor
                 .None => val,
             }
         },
-        .Replace { pat, repl, all, anchor } => {
-            osh.pattern.pattern_replace(pat, val.as_slice(), repl.as_slice(), all, anchor)
+        .Replace { pat, repl, qmask, patsub, all, anchor } => {
+            if patsub {
+                pattern_replace_patsub(pat, val.as_slice(), repl.as_slice(), qmask.view_of(), all, anchor)
+            } else {
+                osh.pattern.pattern_replace(pat, val.as_slice(), repl.as_slice(), all, anchor)
+            }
         },
         .CaseMod { upper, all, pat } => apply_case_mod(val.as_slice(), upper, all, pat),
         .CaseToggle { all, pat } => apply_case_toggle(val.as_slice(), all, pat),
@@ -146,7 +162,7 @@ pub fn push_array_values(
     } else {
         for i in 0..vals.len() {
             if i > 0 {
-                segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true })
+                segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true, star_break: is_star })
             }
             if in_dquote && vals[i].is_empty() {
                 segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: true, split: false, field_break: false })
@@ -162,25 +178,7 @@ priv fn eval_slice_bounds(
     pe: osh.hir.ParamExpand,
     mut st: osh.state.ShellState,
 ) -> Option<(i64, Option<u64>)> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    let off_raw = match pe.arg {
-        .Some(aw) => expand_word_scalar(u, aw, mut st)?,
-        .None => osh.core.ByteStr.from_str("0"),
-    }
-    let off = eval_cond_int(off_raw.as_slice(), mut st)
-    let len_opt: Option<u64> = match pe.extra_arg {
-        .Some(ew) => {
-            let lraw = expand_word_scalar(u, ew, mut st)?
-            let lval = eval_cond_int(lraw.as_slice(), mut st)
-            if lval < 0i64 {
-                osh.sys.write_stderr("${pe.name.to_str_lossy()}: substring expression < 0\n")
-                st.core.last_status = 1u8
-                return .None
-            }
-            .Some(lval.to_u64())
-        },
-        .None => .None,
-    }
-    .Some((off, len_opt))
+    eval_slice_bounds_ex(u, pe, mut st)
 }
 
 /// Evaluates `${@:off[:len]}` and `${*:off[:len]}` positional parameter slicing.
@@ -259,16 +257,19 @@ priv fn expand_array_slice(
     mut st: osh.state.ShellState,
     mut segs: Vec<ExpSeg>,
 ) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let (is_indexed, is_assoc) = match st.core.scopes.lookup_cell(pe.name) {
+        .Some(cell) => (cell.attrs.indexed, cell.attrs.assoc),
+        .None => (false, false),
+    }
+    if !is_indexed && !is_assoc {
+        return expand_scalar_substr(u, pe, st.core.scopes.get_value(pe.name), in_dquote, mut st, mut segs)
+    }
     let (off, len_opt) = match eval_slice_bounds(u, pe, mut st) {
         .Some(b) => b,
         .None => return false,
     }
     let vals = st.core.scopes.array_values(pe.name)
     if vals.len() == 0u64 { return true }
-    let is_indexed = match st.core.scopes.lookup_cell(pe.name) {
-        .Some(cell) => cell.attrs.indexed,
-        .None => false,
-    }
     let out: Vec<osh.core.ByteStr> = []
     let taken: u64 = 0u64
     if is_indexed {
@@ -341,7 +342,7 @@ pub fn expand_array_subscript(
                 let idx = eval_cond_int(sub.as_slice(), mut st)
                 st.core.scopes.get_indexed_elem(pe.name, idx)
             }
-            bs.push_u64(match ev { .Some(v) => v.len(), .None => 0u64 })
+            bs.push_u64(match ev { .Some(v) => param_str_len(v.as_slice(), st), .None => 0u64 })
         }
         push_seg(mut segs, move bs, true)
         return true
@@ -401,7 +402,9 @@ pub fn expand_array_subscript(
                 .Some(.None) => true,
             }
         },
-        .Substr | .Replace { .. } | .CaseMod { .. } | .CaseToggle { .. } | .Indirect | .Transform { .. } => {
+        .Substr => expand_scalar_substr(u, pe, elem, in_dquote, mut st, mut segs),
+        .Replace { all, anchor } => expand_scalar_replace(u, pe, elem, all, anchor, in_dquote, mut st, mut segs),
+        .CaseMod { .. } | .CaseToggle { .. } | .Indirect | .Transform { .. } => {
             expand_bash_param(u, pe, elem, in_dquote, mut st, mut segs)
         },
         _ => {

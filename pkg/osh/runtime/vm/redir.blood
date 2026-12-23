@@ -91,6 +91,7 @@ pub fn apply_redirs(
     let frame_opt = save_into
     for rid in redir_ids {
         let r = u.redirs[rid.idx()]
+        let is_both = r.op is .WriteBoth | .AppendBoth
         let target_fd = match r.fd {
             .Some(f) => f,
             .None => match r.op {
@@ -98,7 +99,12 @@ pub fn apply_redirs(
                 _ => 1,
             },
         }
-        if !st.core.private_fds.check_user_fd(target_fd) {
+        if is_both {
+            if !st.core.private_fds.check_user_fd(1) || !st.core.private_fds.check_user_fd(2) {
+                osh.sys.write_stderr("redirect: Bad file descriptor\n")
+                return (false, frame_opt)
+            }
+        } else if !st.core.private_fds.check_user_fd(target_fd) {
             osh.sys.write_stderr("${target_fd}: Bad file descriptor\n")
             return (false, frame_opt)
         }
@@ -110,11 +116,21 @@ pub fn apply_redirs(
                 return (false, frame_opt)
             },
         }
-        // Save displaced FD before mutating if caller wants rollback
+        if st.core.options.restricted && is_restricted_output_redir(r.op) {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${expanded.to_str_lossy()}: restricted: cannot redirect output\n")
+            close_procsub_since(mut st, r_ps_mark, .None)
+            return (false, frame_opt)
+        }
+        // Save displaced FD(s) before mutating if caller wants rollback
         let taken = std.mem.replace(mut frame_opt, .None)
         if taken is .Some(fr) {
             let saved_ok = try {
-                save_target_fd(mut fr, target_fd, mut st)?
+                if is_both {
+                    save_target_fd(mut fr, 1, mut st)?
+                    save_target_fd(mut fr, 2, mut st)?
+                } else {
+                    save_target_fd(mut fr, target_fd, mut st)?
+                }
                 true
             } catch {
                 osh.sys.SysError { kind, .. } => {
@@ -128,8 +144,17 @@ pub fn apply_redirs(
             }
             frame_opt = .Some(move fr)
         }
-        let ok = apply_one_redir(target_fd, r.op, expanded, st)
-        let skip_fd: Option<i32> = if ok { .Some(target_fd) } else { .None }
+        let ok = if is_both {
+            let flags = if r.op is .WriteBoth {
+                osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC
+            } else {
+                osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_APPEND
+            }
+            open_and_dup_both(expanded, flags)
+        } else {
+            apply_one_redir(target_fd, r.op, expanded, st)
+        }
+        let skip_fd: Option<i32> = if ok { .Some(if is_both { 1 } else { target_fd }) } else { .None }
         close_procsub_since(mut st, r_ps_mark, skip_fd)
         if !ok { return (false, frame_opt) }
     }
@@ -155,6 +180,8 @@ priv fn apply_one_redir(
         .Clobber => open_and_dup(target_fd, arg, osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC),
         .Append => open_and_dup(target_fd, arg, osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_APPEND),
         .ReadWrite => open_and_dup(target_fd, arg, osh.sys.O_RDWR | osh.sys.O_CREAT),
+        .WriteBoth => open_and_dup(target_fd, arg, osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC),
+        .AppendBoth => open_and_dup(target_fd, arg, osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_APPEND),
         .DupIn | .DupOut => {
             if arg.eq_str("-") {
                 let _ = try { osh.sys.FdIo.close(target_fd)? } catch { _ => () }
@@ -265,4 +292,358 @@ priv fn open_and_dup(target_fd: i32, path: osh.core.ByteStr, flags: i32) -> bool
         return ok
     }
     true
+}
+
+priv fn is_restricted_output_redir(op: osh.hir.RedirOp) -> bool {
+    op is .Write | .Append | .Clobber | .WriteBoth | .AppendBoth | .ReadWrite
+}
+
+priv fn open_and_dup_both(path: osh.core.ByteStr, flags: i32) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let fd = try {
+        osh.sys.FdIo.open(path.as_slice(), flags, 0o666u32)?
+    } catch {
+        osh.sys.SysError { kind, .. } => {
+            osh.sys.write_stderr("${path.to_str_lossy()}: ${kind.message()}\n")
+            return false
+        },
+    }
+    try {
+        if fd != 1 { osh.sys.FdIo.dup2(fd, 1)? }
+        if fd != 2 { osh.sys.FdIo.dup2(fd, 2)? }
+        if fd != 1 && fd != 2 { osh.sys.FdIo.close(fd)? }
+        true
+    } catch {
+        osh.sys.SysError { kind, .. } => {
+            if fd != 1 && fd != 2 {
+                let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+            }
+            osh.sys.write_stderr("${path.to_str_lossy()}: ${kind.message()}\n")
+            false
+        },
+    }
+}
+
+/// Returns `true` for variables that are readonly in restricted shell mode (`set -r`).
+pub fn is_restricted_readonly_var(name: osh.core.ByteStr) -> bool {
+    let n = name.len()
+    if n < 3u64 { return false }
+    name.eq_str("PATH") || name.eq_str("SHELL") || name.eq_str("ENV") || name.eq_str("BASH_ENV")
+}
+
+/// Emits the restricted readonly diagnostic and sets status 1 without exiting the shell.
+pub fn fail_restricted_var(name: osh.core.ByteStr, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    osh.sys.write_stderr("${diag_line_prefix(st)}${name.to_str_lossy()}: readonly variable\n")
+    st.core.last_status = 1u8
+}
+
+/// Handles `BASH_CMDS[key]=value` assignments, enforcing restricted mode path lookup rules.
+pub fn exec_bash_cmds_assign(
+    u: osh.hir.HirUnit,
+    sub_wid: osh.hir.WordId,
+    val_wid: osh.hir.WordId,
+    is_append: bool,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let sub = expand_word_scalar(u, sub_wid, mut st) ?? return false
+    let rhs = expand_assign_value(u, val_wid, mut st) ?? return false
+    let val = if is_append {
+        match st.session.cmd_hash.get_view(sub) {
+            .Some(prev) => {
+                let buf = prev.to_owned()
+                buf.push_other(rhs)
+                move buf
+            },
+            .None => rhs,
+        }
+    } else {
+        rhs
+    }
+    if st.core.options.restricted {
+        if val.contains_byte('/') {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${val.to_str_lossy()}: restricted\n")
+            st.core.last_status = 1u8
+            return false
+        }
+        match find_in_path(val.as_slice(), st, false) {
+            .Some(resolved) => {
+                st.session.cmd_hash.insert(move sub, move resolved)
+                return true
+            },
+            .None => {
+                osh.sys.write_stderr("${diag_line_prefix(st)}${val.to_str_lossy()}: not found\n")
+                st.core.last_status = 1u8
+                return false
+            },
+        }
+    }
+    st.session.cmd_hash.insert(move sub, move val)
+    true
+}
+
+/// Resolves an executable via `cmd_hash` (for `hash -p` / `BASH_CMDS`) then `PATH`.
+pub fn resolve_exec_path(
+    argv0: osh.core.ByteStr,
+    st: osh.state.ShellState,
+    use_default_path: bool,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    if !use_default_path && !argv0.contains_byte('/') {
+        if st.session.cmd_hash.get_view(argv0) is .Some(hp) {
+            return .Some(hp.to_owned())
+        }
+    }
+    find_in_path(argv0.as_slice(), st, use_default_path)
+}
+
+/// Validates `BASH_XTRACEFD` assignment in Bash mode (diagnostic only; status stays 0).
+pub fn validate_bash_xtracefd(name: osh.core.ByteStr, val: osh.core.ByteStr, st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if st.core.options.posix || name.len() != 13u64 || !name.eq_str("BASH_XTRACEFD") { return }
+    if val.is_empty() { return }
+    let s = val.to_str_lossy()
+    let parsed: Option<i64> = try { std.num.parse_i64(s)? }
+    let valid = match parsed {
+        .Some(n) if n >= 0 && n <= 2147483647 => osh.sys.FdIo.fd_valid(n.to_i32()),
+        _ => false,
+    }
+    if !valid {
+        osh.sys.write_stderr("${diag_line_prefix(st)}BASH_XTRACEFD: ${s}: invalid value for trace file descriptor\n")
+    }
+}
+
+priv fn xtrace_out_fd(st: osh.state.ShellState) -> Option<i32> needs { osh.sys.FdIo } {
+    if !st.core.options.posix {
+        if st.core.scopes.get_str("BASH_XTRACEFD") is .Some(val) {
+            if !val.is_empty() {
+                let parsed: Option<i64> = try { std.num.parse_i64(val.to_str_lossy())? }
+                return match parsed {
+                    .Some(n) if n >= 0 && n <= 2147483647 => {
+                        let fd = n.to_i32()
+                        if osh.sys.FdIo.fd_valid(fd) { .Some(fd) } else { .None }
+                    },
+                    _ => .None,
+                }
+            }
+        }
+    }
+    .Some(2)
+}
+
+priv fn xtrace_has_ctrl(xs: [u8]) -> bool {
+    for i in 0..xs.len {
+        if xs[i] < 0x20u8 || xs[i] == 0x7fu8 { return true }
+    }
+    false
+}
+
+priv fn xtrace_quote_ansic(xs: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.from_str("$'")
+    for i in 0..xs.len {
+        let b = xs[i]
+        match b {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            _ => out.push_byte(b),
+        }
+    }
+    out.push_byte('\'')
+    move out
+}
+
+pub fn xtrace_quote_word(xs: [u8]) -> osh.core.ByteStr {
+    if xtrace_has_ctrl(xs) { return xtrace_quote_ansic(xs) }
+    osh.core.posix_quote_if_needed(xs)
+}
+
+pub fn emit_xtrace_line(body: [u8], st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if !st.core.options.xtrace { return }
+    let fd = match xtrace_out_fd(st) { .Some(f) => f, .None => return }
+    let ps4 = st.core.scopes.get_str("PS4") ?? osh.core.ByteStr.from_str("+ ")
+    ps4.push_slice(body)
+    ps4.push_byte('\n')
+    let _ = try { osh.sys.write_all(fd, ps4.as_slice())? } catch { _ => () }
+}
+
+pub fn emit_xtrace_argv(argv: Vec<osh.core.ByteStr>, st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if !st.core.options.xtrace || argv.len() == 0 { return }
+    let body = osh.core.ByteStr.empty()
+    for i in 0..argv.len() {
+        if i > 0 { body.push_byte(' ') }
+        body.push_other(xtrace_quote_word(argv[i].as_slice()))
+    }
+    emit_xtrace_line(body.as_slice(), st)
+}
+
+pub fn emit_xtrace_kv(kv: osh.core.ByteStr, st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if !st.core.options.xtrace { return }
+    let body = match kv.find_byte('=', 0) {
+        .Some(eq) => {
+            let b = osh.core.ByteStr.from_bytes(kv.as_slice()[0..eq + 1])
+            let rhs = kv.as_slice()[eq + 1..kv.len()]
+            if rhs.len > 0 { b.push_other(xtrace_quote_word(rhs)) }
+            move b
+        },
+        .None => kv.clone(),
+    }
+    emit_xtrace_line(body.as_slice(), st)
+}
+
+pub fn emit_xtrace_assign(name: osh.core.ByteStr, val: osh.core.ByteStr, is_append: bool, st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if !st.core.options.xtrace { return }
+    let body = name.clone()
+    if is_append { body.push_byte('+') }
+    body.push_byte('=')
+    if !val.is_empty() { body.push_other(xtrace_quote_word(val.as_slice())) }
+    emit_xtrace_line(body.as_slice(), st)
+}
+
+priv fn push_xtrace_raw_parts(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>, mut out: osh.core.ByteStr) {
+    for p in parts {
+        match p {
+            .Literal(b) => out.push_other(b),
+            .Quoted(b) => {
+                let s = b.as_slice()
+                if s.len == 1 && (s[0] == '|' || s[0] == '&' || s[0] == ';' || s[0] == '(' || s[0] == ')' || s[0] == '<' || s[0] == '>') {
+                    out.push_byte('\\'); out.push_byte(s[0])
+                } else {
+                    out.push_other(osh.core.posix_quote_if_needed(s))
+                }
+            },
+            .DoubleQuoted(inner) => { out.push_byte('"'); push_xtrace_raw_parts(u, inner, mut out); out.push_byte('"') },
+            .Tilde(b) => { out.push_byte('~'); out.push_other(b) },
+            .Param(pe) => {
+                out.push_byte('$')
+                if pe.op is .Plain && pe.subscript is .None { out.push_other(pe.name) }
+                else { out.push_byte('{'); out.push_other(pe.name); out.push_byte('}') }
+            },
+            .CmdSubst(b) => { out.push_str("$("); out.push_other(b); out.push_byte(')') },
+            .Arith(_) => out.push_str("$((...))"),
+            .ProcSubst { is_write, cmd } => {
+                out.push_str(if is_write { ">(" } else { "<(" }); out.push_other(cmd); out.push_byte(')')
+            },
+            .UnclosedCmdSubst { cmd, .. } => { out.push_str("$("); out.push_other(cmd) },
+        }
+    }
+}
+
+pub fn emit_xtrace_array_assign(u: osh.hir.HirUnit, a: osh.hir.Assign, items: Vec<osh.hir.WordId>, st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if !st.core.options.xtrace { return }
+    let body = a.name.clone()
+    if a.is_append { body.push_byte('+') }
+    body.push_str("=(")
+    for i in 0..items.len() {
+        if i > 0 { body.push_byte(' ') }
+        push_xtrace_raw_parts(u, u.words[items[i].idx()].parts, mut body)
+    }
+    body.push_byte(')')
+    emit_xtrace_line(body.as_slice(), st)
+}
+
+pub fn emit_xtrace_for(var: osh.core.ByteStr, items: Vec<osh.core.ByteStr>, st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if !st.core.options.xtrace { return }
+    let body = osh.core.ByteStr.from_str("for ")
+    body.push_other(var)
+    body.push_str(" in")
+    for it in items { body.push_byte(' '); body.push_other(xtrace_quote_word(it.as_slice())) }
+    emit_xtrace_line(body.as_slice(), st)
+}
+
+pub fn emit_xtrace_case(subj: osh.core.ByteStr, st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if !st.core.options.xtrace { return }
+    let body = osh.core.ByteStr.from_str("case ")
+    body.push_other(xtrace_quote_word(subj.as_slice()))
+    body.push_str(" in")
+    emit_xtrace_line(body.as_slice(), st)
+}
+
+priv fn arith_compact_binop(op: osh.hir.ArithBinOp) -> str {
+    match op {
+        .Add => "+", .Sub => "-", .Mul => "*", .Div => "/", .Mod => "%",
+        .Pow => "**", .Shl => "<<", .Shr => ">>", .Lt => "<", .Le => "<=",
+        .Gt => ">", .Ge => ">=", .Eq => "==", .Ne => "!=", .BitAnd => "&",
+        .BitXor => "^", .BitOr => "|", .LogAnd => "&&", .LogOr => "||", .Comma => ",",
+    }
+}
+
+priv fn arith_compact_str(u: osh.hir.HirUnit, id: osh.hir.ArithId) -> str {
+    match u.ariths[id.idx()] {
+        .Num(v) => "${v}",
+        .Var(n) => n.to_str_lossy(),
+        .Unary { op, operand } => {
+            let p = match op { .Plus => "+", .Minus => "-", .BitNot => "~", .LogNot => "!" }
+            "${p}${arith_compact_str(u, operand)}"
+        },
+        .Binary { op, lhs, rhs } => "${arith_compact_str(u, lhs)}${arith_compact_binop(op)}${arith_compact_str(u, rhs)}",
+        .Ternary { cond, then_val, else_val } => "${arith_compact_str(u, cond)}?${arith_compact_str(u, then_val)}:${arith_compact_str(u, else_val)}",
+        .Assign { name, op, rhs } => {
+            let os = match op { .Some(bop) => "${arith_compact_binop(bop)}=", .None => "=" }
+            "${name.to_str_lossy()}${os}${arith_compact_str(u, rhs)}"
+        },
+        .PreInc { name, inc } => "${if inc { "++" } else { "--" }}${name.to_str_lossy()}",
+        .PostInc { name, inc } => "${name.to_str_lossy()}${if inc { "++" } else { "--" }}",
+        .Raw(r) => r.to_str_lossy(),
+    }
+}
+
+pub fn emit_xtrace_arith_for(u: osh.hir.HirUnit, id: osh.hir.ArithId, st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if !st.core.options.xtrace { return }
+    let s = "(( ${arith_compact_str(u, id)} ))"
+    emit_xtrace_line(s, st)
+}
+
+priv fn push_elapsed_2dp(mut out: osh.core.ByteStr, us: i64, prec: i32) {
+    let clamped = if us < 0 { 0i64 } else { us }
+    let secs = clamped / 1000000i64
+    out.push_i64(secs)
+    if prec <= 0 { return }
+    out.push_byte('.')
+    let frac = clamped % 1000000i64
+    if prec == 1 {
+        out.push_i64(frac / 100000i64)
+    } else if prec == 2 {
+        let cs = frac / 10000i64
+        if cs < 10 { out.push_byte('0') }
+        out.push_i64(cs)
+    } else {
+        let ms = frac / 1000i64
+        if ms < 100 { out.push_byte('0') }
+        if ms < 10 { out.push_byte('0') }
+        out.push_i64(ms)
+    }
+}
+
+pub fn format_time_report(real_us: i64, posix_fmt: bool, st: osh.state.ShellState) -> osh.core.ByteStr {
+    let fmt = match st.core.scopes.get_str("TIMEFORMAT") {
+        .Some(f) => f,
+        .None => osh.core.ByteStr.from_str(if posix_fmt { "real %2R\nuser %2U\nsys %2S" } else { "\nreal\t%3lR\nuser\t%3lU\nsys\t%3lS" }),
+    }
+    let out = osh.core.ByteStr.empty()
+    let bs = fmt.as_slice()
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == '%' && i + 1u64 < bs.len {
+            i += 1u64
+            let prec: i32 = 3
+            if bs[i] >= '0' && bs[i] <= '3' {
+                prec = (bs[i] - '0').to_i32()
+                i += 1u64
+            }
+            if i < bs.len && bs[i] == 'l' { i += 1u64 }
+            if i < bs.len {
+                match bs[i] {
+                    '%' => out.push_byte('%'),
+                    'R' => push_elapsed_2dp(mut out, real_us, prec),
+                    'U' | 'S' => push_elapsed_2dp(mut out, 0i64, prec),
+                    'P' => out.push_str("0.00"),
+                    other => { out.push_byte('%'); out.push_byte(other) },
+                }
+            }
+        } else {
+            out.push_byte(bs[i])
+        }
+        i += 1u64
+    }
+    if !out.is_empty() { out.push_byte('\n') }
+    move out
 }
