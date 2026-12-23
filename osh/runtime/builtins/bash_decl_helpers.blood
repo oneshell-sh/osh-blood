@@ -328,3 +328,110 @@ priv fn declare_subscript_assign(
     })
     true
 }
+
+/// Copies the nearest enclosing frame's binding for `name` into `target_idx` when
+/// Bash `shopt -s localvar_inherit` (bit 35) is enabled and `target_idx` has no local cell yet.
+pub fn maybe_inherit_local_var(
+    mut st: osh.state.ShellState,
+    target_idx: u64,
+    name: osh.core.ByteStr,
+) {
+    if st.core.options.dialect == .Zsh || target_idx == 0u64 { return }
+    if ((st.core.shopt.extra_bits >> 35u64) & 1u64) == 0u64 { return }
+    if st.core.scopes.frames[target_idx].vars.get_view(name).is_some() { return }
+    let fi = target_idx
+    while fi > 0u64 {
+        fi -= 1u64
+        if st.core.scopes.frames[fi].vars.get_view(name) is .Some(outer) {
+            let copied_attrs = outer.attrs
+            copied_attrs.is_temp = false
+            let copied_val = outer.value.clone()
+            let copied_idx = osh.state.clone_indexed_map_opt(outer.indexed_elems)
+            let copied_assoc = osh.state.clone_assoc_map_opt(outer.assoc_elems)
+            st.core.scopes.frames[target_idx].vars.insert(name.clone(), osh.state.VarCell {
+                value: move copied_val,
+                attrs: copied_attrs,
+                indexed_elems: move copied_idx,
+                assoc_elems: move copied_assoc,
+            })
+            return
+        }
+    }
+}
+
+/// Implements Bash `local -p [name ...]` strictly scoped to the current function frame.
+pub fn local_print_vars(
+    args: Vec<osh.core.ByteStr>,
+    idx_in: u64,
+    fidx: u64,
+    st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo } {
+    let out = osh.core.ByteStr.empty()
+    let rc: u8 = 0u8
+    if idx_in >= args.len() {
+        let names: Vec<osh.core.ByteStr> = []
+        for k in st.core.scopes.frames[fidx].vars.keys_view() {
+            names.push(k.clone())
+        }
+        names.sort()
+        for nm in names {
+            if nm.eq_str("-") {
+                out.push_str("local -\n")
+            } else if st.core.scopes.frames[fidx].vars.get_view(nm) is .Some(cell) {
+                osh.state.append_declare_line(mut out, nm, cell)
+            }
+        }
+    } else {
+        let i = idx_in
+        while i < args.len() {
+            let nm = args[i]
+            match st.core.scopes.frames[fidx].vars.get_view(nm) {
+                .Some(cell) => if nm.eq_str("-") { out.push_str("local -\n") } else { osh.state.append_declare_line(mut out, nm.clone(), cell) },
+                .None => {
+                    osh.sys.write_stderr("${attr_err_pfx(st)}local: ${nm.to_str_lossy()}: not found\n")
+                    rc = 1u8
+                },
+            }
+            i += 1u64
+        }
+    }
+    if !out.is_empty() {
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    }
+    rc
+}
+
+/// Converts a scalar local cell in `fidx` to an indexed or associative array cell in place
+/// so `local -a s` / `local -a s+=Y` preserves the scalar value at key `0` (Bash `varenv14.sub`).
+pub fn promote_scalar_local_to_array(
+    mut st: osh.state.ShellState,
+    fidx: u64,
+    name: osh.core.ByteStr,
+    want_indexed: bool,
+    want_assoc: bool,
+) {
+    if !want_indexed && !want_assoc { return }
+    if st.core.scopes.frames[fidx].vars.get_view(name) is .Some(cell) {
+        if !cell.attrs.indexed && !cell.attrs.assoc && cell.attrs.is_set {
+            let v = cell.value.clone()
+            let na = cell.attrs
+            if want_assoc {
+                let am: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+                am.insert(osh.core.ByteStr.from_str("0"), v.clone())
+                na.assoc = true
+                na.indexed = false
+                st.core.scopes.frames[fidx].vars.insert(name.clone(), osh.state.VarCell {
+                    value: move v, attrs: na, indexed_elems: .None, assoc_elems: .Some(move am),
+                })
+            } else {
+                let im: Map<u64, osh.core.ByteStr> = Map.new()
+                im.insert(0u64, v.clone())
+                na.indexed = true
+                na.assoc = false
+                st.core.scopes.frames[fidx].vars.insert(name.clone(), osh.state.VarCell {
+                    value: move v, attrs: na, indexed_elems: .Some(move im), assoc_elems: .None,
+                })
+            }
+        }
+    }
+}

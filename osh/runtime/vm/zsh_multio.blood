@@ -13,11 +13,11 @@ priv fn redir_is_multio_out(op: osh.hir.RedirOp) -> bool {
 }
 
 priv fn redir_is_multio_in(op: osh.hir.RedirOp) -> bool {
-    op is .Read
+    op is .Read | .HereDoc { .. } | .HereString
 }
 
 /// Attempts to apply Zsh `multios` for `redir_ids` when multiple output targets fan out
-/// (`>foo >bar`, `>*`) or multiple input targets concatenate (`<out*`, `<f1 <f2`).
+/// (`>foo >bar`, `>*`) or multiple input targets concatenate (`<out*`, `<f1 <f2`, `<<x <<y`).
 /// Returns `(handled, ok, frame_opt)` so `frame_opt` is never dropped when no multio applies.
 pub fn try_apply_zsh_multios(
     u: osh.hir.HirUnit,
@@ -27,7 +27,7 @@ pub fn try_apply_zsh_multios(
 ) -> (bool, bool, Option<SavedFdFrame>) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     if !zsh_multios_enabled(st) || redir_ids.len() == 0u64 { return (false, true, frame_opt) }
     let out_targets: Vec<(osh.hir.RedirOp, osh.core.ByteStr)> = []
-    let in_targets: Vec<osh.core.ByteStr> = []
+    let in_targets: Vec<(bool, osh.core.ByteStr)> = []
     let all_simple_out = true
     let all_simple_in = true
     for rid in redir_ids {
@@ -46,7 +46,16 @@ pub fn try_apply_zsh_multios(
                 return (true, false, frame_opt)
             }
             for f in flds { out_targets.push((r.op, f.clone())) }
-        } else if redir_is_multio_in(r.op) && tfd == 0 {
+        } else if r.op is .HereDoc { .. } && tfd == 0 {
+            all_simple_out = false
+            let body = expand_word_scalar(u, r.target, mut st) ?? return (true, false, frame_opt)
+            in_targets.push((true, move body))
+        } else if r.op is .HereString && tfd == 0 {
+            all_simple_out = false
+            let body = expand_word_scalar(u, r.target, mut st) ?? return (true, false, frame_opt)
+            body.push_byte('\n')
+            in_targets.push((true, move body))
+        } else if r.op is .Read && tfd == 0 {
             all_simple_out = false
             let flds = expand_word_to_fields(u, r.target, mut st) ?? return (true, false, frame_opt)
             if flds.len() == 0u64 {
@@ -54,7 +63,7 @@ pub fn try_apply_zsh_multios(
                 osh.sys.write_stderr("${diag_line_prefix(st)}redirection failed (no match): ${lbl.to_str_lossy()}\n")
                 return (true, false, frame_opt)
             }
-            for f in flds { in_targets.push(f.clone()) }
+            for f in flds { in_targets.push((false, f.clone())) }
         } else {
             return (false, true, frame_opt)
         }
@@ -107,36 +116,45 @@ pub fn try_apply_zsh_multios(
         return (true, true, frame_opt)
     }
     if all_simple_in && in_targets.len() >= 2u64 {
-        let fds: Vec<i32> = []
-        for path in in_targets {
-            let fd = try { osh.sys.FdIo.open(path.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
-                osh.sys.SysError { kind, .. } => {
-                    for ifd in fds { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } }
-                    osh.sys.write_stderr("${diag_line_prefix(st)}${path.to_str_lossy()}: ${kind.message()}\n")
-                    return (true, false, frame_opt)
-                },
+        let srcs: Vec<(bool, i32, osh.core.ByteStr)> = []
+        for (is_inline, item) in in_targets {
+            if is_inline {
+                srcs.push((true, -1, item.clone()))
+            } else {
+                let fd = try { osh.sys.FdIo.open(item.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
+                    osh.sys.SysError { kind, .. } => {
+                        for (_, ifd, _) in srcs { if ifd >= 0 { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } } }
+                        osh.sys.write_stderr("${diag_line_prefix(st)}${item.to_str_lossy()}: ${kind.message()}\n")
+                        return (true, false, frame_opt)
+                    },
+                }
+                srcs.push((false, fd, osh.core.ByteStr.empty()))
             }
-            fds.push(fd)
         }
         let p = try { osh.sys.FdIo.pipe(false)? } catch {
             _ => {
-                for ifd in fds { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } }
+                for (_, ifd, _) in srcs { if ifd >= 0 { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } } }
                 return (true, false, frame_opt)
             },
         }
         let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
         if pid == 0 {
             let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-            for ifd in fds {
-                let data = try { osh.sys.read_all(ifd)? } catch { _ => osh.core.ByteStr.empty() }
-                let bs = data.as_slice()
-                if bs.len > 0u64 { let _ = try { osh.sys.write_all(p.write_fd, bs)? } catch { _ => () } }
-                let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () }
+            for (is_inline, ifd, data_bs) in srcs {
+                if is_inline {
+                    let bs = data_bs.as_slice()
+                    if bs.len > 0u64 { let _ = try { osh.sys.write_all(p.write_fd, bs)? } catch { _ => () } }
+                } else {
+                    let data = try { osh.sys.read_all(ifd)? } catch { _ => osh.core.ByteStr.empty() }
+                    let bs = data.as_slice()
+                    if bs.len > 0u64 { let _ = try { osh.sys.write_all(p.write_fd, bs)? } catch { _ => () } }
+                    let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () }
+                }
             }
             let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
             osh.sys.ProcessOps.exit_raw(0)
         }
-        for ifd in fds { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } }
+        for (_, ifd, _) in srcs { if ifd >= 0 { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } } }
         let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
         let taken = std.mem.replace(mut frame_opt, .None)
         if taken is .Some(fr) {
