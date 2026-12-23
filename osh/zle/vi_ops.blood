@@ -1,0 +1,478 @@
+namespace osh.zle
+
+/// Vi-mode operator pending after pressing `d`, `c`, or `y` in `vicmd`.
+@derive(Copy, Eq, Show)
+pub enum ViOperator {
+    Delete
+    Change
+    Yank
+}
+
+/// Pending state machine for Zsh vi-mode operators, `f`/`t` finds, and `i`/`a` text objects.
+@derive(Copy, Eq, Show)
+pub enum ViPendingState {
+    None
+    Operator(ViOperator)
+    OpTextObj(ViOperator, bool)
+    OpFind(ViOperator, bool)
+    MotionFind(bool)
+}
+
+/// Result of feeding one key to the vi-mode operator/motion handler.
+@derive(Copy, Eq, Show)
+pub struct ViKeyResult {
+    pub handled: bool
+    pub mutated: bool
+}
+
+/// Pure non-FFI state for Zsh vi-mode text objects and motion operators.
+pub struct ViOpState {
+    pub pending: ViPendingState
+}
+
+pub fn ViOpState.new() -> ViOpState {
+    ViOpState { pending: .None }
+}
+
+pub fn ViOpState.reset(mut s: ViOpState) {
+    s.pending = .None
+}
+
+pub fn ViOpState.is_pending(s: ViOpState) -> bool {
+    !(s.pending == .None)
+}
+
+priv fn vi_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn vi_is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b >= 0x80u8
+}
+
+// 0 = whitespace, 1 = word, 2 = punctuation
+priv fn vi_char_class(b: u8) -> u8 {
+    if vi_is_space(b) { 0u8 }
+    else if vi_is_word(b) { 1u8 }
+    else { 2u8 }
+}
+
+priv fn vi_motion_w_end(bytes: Vec<u8>, cur: u64, big: bool, for_change: bool) -> u64 {
+    let len = bytes.len()
+    let p = if cur > len { len } else { cur }
+    if p >= len { return len }
+    let start_cls = vi_char_class(bytes[p])
+    if start_cls == 0u8 {
+        while p < len && vi_is_space(bytes[p]) {
+            p = next_char_boundary(bytes, p)
+        }
+        return p
+    }
+    if big {
+        while p < len && !vi_is_space(bytes[p]) {
+            p = next_char_boundary(bytes, p)
+        }
+    } else {
+        while p < len && vi_char_class(bytes[p]) == start_cls {
+            p = next_char_boundary(bytes, p)
+        }
+    }
+    if !for_change {
+        while p < len && vi_is_space(bytes[p]) {
+            p = next_char_boundary(bytes, p)
+        }
+    }
+    p
+}
+
+priv fn vi_motion_b_pos(bytes: Vec<u8>, cur: u64, big: bool) -> u64 {
+    let len = bytes.len()
+    let p = if cur > len { len } else { cur }
+    if p == 0u64 { return 0u64 }
+    while p > 0u64 && vi_is_space(bytes[prev_char_boundary(bytes, p)]) {
+        p = prev_char_boundary(bytes, p)
+    }
+    if p == 0u64 { return 0u64 }
+    if big {
+        while p > 0u64 && !vi_is_space(bytes[prev_char_boundary(bytes, p)]) {
+            p = prev_char_boundary(bytes, p)
+        }
+        return p
+    }
+    let cls = vi_char_class(bytes[prev_char_boundary(bytes, p)])
+    while p > 0u64 && vi_char_class(bytes[prev_char_boundary(bytes, p)]) == cls {
+        p = prev_char_boundary(bytes, p)
+    }
+    p
+}
+
+priv fn vi_motion_e_end(bytes: Vec<u8>, cur: u64, for_op: bool) -> u64 {
+    let len = bytes.len()
+    let p = if cur > len { len } else { cur }
+    if p >= len { return len }
+    if for_op {
+        if vi_is_space(bytes[p]) {
+            while p < len && vi_is_space(bytes[p]) {
+                p = next_char_boundary(bytes, p)
+            }
+            if p >= len { return len }
+        }
+        let cls = vi_char_class(bytes[p])
+        while p < len && vi_char_class(bytes[p]) == cls {
+            p = next_char_boundary(bytes, p)
+        }
+        return p
+    }
+    // Standalone `e`: advance at least one char, skip whitespace, land on last char of word.
+    p = next_char_boundary(bytes, p)
+    while p < len && vi_is_space(bytes[p]) {
+        p = next_char_boundary(bytes, p)
+    }
+    if p >= len {
+        return prev_char_boundary(bytes, len)
+    }
+    let cls = vi_char_class(bytes[p])
+    while p < len && vi_char_class(bytes[p]) == cls {
+        p = next_char_boundary(bytes, p)
+    }
+    prev_char_boundary(bytes, p)
+}
+
+priv fn vi_motion_caret(bytes: Vec<u8>) -> u64 {
+    let len = bytes.len()
+    let p = 0u64
+    while p < len && vi_is_space(bytes[p]) {
+        p += 1u64
+    }
+    if p >= len { 0u64 } else { p }
+}
+
+priv fn decode_utf8_at(bytes: Vec<u8>, pos: u64) -> u32 {
+    let len = bytes.len()
+    if pos >= len { return 0u32 }
+    let b0 = bytes[pos].to_u32()
+    if b0 < 0x80u32 { return b0 }
+    if (b0 & 0xE0u32) == 0xC0u32 && pos + 1u64 < len {
+        let b1 = bytes[pos + 1u64].to_u32() & 0x3Fu32
+        return ((b0 & 0x1Fu32) << 6u32) | b1
+    }
+    if (b0 & 0xF0u32) == 0xE0u32 && pos + 2u64 < len {
+        let b1 = bytes[pos + 1u64].to_u32() & 0x3Fu32
+        let b2 = bytes[pos + 2u64].to_u32() & 0x3Fu32
+        return ((b0 & 0x0Fu32) << 12u32) | (b1 << 6u32) | b2
+    }
+    if (b0 & 0xF8u32) == 0xF0u32 && pos + 3u64 < len {
+        let b1 = bytes[pos + 1u64].to_u32() & 0x3Fu32
+        let b2 = bytes[pos + 2u64].to_u32() & 0x3Fu32
+        let b3 = bytes[pos + 3u64].to_u32() & 0x3Fu32
+        return ((b0 & 0x07u32) << 18u32) | (b1 << 12u32) | (b2 << 6u32) | b3
+    }
+    b0
+}
+
+priv fn vi_find_forward(bytes: Vec<u8>, cur: u64, target_cp: u32, till: bool) -> Option<u64> {
+    let len = bytes.len()
+    if cur >= len { return .None }
+    let p = next_char_boundary(bytes, cur)
+    while p < len {
+        if decode_utf8_at(bytes, p) == target_cp {
+            if till {
+                return .Some(prev_char_boundary(bytes, p))
+            }
+            return .Some(p)
+        }
+        p = next_char_boundary(bytes, p)
+    }
+    .None
+}
+
+priv fn vi_text_obj_word(bytes: Vec<u8>, cur: u64, inner: bool, big: bool) -> Option<(u64, u64)> {
+    let len = bytes.len()
+    if len == 0u64 { return .None }
+    let p = clamp_char_boundary(bytes, if cur >= len { len - 1u64 } else { cur })
+    let s = p
+    let e = p
+    if big {
+        let on_space = vi_is_space(bytes[p])
+        while s > 0u64 && vi_is_space(bytes[prev_char_boundary(bytes, s)]) == on_space {
+            s = prev_char_boundary(bytes, s)
+        }
+        while e < len && vi_is_space(bytes[e]) == on_space {
+            e = next_char_boundary(bytes, e)
+        }
+        if inner { return .Some((s, e)) }
+        if on_space {
+            while e < len && !vi_is_space(bytes[e]) {
+                e = next_char_boundary(bytes, e)
+            }
+        } else {
+            let e2 = e
+            while e2 < len && vi_is_space(bytes[e2]) {
+                e2 = next_char_boundary(bytes, e2)
+            }
+            if e2 > e {
+                e = e2
+            } else {
+                while s > 0u64 && vi_is_space(bytes[prev_char_boundary(bytes, s)]) {
+                    s = prev_char_boundary(bytes, s)
+                }
+            }
+        }
+        return .Some((s, e))
+    }
+    let cls = vi_char_class(bytes[p])
+    while s > 0u64 && vi_char_class(bytes[prev_char_boundary(bytes, s)]) == cls {
+        s = prev_char_boundary(bytes, s)
+    }
+    while e < len && vi_char_class(bytes[e]) == cls {
+        e = next_char_boundary(bytes, e)
+    }
+    if inner { return .Some((s, e)) }
+    if cls == 0u8 {
+        if e < len {
+            let next_cls = vi_char_class(bytes[e])
+            while e < len && vi_char_class(bytes[e]) == next_cls {
+                e = next_char_boundary(bytes, e)
+            }
+        }
+    } else {
+        let e2 = e
+        while e2 < len && vi_is_space(bytes[e2]) {
+            e2 = next_char_boundary(bytes, e2)
+        }
+        if e2 > e {
+            e = e2
+        } else {
+            while s > 0u64 && vi_is_space(bytes[prev_char_boundary(bytes, s)]) {
+                s = prev_char_boundary(bytes, s)
+            }
+        }
+    }
+    .Some((s, e))
+}
+
+priv fn vi_text_obj_quote(bytes: Vec<u8>, cur: u64, quote_byte: u8, inner: bool) -> Option<(u64, u64)> {
+    let len = bytes.len()
+    let open_pos: Option<u64> = .None
+    let next_pair: Option<(u64, u64)> = .None
+    let allow_escape = quote_byte == '"'
+    let escaped = false
+    let i = 0u64
+    while i < len {
+        let b = bytes[i]
+        if escaped {
+            escaped = false
+        } else if allow_escape && b == '\\' {
+            escaped = true
+        } else if b == quote_byte {
+            match open_pos {
+                .None => { open_pos = .Some(i) },
+                .Some(op) => {
+                    if cur >= op && cur <= i {
+                        return if inner { .Some((op + 1u64, i)) } else { .Some((op, i + 1u64)) }
+                    }
+                    if op > cur && next_pair is .None {
+                        next_pair = .Some((op, i))
+                    }
+                    open_pos = .None
+                },
+            }
+        }
+        i += 1u64
+    }
+    if next_pair is .Some((op, cl)) {
+        return if inner { .Some((op + 1u64, cl)) } else { .Some((op, cl + 1u64)) }
+    }
+    .None
+}
+
+priv fn copy_slice_range(bytes: Vec<u8>, start: u64, end: u64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i = start
+    while i < end && i < bytes.len() {
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn apply_vi_operator(op: ViOperator, mut buf: LineBuffer, start: u64, end: u64) -> ViKeyResult {
+    let len = buf.bytes.len()
+    let s = if start > len { len } else { start }
+    let e = if end > len { len } else { end }
+    if e < s {
+        let tmp = s
+        s = e
+        e = tmp
+    }
+    let text = copy_slice_range(buf.bytes, s, e)
+    if text.len() > 0u64 {
+        buf.push_kill(text.as_slice())
+    }
+    match op {
+        .Yank => {
+            buf.cursor = clamp_char_boundary(buf.bytes, s)
+            ViKeyResult { handled: true, mutated: false }
+        },
+        .Delete => {
+            if e == s {
+                return ViKeyResult { handled: true, mutated: false }
+            }
+            buf.checkpoint()
+            let empty = osh.core.ByteStr.empty()
+            buf.replace_range(s, e, empty.as_slice())
+            if buf.cursor > 0u64 && buf.cursor == buf.bytes.len() {
+                buf.move_left()
+            }
+            ViKeyResult { handled: true, mutated: true }
+        },
+        .Change => {
+            let changed = e > s
+            if changed {
+                buf.checkpoint()
+                let empty = osh.core.ByteStr.empty()
+                buf.replace_range(s, e, empty.as_slice())
+            } else {
+                buf.cursor = clamp_char_boundary(buf.bytes, s)
+            }
+            buf.vi_enter_insert()
+            ViKeyResult { handled: true, mutated: changed }
+        },
+    }
+}
+
+priv fn apply_vi_line_op(op: ViOperator, mut buf: LineBuffer) -> ViKeyResult {
+    let len = buf.bytes.len()
+    if len == 0u64 {
+        if op == .Change {
+            buf.vi_enter_insert()
+        }
+        return ViKeyResult { handled: true, mutated: false }
+    }
+    apply_vi_operator(op, mut buf, 0u64, len)
+}
+
+priv fn handle_op_motion_key(op: ViOperator, mut s: ViOpState, mut buf: LineBuffer, key: Key) -> ViKeyResult {
+    s.pending = .None
+    let cur = buf.cursor
+    let len = buf.bytes.len()
+    let is_change = op == .Change
+    match key {
+        .Esc => ViKeyResult { handled: true, mutated: false },
+        .Char('d') => if op == .Delete { apply_vi_line_op(op, mut buf) } else { ViKeyResult { handled: true, mutated: false } },
+        .Char('c') => if op == .Change { apply_vi_line_op(op, mut buf) } else { ViKeyResult { handled: true, mutated: false } },
+        .Char('y') => if op == .Yank { apply_vi_line_op(op, mut buf) } else { ViKeyResult { handled: true, mutated: false } },
+        .Char('i') => { s.pending = .OpTextObj(op, true); ViKeyResult { handled: true, mutated: false } },
+        .Char('a') => { s.pending = .OpTextObj(op, false); ViKeyResult { handled: true, mutated: false } },
+        .Char('f') => { s.pending = .OpFind(op, false); ViKeyResult { handled: true, mutated: false } },
+        .Char('t') => { s.pending = .OpFind(op, true); ViKeyResult { handled: true, mutated: false } },
+        .Char('w') => {
+            let end = vi_motion_w_end(buf.bytes, cur, false, is_change)
+            apply_vi_operator(op, mut buf, cur, end)
+        },
+        .Char('W') => {
+            let end = vi_motion_w_end(buf.bytes, cur, true, is_change)
+            apply_vi_operator(op, mut buf, cur, end)
+        },
+        .Char('b') => {
+            let start = vi_motion_b_pos(buf.bytes, cur, false)
+            apply_vi_operator(op, mut buf, start, cur)
+        },
+        .Char('B') => {
+            let start = vi_motion_b_pos(buf.bytes, cur, true)
+            apply_vi_operator(op, mut buf, start, cur)
+        },
+        .Char('e') => {
+            let end = vi_motion_e_end(buf.bytes, cur, true)
+            apply_vi_operator(op, mut buf, cur, end)
+        },
+        .Char('$') => apply_vi_operator(op, mut buf, cur, len),
+        .Char('0') => apply_vi_operator(op, mut buf, 0u64, cur),
+        .Char('^') => {
+            let target = vi_motion_caret(buf.bytes)
+            apply_vi_operator(op, mut buf, target, cur)
+        },
+        _ => ViKeyResult { handled: true, mutated: false },
+    }
+}
+
+priv fn handle_op_textobj_key(op: ViOperator, inner: bool, mut buf: LineBuffer, key: Key) -> ViKeyResult {
+    let range: Option<(u64, u64)> = match key {
+        .Char('w') => vi_text_obj_word(buf.bytes, buf.cursor, inner, false),
+        .Char('W') => vi_text_obj_word(buf.bytes, buf.cursor, inner, true),
+        .Char('"') => vi_text_obj_quote(buf.bytes, buf.cursor, '"', inner),
+        .Char('\'') => vi_text_obj_quote(buf.bytes, buf.cursor, '\'', inner),
+        _ => .None,
+    }
+    if range is .Some((start, end)) {
+        return apply_vi_operator(op, mut buf, start, end)
+    }
+    ViKeyResult { handled: true, mutated: false }
+}
+
+/// Handles Zsh vi-mode operator/text-object keys and extended standalone motions (`W`, `B`, `e`, `^`, `f`, `t`).
+/// Returns `handled=false` when the key belongs to basic `vicmd` dispatch.
+pub fn handle_vi_op_key(mut s: ViOpState, mut buf: LineBuffer, key: Key) -> ViKeyResult {
+    match s.pending {
+        .Operator(op) => return handle_op_motion_key(op, mut s, mut buf, key),
+        .OpTextObj(op, inner) => {
+            s.pending = .None
+            return handle_op_textobj_key(op, inner, mut buf, key)
+        },
+        .OpFind(op, till) => {
+            s.pending = .None
+            if key is .Char(cp) {
+                if vi_find_forward(buf.bytes, buf.cursor, cp, till) is .Some(pos) {
+                    let end = next_char_boundary(buf.bytes, pos)
+                    return apply_vi_operator(op, mut buf, buf.cursor, end)
+                }
+            }
+            return ViKeyResult { handled: true, mutated: false }
+        },
+        .MotionFind(till) => {
+            s.pending = .None
+            if key is .Char(cp) {
+                if vi_find_forward(buf.bytes, buf.cursor, cp, till) is .Some(pos) {
+                    buf.cursor = pos
+                }
+            }
+            return ViKeyResult { handled: true, mutated: false }
+        },
+        .None => (),
+    }
+    match key {
+        .Char('d') => { s.pending = .Operator(.Delete); ViKeyResult { handled: true, mutated: false } },
+        .Char('c') => { s.pending = .Operator(.Change); ViKeyResult { handled: true, mutated: false } },
+        .Char('y') => { s.pending = .Operator(.Yank); ViKeyResult { handled: true, mutated: false } },
+        .Char('f') => { s.pending = .MotionFind(false); ViKeyResult { handled: true, mutated: false } },
+        .Char('t') => { s.pending = .MotionFind(true); ViKeyResult { handled: true, mutated: false } },
+        .Char('W') => {
+            let p = vi_motion_w_end(buf.bytes, buf.cursor, true, false)
+            if p >= buf.bytes.len() && buf.bytes.len() > 0u64 {
+                buf.cursor = prev_char_boundary(buf.bytes, buf.bytes.len())
+            } else {
+                buf.cursor = p
+            }
+            ViKeyResult { handled: true, mutated: false }
+        },
+        .Char('B') => {
+            buf.cursor = vi_motion_b_pos(buf.bytes, buf.cursor, true)
+            ViKeyResult { handled: true, mutated: false }
+        },
+        .Char('e') => {
+            if buf.bytes.len() > 0u64 {
+                buf.cursor = vi_motion_e_end(buf.bytes, buf.cursor, false)
+            }
+            ViKeyResult { handled: true, mutated: false }
+        },
+        .Char('^') => {
+            buf.cursor = vi_motion_caret(buf.bytes)
+            ViKeyResult { handled: true, mutated: false }
+        },
+        _ => ViKeyResult { handled: false, mutated: false },
+    }
+}

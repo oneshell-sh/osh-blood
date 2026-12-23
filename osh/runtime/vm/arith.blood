@@ -189,6 +189,10 @@ priv fn append_arith_named_var(
 ) fails { ArithErr } {
     if name.len() == 1 {
         let b = name.byte_at(0)
+        if b == '$' {
+            out.push_i64(st.core.shell_pid.to_i64())
+            return
+        }
         if b == '?' {
             out.push_i64(st.core.last_status.to_i64())
             return
@@ -285,7 +289,7 @@ priv fn expand_arith_dollar(
         i += 1
         return
     }
-    if nxt == '?' || nxt == '#' || (nxt >= '1' && nxt <= '9') {
+    if nxt == '$' || nxt == '?' || nxt == '#' || (nxt >= '1' && nxt <= '9') {
         let nb = osh.core.ByteStr.empty()
         nb.push_byte(nxt)
         i += 2
@@ -577,172 +581,4 @@ priv fn store_arith_var(mut st: osh.state.ShellState, name: osh.core.ByteStr, v:
     } catch {
         osh.state.VarError { name: n, msg } => fail ArithErr { msg: "${n}: ${msg}" },
     }
-}
-
-priv fn finish_single_arith_assign(
-    name: osh.core.ByteStr,
-    val: i64,
-    mut st: osh.state.ShellState,
-) needs { osh.sys.FdIo } {
-    let b = osh.core.ByteStr.empty()
-    b.push_i64(val)
-    emit_xtrace_assign(name, b, false, st)
-    validate_bash_xtracefd(name, b, st)
-    match try { st.core.scopes.set_var(name.clone(), move b, st.core.options.allexport)? } {
-        .Ok(_) => st.core.last_status = 0u8,
-        .Err(osh.state.VarError { name: n, msg }) => {
-            osh.sys.write_stderr("${diag_line_prefix(st)}${n}: ${msg}\n")
-            if !st.core.options.posix {
-                st.core.last_status = 1u8
-                return
-            }
-            st.core.last_status = 127u8
-            if !st.core.options.interactive { st.core.exit_requested = .Some(127u8) }
-        },
-    }
-}
-
-/// Fast path for `name=$((expr))` with no redirections, subscript, or append.
-/// Returns `true` if handled completely, `false` to fall back to `apply_bash_assign`.
-pub fn apply_single_arith_assign(
-    u: osh.hir.HirUnit,
-    name: osh.core.ByteStr,
-    aid: osh.hir.ArithId,
-    mut st: osh.state.ShellState,
-) -> bool needs { osh.sys.FdIo } {
-    if name.len() >= 6u64 && (is_noassign_var(name) || (name.len() >= 10u64 && name.eq_str("BASH_ARGV0"))) {
-        return false
-    }
-    if st.core.options.restricted && is_restricted_readonly_var(name) {
-        fail_restricted_var(name, mut st)
-        return true
-    }
-    if st.core.scopes.has_nameref && is_nameref_to_elem(name, st) { return false }
-    let val = match try { eval_arith(u, aid, mut st)? } {
-        .Ok(v) => v,
-        .Err(ArithErr { msg }) => {
-            osh.sys.write_stderr(format_arith_err(st, format_arith_node_text(u, aid), msg))
-            if !st.core.options.posix { st.core.last_status = 1u8; return true }
-            st.core.last_status = 127u8
-            if !st.core.options.interactive { st.core.exit_requested = .Some(127u8) }
-            return true
-        },
-    }
-    finish_single_arith_assign(name, val, mut st)
-    true
-}
-
-/// Assignment-only execution fast path avoiding `argv`, `extra_env`, and `SavedFdFrame`.
-pub fn exec_assign_only(
-    u: osh.hir.HirUnit,
-    assigns: Vec<osh.hir.Assign>,
-    redirs: Vec<osh.hir.RedirId>,
-    mut st: osh.state.ShellState,
-) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    if redirs.len() == 0 && assigns.len() == 1 {
-        let a = assigns[0]
-        if a.subscript is .None && a.array_items is .None && !a.is_append && !is_nameref_to_elem(a.name, st) {
-            let wparts = u.words[a.value.idx()].parts
-            if wparts.len() == 1 {
-                if wparts[0] is .Arith(aid) {
-                    if u.ariths[aid.idx()] is .Raw(rr) && (rr.contains_byte('$') || rr.contains_byte('`')) {
-                        if a.name.len() >= 6u64 && (is_noassign_var(a.name) || (a.name.len() >= 10u64 && a.name.eq_str("BASH_ARGV0"))) {
-                            return .None
-                        }
-                        if st.core.options.restricted && is_restricted_readonly_var(a.name) {
-                            fail_restricted_var(a.name, mut st)
-                            return .None
-                        }
-                        match try { eval_arith_io(u, aid, mut st)? } {
-                            .Ok(v) => finish_single_arith_assign(a.name, v, mut st),
-                            .Err(ArithErr { msg }) => {
-                                osh.sys.write_stderr(format_arith_err(st, format_arith_node_text(u, aid), msg))
-                                if !st.core.options.posix { st.core.last_status = 1u8 }
-                                else {
-                                    st.core.last_status = 127u8
-                                    if !st.core.options.interactive { st.core.exit_requested = .Some(127u8) }
-                                }
-                            },
-                        }
-                        return if st.core.exit_requested is .Some(ec) { .Some(.Exit(ec)) } else { .None }
-                    }
-                    if apply_single_arith_assign(u, a.name, aid, mut st) {
-                        return if st.core.exit_requested is .Some(ec) { .Some(.Exit(ec)) } else { .None }
-                    }
-                }
-            }
-        }
-        if !apply_bash_assign(u, a, mut st) {
-            return if st.core.exit_requested is .Some(ec) { .Some(.Exit(ec)) } else { .None }
-        }
-        let has_cs = word_has_cmdsub(u, a.value) || (a.subscript is .Some(sw) && word_has_cmdsub(u, sw))
-        if !has_cs {
-            if a.array_items is .Some(items) {
-                for iw in items { if word_has_cmdsub(u, iw) { has_cs = true; break } }
-            }
-        }
-        if !has_cs { st.core.last_status = 0u8 }
-        return .None
-    }
-    let has_r = redirs.len() > 0
-    let (rok, f2): (bool, Option<SavedFdFrame>) = if has_r {
-        apply_redirs(u, redirs, mut st, .Some(SavedFdFrame.new()))
-    } else {
-        (true, .None)
-    }
-    if !rok {
-        if f2 is .Some(fr) { fr.restore(mut st) }
-        st.core.last_status = 1u8
-        return .None
-    }
-    let has_cmdsub = has_r
-    for a in assigns {
-        if word_has_cmdsub(u, a.value) { has_cmdsub = true }
-        if a.subscript is .Some(sw) && word_has_cmdsub(u, sw) { has_cmdsub = true }
-        if a.array_items is .Some(items) {
-            for iw in items { if word_has_cmdsub(u, iw) { has_cmdsub = true } }
-        }
-        if !apply_bash_assign(u, a, mut st) {
-            if f2 is .Some(fr) { fr.restore(mut st) }
-            return if st.core.exit_requested is .Some(ec) { .Some(.Exit(ec)) } else { .None }
-        }
-    }
-    if !has_cmdsub { st.core.last_status = 0u8 }
-    if f2 is .Some(fr) { fr.restore(mut st) }
-    .None
-}
-
-/// Prints the `select` numbered menu to stderr.
-pub fn select_print_menu(items: Vec<osh.core.ByteStr>) needs { osh.sys.FdIo } {
-    for i in 0..items.len() { osh.sys.write_stderr("${i + 1}) ${items[i].to_str_lossy()}\n") }
-}
-
-/// Reads one reply line for `select` from fd 0; returns `false` on immediate EOF (status 0).
-pub fn select_read_next(
-    var_name: osh.core.ByteStr,
-    items: Vec<osh.core.ByteStr>,
-    mut st: osh.state.ShellState,
-) -> bool needs { osh.sys.FdIo } {
-    if items.len() == 0 { st.core.last_status = 0u8; return false }
-    let ps3 = st.core.scopes.get_str("PS3") ?? osh.core.ByteStr.from_str("#? ")
-    osh.sys.write_stderr(ps3.to_str_lossy())
-    let line = osh.core.ByteStr.empty()
-    let b1: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
-    let got_any = false
-    loop {
-        let n = try { osh.sys.FdIo.read(0, mut b1.slice_mut(0, 1))? } catch { _ => 0u64 }
-        if n == 0 { break }
-        got_any = true
-        let ch = b1.byte(0)
-        if ch == '\n' { break }
-        line.push_byte(ch)
-    }
-    if !got_any { st.core.last_status = 0u8; return false }
-    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("REPLY"), line.clone(), st.core.options.allexport)? } catch { _ => () }
-    let chosen = osh.core.ByteStr.empty()
-    if parse_fast_decimal_i64(line.as_slice()) is .Some(n) {
-        if n >= 1 && n.to_u64() <= items.len() { chosen = items[n.to_u64() - 1].clone() }
-    }
-    let _ = try { st.core.scopes.set_var(var_name.clone(), move chosen, st.core.options.allexport)? } catch { _ => () }
-    true
 }

@@ -194,6 +194,34 @@ priv fn try_rewrite_short_for(
 ) -> Option<u64> fails { ParseError } {
     if !zsh_match_kw(s, i, "for") { return .None }
     let j = zsh_skip_hws(s, i + 3u64)
+    // Short arithmetic `for (( init; cond; step )) body` (`A01grammar #64`).
+    if j + 1u64 < s.len && s[j] == '(' && s[j + 1u64] == '(' {
+        let close = match zsh_find_close_balanced(s, j, '(', ')') {
+            .Some(c) => c,
+            .None => return .None,
+        }
+        let bstart = zsh_skip_hws(s, close + 1u64)
+        if bstart < s.len && s[bstart] == ';' { bstart = zsh_skip_hws(s, bstart + 1u64) }
+        if bstart >= s.len || s[bstart] == '\n' || zsh_match_kw(s, bstart, "do") { return .None }
+        let body_s: u64 = 0u64; let body_e: u64 = 0u64; let next_pos: u64 = 0u64
+        if s[bstart] == '{' {
+            let bc = match zsh_find_close_balanced(s, bstart, '{', '}') {
+                .Some(c) => c,
+                .None => return .None,
+            }
+            body_s = bstart + 1u64; body_e = bc; next_pos = bc + 1u64
+        } else {
+            let be = zsh_scan_inline_cmd_end(s, bstart)
+            if be <= bstart { return .None }
+            body_s = bstart; body_e = be; next_pos = be
+        }
+        out.push_str("for ")
+        out.push_slice(s[j..close + 1u64])
+        out.push_str("; do ")
+        push_lowered_body(s[body_s..body_e], mut st, mut out, depth)?
+        out.push_str("; done")
+        return .Some(next_pos)
+    }
     if j >= s.len || !(zsh_is_ident_start(s[j]) || (s[j] >= '1' && s[j] <= '9')) { return .None }
     let v_end = j + 1u64
     if zsh_is_ident_start(s[j]) {
@@ -392,6 +420,117 @@ priv fn try_rewrite_short_for(
         out.push_str("; done")
         return .Some(be)
     }
+    if s[p] == '\n' {
+        let after = zsh_skip_ws(s, p + 1u64)
+        if zsh_match_kw(s, after, "case") {
+            let ec = match zsh_find_matching_kw(s, after + 4u64, "case", "esac") {
+                .Some(c) => c,
+                .None => return .None,
+            }
+            out.push_str("for "); out.push_slice(var); out.push_str(" in ")
+            out.push_slice(words); out.push_str("; do ")
+            push_lowered_body(s[after..ec], mut st, mut out, depth)?
+            out.push_str("; done")
+            return .Some(ec)
+        }
+        return .None
+    }
     .None
+}
+
+/// Finds the offset right after the matching `end_kw` for a block opened by `open_kw`.
+priv fn zsh_find_matching_kw(s: [u8], start: u64, open_kw: [u8], end_kw: [u8]) -> Option<u64> {
+    let depth: u32 = 1u32
+    let p = start
+    let at_c = true
+    while p < s.len {
+        let ch = s[p]
+        if zsh_is_hws(ch) { p += 1u64; continue }
+        if ch == '\n' || ch == ';' || ch == '&' || ch == '|' || ch == '(' || ch == '{' {
+            at_c = true; p += 1u64; continue
+        }
+        if ch == '#' && at_c {
+            while p < s.len && s[p] != '\n' { p += 1u64 }
+            continue
+        }
+        if ch == '\\' || ch == '\'' || ch == '"' || (ch == '$' && p + 1u64 < s.len && s[p + 1u64] == '\'') {
+            p = zsh_scan_quoted_or_escape(s, p); at_c = false; continue
+        }
+        if at_c && zsh_match_kw(s, p, open_kw) {
+            depth += 1u32; p += open_kw.len; at_c = false; continue
+        }
+        if at_c && zsh_match_kw(s, p, end_kw) {
+            depth -= 1u32
+            if depth == 0u32 { return .Some(p + end_kw.len) }
+            p += end_kw.len; at_c = false; continue
+        }
+        let e = zsh_scan_word_end(s, p)
+        if e == p { p += 1u64; at_c = false } else {
+            at_c = at_c && zsh_is_cmd_reset_kw(s[p..e])
+            p = e
+        }
+    }
+    .None
+}
+
+/// Rewrites Csh-like `foreach var (words) ... end` (`A01grammar #65`).
+priv fn try_rewrite_foreach(
+    s: [u8],
+    i: u64,
+    mut st: ZshState,
+    mut out: osh.core.ByteStr,
+    depth: u32,
+) -> Option<u64> fails { ParseError } {
+    if !zsh_match_kw(s, i, "foreach") { return .None }
+    let j = zsh_skip_hws(s, i + 7u64)
+    if j >= s.len || !zsh_is_ident_start(s[j]) { return .None }
+    let ve = j + 1u64
+    while ve < s.len && zsh_is_ident_char(s[ve]) { ve += 1u64 }
+    let var = s[j..ve]
+    let k = zsh_skip_hws(s, ve)
+    if k >= s.len || s[k] != '(' { return .None }
+    let close = match zsh_find_close_balanced(s, k, '(', ')') {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let words = trim_ascii_ws(s[k + 1u64..close])
+    let ec = match zsh_find_matching_kw(s, close + 1u64, "foreach", "end") {
+        .Some(c) => c,
+        .None => fail parse_err(osh.core.Span.zero(), "expected 'end' to close 'foreach'"),
+    }
+    let body = s[close + 1u64..ec - 3u64]
+    out.push_str("for "); out.push_slice(var); out.push_str(" in ")
+    out.push_slice(words); out.push_str("; do ")
+    push_lowered_body(body, mut st, mut out, depth)?
+    out.push_str("; done")
+    .Some(ec)
+}
+
+/// Rewrites Zsh `case word { ... }` (`A01grammar #70`) into `case word in ... esac`.
+priv fn try_rewrite_case_braces(
+    s: [u8],
+    i: u64,
+    mut st: ZshState,
+    mut out: osh.core.ByteStr,
+    depth: u32,
+) -> Option<u64> fails { ParseError } {
+    if !zsh_match_kw(s, i, "case") { return .None }
+    let j = zsh_skip_hws(s, i + 4u64)
+    if j >= s.len { return .None }
+    let we = zsh_scan_word_end(s, j)
+    if we <= j { return .None }
+    let subj = s[j..we]
+    let k = zsh_skip_ws(s, we)
+    if k >= s.len || s[k] != '{' || osh.core.bytes_eq(subj, "in") { return .None }
+    let close = match zsh_find_close_balanced(s, k, '{', '}') {
+        .Some(c) => c,
+        .None => fail parse_err(osh.core.Span.zero(), "expected '}' to close 'case'"),
+    }
+    out.push_str("case "); out.push_slice(subj); out.push_str(" in\n")
+    let inner = osh.core.ByteStr.empty()
+    rewrite_zsh_into(s[k + 1u64..close], mut st, mut inner, depth + 1u32)?
+    out.push_slice(inner.as_slice())
+    out.push_str("\nesac")
+    .Some(close + 1u64)
 }
 

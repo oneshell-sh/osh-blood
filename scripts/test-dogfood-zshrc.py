@@ -469,6 +469,160 @@ def print_startup_compare(shell_path: str, home: str, timeout: float) -> None:
     print(f"startup_compare_rc: osh_rc={osh_rc_s} zsh_rc={zsh_rc_s}")
 
 
+def count_zombie_children(parent_pid: int) -> int:
+    if not os.path.isdir("/proc"):
+        return -1
+    zombies = 0
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "r", encoding="utf-8") as f:
+                data = f.read()
+            rest = data.rsplit(")", 1)[1].split()
+            if int(rest[1]) == parent_pid and rest[0] == "Z":
+                zombies += 1
+        except (OSError, ValueError, IndexError):
+            continue
+    return zombies
+
+
+def _drain_until(master_fd: int, marker: bytes, timeout: float) -> bytes:
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while marker not in buf:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"timeout waiting for {marker!r}")
+        rlist, _, _ = select.select([master_fd], [], [], min(rem, 0.2))
+        if rlist:
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+    return bytes(buf)
+
+
+def _wait_nonempty_file(path: str, timeout: float) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read().strip()
+            if content:
+                return content
+        time.sleep(0.01)
+    raise TimeoutError(f"timeout waiting for {os.path.basename(path)}")
+
+
+def probe_tpgid_handover(
+    bin_path: str, home: str, timeout: float, probe_path: str, tmpdir: str, tag: str
+) -> str:
+    info_path = os.path.join(tmpdir, f"{tag}.info")
+    go_path = os.path.join(tmpdir, f"{tag}.go")
+    mfd, sfd = pty.openpty()
+    proc = None
+    try:
+        def preexec() -> None:
+            os.setsid()
+            fcntl.ioctl(sfd, termios.TIOCSCTTY, 0)
+
+        proc = subprocess.Popen(
+            [bin_path, "-f", "-i"],
+            env=make_env(bin_path, home),
+            stdin=sfd,
+            stdout=sfd,
+            stderr=sfd,
+            close_fds=True,
+            preexec_fn=preexec,
+        )
+        os.close(sfd)
+        sfd = -1
+        shell_pid = proc.pid
+
+        os.write(mfd, b'echo READY"_"INIT\n')
+        _drain_until(mfd, b"READY_INIT", timeout)
+        idle_ok = read_tpgid(shell_pid) == shell_pid
+
+        cmd = f'python3 {probe_path} {info_path} {go_path}; echo DONE"_{tag}"\n'
+        os.write(mfd, cmd.encode("ascii"))
+        fg_pid_s, fg_pgrp_s, fg_tc_s = _wait_nonempty_file(info_path, timeout).split()
+        fg_pgrp, fg_tc = int(fg_pgrp_s), int(fg_tc_s)
+        _ = int(fg_pid_s)
+        live_tpgid = read_tpgid(shell_pid)
+        handover_ok = fg_pgrp != shell_pid and live_tpgid == fg_pgrp and fg_tc == fg_pgrp
+
+        with open(go_path, "w", encoding="utf-8") as f:
+            f.write("go\n")
+        _drain_until(mfd, f"DONE_{tag}".encode("ascii"), timeout)
+
+        reclaimed_tpgid = read_tpgid(shell_pid)
+        reclaim_deadline = time.monotonic() + 0.5
+        while reclaimed_tpgid != shell_pid and time.monotonic() < reclaim_deadline:
+            time.sleep(0.01)
+            reclaimed_tpgid = read_tpgid(shell_pid)
+        reclaim_ok = reclaimed_tpgid == shell_pid
+        zombies = count_zombie_children(shell_pid)
+
+        os.write(mfd, b"exit\n")
+        proc.wait(timeout=min(timeout, 3.0))
+        ok = idle_ok and handover_ok and reclaim_ok and zombies == 0
+        status = "ok" if ok else "fail"
+        return (
+            f"{status}(idle={idle_ok},handover={handover_ok},"
+            f"reclaim={reclaim_ok},zombies={zombies})"
+        )
+    except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired) as exc:
+        return f"err({type(exc).__name__})"
+    finally:
+        if sfd >= 0:
+            try:
+                os.close(sfd)
+            except OSError:
+                pass
+        try:
+            os.close(mfd)
+        except OSError:
+            pass
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+
+
+def check_tpgid_compare(shell_path: str, home: str, timeout: float) -> None:
+    if not os.path.exists("/proc/self/stat"):
+        print("tpgid_compare: skipped (no /proc)")
+        return
+    zdir, zbin = make_zsh_symlink(shell_path)
+    tmpdir = tempfile.mkdtemp(prefix="osh_dogfood_tpgid_")
+    probe_path = os.path.join(tmpdir, "probe.py")
+    try:
+        with open(probe_path, "w", encoding="utf-8") as f:
+            f.write(
+                "import os, sys, time\n"
+                "info_path, go_path = sys.argv[1], sys.argv[2]\n"
+                "with open(info_path, 'w', encoding='utf-8') as out:\n"
+                "    out.write(f'{os.getpid()} {os.getpgrp()} {os.tcgetpgrp(0)}\\n')\n"
+                "deadline = time.monotonic() + 5.0\n"
+                "while not os.path.exists(go_path) and time.monotonic() < deadline:\n"
+                "    time.sleep(0.01)\n"
+            )
+        osh_res = probe_tpgid_handover(zbin, home, timeout, probe_path, tmpdir, "osh")
+        if os.path.exists("/usr/bin/zsh"):
+            zsh_res = probe_tpgid_handover(
+                "/usr/bin/zsh", home, timeout, probe_path, tmpdir, "zsh"
+            )
+        else:
+            zsh_res = "n/a"
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        shutil.rmtree(zdir, ignore_errors=True)
+    print(f"tpgid_compare: osh={osh_res} zsh={zsh_res}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--shell", default="./osh-blood-release")
@@ -503,6 +657,7 @@ def main() -> int:
     check_interactive_pty(shell_path, home, args.timeout, no_rcs=True)
     check_interactive_pty(shell_path, home, args.timeout, no_rcs=False)
     print_startup_compare(shell_path, home, args.timeout)
+    check_tpgid_compare(shell_path, home, args.timeout)
     if args.require_all_clean and (
         total_count == 0
         or clean_count != total_count
