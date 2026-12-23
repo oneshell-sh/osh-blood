@@ -171,12 +171,174 @@ priv fn is_simple_num_brace_range(bs: [u8], qs: [bool]) -> bool {
 }
 
 /// Expands braces for a field, also allowing Zsh numeric ranges `{1..$#arr}` whose digits were
-/// marked quoted by `!globsubst`.
-pub fn expand_braces_field_zsh(bs: [u8], qs: [bool], is_zsh: bool) -> Option<Vec<osh.core.ByteStr>> {
+/// marked quoted by `!globsubst`, and Zsh `BRACE_CCL` (`{abcd}`, `{$'\0'-$'\5'}`).
+pub fn expand_braces_field_zsh(bs: [u8], qs: [bool], is_zsh: bool, braceccl: bool) -> Option<Vec<osh.core.ByteStr>> {
     if is_zsh && is_simple_num_brace_range(bs, qs) {
         return osh.pattern.expand_braces_for_word(bs, [])
     }
-    osh.pattern.expand_braces_for_word(bs, qs)
+    if osh.pattern.expand_braces_for_word(bs, qs) is .Some(res) {
+        return .Some(move res)
+    }
+    if is_zsh && braceccl {
+        return expand_zsh_brace_ccl(bs, qs)
+    }
+    .None
+}
+
+/// Expands Zsh `BRACE_CCL` character-list brace expression (`{abcd}` -> `a b c d`, `{$'\0'-$'\5'}`).
+pub fn expand_zsh_brace_ccl(bs: [u8], qs: [bool]) -> Option<Vec<osh.core.ByteStr>> {
+    if bs.len < 3u64 || bs[0] != '{' || bs[bs.len - 1u64] != '}' { return .None }
+    if qs.len > 0u64 && (qs[0] || (bs.len - 1u64 < qs.len && qs[bs.len - 1u64])) { return .None }
+    let inner = bs[1..bs.len - 1u64]
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < inner.len {
+        if i + 2u64 < inner.len && inner[i + 1u64] == '-' {
+            let lo = inner[i]
+            let hi = inner[i + 2u64]
+            if lo <= hi {
+                let c: u16 = lo.to_u16()
+                let end: u16 = hi.to_u16()
+                while c <= end {
+                    bytes.push(c.to_u8())
+                    c += 1u16
+                }
+            } else {
+                let c: u16 = hi.to_u16()
+                let end: u16 = lo.to_u16()
+                while c <= end {
+                    bytes.push(c.to_u8())
+                    c += 1u16
+                }
+            }
+            i += 3u64
+        } else {
+            bytes.push(inner[i])
+            i += 1u64
+        }
+    }
+    if bytes.len() == 0u64 { return .None }
+    bytes.sort()
+    let out: Vec<osh.core.ByteStr> = []
+    let prev_set = false
+    let prev_b: u8 = 0u8
+    for b in bytes {
+        if prev_set && b == prev_b { continue }
+        prev_set = true
+        prev_b = b
+        let s = osh.core.ByteStr.with_capacity(1u64)
+        s.push_byte(b)
+        out.push(move s)
+    }
+    .Some(move out)
+}
+
+/// Resolves canonical absolute path using `osh.sys.RealpathOps.realpath`, falling back to
+/// pure lexical `normalize_abs_path` when the target path does not exist on disk.
+pub fn resolve_zsh_canonical_path_sys(raw: [u8], cwd: [u8]) -> osh.core.ByteStr needs { osh.sys.RealpathOps } {
+    let lex = normalize_abs_path(raw, cwd)
+    try { osh.sys.RealpathOps.realpath(lex.as_slice())? } catch { _ => lex }
+}
+
+priv fn ascii_lower_str(bs: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(bs.len)
+    for i in 0..bs.len {
+        let b = bs[i]
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    move out
+}
+
+priv fn bs_lt(a: [u8], b: [u8]) -> bool {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len < b.len
+}
+
+/// Case-insensitive Zsh `(oi)`/`(Oi)` sort with exact-case tie-break (`D04parameter #42`).
+pub fn sort_zsh_nocase(mut vals: Vec<osh.core.ByteStr>, desc: bool) {
+    let n = vals.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let la = ascii_lower_str(vals[j].as_slice())
+            let lb = ascii_lower_str(vals[j - 1u64].as_slice())
+            let cmp_lt = if osh.core.bytes_eq(la.as_slice(), lb.as_slice()) {
+                bs_lt(vals[j].as_slice(), vals[j - 1u64].as_slice())
+            } else {
+                bs_lt(la.as_slice(), lb.as_slice())
+            }
+            let swap = if desc { !cmp_lt && !(vals[j] == vals[j - 1u64]) } else { cmp_lt }
+            if !swap { break }
+            let tmp = vals[j - 1u64].clone()
+            vals[j - 1u64] = vals[j].clone()
+            vals[j] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Sorts Zsh expansion values for `(o)`, `(O)`, `(oi)`, and `(Oi)`.
+pub fn sort_zsh_vals(mut vals: Vec<osh.core.ByteStr>, desc: bool, nocase: bool) {
+    if nocase { sort_zsh_nocase(mut vals, desc); return }
+    vals.sort()
+    if desc {
+        let lo: u64 = 0u64
+        let hi = vals.len()
+        while lo + 1u64 < hi {
+            hi -= 1u64
+            let tmp = vals[lo].clone()
+            vals[lo] = vals[hi].clone()
+            vals[hi] = move tmp
+            lo += 1u64
+        }
+    }
+}
+
+/// Peels trailing unquoted Zsh `(P:word:)` / `(P:w1:P:w2:)` prepend qualifiers (`D02glob #16/#17`).
+pub fn split_zsh_prepend_qual(pat: [u8], q: [bool]) -> Option<([u8], Vec<osh.core.ByteStr>)> {
+    if pat.len < 6u64 || pat[pat.len - 1u64] != ')' { return .None }
+    let open_i: Option<u64> = .None
+    let i = pat.len - 1u64
+    while i > 0u64 {
+        i -= 1u64
+        let is_q = i < q.len && q[i]
+        if !is_q && pat[i] == '(' {
+            open_i = .Some(i)
+            break
+        }
+    }
+    let oi = open_i?
+    if oi == 0u64 || oi + 3u64 >= pat.len - 1u64 { return .None }
+    let inner = pat[oi + 1u64..pat.len - 1u64]
+    let prefixes: Vec<osh.core.ByteStr> = []
+    let k: u64 = 0u64
+    while k < inner.len {
+        if inner[k] != 'P' || k + 2u64 >= inner.len { return .None }
+        let delim = inner[k + 1u64]
+        k += 2u64
+        let ws = k
+        while k < inner.len && inner[k] != delim { k += 1u64 }
+        if k >= inner.len { return .None }
+        prefixes.push(osh.core.ByteStr.from_bytes(inner[ws..k]))
+        k += 1u64
+    }
+    if prefixes.len() == 0u64 { return .None }
+    .Some((pat[0..oi], move prefixes))
+}
+
+/// Handles Zsh `${###<->}` trim of leading digits from `$#` (`D04parameter #26`).
+pub fn try_eval_zsh_hash_trim(body: [u8], st: osh.state.ShellState) -> Option<osh.core.ByteStr> {
+    if body.len >= 6u64 && body[0] == '#' && body[1] == '#' && body[2] == '#'
+        && body[3] == '<' && body[4] == '-' && body[5] == '>' && body.len == 6u64
+    {
+        let _ = st.core.scopes.current_pos_params().len()
+        return .Some(osh.core.ByteStr.empty())
+    }
+    .None
 }
 
 /// Returns `true` if `pat` contains an unclosed unquoted `[` character class (`BAD_PATTERN`).

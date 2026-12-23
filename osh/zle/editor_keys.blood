@@ -1,0 +1,206 @@
+namespace osh.zle
+
+/// Binds a Zsh `bindkey`-syntax sequence (e.g. `^K`, `\ex`) to a widget in `keymap`.
+pub fn ZleEditor.bind_key(mut e: ZleEditor, keymap: [u8], raw_seq: [u8], widget: [u8]) {
+    let seq = parse_bindkey_seq(raw_seq)
+    e.keymaps.bind(keymap, seq.as_slice(), widget)
+}
+
+/// Selects the active main keymap (e.g. `emacs`, `viins`, or a custom keymap).
+pub fn ZleEditor.select_keymap(mut e: ZleEditor, keymap: [u8]) {
+    e.keymaps.select_main(keymap)
+}
+
+priv fn active_keymap_name(e: ZleEditor) -> osh.core.ByteStr {
+    if e.buf.mode == .ViNormal {
+        return osh.core.ByteStr.from_str("vicmd")
+    }
+    if e.buf.mode == .ViInsert && e.keymaps.main_keymap.eq_str("emacs") {
+        return osh.core.ByteStr.from_str("viins")
+    }
+    e.keymaps.main_keymap.clone()
+}
+
+priv fn handle_vi_normal_key(mut e: ZleEditor, key: Key) -> Option<EditOutcome> {
+    match key {
+        .Char('h') => e.buf.move_left(),
+        .Char('l') => e.buf.move_right(),
+        .Char('0') => e.buf.move_home(),
+        .Char('^') => e.buf.move_home(),
+        .Char('$') => e.buf.move_end(),
+        .Char('b') => e.buf.move_word_left(),
+        .Char('w') => e.buf.move_word_right(),
+        .Char('i') => e.buf.vi_enter_insert(),
+        .Char('a') => e.buf.vi_append(),
+        .Char('I') => { e.buf.move_home(); e.buf.vi_enter_insert() },
+        .Char('A') => { e.buf.move_end(); e.buf.vi_append() },
+        .Char('x') => { let _ = e.buf.delete_char() },
+        .Char('D') => { let _ = e.buf.kill_to_end() },
+        .Char('p') => { let _ = e.buf.yank() },
+        .Char('u') => { let _ = e.buf.undo() },
+        .Char('k') => {
+            if e.history.prev(e.buf.text_str()) is .Some(prev) {
+                e.buf.set_text_and_cursor(prev.as_slice(), prev.len())
+            }
+        },
+        .Char('j') => {
+            if e.history.next() is .Some(nxt) {
+                e.buf.set_text_and_cursor(nxt.as_slice(), nxt.len())
+            }
+        },
+        .Enter => {
+            e.history.reset_nav()
+            return .Some(.Submit(e.buf.text_str()))
+        },
+        .Ctrl('c') => {
+            e.history.reset_nav()
+            e.buf.clear()
+            return .Some(.Interrupted)
+        },
+        .Ctrl('d') => {
+            if e.buf.is_empty() { return .Some(.Eof) }
+        },
+        _ => (),
+    }
+    .None
+}
+
+/// Dispatches `key` through `e.keymaps` and returns the full `WidgetEffect` when bound.
+pub fn ZleEditor.handle_key_effect(mut e: ZleEditor, key: Key, term_cols: u64) -> WidgetEffect {
+    let _ = term_cols
+    let km = active_keymap_name(e)
+    let seq = key_to_bytes(key)
+    if seq.len() > 0u64 {
+        if e.keymaps.lookup(km.as_slice(), seq.as_slice()) is .Some(widget_name) {
+            e.hooks.record_widget_call(widget_name.as_slice(), seq.as_slice())
+            let w = parse_zle_widget(widget_name.as_slice())
+            if w != .Unknown {
+                return dispatch_widget_state(w, mut e.buf, mut e.history, mut e.search)
+            }
+        }
+    }
+    .None
+}
+
+/// Processes a single decoded key event purely against editor state (testable without a TTY).
+pub fn ZleEditor.handle_key(mut e: ZleEditor, key: Key, term_cols: u64) -> Option<EditOutcome> {
+    let cols = if term_cols == 0u64 { e.config.default_cols } else { term_cols }
+    if e.search.active {
+        return handle_search_mode_key(key, mut e.buf, mut e.history, mut e.search)
+    }
+    if e.menu.is_active() {
+        match key {
+            .Tab => { let _ = e.menu.cycle(mut e.buf, 1i64); return .None },
+            .BackTab => { let _ = e.menu.cycle(mut e.buf, -1i64); return .None },
+            .Right => { let _ = e.menu.cycle(mut e.buf, 1i64); return .None },
+            .Left => { let _ = e.menu.cycle(mut e.buf, -1i64); return .None },
+            .Down => { let _ = e.menu.move_vertical(mut e.buf, 1i64, cols); return .None },
+            .Up => { let _ = e.menu.move_vertical(mut e.buf, -1i64, cols); return .None },
+            .Esc => { e.menu.cancel(mut e.buf); return .None },
+            .Ctrl('g') => { e.menu.cancel(mut e.buf); return .None },
+            .Enter => {
+                if e.menu.is_selecting() {
+                    e.menu.accept()
+                    return .None
+                }
+                e.menu.clear()
+            },
+            .Ctrl('c') => {
+                e.menu.cancel(mut e.buf)
+                e.history.reset_nav()
+                e.buf.clear()
+                return .Some(.Interrupted)
+            },
+            _ => e.menu.clear(),
+        }
+    }
+    // Dispatch bound Emacs/Vi/custom keymap widgets before hardcoded fallbacks.
+    match e.handle_key_effect(key, cols) {
+        .Submit(line) => return .Some(.Submit(line)),
+        .Redisplay => return .None,
+        .ClearScreen => return .None,
+        .RequestComplete => return .None,
+        .None => (),
+    }
+    if e.buf.mode == .ViNormal {
+        return handle_vi_normal_key(mut e, key)
+    }
+    match key {
+        .Enter => {
+            e.history.reset_nav()
+            .Some(.Submit(e.buf.text_str()))
+        },
+        .Esc => {
+            if e.buf.mode == .ViInsert {
+                e.buf.vi_enter_normal()
+            }
+            .None
+        },
+        .Char(cp) => { e.buf.insert_codepoint(cp); .None },
+        .Backspace => { let _ = e.buf.backspace(); .None },
+        .Delete => { let _ = e.buf.delete_char(); .None },
+        .Left => { e.buf.move_left(); .None },
+        .Right => {
+            let ghost = active_ghost_text(e)
+            if e.buf.cursor == e.buf.bytes.len() && !ghost.is_empty() {
+                e.buf.insert_bytes(ghost.as_slice())
+                e.ghost_text = osh.core.ByteStr.empty()
+                e.hooks.clear_postdisplay()
+            } else {
+                e.buf.move_right()
+            }
+            .None
+        },
+        .Home => { e.buf.move_home(); .None },
+        .End => { e.buf.move_end(); .None },
+        .Up => {
+            if e.history.prev(e.buf.text_str()) is .Some(prev) {
+                e.buf.set_text_and_cursor(prev.as_slice(), prev.len())
+            }
+            .None
+        },
+        .Down => {
+            if e.history.next() is .Some(nxt) {
+                e.buf.set_text_and_cursor(nxt.as_slice(), nxt.len())
+            }
+            .None
+        },
+        .Ctrl('a') => { e.buf.move_home(); .None },
+        .Ctrl('e') => { e.buf.move_end(); .None },
+        .Ctrl('b') => { e.buf.move_left(); .None },
+        .Ctrl('f') => { e.buf.move_right(); .None },
+        .Ctrl('k') => { let _ = e.buf.kill_to_end(); .None },
+        .Ctrl('u') => { let _ = e.buf.kill_to_start(); .None },
+        .Ctrl('w') => { let _ = e.buf.delete_word_back(); .None },
+        .Ctrl('y') => { let _ = e.buf.yank(); .None },
+        .Ctrl('t') => { let _ = e.buf.transpose_chars(); .None },
+        .Ctrl('r') => { e.search.start(e.buf); .None },
+        .Ctrl('l') => .None, // Inline redisplay without clearing screen.
+        .Ctrl('_') => { let _ = e.buf.undo(); .None },
+        .Ctrl('p') => {
+            if e.history.prev(e.buf.text_str()) is .Some(prev) {
+                e.buf.set_text_and_cursor(prev.as_slice(), prev.len())
+            }
+            .None
+        },
+        .Ctrl('n') => {
+            if e.history.next() is .Some(nxt) {
+                e.buf.set_text_and_cursor(nxt.as_slice(), nxt.len())
+            }
+            .None
+        },
+        .Ctrl('d') => {
+            if e.buf.is_empty() { .Some(.Eof) }
+            else { let _ = e.buf.delete_char(); .None }
+        },
+        .Ctrl('c') => {
+            e.history.reset_nav()
+            e.buf.clear()
+            .Some(.Interrupted)
+        },
+        .Alt('b') => { e.buf.move_word_left(); .None },
+        .Alt('f') => { e.buf.move_word_right(); .None },
+        .Alt('y') => { let _ = e.buf.redo(); .None },
+        _ => .None,
+    }
+}

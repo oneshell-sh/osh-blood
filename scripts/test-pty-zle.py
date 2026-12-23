@@ -68,7 +68,7 @@ def wait_for_bytes(fd: int, needle: bytes, timeout: float = 2.0) -> bytes:
     return bytes(buf)
 
 
-def run_pty_zle_check(shell_path: str, mode: str) -> tuple[bool, str]:
+def run_pty_zle_check(shell_path: str, mode: str, expect_ghost: bool = False) -> tuple[bool, str]:
     with tempfile.TemporaryDirectory(prefix="osh-pty-zle-") as tmpdir:
         for name in ("alpha_one", "alpha_two", "beta_item"):
             with open(os.path.join(tmpdir, name), "w", encoding="utf-8") as fh:
@@ -156,9 +156,16 @@ def run_pty_zle_check(shell_path: str, mode: str) -> tuple[bool, str]:
             os.write(master, b"echo ghost_demo\r")
             out5a = wait_for_bytes(master, b"ghost_demo", timeout=2.0)
             transcript.extend(out5a)
-            os.write(master, b"echo gh\x1b[C\r")
+            os.write(master, b"echo gh")
+            out5g = read_until_quiet(master, timeout=0.6, quiet=0.15)
+            transcript.extend(out5g)
+            if expect_ghost and b"\x1b[90m" not in out5g:
+                return False, f"expected dim ANSI ghost text ESC[90m after history prefix: got {out5g!r}"
+            os.write(master, b"\x1b[C\r")
             out5b = read_until_quiet(master, timeout=0.6, quiet=0.15)
             transcript.extend(out5b)
+            if expect_ghost and b"ghost_demo" not in out5b:
+                return False, f"Right arrow did not accept ghost suggestion: got {out5b!r}"
 
             # 6. Clean exit
             os.write(master, b"exit\r")
@@ -189,11 +196,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shell", default="./osh-blood-release")
     ap.add_argument("--mode", default="zsh")
+    ap.add_argument("--expect-ghost", action="store_true")
     args = ap.parse_args()
     if not os.path.exists(args.shell):
         print(f"SKIP: shell binary not found: {args.shell}")
         return 1
-    ok, msg = run_pty_zle_check(args.shell, args.mode)
+    ok, msg = run_pty_zle_check(args.shell, args.mode, expect_ghost=args.expect_ghost)
     tag = "PASS" if ok else "FAIL"
     print(f"{tag} [pty-zle {args.mode}]: {msg}")
     return 0 if ok else 1

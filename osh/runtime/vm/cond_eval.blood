@@ -504,3 +504,80 @@ pub fn pre_eval_zsh_arith_flags(raw: [u8], st: osh.state.ShellState) -> osh.core
     move out
 }
 
+/// Evaluates `<<< word` here-string redirection onto `target_fd`.
+pub fn apply_here_string(target_fd: i32, text: osh.core.ByteStr) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let payload = text.clone()
+    payload.push_byte('\n')
+    write_fd_bytes(target_fd, payload.as_slice(), "herestring")
+}
+
+/// Evaluates `<(cmd)` / `>(cmd)` process substitution, returning `/dev/fd/<N>`.
+pub fn expand_proc_subst(
+    is_write: bool,
+    cmd: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let p = try { osh.sys.FdIo.pipe(false)? } catch { _ => return .None }
+    let pid = try { osh.sys.ProcessOps.fork()? } catch {
+        _ => {
+            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+            return .None
+        },
+    }
+    if pid == 0 {
+        if is_write {
+            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+            let _ = try { osh.sys.FdIo.dup2(p.read_fd, 0)? } catch { _ => () }
+            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+        } else {
+            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+            let _ = try { osh.sys.FdIo.dup2(p.write_fd, 1)? } catch { _ => () }
+            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+        }
+        st.core.subshell_depth += 1
+        let rc = eval_script(mut st, cmd)
+        osh.sys.ProcessOps.exit_raw(rc.to_i32())
+    }
+    let keep_fd = if is_write {
+        let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+        p.write_fd
+    } else {
+        let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+        p.read_fd
+    }
+    st.core.last_bg_pid = pid
+    st.session.bg_pids.push(pid)
+    st.session.procsub_fds.push(keep_fd)
+    let path = osh.core.ByteStr.from_str("/dev/fd/")
+    path.push_i64(keep_fd.to_i64())
+    .Some(move path)
+}
+
+/// Handles Zsh negative indexed-array write subscripts off the start of the array
+/// (`array[-7]=42` prepends without gaps, matching `A06assign #15/#16`).
+pub fn apply_zsh_neg_offstart(
+    name: osh.core.ByteStr,
+    raw_idx: i64,
+    move rhs: osh.core.ByteStr,
+    is_int: bool,
+    mut st: osh.state.ShellState,
+) -> bool {
+    if !(st.core.options.dialect is .Zsh) || st.session.zsh.get_opt("ksharrays") || raw_idx >= 0i64 {
+        return false
+    }
+    let len: i64 = 0i64
+    for k in st.core.scopes.array_keys(name) {
+        if (try { std.num.parse_i64(k.to_str_lossy())? }).ok() is .Some(kv) && kv + 1i64 > len { len = kv + 1i64 }
+    }
+    if len + raw_idx >= 0i64 { return false }
+    let fv = if is_int { int_to_bytestr(eval_cond_int(rhs.as_slice(), mut st)) } else { move rhs }
+    let items: Vec<osh.core.ByteStr> = [move fv]
+    for i in 0i64..len {
+        items.push(st.core.scopes.get_indexed_elem(name, i) ?? osh.core.ByteStr.empty())
+    }
+    let _ = try { st.core.scopes.set_indexed_array(name.clone(), items, false, false)? } catch { _ => return false }
+    sync_zsh_tied_var(name, mut st)
+    true
+}
+

@@ -1315,3 +1315,85 @@ int32_t osh_sys_realpath(
     free(resolved);
     return 0;
 }
+
+int32_t osh_sys_mkdir(const uint8_t *path, uint64_t len, uint32_t mode) {
+    char *cpath = dup_cstr(path, len);
+    if (cpath == NULL) return len > 0 ? EINVAL : ENOENT;
+    int rc = mkdir(cpath, (mode_t)mode);
+    int err = (rc < 0) ? errno : 0;
+    free(cpath);
+    return err;
+}
+
+int32_t osh_sys_rmdir(const uint8_t *path, uint64_t len) {
+    char *cpath = dup_cstr(path, len);
+    if (cpath == NULL) return EINVAL;
+    int rc = rmdir(cpath);
+    int err = (rc < 0) ? errno : 0;
+    free(cpath);
+    return err;
+}
+
+int32_t osh_sys_chmod(const uint8_t *path, uint64_t len, uint32_t mode) {
+    char *cpath = dup_cstr(path, len);
+    if (cpath == NULL) return EINVAL;
+    int rc = chmod(cpath, (mode_t)mode);
+    int err = (rc < 0) ? errno : 0;
+    free(cpath);
+    return err;
+}
+
+int32_t osh_sys_symlink(
+    const uint8_t *target, uint64_t target_len,
+    const uint8_t *link_path, uint64_t link_len
+) {
+    char *ctarget = dup_cstr(target, target_len);
+    if (ctarget == NULL) return EINVAL;
+    char *clink = dup_cstr(link_path, link_len);
+    if (clink == NULL) {
+        free(ctarget);
+        return EINVAL;
+    }
+    int rc = symlink(ctarget, clink);
+    int err = (rc < 0) ? errno : 0;
+    free(clink);
+    free(ctarget);
+    return err;
+}
+
+int32_t osh_sys_readlink(
+    const uint8_t *path, uint64_t len,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len == NULL) return EINVAL;
+    *out_len = 0;
+    if (out_buf == NULL || out_cap == 0) return ERANGE;
+    char *cpath = dup_cstr(path, len);
+    if (cpath == NULL) return EINVAL;
+    ssize_t n = readlink(cpath, (char *)out_buf, (size_t)out_cap);
+    int err = (n < 0) ? errno : 0;
+    free(cpath);
+    if (n < 0) return err;
+    if ((uint64_t)n >= out_cap) return ERANGE;
+    *out_len = (uint64_t)n;
+    return 0;
+}
+
+int32_t osh_sys_link(
+    const uint8_t *old_path, uint64_t old_len,
+    const uint8_t *new_path, uint64_t new_len
+) {
+    char *cold = dup_cstr(old_path, old_len);
+    if (cold == NULL) return EINVAL;
+    char *cnew = dup_cstr(new_path, new_len);
+    if (cnew == NULL) {
+        free(cold);
+        return EINVAL;
+    }
+    int rc = link(cold, cnew);
+    int err = (rc < 0) ? errno : 0;
+    free(cnew);
+    free(cold);
+    return err;
+}
