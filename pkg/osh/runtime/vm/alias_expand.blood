@@ -1,0 +1,503 @@
+namespace osh.vm
+
+priv struct HeredocSpec {
+    delim: osh.core.ByteStr
+    strip_tabs: bool
+}
+
+priv fn is_word_break(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        || b == ';' || b == '&' || b == '|'
+        || b == '(' || b == ')' || b == '<' || b == '>'
+}
+
+priv fn is_reserved_cmd_prefix(w: [u8]) -> bool {
+    osh.core.bytes_eq(w, "{")
+        || osh.core.bytes_eq(w, "!")
+        || osh.core.bytes_eq(w, "then")
+        || osh.core.bytes_eq(w, "do")
+        || osh.core.bytes_eq(w, "else")
+        || osh.core.bytes_eq(w, "elif")
+        || osh.core.bytes_eq(w, "if")
+        || osh.core.bytes_eq(w, "while")
+        || osh.core.bytes_eq(w, "until")
+}
+
+priv fn is_assignment_word(w: [u8]) -> bool {
+    if w.len == 0 || !osh.core.is_name_start(w[0]) { return false }
+    let i: u64 = 1
+    while i < w.len && osh.core.is_name_cont(w[i]) { i += 1 }
+    if i < w.len && w[i] == '=' { return true }
+    if i + 1 < w.len && w[i] == '+' && w[i + 1] == '=' { return true }
+    if i < w.len && w[i] == '[' {
+        while i < w.len && w[i] != ']' { i += 1 }
+        if i + 1 < w.len && w[i] == ']' {
+            if w[i + 1] == '=' { return true }
+            if i + 2 < w.len && w[i + 1] == '+' && w[i + 2] == '=' { return true }
+        }
+    }
+    false
+}
+
+priv fn is_all_digits(w: [u8]) -> bool {
+    if w.len == 0 { return false }
+    for b in w {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn ends_with_blank(s: [u8]) -> bool {
+    if s.len == 0 { return false }
+    let last = s[s.len - 1]
+    last == ' ' || last == '\t'
+}
+
+priv fn copy_single_quoted(src: [u8], start: u64, mut out: osh.core.ByteStr) -> u64 {
+    let n = src.len
+    let i = start
+    out.push_byte('\'')
+    i += 1
+    while i < n {
+        let b = src[i]
+        out.push_byte(b)
+        i += 1
+        if b == '\'' { break }
+    }
+    i
+}
+
+priv fn copy_ansi_c_quoted(src: [u8], start: u64, mut out: osh.core.ByteStr) -> u64 {
+    let n = src.len
+    let i = start
+    out.push_byte('$')
+    out.push_byte('\'')
+    i += 2
+    while i < n {
+        let b = src[i]
+        out.push_byte(b)
+        i += 1
+        if b == '\\' && i < n {
+            out.push_byte(src[i])
+            i += 1
+        } else if b == '\'' {
+            break
+        }
+    }
+    i
+}
+
+priv fn copy_double_quoted(src: [u8], start: u64, mut out: osh.core.ByteStr) -> u64 {
+    let n = src.len
+    let i = start
+    out.push_byte('"')
+    i += 1
+    while i < n {
+        let b = src[i]
+        out.push_byte(b)
+        i += 1
+        if b == '\\' && i < n {
+            out.push_byte(src[i])
+            i += 1
+        } else if b == '"' {
+            break
+        }
+    }
+    i
+}
+
+priv fn copy_arith_subst(src: [u8], start: u64, mut out: osh.core.ByteStr) -> u64 {
+    let n = src.len
+    let i = start
+    out.push_str("$((")
+    i += 3
+    let depth: u64 = 2
+    while i < n && depth > 0 {
+        let b = src[i]
+        if b == '\'' {
+            i = copy_single_quoted(src, i, mut out)
+        } else if b == '"' {
+            i = copy_double_quoted(src, i, mut out)
+        } else if b == '\\' && i + 1 < n {
+            out.push_byte(b)
+            out.push_byte(src[i + 1])
+            i += 2
+        } else if b == '(' {
+            depth += 1
+            out.push_byte(b)
+            i += 1
+        } else if b == ')' {
+            depth -= 1
+            out.push_byte(b)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn copy_word_verbatim(src: [u8], start: u64, mut out: osh.core.ByteStr) -> u64 {
+    let n = src.len
+    let i = start
+    while i < n && !is_word_break(src[i]) {
+        let b = src[i]
+        if b == '\'' {
+            i = copy_single_quoted(src, i, mut out)
+        } else if b == '$' && i + 1 < n && src[i + 1] == '\'' {
+            i = copy_ansi_c_quoted(src, i, mut out)
+        } else if b == '$' && i + 2 < n && src[i + 1] == '(' && src[i + 2] == '(' {
+            i = copy_arith_subst(src, i, mut out)
+        } else if b == '"' {
+            i = copy_double_quoted(src, i, mut out)
+        } else if b == '\\' && i + 1 < n {
+            out.push_byte(b)
+            out.push_byte(src[i + 1])
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn parse_heredoc_delim(
+    src: [u8],
+    start: u64,
+    strip_tabs: bool,
+    mut out: osh.core.ByteStr,
+    mut pending: Vec<HeredocSpec>,
+) -> u64 {
+    let n = src.len
+    let i = start
+    while i < n && (src[i] == ' ' || src[i] == '\t') {
+        out.push_byte(src[i])
+        i += 1
+    }
+    let delim = osh.core.ByteStr.empty()
+    while i < n && !is_word_break(src[i]) {
+        let b = src[i]
+        if b == '\'' {
+            out.push_byte(b)
+            i += 1
+            while i < n {
+                let c = src[i]
+                out.push_byte(c)
+                i += 1
+                if c == '\'' { break }
+                delim.push_byte(c)
+            }
+        } else if b == '$' && i + 1 < n && src[i + 1] == '\'' {
+            out.push_byte('$')
+            out.push_byte('\'')
+            i += 2
+            while i < n {
+                let c = src[i]
+                out.push_byte(c)
+                i += 1
+                if c == '\\' && i < n {
+                    let esc = src[i]
+                    out.push_byte(esc)
+                    delim.push_byte(esc)
+                    i += 1
+                } else if c == '\'' {
+                    break
+                } else {
+                    delim.push_byte(c)
+                }
+            }
+        } else if b == '"' {
+            out.push_byte(b)
+            i += 1
+            while i < n {
+                let c = src[i]
+                out.push_byte(c)
+                i += 1
+                if c == '\\' && i < n {
+                    let esc = src[i]
+                    out.push_byte(esc)
+                    i += 1
+                    if esc != '\n' {
+                        if esc == '"' || esc == '\\' || esc == '$' || esc == '`' {
+                            delim.push_byte(esc)
+                        } else {
+                            delim.push_byte('\\')
+                            delim.push_byte(esc)
+                        }
+                    }
+                } else if c == '"' {
+                    break
+                } else {
+                    delim.push_byte(c)
+                }
+            }
+        } else if b == '\\' && i + 1 < n {
+            let esc = src[i + 1]
+            out.push_byte(b)
+            out.push_byte(esc)
+            if esc != '\n' { delim.push_byte(esc) }
+            i += 2
+        } else {
+            out.push_byte(b)
+            delim.push_byte(b)
+            i += 1
+        }
+    }
+    if delim.len() > 0 {
+        pending.push(HeredocSpec { delim: move delim, strip_tabs })
+    }
+    i
+}
+
+priv fn consume_heredocs(
+    src: [u8],
+    start: u64,
+    mut pending: Vec<HeredocSpec>,
+    mut out: osh.core.ByteStr,
+) -> u64 {
+    let n = src.len
+    let i = start
+    let cur: u64 = 0
+    while cur < pending.len() && i < n {
+        let line_start = i
+        while i < n && src[i] != '\n' { i += 1 }
+        let line_end = i
+        if i < n && src[i] == '\n' { i += 1 }
+        out.push_slice(src[line_start..i])
+        let check_start = line_start
+        if pending[cur].strip_tabs {
+            while check_start < line_end && src[check_start] == '\t' {
+                check_start += 1
+            }
+        }
+        if osh.core.bytes_eq(src[check_start..line_end], pending[cur].delim.as_slice()) {
+            cur += 1
+        }
+    }
+    if cur == pending.len() {
+        pending.clear()
+    } else if cur > 0 {
+        let rem: Vec<HeredocSpec> = []
+        for idx in cur..pending.len() {
+            rem.push(HeredocSpec {
+                delim: pending[idx].delim.clone(),
+                strip_tabs: pending[idx].strip_tabs,
+            })
+        }
+        pending.clear()
+        for spec in rem {
+            pending.push(HeredocSpec {
+                delim: spec.delim.clone(),
+                strip_tabs: spec.strip_tabs,
+            })
+        }
+    }
+    i
+}
+
+priv fn scan_expand(
+    src: [u8],
+    st: osh.state.ShellState,
+    mut active: Set<osh.core.ByteStr>,
+    mut pending: Vec<HeredocSpec>,
+    mut out: osh.core.ByteStr,
+    start_cmd_pos: bool,
+    depth: u32,
+) -> bool {
+    let n = src.len
+    let i: u64 = 0
+    let cmd_pos = start_cmd_pos
+    while i < n {
+        let b = src[i]
+        if b == ' ' || b == '\t' || b == '\r' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '\n' {
+            out.push_byte('\n')
+            i += 1
+            if pending.len() > 0 {
+                i = consume_heredocs(src, i, mut pending, mut out)
+            }
+            cmd_pos = true
+            continue
+        }
+        if b == '#' {
+            while i < n && src[i] != '\n' {
+                out.push_byte(src[i])
+                i += 1
+            }
+            continue
+        }
+        if b == ';' || b == '&' || b == '|' || b == '(' || b == ')' {
+            out.push_byte(b)
+            i += 1
+            if (b == '&' || b == '|' || b == ';') && i < n && src[i] == b {
+                out.push_byte(src[i])
+                i += 1
+                if b == ';' && i < n && src[i] == '&' {
+                    out.push_byte('&')
+                    i += 1
+                }
+            } else if b == '|' && i < n && src[i] == '&' {
+                out.push_byte('&')
+                i += 1
+            } else if b == ';' && i < n && src[i] == '&' {
+                out.push_byte('&')
+                i += 1
+            }
+            cmd_pos = b != ')'
+            continue
+        }
+        if b == '<' || b == '>' {
+            out.push_byte(b)
+            i += 1
+            if b == '<' && i < n && src[i] == '<' {
+                out.push_byte('<')
+                i += 1
+                if i < n && src[i] == '<' {
+                    out.push_byte('<')
+                    i += 1
+                    while i < n && (src[i] == ' ' || src[i] == '\t') {
+                        out.push_byte(src[i])
+                        i += 1
+                    }
+                    i = copy_word_verbatim(src, i, mut out)
+                } else {
+                    let strip_tabs = false
+                    if i < n && src[i] == '-' {
+                        out.push_byte('-')
+                        i += 1
+                        strip_tabs = true
+                    }
+                    i = parse_heredoc_delim(src, i, strip_tabs, mut out, mut pending)
+                }
+                continue
+            }
+            if i < n && (src[i] == b || src[i] == '&' || (b == '<' && src[i] == '>') || (b == '>' && src[i] == '|')) {
+                out.push_byte(src[i])
+                i += 1
+            }
+            while i < n && (src[i] == ' ' || src[i] == '\t') {
+                out.push_byte(src[i])
+                i += 1
+            }
+            i = copy_word_verbatim(src, i, mut out)
+            continue
+        }
+        // Scan a word starting at `i`
+        if b == '\'' {
+            i = copy_single_quoted(src, i, mut out)
+            i = copy_word_verbatim(src, i, mut out)
+            cmd_pos = false
+            continue
+        }
+        if b == '$' && i + 1 < n && src[i + 1] == '\'' {
+            i = copy_ansi_c_quoted(src, i, mut out)
+            i = copy_word_verbatim(src, i, mut out)
+            cmd_pos = false
+            continue
+        }
+        if b == '$' && i + 2 < n && src[i + 1] == '(' && src[i + 2] == '(' {
+            i = copy_arith_subst(src, i, mut out)
+            i = copy_word_verbatim(src, i, mut out)
+            cmd_pos = false
+            continue
+        }
+        if b == '"' {
+            i = copy_double_quoted(src, i, mut out)
+            i = copy_word_verbatim(src, i, mut out)
+            cmd_pos = false
+            continue
+        }
+        if b == '\\' {
+            if i + 1 < n && src[i + 1] == '\n' {
+                out.push_byte('\\')
+                out.push_byte('\n')
+                i += 2
+                continue
+            }
+            i = copy_word_verbatim(src, i, mut out)
+            cmd_pos = false
+            continue
+        }
+        // Check if this is a bare unquoted word eligible for alias lookup.
+        let wstart = i
+        let has_special = false
+        while i < n && !is_word_break(src[i]) {
+            let c = src[i]
+            if c == '\'' || c == '"' || c == '\\' || c == '$' || c == '`' {
+                has_special = true
+                break
+            }
+            i += 1
+        }
+        if has_special {
+            out.push_slice(src[wstart..i])
+            i = copy_word_verbatim(src, i, mut out)
+            cmd_pos = false
+            continue
+        }
+        let wslice = src[wstart..i]
+        // Preserve `cmd_pos` across fd-numbered redirections like `2>/dev/null`.
+        if i < n && (src[i] == '<' || src[i] == '>') && is_all_digits(wslice) {
+            out.push_slice(wslice)
+            continue
+        }
+        if cmd_pos {
+            if is_assignment_word(wslice) {
+                out.push_slice(wslice)
+                cmd_pos = true
+                continue
+            }
+            let key = osh.core.ByteStr.from_bytes(wslice)
+            let repl_opt: Option<osh.core.ByteStr> = if depth < 64u32 && !active.contains(key) {
+                match st.core.aliases.get_view(key) {
+                    .Some(v) => .Some(osh.core.ByteStr.from_bytes(v.as_slice())),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            if repl_opt is .Some(repl) {
+                let trailing_blank = ends_with_blank(repl.as_slice())
+                let _ = active.insert(key.clone())
+                let sub_cmd_pos = scan_expand(
+                    repl.as_slice(),
+                    st,
+                    mut active,
+                    mut pending,
+                    mut out,
+                    true,
+                    depth + 1u32,
+                )
+                let _ = active.remove(key)
+                cmd_pos = trailing_blank || sub_cmd_pos
+                continue
+            }
+            out.push_slice(wslice)
+            cmd_pos = is_reserved_cmd_prefix(wslice)
+        } else {
+            out.push_slice(wslice)
+        }
+    }
+    cmd_pos
+}
+
+/// Expands Bash/POSIX aliases in command position across `src`.
+///
+/// Fast-returns a copy of `src` when no aliases are defined or neither
+/// interactive mode nor `shopt expand_aliases` is enabled.
+pub fn expand_aliases_in_source(src: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
+    if st.core.aliases.len() == 0 || (!st.core.options.interactive && !st.core.shopt.expand_aliases) {
+        return osh.core.ByteStr.from_bytes(src)
+    }
+    let active: Set<osh.core.ByteStr> = Set.new()
+    let pending: Vec<HeredocSpec> = []
+    let out = osh.core.ByteStr.with_capacity(src.len)
+    let _ = scan_expand(src, st, mut active, mut pending, mut out, true, 0u32)
+    out
+}

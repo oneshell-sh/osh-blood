@@ -117,19 +117,23 @@ priv fn parse_c_escape(fmt: [u8], mut i: u64, mut out: osh.core.ByteStr, is_b: b
     false
 }
 
-priv fn parse_printf_i64(s: [u8]) -> i64 {
-    if s.len == 0 { return 0 }
+priv fn printf_range_err(arg: [u8]) needs { osh.sys.FdIo } {
+    osh.sys.write_stderr("printf: ${std.text.from_utf8_lossy(arg)}: Numerical result out of range\n")
+}
+
+priv fn parse_printf_i64_checked(s: [u8]) -> (i64, bool) {
+    if s.len == 0 { return (0, false) }
     if (s[0] == '\'' || s[0] == '"') && s.len >= 2 {
-        return s[1].to_i64()
+        return (s[1].to_i64(), false)
     }
     let txt = std.text.from_utf8_lossy(s).trim()
     let bs: [u8] = txt
-    if bs.len == 0 { return 0 }
+    if bs.len == 0 { return (0, false) }
     let i: u64 = 0
     let neg = false
     if bs[0] == '-' { neg = true; i = 1 }
     else if bs[0] == '+' { i = 1 }
-    if i >= bs.len { return 0 }
+    if i >= bs.len { return (0, false) }
     let base: u64 = 10
     if bs[i] == '0' && i + 1 < bs.len {
         if bs[i + 1] == 'x' || bs[i + 1] == 'X' {
@@ -156,7 +160,7 @@ priv fn parse_printf_i64(s: [u8]) -> i64 {
             .Some(d) => {
                 let du = d.to_u64()
                 if acc > (limit - du) / base {
-                    return if neg { -9223372036854775807i64 - 1i64 } else { 9223372036854775807i64 }
+                    return (if neg { -9223372036854775807i64 - 1i64 } else { 9223372036854775807i64 }, true)
                 }
                 acc = acc * base + du
                 i += 1
@@ -164,11 +168,12 @@ priv fn parse_printf_i64(s: [u8]) -> i64 {
             .None => break,
         }
     }
-    if neg {
+    let val = if neg {
         if acc >= max_neg { -9223372036854775807i64 - 1i64 } else { -(acc.to_i64()) }
     } else {
         acc.to_i64()
     }
+    (val, false)
 }
 
 priv fn push_u64_base(mut out: osh.core.ByteStr, v: u64, base: u64, upper: bool) {
@@ -256,11 +261,13 @@ pub fn format_printf_q(s: [u8]) -> osh.core.ByteStr {
     out
 }
 
-priv fn format_printf(args: Vec<osh.core.ByteStr>, fmt_idx: u64) -> osh.core.ByteStr {
+priv fn format_printf(args: Vec<osh.core.ByteStr>, fmt_idx: u64) -> (osh.core.ByteStr, u8) needs { osh.sys.FdIo } {
     let fmt = args[fmt_idx].as_slice()
     let ai: u64 = fmt_idx + 1
     let out = osh.core.ByteStr.empty()
     let stop = false
+    let had_err = false
+    let int_max: u64 = 2147483647u64
 
     loop {
         let start_ai = ai
@@ -300,28 +307,55 @@ priv fn format_printf(args: Vec<osh.core.ByteStr>, fmt_idx: u64) -> osh.core.Byt
             let width: u64 = 0
             if fi < fmt.len && fmt[fi] == '*' {
                 fi += 1
-                let wv = if ai < args.len() { let v = parse_printf_i64(args[ai].as_slice()); ai += 1; v } else { 0 }
-                if wv < 0 { left_align = true; width = (-wv).to_u64() } else { width = wv.to_u64() }
+                if ai < args.len() {
+                    let ws = args[ai].as_slice()
+                    ai += 1
+                    let (wv, ovf) = parse_printf_i64_checked(ws)
+                    if ovf || wv > 2147483647i64 || wv < -2147483647i64 {
+                        printf_range_err(ws); had_err = true
+                    } else if wv < 0 {
+                        left_align = true; width = (-wv).to_u64()
+                    } else {
+                        width = wv.to_u64()
+                    }
+                }
             } else {
+                let wstart = fi
+                let w_ovf = false
                 while fi < fmt.len && fmt[fi] >= '0' && fmt[fi] <= '9' {
-                    width = width * 10 + (fmt[fi] - '0').to_u64()
+                    let d = (fmt[fi] - '0').to_u64()
+                    if width > (int_max - d) / 10u64 { w_ovf = true } else { width = width * 10u64 + d }
                     fi += 1
                 }
+                if w_ovf { printf_range_err(fmt[wstart..fi]); had_err = true; width = 0 }
             }
             let prec: Option<u64> = .None
             if fi < fmt.len && fmt[fi] == '.' {
                 fi += 1
                 if fi < fmt.len && fmt[fi] == '*' {
                     fi += 1
-                    let pv = if ai < args.len() { let v = parse_printf_i64(args[ai].as_slice()); ai += 1; v } else { 0 }
-                    if pv >= 0 { prec = .Some(pv.to_u64()) }
+                    if ai < args.len() {
+                        let ps = args[ai].as_slice()
+                        ai += 1
+                        let (pv, ovf) = parse_printf_i64_checked(ps)
+                        if ovf || pv > 2147483647i64 || pv < -2147483647i64 {
+                            printf_range_err(ps); had_err = true
+                        } else if pv >= 0 {
+                            prec = .Some(pv.to_u64())
+                        }
+                    } else {
+                        prec = .Some(0u64)
+                    }
                 } else {
+                    let pstart = fi
                     let pval: u64 = 0
+                    let p_ovf = false
                     while fi < fmt.len && fmt[fi] >= '0' && fmt[fi] <= '9' {
-                        pval = pval * 10 + (fmt[fi] - '0').to_u64()
+                        let d = (fmt[fi] - '0').to_u64()
+                        if pval > (int_max - d) / 10u64 { p_ovf = true } else { pval = pval * 10u64 + d }
                         fi += 1
                     }
-                    prec = .Some(pval)
+                    if p_ovf { printf_range_err(fmt[pstart..fi]); had_err = true } else { prec = .Some(pval) }
                 }
             }
             while fi < fmt.len && (fmt[fi] == 'l' || fmt[fi] == 'h' || fmt[fi] == 'j' || fmt[fi] == 't' || fmt[fi] == 'z') {
@@ -375,8 +409,15 @@ priv fn format_printf(args: Vec<osh.core.ByteStr>, fmt_idx: u64) -> osh.core.Byt
                 'q' => {
                     rendered.push_other(format_printf_q(arg_view))
                 },
+                'Q' => {
+                    rendered.push_other(format_printf_q(arg_view))
+                    if prec is .Some(p) {
+                        if p < rendered.len() { rendered = rendered.slice(0, p) }
+                    }
+                },
                 'd' | 'i' => {
-                    let iv = parse_printf_i64(arg_view)
+                    let (iv, ovf) = parse_printf_i64_checked(arg_view)
+                    if ovf { printf_range_err(arg_view); had_err = true }
                     let mag: u64 = if iv < 0 {
                         prefix.push_byte('-')
                         (0u64).wrapping_sub(iv.to_u64())
@@ -390,27 +431,35 @@ priv fn format_printf(args: Vec<osh.core.ByteStr>, fmt_idx: u64) -> osh.core.Byt
                     }
                 },
                 'u' => {
-                    let uv = parse_printf_i64(arg_view).to_u64()
+                    let (iv, ovf) = parse_printf_i64_checked(arg_view)
+                    if ovf { printf_range_err(arg_view); had_err = true }
+                    let uv = iv.to_u64()
                     if !(prec is .Some(0u64) && uv == 0u64) {
                         push_u64_base(mut rendered, uv, 10, false)
                     }
                 },
                 'x' => {
-                    let uv = parse_printf_i64(arg_view).to_u64()
+                    let (iv, ovf) = parse_printf_i64_checked(arg_view)
+                    if ovf { printf_range_err(arg_view); had_err = true }
+                    let uv = iv.to_u64()
                     if alt_form && uv != 0u64 { prefix.push_str("0x") }
                     if !(prec is .Some(0u64) && uv == 0u64) {
                         push_u64_base(mut rendered, uv, 16, false)
                     }
                 },
                 'X' => {
-                    let uv = parse_printf_i64(arg_view).to_u64()
+                    let (iv, ovf) = parse_printf_i64_checked(arg_view)
+                    if ovf { printf_range_err(arg_view); had_err = true }
+                    let uv = iv.to_u64()
                     if alt_form && uv != 0u64 { prefix.push_str("0X") }
                     if !(prec is .Some(0u64) && uv == 0u64) {
                         push_u64_base(mut rendered, uv, 16, true)
                     }
                 },
                 'o' => {
-                    let uv = parse_printf_i64(arg_view).to_u64()
+                    let (iv, ovf) = parse_printf_i64_checked(arg_view)
+                    if ovf { printf_range_err(arg_view); had_err = true }
+                    let uv = iv.to_u64()
                     if alt_form && uv != 0u64 { prefix.push_byte('0') }
                     if !(prec is .Some(0u64) && uv == 0u64) {
                         push_u64_base(mut rendered, uv, 8, false)
@@ -451,7 +500,7 @@ priv fn format_printf(args: Vec<osh.core.ByteStr>, fmt_idx: u64) -> osh.core.Byt
         }
         if stop || ai >= args.len() || ai == start_ai { break }
     }
-    out
+    (out, if had_err { 1u8 } else { 0u8 })
 }
 
 pub fn builtin_printf(args: Vec<osh.core.ByteStr>) -> u8 needs { osh.sys.FdIo } {
@@ -459,9 +508,9 @@ pub fn builtin_printf(args: Vec<osh.core.ByteStr>) -> u8 needs { osh.sys.FdIo } 
         osh.sys.write_stderr("printf: usage: printf [-v var] format [arguments]\n")
         return 2u8
     }
-    let out = format_printf(args, 0)
+    let (out, rc) = format_printf(args, 0)
     let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
-    0u8
+    rc
 }
 
 priv fn assign_printf_var(
@@ -554,12 +603,13 @@ pub fn builtin_printf_state(args: Vec<osh.core.ByteStr>, mut st: osh.state.Shell
         osh.sys.write_stderr("printf: usage: printf [-v var] format [arguments]\n")
         return 2u8
     }
-    let out = format_printf(args, idx)
+    let (out, rc) = format_printf(args, idx)
     if target_var is .Some(vname) {
-        return assign_printf_var(mut st, vname, move out)
+        let arc = assign_printf_var(mut st, vname, move out)
+        return if arc != 0u8 { arc } else { rc }
     }
     let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
-    0u8
+    rc
 }
 
 pub fn builtin_shift(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {

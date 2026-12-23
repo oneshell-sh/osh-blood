@@ -407,7 +407,10 @@ int32_t osh_sys_waitpid(int32_t pid, int32_t nohang, int32_t *out_pid, int32_t *
     *out_kind = 0;
     *out_val = 0;
     int status = 0;
-    int opts = nohang ? WNOHANG : 0;
+    int opts = nohang ? (WNOHANG | WUNTRACED) : 0;
+#ifdef WCONTINUED
+    if (nohang) opts |= WCONTINUED;
+#endif
     pid_t rc;
     do {
         rc = waitpid((pid_t)pid, &status, opts);
@@ -427,6 +430,10 @@ int32_t osh_sys_waitpid(int32_t pid, int32_t nohang, int32_t *out_pid, int32_t *
     } else if (WIFSTOPPED(status)) {
         *out_kind = 3; /* stopped */
         *out_val = WSTOPSIG(status);
+#ifdef WCONTINUED
+    } else if (WIFCONTINUED(status)) {
+        *out_kind = 0; /* resumed / running */
+#endif
     } else {
         *out_kind = 4; /* unknown */
         *out_val = status;
@@ -495,7 +502,8 @@ int32_t osh_sys_getcwd(uint8_t *buf, uint64_t cap, uint64_t *out_len) {
 
 int32_t osh_sys_stat(
     const uint8_t *path, uint64_t len, int32_t follow_links,
-    uint32_t *out_mode, int64_t *out_size, uint32_t *out_uid, uint32_t *out_gid, int64_t *out_mtime_sec
+    uint32_t *out_mode, int64_t *out_size, uint32_t *out_uid, uint32_t *out_gid, int64_t *out_mtime_sec,
+    uint64_t *out_dev, uint64_t *out_ino
 ) {
     char *cpath = dup_cstr(path, len);
     if (cpath == NULL) return EINVAL;
@@ -509,6 +517,8 @@ int32_t osh_sys_stat(
     if (out_uid) *out_uid = (uint32_t)st.st_uid;
     if (out_gid) *out_gid = (uint32_t)st.st_gid;
     if (out_mtime_sec) *out_mtime_sec = (int64_t)st.st_mtime;
+    if (out_dev) *out_dev = (uint64_t)st.st_dev;
+    if (out_ino) *out_ino = (uint64_t)st.st_ino;
     return 0;
 }
 

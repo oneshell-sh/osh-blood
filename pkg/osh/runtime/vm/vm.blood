@@ -4,6 +4,8 @@ namespace osh.vm
 priv struct LoopFrame {
     break_pc: u32
     cont_pc: u32
+    for_depth: u64
+    is_for: bool
     last_body_status: u8
     iters: u32
 }
@@ -96,7 +98,7 @@ pub fn exec_bytecode(
             },
             .ExecStmt { stmt } => {
                 if exec_simple(u, stmt, mut st) is .Some(cf) {
-                    match handle_control_flow(cf, mut loops, mut redir_frames, mut st) {
+                    match handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st) {
                         .JumpTo(next_pc) => pc = next_pc,
                         .ReturnUp(out_cf) => return .Some(out_cf),
                     }
@@ -104,7 +106,7 @@ pub fn exec_bytecode(
             },
             .ExecPipeline { stmt } => {
                 if exec_pipeline(u, stmt, mut st) is .Some(cf) {
-                    match handle_control_flow(cf, mut loops, mut redir_frames, mut st) {
+                    match handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st) {
                         .JumpTo(next_pc) => pc = next_pc,
                         .ReturnUp(out_cf) => return .Some(out_cf),
                     }
@@ -122,8 +124,8 @@ pub fn exec_bytecode(
                     st.core.last_status = 0u8
                 }
             },
-            .PushLoop { break_pc, cont_pc } => {
-                loops.push(LoopFrame { break_pc, cont_pc, last_body_status: 0u8, iters: 0u32 })
+            .PushLoop { break_pc, cont_pc, is_for } => {
+                loops.push(LoopFrame { break_pc, cont_pc, for_depth: fors.len(), is_for, last_body_status: 0u8, iters: 0u32 })
                 st.core.loop_depth += 1
             },
             .OsrWhileHeader { stmt, after_pc } => {
@@ -222,7 +224,7 @@ pub fn exec_bytecode(
                             matched = true
                             let sub_chunk = compile_hir(u, arm.body)
                             if exec_bytecode(u, sub_chunk, mut st) is .Some(cf) {
-                                match handle_control_flow(cf, mut loops, mut redir_frames, mut st) {
+                                match handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st) {
                                     .JumpTo(next_pc) => { pc = next_pc; break },
                                     .ReturnUp(out_cf) => return .Some(out_cf),
                                 }
@@ -239,7 +241,7 @@ pub fn exec_bytecode(
             },
             .ExecArithCmd { stmt } => {
                 if exec_arith_cmd(u, stmt, mut st) is .Some(cf) {
-                    match handle_control_flow(cf, mut loops, mut redir_frames, mut st) {
+                    match handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st) {
                         .JumpTo(next_pc) => pc = next_pc,
                         .ReturnUp(out_cf) => return .Some(out_cf),
                     }
@@ -247,7 +249,7 @@ pub fn exec_bytecode(
             },
             .ExecCondCmd { stmt } => {
                 if exec_cond_cmd(u, stmt, mut st) is .Some(cf) {
-                    match handle_control_flow(cf, mut loops, mut redir_frames, mut st) {
+                    match handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st) {
                         .JumpTo(next_pc) => pc = next_pc,
                         .ReturnUp(out_cf) => return .Some(out_cf),
                     }
@@ -255,18 +257,44 @@ pub fn exec_bytecode(
             },
             .ArithForInit { stmt } => {
                 if u.stmts[stmt.idx()] is .ArithFor { init: .Some(ai), .. } {
-                    let _ = try { eval_arith(u, ai, mut st)? } catch { _ => 0 }
+                    match try { eval_arith(u, ai, mut st)? } {
+                        .Ok(_) => (),
+                        .Err(ArithErr { msg }) => {
+                            osh.sys.write_stderr("arithmetic error: ${msg}\n")
+                            st.core.last_status = 1u8
+                            match handle_control_flow(.Break(1u32), mut loops, mut fors, mut redir_frames, mut st) {
+                                .JumpTo(next_pc) => pc = next_pc,
+                                .ReturnUp(out_cf) => return .Some(out_cf),
+                            }
+                        },
+                    }
                 }
             },
             .ArithForCond { stmt, done_pc } => {
                 if u.stmts[stmt.idx()] is .ArithFor { cond: .Some(ac), .. } {
-                    let v = try { eval_arith(u, ac, mut st)? } catch { _ => 0 }
-                    if v == 0 { pc = done_pc.to_u64() }
+                    match try { eval_arith(u, ac, mut st)? } {
+                        .Ok(v) => if v == 0 { pc = done_pc.to_u64() },
+                        .Err(ArithErr { msg }) => {
+                            osh.sys.write_stderr("arithmetic error: ${msg}\n")
+                            st.core.last_status = 1u8
+                            pc = done_pc.to_u64()
+                        },
+                    }
                 }
             },
             .ArithForStep { stmt } => {
                 if u.stmts[stmt.idx()] is .ArithFor { step: .Some(ast), .. } {
-                    let _ = try { eval_arith(u, ast, mut st)? } catch { _ => 0 }
+                    match try { eval_arith(u, ast, mut st)? } {
+                        .Ok(_) => (),
+                        .Err(ArithErr { msg }) => {
+                            osh.sys.write_stderr("arithmetic error: ${msg}\n")
+                            st.core.last_status = 1u8
+                            match handle_control_flow(.Break(1u32), mut loops, mut fors, mut redir_frames, mut st) {
+                                .JumpTo(next_pc) => pc = next_pc,
+                                .ReturnUp(out_cf) => return .Some(out_cf),
+                            }
+                        },
+                    }
                 }
             },
         }
@@ -281,9 +309,16 @@ priv enum CfAction {
     ReturnUp(osh.builtins.ControlFlow)
 }
 
+priv fn truncate_fors(mut fors: Vec<ForState>, target_len: u64) {
+    while fors.len() > target_len {
+        let _ = try { fors.pop()? }
+    }
+}
+
 priv fn handle_control_flow(
     cf: osh.builtins.ControlFlow,
     mut loops: Vec<LoopFrame>,
+    mut fors: Vec<ForState>,
     mut redir_frames: Vec<SavedFdFrame>,
     mut st: osh.state.ShellState,
 ) -> CfAction needs { osh.sys.FdIo } {
@@ -295,12 +330,15 @@ priv fn handle_control_flow(
             }
             let rem = levels
             let target: u64 = 0
+            let target_for_depth = fors.len()
             while rem > 0 && loops.len() > 0 {
                 let fr = try { loops.pop()? } catch { _ => break }
                 if st.core.loop_depth > 0 { st.core.loop_depth -= 1 }
                 target = fr.break_pc.to_u64()
+                target_for_depth = fr.for_depth
                 rem -= 1
             }
+            truncate_fors(mut fors, target_for_depth)
             if rem > 0 {
                 restore_all_frames(mut redir_frames, mut st)
                 return .ReturnUp(.Break(rem))
@@ -313,18 +351,22 @@ priv fn handle_control_flow(
                 return .ReturnUp(.Continue(levels))
             }
             let rem = levels
-            let target: u64 = 0
+            let target_for_depth = fors.len()
             while rem > 1 && loops.len() > 0 {
-                let _ = try { loops.pop()? }
+                let fr = try { loops.pop()? } catch { _ => break }
                 if st.core.loop_depth > 0 { st.core.loop_depth -= 1 }
+                target_for_depth = fr.for_depth
                 rem -= 1
             }
             if loops.len() == 0 {
+                truncate_fors(mut fors, target_for_depth)
                 restore_all_frames(mut redir_frames, mut st)
                 return .ReturnUp(.Continue(rem))
             }
-            target = loops[loops.len() - 1].cont_pc.to_u64()
-            .JumpTo(target)
+            let top = loops[loops.len() - 1]
+            let keep = top.for_depth + (if top.is_for { 1 } else { 0 })
+            truncate_fors(mut fors, keep)
+            .JumpTo(top.cont_pc.to_u64())
         },
         other => {
             restore_all_frames(mut redir_frames, mut st)
@@ -631,8 +673,9 @@ pub fn eval_script(
     mut st: osh.state.ShellState,
     src: [u8],
 ) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let expanded = expand_aliases_in_source(src, st)
     let unit = try {
-        osh.parse.parse_script(src)?
+        osh.parse.parse_script(expanded.as_slice())?
     } catch {
         osh.parse.ParseError { diag } => {
             osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")

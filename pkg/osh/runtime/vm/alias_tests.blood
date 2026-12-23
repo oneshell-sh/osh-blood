@@ -1,0 +1,203 @@
+namespace osh.vm
+
+priv fn make_alias_test_state() -> osh.state.ShellState {
+    osh.state.ShellState.new(
+        .Bash,
+        osh.core.ByteStr.from_str("osh"),
+        4321,
+        osh.core.ByteStr.from_str("/"),
+    )
+}
+
+priv fn add_alias(mut st: osh.state.ShellState, name: str, val: str) {
+    st.core.aliases.insert(osh.core.ByteStr.from_str(name), osh.core.ByteStr.from_str(val))
+}
+
+test "nested for break and continue preserve outer fors stack" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_alias_test_state()
+        let rc = eval_script(mut st, """
+out=""
+for i in a b c; do
+    for j in x y z; do
+        out="$${out}$${i}:$${j},"
+        break
+    done
+    out="$${out}end-$${i};"
+done
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("out").unwrap_or(osh.core.ByteStr.empty()).eq_str("a:x,end-a;b:x,end-b;c:x,end-c;")
+
+        let st2 = make_alias_test_state()
+        let rc2 = eval_script(mut st2, """
+out=""
+for i in 1 2 3; do
+    for j in a b c; do
+        if [ "$$j" = "b" ]; then
+            continue 2
+        fi
+        out="$${out}$${i}:$${j},"
+    done
+    out="$${out}done-$${i};"
+done
+""")
+        assert rc2 == 0u8
+        assert st2.core.scopes.get_str("out").unwrap_or(osh.core.ByteStr.empty()).eq_str("1:a,2:a,3:a,")
+
+        let st3 = make_alias_test_state()
+        let rc3 = eval_script(mut st3, """
+out=""
+for i in 1 2 3; do
+    for j in a b c; do
+        out="$${out}$${i}:$${j},"
+        if [ "$$i" = "2" ]; then
+            break 2
+        fi
+    done
+    out="$${out}end-$${i};"
+done
+""")
+        assert rc3 == 0u8
+        assert st3.core.scopes.get_str("out").unwrap_or(osh.core.ByteStr.empty()).eq_str("1:a,1:b,1:c,end-1;2:a,")
+    }
+}
+
+test "nested while inside for and for inside while break/continue" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = make_alias_test_state()
+        let rc = eval_script(mut st, """
+out=""
+for i in a b; do
+    k=0
+    while [ "$$k" -lt 3 ]; do
+        k=$$((k + 1))
+        if [ "$$k" -eq 2 ]; then
+            break
+        fi
+        out="$${out}$${i}$${k},"
+    done
+    out="$${out}after-$${i};"
+done
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("out").unwrap_or(osh.core.ByteStr.empty()).eq_str("a1,after-a;b1,after-b;")
+
+        let st2 = make_alias_test_state()
+        let rc2 = eval_script(mut st2, """
+out=""
+n=0
+while [ "$$n" -lt 2 ]; do
+    n=$$((n + 1))
+    for j in x y; do
+        out="$${out}$${n}$${j},"
+        continue 2
+    done
+    out="$${out}bad;"
+done
+""")
+        assert rc2 == 0u8
+        assert st2.core.scopes.get_str("out").unwrap_or(osh.core.ByteStr.empty()).eq_str("1x,2x,")
+    }
+}
+
+test "expand_aliases_in_source gates on interactive or shopt expand_aliases" {
+    let st = make_alias_test_state()
+    add_alias(mut st, "hi", "echo hello")
+    assert expand_aliases_in_source("hi world", st).eq_str("hi world")
+    st.core.shopt.expand_aliases = true
+    assert expand_aliases_in_source("hi world", st).eq_str("echo hello world")
+    st.core.shopt.expand_aliases = false
+    st.core.options.interactive = true
+    assert expand_aliases_in_source("hi world", st).eq_str("echo hello world")
+}
+
+test "expand_aliases_in_source cycle guard and trailing blank chaining" {
+    let st = make_alias_test_state()
+    st.core.shopt.expand_aliases = true
+    add_alias(mut st, "ls", "ls -F")
+    add_alias(mut st, "run", "env ")
+    add_alias(mut st, "greet", "echo hi")
+    add_alias(mut st, "a", "b")
+    add_alias(mut st, "b", "a")
+
+    assert expand_aliases_in_source("ls; ls", st).eq_str("ls -F; ls -F")
+    assert expand_aliases_in_source("run greet", st).eq_str("env  echo hi")
+    assert expand_aliases_in_source("run ls", st).eq_str("env  ls -F")
+    assert expand_aliases_in_source("a", st).eq_str("a")
+    assert expand_aliases_in_source("\\ls", st).eq_str("\\ls")
+    assert expand_aliases_in_source("X=1 greet", st).eq_str("X=1 echo hi")
+    assert expand_aliases_in_source("if greet; then greet; else greet; fi", st).eq_str("if echo hi; then echo hi; else echo hi; fi")
+    assert expand_aliases_in_source("true && greet || greet | greet", st).eq_str("true && echo hi || echo hi | echo hi")
+    assert expand_aliases_in_source("{ greet; }", st).eq_str("{ echo hi; }")
+    assert expand_aliases_in_source("(greet)", st).eq_str("(echo hi)")
+    assert expand_aliases_in_source("! greet", st).eq_str("! echo hi")
+}
+
+test "expand_aliases_in_source respects quotes comments and heredoc bodies" {
+    let st = make_alias_test_state()
+    st.core.shopt.expand_aliases = true
+    add_alias(mut st, "head", "cat <<END")
+    add_alias(mut st, "foo", "BAR")
+
+    assert expand_aliases_in_source("echo 'foo' \"foo\" $$'foo' # foo\nfoo", st).eq_str("echo 'foo' \"foo\" $$'foo' # foo\nBAR")
+    assert expand_aliases_in_source("echo foo", st).eq_str("echo foo")
+    assert expand_aliases_in_source("head\nfoo\nEND\nfoo", st).eq_str("cat <<END\nfoo\nEND\nBAR")
+    assert expand_aliases_in_source("cat <<'END'\nfoo\nEND\nfoo", st).eq_str("cat <<'END'\nfoo\nEND\nBAR")
+    assert expand_aliases_in_source("cat <<-END\nfoo\n\tEND\nfoo", st).eq_str("cat <<-END\nfoo\n\tEND\nBAR")
+}
+
+priv layer SourceMockFs: osh.sys.FsOps {
+    fn chdir(_path: [u8]) fails { osh.sys.SysError } {}
+    fn getcwd() -> osh.core.ByteStr fails { osh.sys.SysError } { osh.core.ByteStr.from_str("/") }
+    fn stat(path: [u8]) -> osh.sys.FileStat fails { osh.sys.SysError } {
+        if std.text.from_utf8_lossy(path) == "test-glue-functions" {
+            return mk_stat(0o100644u32)
+        }
+        fail osh.sys.SysError { kind: .NotFound, code: 2, detail: "mock" }
+    }
+    fn lstat(path: [u8]) -> osh.sys.FileStat fails { osh.sys.SysError } {
+        if std.text.from_utf8_lossy(path) == "test-glue-functions" {
+            return mk_stat(0o100644u32)
+        }
+        fail osh.sys.SysError { kind: .NotFound, code: 2, detail: "mock" }
+    }
+    fn access(_path: [u8], _mode_mask: i32) -> bool { false }
+    fn readdir(_path: [u8]) -> Vec<osh.core.ByteStr> fails { osh.sys.SysError } { [] }
+    fn read_environ() -> Vec<osh.core.ByteStr> { [] }
+}
+
+priv layer SourceMockFd: osh.sys.FdIo {
+    fn open(path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } {
+        if std.text.from_utf8_lossy(path) == "test-glue-functions" { return 9 }
+        fail osh.sys.SysError { kind: .NotFound, code: 2, detail: "mock" }
+    }
+    fn close(_fd: i32) fails { osh.sys.SysError } {}
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0 }
+    fn write(_fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } { buf.len }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(_fd: i32) -> bool { false }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 3, write_fd: 4 } }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+test "dot source falls back to cwd outside posix mode" {
+    provide { SourceMockFd, SourceMockFs, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st_posix = osh.state.ShellState.new(
+            .Posix,
+            osh.core.ByteStr.from_str("osh"),
+            100,
+            osh.core.ByteStr.from_str("/"),
+        )
+        st_posix.core.options.posix = true
+        assert eval_script(mut st_posix, "true; . test-glue-functions") == 1u8
+
+        let st_bash = make_alias_test_state()
+        assert eval_script(mut st_bash, "true; . test-glue-functions") == 0u8
+        assert eval_script(mut st_bash, ". missing-glue") == 1u8
+    }
+}
