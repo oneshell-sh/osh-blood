@@ -1,0 +1,223 @@
+namespace osh.vm
+
+priv fn gae_state(posix: bool) -> osh.state.ShellState {
+    let dialect: osh.core.DialectId = if posix { .Posix } else { .Bash }
+    let st = osh.state.ShellState.new(
+        dialect,
+        osh.core.ByteStr.from_str("./gae.tests"),
+        8888,
+        osh.core.ByteStr.from_str("/tmp"),
+    )
+    st.core.options.posix = posix
+    st
+}
+
+priv fn gae_bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv struct GaeErrBuf {
+    stderr: osh.core.ByteStr
+}
+
+priv fn gae_push_err(inner: std.sync.Mutex<GaeErrBuf>, data: [u8]) {
+    inner.with { mut s => s.stderr.push_slice(data) }
+}
+
+priv fn gae_err_str(inner: std.sync.Mutex<GaeErrBuf>) -> str {
+    inner.with { s => s.stderr.to_str_lossy() }
+}
+
+priv layer GaeFd(buf: Shared<std.sync.Mutex<GaeErrBuf>>): osh.sys.FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { 5 }
+    fn close(_fd: i32) fails { osh.sys.SysError } { () }
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0u64 }
+    fn write(fd: i32, data: [u8]) -> u64 fails { osh.sys.SysError } {
+        if fd == 2 {
+            buf.with { inner => gae_push_err(inner, data) }
+        }
+        data.len
+    }
+    fn dup2(_old_fd: i32, _new_fd: i32) fails { osh.sys.SysError } { () }
+    fn dup_above(_old_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 8, write_fd: 9 } }
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } { () }
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 120 }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+priv fn gae_file_stat(mtime_nsec: i64, atime_nsec: i64) -> osh.sys.FileStat {
+    osh.sys.FileStat {
+        mode: 0o100644u32,
+        size: 10i64,
+        uid: 0u32,
+        gid: 0u32,
+        mtime_sec: 1700000000i64,
+        dev: 1u64,
+        ino: 1u64,
+        atime_sec: 1700000000i64,
+        mtime_nsec,
+        atime_nsec,
+    }
+}
+
+priv layer SubsecGlobFs: osh.sys.FsOps {
+    fn chdir(_path: [u8]) fails { osh.sys.SysError } { () }
+    fn getcwd() -> osh.core.ByteStr fails { osh.sys.SysError } { gae_bs("/tmp") }
+    fn stat(path: [u8]) -> osh.sys.FileStat fails { osh.sys.SysError } {
+        let s = std.text.from_utf8_lossy(path)
+        if s == "a.txt" { return gae_file_stat(300i64, 900i64) }
+        if s == "b.txt" { return gae_file_stat(100i64, 500i64) }
+        if s == "c.txt" { return gae_file_stat(200i64, 700i64) }
+        fail osh.sys.SysError { kind: .NotFound, code: 2, detail: "missing" }
+    }
+    fn lstat(path: [u8]) -> osh.sys.FileStat fails { osh.sys.SysError } {
+        let s = std.text.from_utf8_lossy(path)
+        if s == "a.txt" { return gae_file_stat(300i64, 900i64) }
+        if s == "b.txt" { return gae_file_stat(100i64, 500i64) }
+        if s == "c.txt" { return gae_file_stat(200i64, 700i64) }
+        fail osh.sys.SysError { kind: .NotFound, code: 2, detail: "missing" }
+    }
+    fn access(_path: [u8], _mode: i32) -> bool { false }
+    fn readdir(_path: [u8]) -> Vec<osh.core.ByteStr> fails { osh.sys.SysError } {
+        [gae_bs("a.txt"), gae_bs("b.txt"), gae_bs("c.txt")]
+    }
+    fn read_environ() -> Vec<osh.core.ByteStr> { [] }
+}
+
+test "glob_arith_expand non-posix arith error in word does not abort" {
+    let buf: Shared<std.sync.Mutex<GaeErrBuf>> = Shared.new(std.sync.Mutex.new(GaeErrBuf { stderr: osh.core.ByteStr.empty() }))
+    provide { GaeFd(buf), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = gae_state(false)
+        let rc = eval_script(mut st, """
+: x$$((1 / 0))
+r1=$$?
+after=yes
+""")
+        assert rc == 0u8
+        assert st.core.exit_requested.is_none()
+        assert st.core.scopes.get_str("r1").unwrap_or(osh.core.ByteStr.empty()).eq_str("1")
+        assert st.core.scopes.get_str("after").unwrap_or(osh.core.ByteStr.empty()).eq_str("yes")
+
+        let stp = gae_state(true)
+        let rcp = eval_script(mut stp, """
+: x$$((1 / 0))
+after=no
+""")
+        assert rcp == 127u8
+        assert stp.core.exit_requested is .Some(127u8)
+        assert stp.core.scopes.get_str("after").is_none()
+    }
+    std.sync.Shared.release_mutex(move buf)
+}
+
+test "glob_arith_expand globsort compares subsecond mtime and atime" {
+    provide { osh.sys.FdIo.Null, SubsecGlobFs, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let shopt = osh.state.ShoptOptions {}
+        let (mt_asc, _) = expand_glob_field_sorted("*.txt", [], shopt, .None, .Some(gae_bs("+mtime")))
+        assert mt_asc.len() == 3u64
+        assert mt_asc[0].eq_str("b.txt")
+        assert mt_asc[1].eq_str("c.txt")
+        assert mt_asc[2].eq_str("a.txt")
+
+        let (mt_desc, _) = expand_glob_field_sorted("*.txt", [], shopt, .None, .Some(gae_bs("-mtime")))
+        assert mt_desc.len() == 3u64
+        assert mt_desc[0].eq_str("a.txt")
+        assert mt_desc[1].eq_str("c.txt")
+        assert mt_desc[2].eq_str("b.txt")
+
+        let (at_asc, _) = expand_glob_field_sorted("*.txt", [], shopt, .None, .Some(gae_bs("+atime")))
+        assert at_asc.len() == 3u64
+        assert at_asc[0].eq_str("b.txt")
+        assert at_asc[1].eq_str("c.txt")
+        assert at_asc[2].eq_str("a.txt")
+
+        let (at_desc, _) = expand_glob_field_sorted("*.txt", [], shopt, .None, .Some(gae_bs("-atime")))
+        assert at_desc.len() == 3u64
+        assert at_desc[0].eq_str("a.txt")
+        assert at_desc[1].eq_str("c.txt")
+        assert at_desc[2].eq_str("b.txt")
+    }
+}
+
+test "glob_arith_expand nameref array element read transform assign and bang" {
+    let buf: Shared<std.sync.Mutex<GaeErrBuf>> = Shared.new(std.sync.Mutex.new(GaeErrBuf { stderr: osh.core.ByteStr.empty() }))
+    provide { GaeFd(buf), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = gae_state(false)
+        let rc = eval_script(mut st, """
+bar=(one two three four)
+declare -n r='bar[0]'
+declare -n q='bar[3]'
+v_r="$${r}"
+v_len="$${#r}"
+v_rep="$${r//o/O}"
+v_bang="$${!r}"
+v_q="$${q}"
+declare -n r2=r
+v_chain="$${r2}"
+v_chain_bang="$${!r2}"
+sbar=4
+declare -n sr='sbar[0]'
+v_sr="$${sr}"
+v_sr_bang="$${!sr}"
+x=(42)
+zero=0
+declare -n zr='x[$$zero]'
+v_zr="$${zr}"
+v_zr_bang="$${!zr}"
+empty_arr=()
+declare -n er='empty_arr[1]'
+v_er="$${er=X}"
+v_er_elem="$${empty_arr[1]}"
+declare -n unset_nr
+bad_bang="$${!unset_nr}"
+bad_rc=$$?
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("v_r").unwrap_or(osh.core.ByteStr.empty()).eq_str("one")
+        assert st.core.scopes.get_str("v_len").unwrap_or(osh.core.ByteStr.empty()).eq_str("3")
+        assert st.core.scopes.get_str("v_rep").unwrap_or(osh.core.ByteStr.empty()).eq_str("One")
+        assert st.core.scopes.get_str("v_bang").unwrap_or(osh.core.ByteStr.empty()).eq_str("bar[0]")
+        assert st.core.scopes.get_str("v_q").unwrap_or(osh.core.ByteStr.empty()).eq_str("four")
+        assert st.core.scopes.get_str("v_chain").unwrap_or(osh.core.ByteStr.empty()).eq_str("one")
+        assert st.core.scopes.get_str("v_chain_bang").unwrap_or(osh.core.ByteStr.empty()).eq_str("bar[0]")
+        assert st.core.scopes.get_str("v_sr").unwrap_or(osh.core.ByteStr.empty()).eq_str("4")
+        assert st.core.scopes.get_str("v_sr_bang").unwrap_or(osh.core.ByteStr.empty()).eq_str("sbar[0]")
+        assert st.core.scopes.get_str("v_zr").unwrap_or(osh.core.ByteStr.empty()).eq_str("42")
+        assert st.core.scopes.get_str("v_zr_bang").unwrap_or(osh.core.ByteStr.empty()).eq_str("x[$$zero]")
+        assert st.core.scopes.get_str("v_er").unwrap_or(osh.core.ByteStr.empty()).eq_str("X")
+        assert st.core.scopes.get_str("v_er_elem").unwrap_or(osh.core.ByteStr.empty()).eq_str("X")
+        assert st.core.scopes.get_str("bad_rc").unwrap_or(osh.core.ByteStr.empty()).eq_str("1")
+        let err = buf.with { inner => gae_err_str(inner) }
+        assert err.contains("invalid indirect expansion")
+    }
+    std.sync.Shared.release_mutex(move buf)
+}
+
+test "glob_arith_expand transform nounset on empty and sparse indexed arrays" {
+    let buf: Shared<std.sync.Mutex<GaeErrBuf>> = Shared.new(std.sync.Mutex.new(GaeErrBuf { stderr: osh.core.ByteStr.empty() }))
+    provide { GaeFd(buf), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st1 = gae_state(false)
+        st1.core.options.nounset = true
+        let rc1 = eval_script(mut st1, "declare -ia foo=(); x=$${foo@a}")
+        assert rc1 == 127u8
+
+        let st2 = gae_state(false)
+        st2.core.options.nounset = true
+        let rc2 = eval_script(mut st2, "declare -ia foo=(); bar=foo; x=$${!bar@a}")
+        assert rc2 == 127u8
+
+        let st3 = gae_state(false)
+        st3.core.options.nounset = true
+        let rc3 = eval_script(mut st3, "declare -a foo=([1]=one); bar=foo; x1=$${foo@a}; x2=$${!bar@a}")
+        assert rc3 == 0u8
+        assert st3.core.scopes.get_str("x1").unwrap_or(osh.core.ByteStr.empty()).eq_str("a")
+        assert st3.core.scopes.get_str("x2").unwrap_or(osh.core.ByteStr.empty()).eq_str("a")
+        let err = buf.with { inner => gae_err_str(inner) }
+        assert err.contains("foo: unbound variable")
+        assert err.contains("!bar: unbound variable")
+    }
+    std.sync.Shared.release_mutex(move buf)
+}

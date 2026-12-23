@@ -1,0 +1,214 @@
+namespace osh.vm
+
+priv fn anvm_state(posix: bool) -> osh.state.ShellState {
+    let dialect: osh.core.DialectId = if posix { .Posix } else { .Bash }
+    let st = osh.state.ShellState.new(
+        dialect,
+        osh.core.ByteStr.from_str("./arith_nameref.tests"),
+        8181,
+        osh.core.ByteStr.from_str("/tmp"),
+    )
+    st.core.options.posix = posix
+    st
+}
+
+priv fn anvm_bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv struct AnvmCapture {
+    stdout: osh.core.ByteStr
+    stderr: osh.core.ByteStr
+}
+
+priv fn AnvmCapture.new() -> AnvmCapture {
+    AnvmCapture {
+        stdout: osh.core.ByteStr.empty(),
+        stderr: osh.core.ByteStr.empty(),
+    }
+}
+
+priv fn anvm_write(inner: std.sync.Mutex<AnvmCapture>, fd: i32, buf: [u8]) {
+    inner.with { mut c =>
+        if fd == 1 { c.stdout.push_slice(buf) }
+        else if fd == 2 { c.stderr.push_slice(buf) }
+    }
+}
+
+priv fn anvm_stdout(inner: std.sync.Mutex<AnvmCapture>) -> str {
+    inner.with { c => c.stdout.to_str_lossy() }
+}
+
+priv fn anvm_stderr(inner: std.sync.Mutex<AnvmCapture>) -> str {
+    inner.with { c => c.stderr.to_str_lossy() }
+}
+
+priv layer AnvmFd(cap: Shared<std.sync.Mutex<AnvmCapture>>): osh.sys.FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { 5 }
+    fn close(_fd: i32) fails { osh.sys.SysError } { () }
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0u64 }
+    fn write(fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        cap.with { inner => anvm_write(inner, fd, buf) }
+        buf.len
+    }
+    fn dup2(_old_fd: i32, _new_fd: i32) fails { osh.sys.SysError } { () }
+    fn dup_above(_old_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 8, write_fd: 9 } }
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } { () }
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 2 }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+test "arith_nameref decl_quoted_assign_mask marks quoted fallthrough args and resets typeset flag" {
+    let cap: Shared<std.sync.Mutex<AnvmCapture>> = Shared.new(std.sync.Mutex.new(AnvmCapture.new()))
+    provide { AnvmFd(cap), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = anvm_state(false)
+        let rc = eval_script(mut st, """
+c=(outside)
+f3() { readonly 'c=(3)' ; }
+f3
+a=(outside)
+readonly a
+f4() { readonly -a 'a=(4)' ; }
+f4
+after_typeset=ok
+typeset tv=1
+""")
+        assert rc == 0u8
+        assert !st.session.decl_cmd_is_typeset
+        assert st.session.decl_quoted_assign_mask == 0u64
+        let c0 = st.core.scopes.get_indexed_elem(anvm_bs("c"), 0i64)
+        assert c0 is .Some(v) && v.eq_str("(3)")
+        let err = cap.with { inner => anvm_stderr(inner) }
+        assert err.contains("readonly: a: readonly variable")
+    }
+    std.sync.Shared.release_mutex(move cap)
+}
+
+test "arith_nameref non-posix ArithErr sets status 1 without abort while posix aborts 127" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = anvm_state(false)
+        let rc = eval_script(mut st, """
+y=$$(( 1 / 0 ))
+err_rc=$$?
+after=yes
+(( ))
+empty_rc=$$?
+(( 2 ** -1 ))
+pow_rc=$$?
+""")
+        assert rc == 0u8
+        assert st.core.exit_requested.is_none()
+        assert st.core.scopes.get_str("err_rc") is .Some(v) && v.eq_str("1")
+        assert st.core.scopes.get_str("after") is .Some(v) && v.eq_str("yes")
+        assert st.core.scopes.get_str("empty_rc") is .Some(v) && v.eq_str("1")
+        assert st.core.scopes.get_str("pow_rc") is .Some(v) && v.eq_str("1")
+
+        let pst = anvm_state(true)
+        let prc = eval_script(mut pst, """
+y=$$(( 1 / 0 ))
+after=no
+""")
+        assert prc == 127u8
+        assert pst.core.exit_requested is .Some(127u8)
+        assert pst.core.scopes.get_str("after").is_none()
+    }
+}
+
+test "arith_nameref div mod min neg pow recursion depth 128 and short circuit" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = anvm_state(false)
+        let rc = eval_script(mut st, """
+B=9
+r_and=$$(( 0 && (B=42) ))
+b_after_and=$$B
+r_or=$$(( 1 || (B=88) ))
+b_after_or=$$B
+r_tern=$$(( 1 ? 20 : (B=99) ))
+b_after_tern=$$B
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("r_and") is .Some(v) && v.eq_str("0")
+        assert st.core.scopes.get_str("b_after_and") is .Some(v) && v.eq_str("9")
+        assert st.core.scopes.get_str("r_or") is .Some(v) && v.eq_str("1")
+        assert st.core.scopes.get_str("b_after_or") is .Some(v) && v.eq_str("9")
+        assert st.core.scopes.get_str("r_tern") is .Some(v) && v.eq_str("20")
+        assert st.core.scopes.get_str("b_after_tern") is .Some(v) && v.eq_str("9")
+
+        assert (try { eval_arith_bin(.Div, std.i64.MIN, -1i64)? }).ok() is .Some(v) && v == std.i64.MIN
+        assert (try { eval_arith_bin(.Mod, std.i64.MIN, -1i64)? }).ok() is .Some(0i64)
+        assert (try { eval_arith_bin(.Pow, 2i64, -1i64)? }) is .Err(ArithErr { msg: "exponent less than 0" })
+
+        let u = osh.hir.HirUnit.new()
+        let _ = try { st.core.scopes.set_var(anvm_bs("ra"), anvm_bs("rb"), false)? } catch { _ => () }
+        let _ = try { st.core.scopes.set_var(anvm_bs("rb"), anvm_bs("ra"), false)? } catch { _ => () }
+        let aid = u.push_arith(.Var(anvm_bs("ra")))
+        let rec_res = try { eval_arith(u, aid, mut st)? }
+        assert rec_res is .Err(ArithErr { msg }) && msg.contains("rb: expression recursion level exceeded")
+    }
+}
+
+test "arith_nameref for loop rebinds nameref raw target and array element nameref write" {
+    let cap: Shared<std.sync.Mutex<AnvmCapture>> = Shared.new(std.sync.Mutex.new(AnvmCapture.new()))
+    provide { AnvmFd(cap), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = anvm_state(false)
+        let rc = eval_script(mut st, """
+first="I am first"
+second="I am in the middle"
+third="I am last"
+typeset -n ref=first
+vals=""
+for ref in first second third ; do
+    vals="$${vals}|$$ref"
+done
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("first") is .Some(v) && v.eq_str("I am first")
+        assert st.core.scopes.get_str("second") is .Some(v) && v.eq_str("I am in the middle")
+        assert st.core.scopes.get_str("third") is .Some(v) && v.eq_str("I am last")
+        assert st.core.scopes.lookup_cell_raw(anvm_bs("ref")) is .Some(cell) && cell.attrs.nameref && cell.value.eq_str("third")
+        assert st.core.scopes.get_str("vals") is .Some(v) && v.eq_str("|I am first|I am in the middle|I am last")
+
+        let st2 = anvm_state(false)
+        let rc2 = eval_script(mut st2, """
+x=(zero one two three four)
+typeset -n foo='x[2]'
+foo=seven
+""")
+        assert rc2 == 0u8
+        assert st2.core.scopes.get_indexed_elem(anvm_bs("x"), 2i64) is .Some(v) && v.eq_str("seven")
+        assert st2.core.scopes.get_indexed_elem(anvm_bs("x"), 0i64) is .Some(v) && v.eq_str("zero")
+        let st3 = anvm_state(false)
+        let rc3 = eval_script(mut st3, """
+a=(10 20 30)
+typeset -n f='a[1]'
+f=$$(( 40 + 2 ))
+""")
+        assert rc3 == 0u8
+        assert st3.core.scopes.get_indexed_elem(anvm_bs("a"), 1i64) is .Some(v) && v.eq_str("42")
+    }
+    std.sync.Shared.release_mutex(move cap)
+}
+
+test "arith_nameref exp8 ctlesc subscript formats invalid arithmetic operator with DEL" {
+    let cap: Shared<std.sync.Mutex<AnvmCapture>> = Shared.new(std.sync.Mutex.new(AnvmCapture.new()))
+    provide { AnvmFd(cap), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = anvm_state(false)
+        let rc = eval_script(mut st, """
+unset array
+array=( [$$'x\\001y\\177z']=foo )
+ar_rc=$$?
+""")
+        assert rc == 0u8
+        assert st.core.scopes.get_str("ar_rc") is .Some(v) && v.eq_str("1")
+        let err = cap.with { inner => anvm_stderr(inner) }
+        assert err.contains("invalid arithmetic operator (error token is \"")
+        assert err.contains("xy\x7fz: arithmetic syntax error:")
+        assert exec_let_builtin([anvm_bs("--"), anvm_bs("1 == 1")], mut st) == 0u8
+        assert exec_let_builtin([anvm_bs("--"), anvm_bs("1 == 0")], mut st) == 1u8
+        assert exec_let_builtin([anvm_bs("--")], mut st) == 1u8
+    }
+    std.sync.Shared.release_mutex(move cap)
+}

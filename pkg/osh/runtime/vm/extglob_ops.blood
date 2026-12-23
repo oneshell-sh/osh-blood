@@ -275,6 +275,86 @@ priv fn parse_target_subscript(arg: [u8]) -> Option<(osh.core.ByteStr, osh.core.
     ))
 }
 
+/// Walks a nameref chain looking for a terminal `name[subscript]` target.
+pub fn resolve_nameref_subscript(
+    st: osh.state.ShellState,
+    name: osh.core.ByteStr,
+) -> Option<(osh.core.ByteStr, osh.core.ByteStr)> {
+    if !st.core.scopes.has_nameref { return .None }
+    let cur = name.clone()
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let hops: u64 = 0u64
+    while hops < 16u64 {
+        if !seen.insert(cur.clone()) { return .None }
+        match st.core.scopes.lookup_cell_raw(cur) {
+            .Some(cell) if cell.attrs.nameref && cell.attrs.is_set && !cell.value.is_empty() => {
+                let target = cell.value.clone()
+                let tb = target.as_slice()
+                if parse_target_subscript(tb) is .Some((aname, sub)) && osh.core.is_valid_name(aname.as_slice()) {
+                    return .Some((move aname, move sub))
+                }
+                if !osh.core.is_valid_name(tb) { return .None }
+                cur = move target
+                hops += 1u64
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// Expands a deferred subscript stored inside a nameref or indirect target
+/// (e.g. `x[$zero]`, `x[$(echo 0)]`, `x[i=0$(echo comsub >&2)]`).
+pub fn expand_raw_subscript(
+    raw: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let needs_exp = false
+    for i in 0..raw.len {
+        let b = raw[i]
+        if b == '$' || b == '`' || b == '\\' || b == '\'' || b == '"' {
+            needs_exp = true
+            break
+        }
+    }
+    if !needs_exp {
+        return .Some(osh.core.ByteStr.from_bytes(raw))
+    }
+    let tmp = osh.hir.HirUnit.new()
+    let sp = osh.core.Span.new(0u32, raw.len.to_u32(), 1u32, 1u32)
+    let wid = try {
+        osh.parse.parse_word(mut tmp, raw, sp, 0u32)?
+    } catch {
+        _ => return .Some(osh.core.ByteStr.from_bytes(raw)),
+    }
+    expand_word_scalar(tmp, wid, mut st)
+}
+
+pub fn resolve_nameref_for_bang(st: osh.state.ShellState, name: osh.core.ByteStr) -> Option<Option<osh.core.ByteStr>> {
+    if !st.core.scopes.has_nameref { return .None }
+    let first = match st.core.scopes.lookup_cell_raw(name) {
+        .Some(c) if c.attrs.nameref => c,
+        _ => return .None,
+    }
+    if !first.attrs.is_set || first.value.is_empty() { return .Some(.None) }
+    let cur = first.value.clone()
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let _ = seen.insert(name.clone())
+    let hops: u64 = 1u64
+    while hops < 16u64 {
+        if !osh.core.is_valid_name(cur.as_slice()) { return .Some(.Some(move cur)) }
+        if !seen.insert(cur.clone()) { return .Some(.Some(move cur)) }
+        match st.core.scopes.lookup_cell_raw(cur) {
+            .Some(cell) if cell.attrs.nameref && cell.attrs.is_set && !cell.value.is_empty() => {
+                cur = cell.value.clone()
+                hops += 1u64
+            },
+            _ => return .Some(.Some(move cur)),
+        }
+    }
+    .Some(.Some(move cur))
+}
+
 /// Resolves an indirect parameter expansion carrying an operator (`pe.indirect == true`),
 /// such as `${!ref:-def}`, `${!ref#pat}`, `${!arr[@]:-def}`, `${!ref@Q}`.
 pub fn expand_indirect_with_op(
@@ -284,6 +364,21 @@ pub fn expand_indirect_with_op(
     mut st: osh.state.ShellState,
     mut segs: Vec<ExpSeg>,
 ) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if pe.subscript.is_none() && pe.op is .Plain {
+        if resolve_nameref_for_bang(st, pe.name) is .Some(res) {
+            match res {
+                .Some(tname) => {
+                    push_seg_exp(mut segs, move tname, in_dquote)
+                    return true
+                },
+                .None => {
+                    osh.sys.write_stderr("${diag_line_prefix(st)}${pe.name.to_str_lossy()}: invalid indirect expansion\n")
+                    st.core.last_status = 1u8
+                    return false
+                },
+            }
+        }
+    }
     let target_opt: Option<osh.core.ByteStr> = if pe.subscript is .Some(sw) {
         let sub = match expand_word_scalar(u, sw, mut st) {
             .Some(s) => s,
@@ -336,7 +431,11 @@ pub fn expand_indirect_with_op(
         return apply_param_op_with_val(u, pe, .None, in_dquote, mut st, mut segs)
     }
     let tb = target.as_slice()
-    if parse_target_subscript(tb) is .Some((aname, sub)) && osh.core.is_valid_name(aname.as_slice()) {
+    if parse_target_subscript(tb) is .Some((aname, raw_sub)) && osh.core.is_valid_name(aname.as_slice()) {
+        let sub = match expand_raw_subscript(raw_sub.as_slice(), mut st) {
+            .Some(s) => s,
+            .None => return false,
+        }
         let rpe = osh.hir.ParamExpand {
             name: move aname,
             op: pe.op,
@@ -361,17 +460,11 @@ pub fn expand_indirect_with_op(
     }
     if st.core.options.nounset && (pe.op is .Transform { op: 'a' } || pe.op is .Transform { op: 'A' }) {
         if st.core.scopes.lookup_cell(target) is .Some(cell) && cell.attrs.indexed {
-            if cell.indexed_elems is .Some(elems) {
-                if elems.len() == 0u64 {
-                    report_nounset(target, mut st)
-                    return false
-                }
-                if elems.get_view(0u64).is_none() {
-                    let bang = osh.core.ByteStr.from_str("!")
-                    bang.push_other(pe.name)
-                    report_nounset(bang, mut st)
-                    return false
-                }
+            if cell.indexed_elems is .Some(elems) && elems.len() == 0u64 {
+                let bang = osh.core.ByteStr.from_str("!")
+                bang.push_other(pe.name)
+                report_nounset(bang, mut st)
+                return false
             }
         }
     }

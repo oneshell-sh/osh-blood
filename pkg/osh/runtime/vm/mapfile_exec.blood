@@ -45,13 +45,73 @@ priv fn format_arith_ctrl_disp(bs: [u8]) -> str {
     let out = osh.core.ByteStr.with_capacity(bs.len)
     for i in 0..bs.len {
         let b = bs[i]
-        if b == 0x7fu8 {
-            out.push_byte(' ')
-        } else if b >= 0x20u8 {
+        if b >= 0x20u8 {
             out.push_byte(b)
         }
     }
     out.to_str_lossy()
+}
+
+priv fn strip_ctlesc_bytes(bs: [u8]) -> Option<osh.core.ByteStr> {
+    let has_esc = false
+    for i in 0..bs.len {
+        if bs[i] == 0x01u8 { has_esc = true; break }
+    }
+    if !has_esc { return .None }
+    let out = osh.core.ByteStr.with_capacity(bs.len)
+    for i in 0..bs.len {
+        if bs[i] != 0x01u8 { out.push_byte(bs[i]) }
+    }
+    .Some(move out)
+}
+
+priv fn format_subscript_parse_err(disp: str, msg: str) -> str {
+    let mb = osh.core.ByteStr.from_str(msg)
+    let ms = mb.as_slice()
+    let pfx1 = osh.core.ByteStr.from_str("unexpected token in arithmetic expression: '").as_slice()
+    if ms.len > pfx1.len + 1u64 && osh.core.bytes_eq(ms[0..pfx1.len], pfx1) && ms[ms.len - 1u64] == '\'' {
+        let tok_bs = ms[pfx1.len..ms.len - 1u64]
+        if tok_bs.len > 0u64 && tok_bs[0] >= 0x7fu8 {
+            let tok = std.text.from_utf8_lossy(tok_bs)
+            return "${disp}: arithmetic syntax error: invalid arithmetic operator (error token is \"${tok}\")\n"
+        }
+    }
+    let pfx2 = osh.core.ByteStr.from_str("arithmetic syntax error in expression (error token is \"").as_slice()
+    if ms.len > pfx2.len + 2u64 && osh.core.bytes_eq(ms[0..pfx2.len], pfx2) && ms[ms.len - 2u64] == '"' && ms[ms.len - 1u64] == ')' {
+        let tok_bs = ms[pfx2.len..ms.len - 2u64]
+        if tok_bs.len > 0u64 && tok_bs[0] >= 0x7fu8 {
+            let tok = std.text.from_utf8_lossy(tok_bs)
+            return "${disp}: arithmetic syntax error: invalid arithmetic operator (error token is \"${tok}\")\n"
+        }
+    }
+    "${disp}: arithmetic syntax error: ${msg}\n"
+}
+
+priv fn eval_array_index_parsed(
+    disp_src: [u8],
+    parse_src: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<i64> needs { osh.sys.FdIo } {
+    let tmp = osh.hir.HirUnit.new()
+    let sp = osh.core.Span.new(0u32, parse_src.len.to_u32(), 1u32, 1u32)
+    let aid = try {
+        osh.parse.parse_arith_expr(mut tmp, parse_src, sp)?
+    } catch {
+        osh.parse.ParseError { diag, .. } => {
+            let disp = format_arith_ctrl_disp(disp_src)
+            osh.sys.write_stderr("${diag_line_prefix(st)}${format_subscript_parse_err(disp, diag.msg)}")
+            return .None
+        },
+    }
+    try {
+        .Some(eval_arith(tmp, aid, mut st)?)
+    } catch {
+        ArithErr { msg } => {
+            let disp = format_arith_ctrl_disp(disp_src)
+            osh.sys.write_stderr("${diag_line_prefix(st)}${disp}: ${msg}\n")
+            .None
+        },
+    }
 }
 
 /// Evaluates an indexed-array subscript as arithmetic, reporting syntax/eval errors
@@ -66,25 +126,9 @@ pub fn eval_array_index_checked(
     while hi > lo && is_ascii_ws(sub[hi - 1u64]) { hi -= 1u64 }
     if lo == hi { return .Some(0i64) }
     let trimmed = sub[lo..hi]
-    let tmp = osh.hir.HirUnit.new()
-    let sp = osh.core.Span.new(0u32, trimmed.len.to_u32(), 1u32, 1u32)
-    let aid = try {
-        osh.parse.parse_arith_expr(mut tmp, trimmed, sp)?
-    } catch {
-        osh.parse.ParseError { diag, .. } => {
-            let disp = format_arith_ctrl_disp(trimmed)
-            osh.sys.write_stderr("${diag_line_prefix(st)}${disp}: arithmetic syntax error: ${diag.msg}\n")
-            return .None
-        },
-    }
-    try {
-        .Some(eval_arith(tmp, aid, mut st)?)
-    } catch {
-        ArithErr { msg } => {
-            let disp = format_arith_ctrl_disp(trimmed)
-            osh.sys.write_stderr("${diag_line_prefix(st)}${disp}: ${msg}\n")
-            .None
-        },
+    match strip_ctlesc_bytes(trimmed) {
+        .Some(clean) => eval_array_index_parsed(trimmed, clean.as_slice(), mut st),
+        .None => eval_array_index_parsed(trimmed, trimmed, mut st),
     }
 }
 
@@ -282,5 +326,84 @@ pub fn expand_redir_target(
         return .None
     }
     .Some(flds[0].clone())
+}
+
+/// Returns `true` when `name` resolves to a nameref whose raw target has `base[sub]` form.
+pub fn is_nameref_to_elem(name: osh.core.ByteStr, st: osh.state.ShellState) -> bool {
+    if !st.core.scopes.has_nameref { return false }
+    let ref_name = st.core.scopes.resolve_nameref(name)
+    match st.core.scopes.lookup_cell_raw(ref_name) {
+        .Some(cell) if cell.attrs.nameref && cell.attrs.is_set && !cell.value.is_empty() => {
+            match split_arith_subscript(cell.value) {
+                .Some((base, _)) => osh.core.is_valid_name(base.as_slice()),
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Assigns `val` through a nameref whose raw target is an array element `base[sub]`.
+/// Returns `.None` if `name` is not an array-element nameref, `.Some(true)` on success, `.Some(false)` on error.
+pub fn try_assign_nameref_elem(
+    name: osh.core.ByteStr,
+    move val: osh.core.ByteStr,
+    is_append: bool,
+    mut st: osh.state.ShellState,
+) -> Option<bool> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if !st.core.scopes.has_nameref { return .None }
+    let ref_name = st.core.scopes.resolve_nameref(name)
+    let raw_target: osh.core.ByteStr = match st.core.scopes.lookup_cell_raw(ref_name) {
+        .Some(cell) if cell.attrs.nameref && cell.attrs.is_set && !cell.value.is_empty() => cell.value.clone(),
+        _ => return .None,
+    }
+    let (base, raw_sub) = match split_arith_subscript(raw_target) {
+        .Some(pair) => pair,
+        .None => return .None,
+    }
+    if !osh.core.is_valid_name(base.as_slice()) { return .None }
+    let sub: osh.core.ByteStr = if raw_sub.contains_byte('$') || raw_sub.contains_byte('`') {
+        let wtmp = osh.hir.HirUnit.new()
+        match try { osh.parse.parse_word(mut wtmp, raw_sub.as_slice(), osh.core.Span.zero(), 0u32)? } {
+            .Ok(wid) => expand_word_scalar(wtmp, wid, mut st) ?? return .Some(false),
+            .Err(_) => raw_sub,
+        }
+    } else {
+        raw_sub
+    }
+    let (is_assoc, is_int) = match st.core.scopes.lookup_cell(base) {
+        .Some(cell) => (cell.attrs.assoc, cell.attrs.integer),
+        .None => (false, false),
+    }
+    let idx_v: i64 = if is_assoc { 0i64 } else {
+        match eval_array_index_checked(sub.as_slice(), mut st) {
+            .Some(iv) => iv,
+            .None => { st.core.last_status = 1u8; return .Some(false) },
+        }
+    }
+    try {
+        if is_assoc {
+            if is_int {
+                let rv = eval_cond_int(val.as_slice(), mut st)
+                let nv = if is_append { eval_int_opt(st.core.scopes.get_assoc_elem(base, sub), mut st) + rv } else { rv }
+                st.core.scopes.set_assoc_elem(base.clone(), sub, int_to_bytestr(nv), false)?
+            } else {
+                st.core.scopes.set_assoc_elem(base.clone(), sub, move val, is_append)?
+            }
+        } else if is_int {
+            let rv = eval_cond_int(val.as_slice(), mut st)
+            let nv = if is_append { eval_int_opt(st.core.scopes.get_indexed_elem(base, idx_v), mut st) + rv } else { rv }
+            st.core.scopes.set_indexed_elem(base.clone(), idx_v, int_to_bytestr(nv), false)?
+        } else {
+            st.core.scopes.set_indexed_elem(base.clone(), idx_v, move val, is_append)?
+        }
+        .Some(true)
+    } catch {
+        osh.state.VarError { name: vn, msg } => {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${vn}: ${msg}\n")
+            st.core.last_status = 1u8
+            .Some(false)
+        },
+    }
 }
 

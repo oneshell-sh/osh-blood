@@ -322,3 +322,161 @@ pub fn builtin_shopt(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) 
     }
     rc
 }
+
+/// Assigns `val` to a scalar variable or `base[subscript]` array element.
+/// Returns `0` on success, `1` on invalid name/subscript, or `readonly_rc` on `VarError`.
+pub fn assign_var_or_elem(
+    mut st: osh.state.ShellState,
+    cmd_name: str,
+    err_pfx: str,
+    target: osh.core.ByteStr,
+    move val: osh.core.ByteStr,
+    readonly_rc: u8,
+) -> u8 needs { osh.sys.FdIo } {
+    if osh.core.is_valid_name(target.as_slice()) {
+        try {
+            st.core.scopes.set_var(target, move val, st.core.options.allexport)?
+            return 0u8
+        } catch {
+            osh.state.VarError { name, msg } => {
+                osh.sys.write_stderr("${err_pfx}${name}: ${msg}\n")
+                return readonly_rc
+            },
+        }
+    }
+    if osh.state.split_array_ref(target) is .Some((base, sub)) {
+        let is_assoc = match st.core.scopes.lookup_cell_raw(base) {
+            .Some(c) => c.attrs.assoc,
+            .None => false,
+        }
+        if is_assoc {
+            try {
+                st.core.scopes.set_assoc_elem(base, sub, move val, false)?
+                return 0u8
+            } catch {
+                osh.state.VarError { name, msg } => {
+                    osh.sys.write_stderr("${err_pfx}${name}: ${msg}\n")
+                    return readonly_rc
+                },
+            }
+        }
+        let idx = eval_int_str(sub.as_slice(), st)
+        try {
+            st.core.scopes.set_indexed_elem(base, idx, move val, false)?
+            return 0u8
+        } catch {
+            osh.state.VarError { name, msg } => {
+                osh.sys.write_stderr("${err_pfx}${name}: ${msg}\n")
+                return readonly_rc
+            },
+        }
+    }
+    osh.sys.write_stderr("${err_pfx}${cmd_name}: `${target.to_str_lossy()}': not a valid identifier\n")
+    1u8
+}
+
+/// Unsets a variable or `base[subscript]` array element, following namerefs up to depth 8.
+pub fn unset_var_or_elem(
+    mut st: osh.state.ShellState,
+    err_pfx: str,
+    arg: osh.core.ByteStr,
+) -> u8 needs { osh.sys.FdIo } {
+    let target = arg.clone()
+    if st.core.scopes.has_nameref {
+        let res = st.core.scopes.resolve_nameref_raw(arg, 8u64)
+        if res.circular {
+            osh.sys.write_stderr("${err_pfx}warning: ${res.base.to_str_lossy()}: circular name reference\n")
+        } else if res.max_depth_exceeded {
+            osh.sys.write_stderr("${err_pfx}warning: ${res.base.to_str_lossy()}: maximum nameref depth (8) exceeded\n")
+        }
+        target = match res.sub {
+            .Some(s) => {
+                let comb = res.base.clone()
+                comb.push_byte('[')
+                comb.push_other(s)
+                comb.push_byte(']')
+                move comb
+            },
+            .None => res.base,
+        }
+    }
+    if osh.state.split_array_ref(target) is .Some((base, sub)) {
+        let is_star = sub.eq_str("*") || sub.eq_str("@")
+        match st.core.scopes.lookup_cell_raw(base) {
+            .Some(cell) if cell.attrs.readonly => {
+                osh.sys.write_stderr("${err_pfx}unset: ${base.to_str_lossy()}: cannot unset: readonly variable\n")
+                return 1u8
+            },
+            .Some(cell) if cell.attrs.assoc => {
+                try {
+                    st.core.scopes.unset_elem(base, sub)?
+                    return 0u8
+                } catch {
+                    osh.state.VarError { name, msg } => {
+                        osh.sys.write_stderr("${err_pfx}unset: ${name}: cannot unset: ${msg}\n")
+                        return 1u8
+                    },
+                }
+            },
+            .Some(cell) if cell.attrs.indexed => {
+                if is_star {
+                    let fidx = find_var_frame(st, base)
+                    if st.core.scopes.frames[fidx].vars.index_of_opt(base) is .Some(slot) {
+                        st.core.scopes.frames[fidx].vars.with_value_mut(slot) { mut c =>
+                            c.value = osh.core.ByteStr.empty()
+                            c.indexed_elems = .Some(Map.new())
+                        }
+                    }
+                    return 0u8
+                }
+                if !cell.attrs.is_set {
+                    let idx = eval_int_str(sub.as_slice(), st)
+                    if idx < 0i64 {
+                        osh.sys.write_stderr("${err_pfx}unset: [${sub.to_str_lossy()}]: bad array subscript\n")
+                        return 1u8
+                    }
+                    return 0u8
+                }
+                let idx_bs = int_to_bytestr(eval_int_str(sub.as_slice(), st))
+                try {
+                    st.core.scopes.unset_elem(base, idx_bs)?
+                    return 0u8
+                } catch {
+                    osh.state.VarError { name, msg } => {
+                        osh.sys.write_stderr("${err_pfx}unset: ${name}: cannot unset: ${msg}\n")
+                        return 1u8
+                    },
+                }
+            },
+            .Some(cell) if cell.attrs.is_set => {
+                if is_star {
+                    let _ = try { st.core.scopes.unset_var_raw(base)? } catch { _ => return 1u8 }
+                    return 0u8
+                }
+                let idx = eval_int_str(sub.as_slice(), st)
+                if idx == 0i64 || idx == -1i64 {
+                    let _ = try { st.core.scopes.unset_elem(base, int_to_bytestr(idx))? } catch { _ => return 1u8 }
+                    return 0u8
+                }
+                osh.sys.write_stderr("${err_pfx}unset: ${base.to_str_lossy()}: not an array variable\n")
+                return 1u8
+            },
+            _ => {
+                if !is_star && eval_int_str(sub.as_slice(), st) < 0i64 {
+                    osh.sys.write_stderr("${err_pfx}unset: [${sub.to_str_lossy()}]: bad array subscript\n")
+                    return 1u8
+                }
+                return 0u8
+            },
+        }
+    }
+    try {
+        st.core.scopes.unset_var_raw(target)?
+        0u8
+    } catch {
+        osh.state.VarError { name, msg } => {
+            osh.sys.write_stderr("${err_pfx}unset: ${name}: cannot unset: ${msg}\n")
+            1u8
+        },
+    }
+}

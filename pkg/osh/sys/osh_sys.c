@@ -503,7 +503,8 @@ int32_t osh_sys_getcwd(uint8_t *buf, uint64_t cap, uint64_t *out_len) {
 int32_t osh_sys_stat(
     const uint8_t *path, uint64_t len, int32_t follow_links,
     uint32_t *out_mode, int64_t *out_size, uint32_t *out_uid, uint32_t *out_gid, int64_t *out_mtime_sec,
-    uint64_t *out_dev, uint64_t *out_ino, int64_t *out_atime_sec
+    uint64_t *out_dev, uint64_t *out_ino, int64_t *out_atime_sec,
+    int64_t *out_mtime_nsec, int64_t *out_atime_nsec
 ) {
     char *cpath = dup_cstr(path, len);
     if (cpath == NULL) return EINVAL;
@@ -520,6 +521,13 @@ int32_t osh_sys_stat(
     if (out_dev) *out_dev = (uint64_t)st.st_dev;
     if (out_ino) *out_ino = (uint64_t)st.st_ino;
     if (out_atime_sec) *out_atime_sec = (int64_t)st.st_atime;
+#ifdef __APPLE__
+    if (out_mtime_nsec) *out_mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+    if (out_atime_nsec) *out_atime_nsec = (int64_t)st.st_atimespec.tv_nsec;
+#else
+    if (out_mtime_nsec) *out_mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+    if (out_atime_nsec) *out_atime_nsec = (int64_t)st.st_atim.tv_nsec;
+#endif
     return 0;
 }
 
