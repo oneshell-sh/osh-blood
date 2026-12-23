@@ -1,0 +1,233 @@
+namespace osh.zle
+
+/// Pure non-FFI state for Zsh vi-mode history search (`/`, `?`, `n`, `N`).
+pub struct ViSearchState {
+    pub active: bool
+    pub direction: SearchDir
+    pub failing: bool
+    pub query: osh.core.ByteStr
+    pub last_query: osh.core.ByteStr
+    pub last_dir: SearchDir
+    pub match_idx: Option<u64>
+    pub saved_line: osh.core.ByteStr
+    pub saved_cursor: u64
+}
+
+pub fn ViSearchState.new() -> ViSearchState {
+    ViSearchState {
+        active: false,
+        direction: .Backward,
+        failing: false,
+        query: osh.core.ByteStr.empty(),
+        last_query: osh.core.ByteStr.empty(),
+        last_dir: .Backward,
+        match_idx: .None,
+        saved_line: osh.core.ByteStr.empty(),
+        saved_cursor: 0u64,
+    }
+}
+
+pub fn ViSearchState.start(mut s: ViSearchState, buf: LineBuffer, dir: SearchDir) {
+    s.active = true
+    s.direction = dir
+    s.failing = false
+    s.query = osh.core.ByteStr.empty()
+    s.saved_line = buf.text_str()
+    s.saved_cursor = buf.cursor
+}
+
+pub fn ViSearchState.cancel(mut s: ViSearchState, mut buf: LineBuffer) {
+    if s.active {
+        buf.set_text_and_cursor(s.saved_line.as_slice(), s.saved_cursor)
+    }
+    s.active = false
+    s.failing = false
+    s.query = osh.core.ByteStr.empty()
+}
+
+pub fn ViSearchState.prompt_str(s: ViSearchState) -> osh.core.ByteStr {
+    let prefix = match s.direction {
+        .Backward => "/",
+        .Forward => "?",
+    }
+    let out = osh.core.ByteStr.from_str(prefix)
+    out.push_other(s.query)
+    out.push_byte('_')
+    out
+}
+
+priv fn vs_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 { return true }
+    if needle.len > hay.len { return false }
+    let i = 0u64
+    while i + needle.len <= hay.len {
+        let ok = true
+        let j = 0u64
+        while j < needle.len && ok {
+            if hay[i + j] != needle[j] { ok = false }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn vs_find_prev(history: HistoryList, needle: [u8], start_idx: u64) -> Option<u64> {
+    let n = history.entries.len()
+    if n == 0u64 { return .None }
+    let idx = if start_idx >= n { n - 1u64 } else { start_idx }
+    loop {
+        if vs_contains(history.entries[idx].as_slice(), needle) {
+            return .Some(idx)
+        }
+        if idx == 0u64 { return .None }
+        idx -= 1u64
+    }
+}
+
+priv fn vs_find_next(history: HistoryList, needle: [u8], start_idx: u64) -> Option<u64> {
+    let n = history.entries.len()
+    if n == 0u64 || start_idx >= n { return .None }
+    let idx = start_idx
+    while idx < n {
+        if vs_contains(history.entries[idx].as_slice(), needle) {
+            return .Some(idx)
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+priv fn vs_exec_dir(
+    mut s: ViSearchState,
+    mut buf: LineBuffer,
+    history: HistoryList,
+    needle: osh.core.ByteStr,
+    dir: SearchDir,
+    from_current: bool,
+) -> bool {
+    let n = history.entries.len()
+    if n == 0u64 || needle.is_empty() {
+        s.failing = true
+        return false
+    }
+    let found: Option<u64> = match dir {
+        .Backward => {
+            let start: u64 = if from_current {
+                n - 1u64
+            } else {
+                match s.match_idx {
+                    .Some(0u64) => return false,
+                    .Some(idx) => idx - 1u64,
+                    .None => n - 1u64,
+                }
+            }
+            vs_find_prev(history, needle.as_slice(), start)
+        },
+        .Forward => {
+            let start: u64 = if from_current {
+                0u64
+            } else {
+                match s.match_idx {
+                    .Some(idx) => idx + 1u64,
+                    .None => 0u64,
+                }
+            }
+            vs_find_next(history, needle.as_slice(), start)
+        },
+    }
+    match found {
+        .Some(idx) => {
+            s.failing = false
+            s.match_idx = .Some(idx)
+            let hit = history.entries[idx]
+            buf.set_text_and_cursor(hit.as_slice(), 0u64)
+            true
+        },
+        .None => {
+            s.failing = true
+            false
+        },
+    }
+}
+
+/// Repeats the last vi history search (`reverse = false` for `n`, `true` for `N`).
+pub fn vi_search_repeat(
+    mut s: ViSearchState,
+    mut buf: LineBuffer,
+    history: HistoryList,
+    reverse: bool,
+) -> bool {
+    if s.last_query.is_empty() { return false }
+    let dir: SearchDir = if reverse {
+        match s.last_dir {
+            .Backward => .Forward,
+            .Forward => .Backward,
+        }
+    } else {
+        s.last_dir
+    }
+    vs_exec_dir(mut s, mut buf, history, s.last_query.clone(), dir, false)
+}
+
+/// Processes a single key while vi `/` or `?` search-pattern entry is active.
+pub fn handle_vi_search_key(
+    mut s: ViSearchState,
+    key: Key,
+    mut buf: LineBuffer,
+    history: HistoryList,
+) -> Option<EditOutcome> {
+    match key {
+        .Esc => { s.cancel(mut buf); .None },
+        .Ctrl('g') => { s.cancel(mut buf); .None },
+        .Ctrl('c') => {
+            s.cancel(mut buf)
+            buf.clear()
+            .Some(.Interrupted)
+        },
+        .Enter => {
+            let q = if !s.query.is_empty() {
+                s.query.clone()
+            } else {
+                s.last_query.clone()
+            }
+            let dir = s.direction
+            s.active = false
+            s.query = osh.core.ByteStr.empty()
+            if q.is_empty() {
+                buf.set_text_and_cursor(s.saved_line.as_slice(), s.saved_cursor)
+                s.failing = false
+                return .None
+            }
+            s.last_query = q.clone()
+            s.last_dir = dir
+            s.match_idx = .None
+            let ok = vs_exec_dir(mut s, mut buf, history, q, dir, true)
+            if !ok {
+                buf.set_text_and_cursor(s.saved_line.as_slice(), s.saved_cursor)
+            }
+            .None
+        },
+        .Backspace => {
+            if s.query.len() > 0u64 {
+                let qbs = s.query.as_slice()
+                let p = qbs.len - 1u64
+                while p > 0u64 && is_utf8_cont(qbs[p]) {
+                    p -= 1u64
+                }
+                s.query = osh.core.ByteStr.from_bytes(qbs[0..p])
+            } else {
+                s.cancel(mut buf)
+            }
+            .None
+        },
+        .Char(cp) => {
+            let tmp: Vec<u8> = []
+            encode_utf8_into(cp, mut tmp)
+            for b in tmp { s.query.push_byte(b) }
+            .None
+        },
+        _ => .None,
+    }
+}

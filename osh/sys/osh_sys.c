@@ -1943,6 +1943,48 @@ int32_t osh_sys_gethostname(uint8_t *out_buf, uint64_t out_cap, uint64_t *out_le
     return 0;
 }
 
+int32_t osh_sys_flock_timeout(int32_t fd, int32_t op_mask, int64_t timeout_ns, int64_t interval_ns) {
+    int op = 0;
+    if (op_mask & OSH_FLOCK_SH) op |= LOCK_SH;
+    else if (op_mask & OSH_FLOCK_EX) op |= LOCK_EX;
+    else if (op_mask & OSH_FLOCK_UN) op |= LOCK_UN;
+    else return EINVAL;
+
+    if (timeout_ns < 0 || (op_mask & OSH_FLOCK_UN) || (op_mask & OSH_FLOCK_NB)) {
+        if (op_mask & OSH_FLOCK_NB) op |= LOCK_NB;
+        int rc;
+        do {
+            rc = flock(fd, op);
+        } while (rc < 0 && errno == EINTR);
+        return (rc < 0) ? errno : 0;
+    }
+
+    int64_t step_ns = interval_ns > 0 ? interval_ns : 1000000000LL;
+    struct timespec start;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return errno ? errno : EIO;
+    int64_t deadline_ns = (int64_t)start.tv_sec * 1000000000LL + (int64_t)start.tv_nsec + timeout_ns;
+
+    for (;;) {
+        int rc = flock(fd, op | LOCK_NB);
+        if (rc == 0) return 0;
+        int err = errno;
+        if (err == EINTR) continue;
+        if (err != EWOULDBLOCK && err != EAGAIN) return err;
+        if (timeout_ns == 0) return EWOULDBLOCK;
+
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return errno ? errno : EIO;
+        int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
+        int64_t rem_ns = deadline_ns - now_ns;
+        if (rem_ns <= 0) return ETIMEDOUT;
+        int64_t sleep_ns = rem_ns < step_ns ? rem_ns : step_ns;
+        struct timespec req;
+        req.tv_sec = (time_t)(sleep_ns / 1000000000LL);
+        req.tv_nsec = (long)(sleep_ns % 1000000000LL);
+        (void)nanosleep(&req, NULL);
+    }
+}
+
 int32_t osh_sys_iswclass(uint32_t codepoint, uint32_t class_id) {
     if (codepoint > 0x10FFFFu) return 0;
     ensure_ctype_locale();
