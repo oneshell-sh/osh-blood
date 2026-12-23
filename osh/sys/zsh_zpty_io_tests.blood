@@ -1,0 +1,88 @@
+namespace osh.sys
+
+priv fn zpty_read_contains(fd: i32, needle: [u8]) -> bool needs { ZptyIoOps } fails { SysError } {
+    let acc = osh.core.ByteStr.empty()
+    for _ in 0..20 {
+        match ZptyIoOps.read_timeout(fd, 256u64, 250)? {
+            .Data(chunk) => {
+                acc.push_other(chunk)
+                let hay = acc.as_slice()
+                if hay.len >= needle.len {
+                    let limit = hay.len - needle.len + 1u64
+                    for i in 0..limit {
+                        if hay[i..i + needle.len] == needle { return true }
+                    }
+                }
+            },
+            .Timeout => break,
+            .Eof => break,
+        }
+    }
+    false
+}
+
+test "ZptyIoOps.Null and Live handle timeout read write echo blocking poll and cleanup" {
+    let msg_in: [u8] = "abc\n"
+    let ready_tok: [u8] = "ready"
+    let got_tok: [u8] = "got:abc"
+    provide { ZptyIoOps.Null } {
+        match ZptyIoOps.read_timeout(3, 64u64, 0)? {
+            .Eof => (),
+            _ => assert false,
+        }
+        ZptyIoOps.write_all(3, msg_in)?
+        assert ZptyIoOps.poll_status(4242)? == .Exited(0)
+        assert ZptyIoOps.set_blocking(3, false)?
+        assert ZptyIoOps.set_echo(3, false)?
+        assert ZptyIoOps.cleanup(3, 4242, 9)? == .Exited(0)
+    }
+    provide { OshSysRaw, ZptySpawnOps.Live, ZptyIoOps.Live } {
+        let argv: Vec<osh.core.ByteStr> = [
+            osh.core.ByteStr.from_str("/bin/sh"),
+            osh.core.ByteStr.from_str("-c"),
+            osh.core.ByteStr.from_str("printf 'ready\\n'; read x; printf 'got:%s\\n' \"$$x\"; sleep 5"),
+        ]
+        let s = ZptySpawnOps.spawn(argv)?
+
+        let was_blocking = ZptyIoOps.set_blocking(s.master_fd, false)?
+        assert was_blocking
+        assert !ZptyIoOps.set_blocking(s.master_fd, true)?
+
+        let prev_echo = ZptyIoOps.set_echo(s.master_fd, false)?
+        assert !ZptyIoOps.set_echo(s.master_fd, prev_echo)?
+
+        assert zpty_read_contains(s.master_fd, ready_tok)?
+        match ZptyIoOps.read_timeout(s.master_fd, 256u64, 40)? {
+            .Timeout => (),
+            _ => assert false,
+        }
+        assert ZptyIoOps.poll_status(s.pid)? == .Running
+
+        ZptyIoOps.write_all(s.master_fd, msg_in)?
+        assert zpty_read_contains(s.master_fd, got_tok)?
+
+        let st = ZptyIoOps.cleanup(s.master_fd, s.pid, 9)?
+        assert st == .Signaled(9)
+
+        // Verify EOF detection on exited PTY slave and clean exit status.
+        let exit_argv: Vec<osh.core.ByteStr> = [
+            osh.core.ByteStr.from_str("/bin/sh"),
+            osh.core.ByteStr.from_str("-c"),
+            osh.core.ByteStr.from_str("exit 0"),
+        ]
+        let s2 = ZptySpawnOps.spawn(exit_argv)?
+        let saw_eof = false
+        for _ in 0..20 {
+            match ZptyIoOps.read_timeout(s2.master_fd, 64u64, 250)? {
+                .Eof => {
+                    saw_eof = true
+                    break
+                },
+                .Data(_) => (),
+                .Timeout => break,
+            }
+        }
+        assert saw_eof
+        assert ZptyIoOps.cleanup(s2.master_fd, s2.pid, 0)? == .Exited(0)
+    }
+}

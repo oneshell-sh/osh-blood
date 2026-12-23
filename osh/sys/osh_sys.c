@@ -1057,6 +1057,19 @@ int32_t osh_sys_tty_raw_restore(int32_t fd, const uint8_t *saved, uint64_t saved
     return tcsetattr_retry(fd, &orig);
 }
 
+int32_t osh_sys_tty_set_echo(int32_t fd, int32_t echo_on, int32_t *out_prev) {
+    struct termios tio;
+    int err = tcgetattr_retry(fd, &tio);
+    if (err != 0) return err;
+    if (out_prev != NULL) *out_prev = (tio.c_lflag & ECHO) ? 1 : 0;
+    tcflag_t want = echo_on ? (tio.c_lflag | ECHO) : (tio.c_lflag & (tcflag_t)~ECHO);
+    if (want != tio.c_lflag) {
+        tio.c_lflag = want;
+        return tcsetattr_retry(fd, &tio);
+    }
+    return 0;
+}
+
 int32_t osh_sys_tty_winsize(int32_t fd, uint32_t *out_cols, uint32_t *out_rows) {
     if (out_cols == NULL || out_rows == NULL) return EINVAL;
     *out_cols = 0;

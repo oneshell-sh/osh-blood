@@ -209,13 +209,73 @@ pub fn eval_zsh_arith_display_expr_io(
     if !(st.core.options.dialect is .Zsh) { return .None }
     if u.ariths[aid.idx()] is .Raw(raw_a) {
         let eff = subst_zsh_seconds_f64_io(raw_a.as_slice(), st)
+        if try_eval_zsh_arith_special_disp(eff.as_slice(), mut st)? is .Some(sp) { return .Some(sp) }
         return eval_zsh_arith_display_io(eff.as_slice(), mut st)?
     }
     let buf = osh.core.ByteStr.empty()
     if !push_zsh_arith_expr(u, aid, st, mut buf) { return .None }
-    if !zsh_arith_needs_f64_or_hash_st(buf.as_slice(), st) { return .None }
     let eff = subst_zsh_seconds_f64_io(buf.as_slice(), st)
+    if try_eval_zsh_arith_special_disp(eff.as_slice(), mut st)? is .Some(sp) { return .Some(sp) }
+    if !zsh_arith_needs_f64_or_hash_st(eff.as_slice(), st) { return .None }
     eval_zsh_arith_display_io(eff.as_slice(), mut st)?
+}
+
+priv fn try_eval_zsh_arith_special_disp(
+    raw: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } fails { ArithErr } {
+    if parse_zsh_arith_output_base(raw).is_some() { return .None }
+    let lo: u64 = 0u64
+    let hi = raw.len
+    while lo < hi && (raw[lo] == ' ' || raw[lo] == '\t' || raw[lo] == '\n') { lo += 1u64 }
+    while hi > lo && (raw[hi - 1u64] == ' ' || raw[hi - 1u64] == '\t' || raw[hi - 1u64] == '\n') { hi -= 1u64 }
+    let s = raw[lo..hi]
+    // Nested `$(( $((expr)) ))` -> evaluate inner arithmetic directly so `Inf`/`NaN` stay intact.
+    if s.len >= 5u64 && s[0] == '$' && s[1] == '(' && s[2] == '(' && s[s.len - 2u64] == ')' && s[s.len - 1u64] == ')' {
+        let d: i32 = 2
+        let ok = true
+        let i: u64 = 3u64
+        while i + 2u64 < s.len {
+            if s[i] == '(' { d += 1 }
+            else if s[i] == ')' { d -= 1; if d < 2 { ok = false; break } }
+            i += 1u64
+        }
+        if ok && d == 2 {
+            let inner = s[3u64..s.len - 2u64]
+            let v = eval_zsh_arith_f64_io(inner, mut st)?
+            return .Some(if zsh_arith_is_float_expr(inner, st) || zsh_arith_has_sci_lit(inner) || (v - v) != 0.0 {
+                format_zsh_arith_float_display(v)
+            } else {
+                format_zsh_f64_for_var(v, true)
+            })
+        }
+    }
+    // `(( intvar = float_expr ))` -> Zsh returns truncated integer value.
+    if s.len >= 3u64 && osh.core.is_name_start(s[0]) {
+        let k: u64 = 1u64
+        while k < s.len && osh.core.is_name_cont(s[k]) { k += 1u64 }
+        let p = k
+        while p < s.len && (s[p] == ' ' || s[p] == '\t') { p += 1u64 }
+        if p < s.len && s[p] == '=' && (p + 1u64 >= s.len || s[p + 1u64] != '=') {
+            let nm = osh.core.ByteStr.from_bytes(s[0u64..k])
+            if st.core.scopes.lookup_cell(nm) is .Some(c) && c.attrs.integer {
+                let v = eval_zsh_arith_f64_io(s, mut st)?
+                return .Some(format_zsh_f64_for_var(v, true))
+            }
+        }
+    }
+    // `setopt force_float` -> evaluate pure arithmetic as `f64` and keep trailing `.`.
+    if st.session.zsh.get_opt("forcefloat")
+        && !osh.parse.bytes_contains(s, "?")
+        && !osh.parse.bytes_contains(s, "=")
+        && !osh.parse.bytes_contains(s, "++")
+        && !osh.parse.bytes_contains(s, "--")
+        && !osh.parse.bytes_contains(s, "$")
+    {
+        let v = eval_zsh_arith_f64_io(s, mut st)?
+        return .Some(format_zsh_arith_float_display(v))
+    }
+    .None
 }
 
 /// Evaluates a Zsh numeric conditional (`-eq`/`-ne`/`-lt`/`-le`/`-gt`/`-ge`), using `f64`
@@ -434,4 +494,76 @@ pub fn zsh_arith_is_inf_or_nan(nm: [u8]) -> Option<f64> {
     if a == 'i' && b == 'n' && c == 'f' { return .Some(1.0 / 0.0) }
     if a == 'n' && b == 'a' && c == 'n' { return .Some(0.0 / 0.0) }
     .None
+}
+
+/// Handles bare Zsh input redirections with no command (`<<<"..."`, `<file`),
+/// honoring `cshnullcmd` and defaulting `READNULLCMD` to `cat` (fixes `=(<<<"...")`).
+pub fn try_exec_zsh_nullcmd_in(
+    u: osh.hir.HirUnit,
+    redirs: Vec<osh.hir.RedirId>,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) || redirs.len() == 0u64 { return false }
+    let has_in = false
+    let has_out = false
+    for rid in redirs {
+        match u.redirs[rid.idx()].op {
+            .Read | .HereDoc { .. } | .HereString => has_in = true,
+            .Write | .Clobber | .Append | .WriteBoth | .AppendBoth => has_out = true,
+            _ => (),
+        }
+    }
+    if !has_in || has_out { return false }
+    if st.session.zsh.get_opt("cshnullcmd") {
+        osh.sys.write_stderr("${diag_line_prefix(st)}redirection with no command\n")
+        st.core.last_status = 1u8
+        return true
+    }
+    let (rok, fopt) = apply_redirs(u, redirs, mut st, .Some(SavedFdFrame.new()))
+    if !rok {
+        if fopt is .Some(fr) { fr.restore(mut st) }
+        st.core.last_status = 1u8
+        return true
+    }
+    let data = try { osh.sys.read_all(0)? } catch { _ => osh.core.ByteStr.empty() }
+    let bs = data.as_slice()
+    if bs.len > 0u64 {
+        let _ = try { osh.sys.write_all(1, bs)? } catch { _ => () }
+    }
+    if fopt is .Some(fr) { fr.restore(mut st) }
+    st.core.last_status = 0u8
+    true
+}
+
+/// Resolves one bound of a Zsh array slice assignment (`array[lo,hi]=(...)`),
+/// supporting `(r)`/`(R)`/`(i)`/`(I)` pattern subscripts (miss yields `len+1` / `0`).
+pub fn resolve_zsh_splice_bound(
+    part: [u8],
+    old: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> i64 {
+    if part.len >= 3u64 && part[0] == '(' && part[2] == ')' {
+        let fc = part[1]
+        if fc == 'r' || fc == 'R' || fc == 'i' || fc == 'I' {
+            let pat = part[3u64..part.len]
+            let is_rev = fc == 'R' || fc == 'I'
+            let n = old.len()
+            if n == 0u64 { return if is_rev { 0i64 } else { 1i64 } }
+            let matcher = osh.pattern.compile_raw(pat)
+            if is_rev {
+                let k = n
+                while k > 0u64 {
+                    k -= 1u64
+                    if osh.pattern.glob_match(matcher, old[k].as_slice()) { return (k + 1u64).to_i64() }
+                }
+                return 0i64
+            } else {
+                for k in 0u64..n {
+                    if osh.pattern.glob_match(matcher, old[k].as_slice()) { return (k + 1u64).to_i64() }
+                }
+                return (n + 1u64).to_i64()
+            }
+        }
+    }
+    eval_cond_int(part, mut st)
 }

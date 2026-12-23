@@ -1,0 +1,138 @@
+namespace osh.sys
+
+/// Outcome returned by `ZptyIoOps.read_timeout`.
+pub enum ZptyReadResult {
+    Data(osh.core.ByteStr),
+    Timeout,
+    Eof,
+}
+
+/// Additive PTY session I/O, liveness, echo/blocking control, and cleanup capability
+/// backing full `zsh/zpty` (`V08zpty`, `W02jobs`, `X02-X04`, `Y01-Y03`).
+/// Leaves `ZptyOps`, `ZptySpawnOps`, and all other existing `osh.sys` services untouched.
+pub service ZptyIoOps default ZptyIoOps.Live {
+    fn read_timeout(master_fd: i32, max_bytes: u64, timeout_ms: i32) -> ZptyReadResult fails { SysError };
+    fn write_all(master_fd: i32, data: [u8]) fails { SysError };
+    fn poll_status(pid: i32) -> JobWaitStatus fails { SysError };
+    fn set_blocking(master_fd: i32, blocking: bool) -> bool fails { SysError };
+    fn set_echo(master_fd: i32, echo_on: bool) -> bool fails { SysError };
+    fn cleanup(master_fd: i32, pid: i32, sig: i32) -> JobWaitStatus fails { SysError };
+}
+
+priv fn decode_wait_kind(kind: i32, val: i32) -> JobWaitStatus {
+    match kind {
+        0 => JobWaitStatus.Running,
+        1 => JobWaitStatus.Exited(val),
+        2 => JobWaitStatus.Signaled(val),
+        3 => JobWaitStatus.Stopped(val),
+        5 => JobWaitStatus.Continued,
+        _ => JobWaitStatus.Unknown(val),
+    }
+}
+
+pub layer ZptyIoOps.Live: ZptyIoOps needs { OshSysRaw } {
+    fn read_timeout(master_fd: i32, max_bytes: u64, timeout_ms: i32) -> ZptyReadResult fails { SysError } {
+        if max_bytes == 0u64 {
+            return .Data(osh.core.ByteStr.empty())
+        }
+        let ready: i32 = 0
+        let prc = OshSysRaw.poll_readable(master_fd, timeout_ms, mut ready)
+        if prc != 0 { fail SysError.from_code(prc, "zpty_poll_readable") }
+        if ready == 0 {
+            return .Timeout
+        }
+        let prev_nb: i32 = 0
+        let nrc = OshSysRaw.fd_set_nonblock(master_fd, 1, mut prev_nb)
+        if nrc != 0 { fail SysError.from_code(nrc, "zpty_set_nonblock") }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(max_bytes)
+        let n: i64 = 0i64
+        let rrc = OshSysRaw.read(master_fd, mut buf.slice_mut(0, max_bytes), mut n)
+        if prev_nb == 0 {
+            let ignored: i32 = 0
+            let _ = OshSysRaw.fd_set_nonblock(master_fd, 0, mut ignored)
+        }
+        if rrc != 0 {
+            // Linux reports EIO (5) on PTY master read once the slave side closes.
+            if rrc == 5 { return .Eof }
+            if rrc == 11 || rrc == 35 { return .Timeout }
+            fail SysError.from_code(rrc, "zpty_read")
+        }
+        if n <= 0i64 { return .Eof }
+        .Data(osh.core.ByteStr.from_bytes(buf.view_of()[0..n.to_u64()]))
+    }
+
+    fn write_all(master_fd: i32, data: [u8]) fails { SysError } {
+        loop (off: u64 = 0u64) {
+            if off >= data.len { break }
+            let n: i64 = 0i64
+            let rc = OshSysRaw.write(master_fd, data[off..data.len], mut n)
+            if rc != 0 { fail SysError.from_code(rc, "zpty_write") }
+            if n <= 0i64 { fail SysError.short_write() }
+            continue(off + n.to_u64())
+        }
+    }
+
+    fn poll_status(pid: i32) -> JobWaitStatus fails { SysError } {
+        let rpid: i32 = 0
+        let kind: i32 = 0
+        let val: i32 = 0
+        let rc = OshSysRaw.waitpid_ex(pid, WAIT_NOHANG, mut rpid, mut kind, mut val)
+        if rc != 0 { fail SysError.from_code(rc, "zpty_waitpid") }
+        decode_wait_kind(kind, val)
+    }
+
+    fn set_blocking(master_fd: i32, blocking: bool) -> bool fails { SysError } {
+        let nb: i32 = if blocking { 0 } else { 1 }
+        let prev_nb: i32 = 0
+        let rc = OshSysRaw.fd_set_nonblock(master_fd, nb, mut prev_nb)
+        if rc != 0 { fail SysError.from_code(rc, "zpty_set_blocking") }
+        prev_nb == 0
+    }
+
+    fn set_echo(master_fd: i32, echo_on: bool) -> bool fails { SysError } {
+        let flag: i32 = if echo_on { 1 } else { 0 }
+        let prev: i32 = 0
+        let rc = OshSysRaw.tty_set_echo(master_fd, flag, mut prev)
+        if rc != 0 { fail SysError.from_code(rc, "zpty_set_echo") }
+        prev != 0
+    }
+
+    fn cleanup(master_fd: i32, pid: i32, sig: i32) -> JobWaitStatus fails { SysError } {
+        if pid > 0 && sig > 0 {
+            let krc = OshSysRaw.kill(pid, sig)
+            if krc != 0 && krc != 3 {
+                let _ = OshSysRaw.close(master_fd)
+                fail SysError.from_code(krc, "zpty_kill")
+            }
+        }
+        if master_fd >= 0 {
+            let crc = OshSysRaw.close(master_fd)
+            if crc != 0 && crc != 9 { fail SysError.from_code(crc, "zpty_close") }
+        }
+        if pid <= 0 {
+            return JobWaitStatus.Unknown(0)
+        }
+        let rpid: i32 = 0
+        let kind: i32 = 0
+        let val: i32 = 0
+        let wrc = OshSysRaw.waitpid_ex(pid, 0, mut rpid, mut kind, mut val)
+        if wrc != 0 { fail SysError.from_code(wrc, "zpty_cleanup_wait") }
+        decode_wait_kind(kind, val)
+    }
+}
+
+/// Pure deterministic mock layer for hermetic unit tests (zero FFI required).
+pub layer ZptyIoOps.Null: ZptyIoOps {
+    fn read_timeout(_master_fd: i32, _max_bytes: u64, _timeout_ms: i32) -> ZptyReadResult fails { SysError } {
+        .Eof
+    }
+    fn write_all(_master_fd: i32, _data: [u8]) fails { SysError } {}
+    fn poll_status(_pid: i32) -> JobWaitStatus fails { SysError } {
+        JobWaitStatus.Exited(0)
+    }
+    fn set_blocking(_master_fd: i32, _blocking: bool) -> bool fails { SysError } { true }
+    fn set_echo(_master_fd: i32, _echo_on: bool) -> bool fails { SysError } { true }
+    fn cleanup(_master_fd: i32, _pid: i32, _sig: i32) -> JobWaitStatus fails { SysError } {
+        JobWaitStatus.Exited(0)
+    }
+}
