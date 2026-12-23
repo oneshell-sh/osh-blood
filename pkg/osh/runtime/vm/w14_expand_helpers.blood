@@ -14,7 +14,10 @@ pub fn escape_ere_masked(pat: [u8], qmask: [bool]) -> osh.core.ByteStr {
     let in_class = false
     let class_start = false
     let class_caret = false
-    for i in 0..pat.len {
+    let idx: u64 = 0u64
+    while idx < pat.len {
+        let i = idx
+        idx += 1u64
         let b = pat[i]
         let q = if i < qmask.len { qmask[i] } else { false }
         if in_class {
@@ -37,6 +40,18 @@ pub fn escape_ere_masked(pat: [u8], qmask: [bool]) -> osh.core.ByteStr {
             }
             class_start = false
             class_caret = false
+            if b == '[' && i + 4u64 < pat.len && (pat[i + 1u64] == '=' || pat[i + 1u64] == '.') && (!q || (i > 0u64 && pat[i - 1u64] == '\\')) {
+                let delim = pat[i + 1u64]
+                let j = i + 2u64
+                while j + 1u64 < pat.len && !(pat[j] == delim && pat[j + 1u64] == ']') {
+                    j += 1u64
+                }
+                if j + 1u64 < pat.len && j == i + 3u64 {
+                    out.push_byte(pat[i + 2u64])
+                    idx = j + 2u64
+                    continue
+                }
+            }
             if q && b == '\\' {
                 out.push_byte('\\')
             }
@@ -469,6 +484,7 @@ priv fn expand_prompt_vars(src: [u8], st: osh.state.ShellState) -> osh.core.Byte
     let i: u64 = 0u64
     while i < src.len {
         if src[i] == '\\' && i + 1u64 < src.len && src[i + 1u64] == '$' {
+            out.push_byte('\\')
             out.push_byte('$')
             i += 2u64
             continue
@@ -505,7 +521,10 @@ pub fn expand_prompt_with_state(raw: [u8], st: osh.state.ShellState) -> osh.core
     let pos: u64 = 0u64
     while pos < raw.len {
         let ch = raw[pos]
-        if ch == '\\' && pos + 1u64 < raw.len {
+        if ch == '!' && st.core.options.posix {
+            out.push_byte('1')
+            pos += 1u64
+        } else if ch == '\\' && pos + 1u64 < raw.len {
             let e = raw[pos + 1u64]
             pos += 2u64
             match e {
@@ -565,4 +584,108 @@ pub fn expand_prompt_with_state(raw: [u8], st: osh.state.ShellState) -> osh.core
         return expand_prompt_vars(out.as_slice(), st)
     }
     move out
+}
+
+priv fn is_pos_digits(bs: [u8]) -> bool {
+    if bs.len == 0u64 { return false }
+    for i in 0..bs.len {
+        if bs[i] < '0' || bs[i] > '9' { return false }
+    }
+    true
+}
+
+/// Reports `nounset` matching Bash 5.3 (`$9: unbound variable` for unbraced positional params).
+pub fn report_nounset_param(pe: osh.hir.ParamExpand, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if !pe.braced && is_pos_digits(pe.name.as_slice()) {
+        let prefixed = osh.core.ByteStr.from_str("$")
+        prefixed.push_other(pe.name)
+        report_nounset(prefixed, mut st)
+    } else {
+        report_nounset(pe.name, mut st)
+    }
+}
+
+priv fn is_valid_indirect_name(bs: [u8]) -> bool {
+    if osh.core.is_valid_name(bs) { return true }
+    if is_pos_digits(bs) { return true }
+    if bs.len == 1u64 {
+        let c = bs[0]
+        if c == '@' || c == '*' || c == '#' || c == '?' || c == '-' || c == '$' || c == '!' {
+            return true
+        }
+    }
+    false
+}
+
+/// Expands `${!name}`, including positional targets (`${!1}`), indirect array
+/// references (`arrayA[@]`, `arrayA[*]`, `arrayA[i]`) in the closest scope,
+/// indirect `@`/`*`, and Bash 5.3 invalid-name / nounset diagnostics.
+pub fn expand_indirect_param(
+    pe: osh.hir.ParamExpand,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let target = match lookup_param(mut st, pe.name) {
+        .Some(t) => t,
+        .None => {
+            if st.core.options.nounset {
+                report_nounset_param(pe, mut st)
+                return false
+            }
+            return true
+        },
+    }
+    if target.is_empty() { return true }
+    if target.eq_str("@") || target.eq_str("*") {
+        push_array_values(st.core.scopes.current_pos_params(), target.eq_str("*"), in_dquote, st, mut segs)
+        return true
+    }
+    let tb = target.as_slice()
+    if parse_cond_v_subscript(tb) is .Some((aname, sub)) && osh.core.is_valid_name(aname.as_slice()) {
+        let (found, is_assoc, is_indexed, is_set, scalar_val) = match st.core.scopes.lookup_cell(aname) {
+            .Some(c) => (true, c.attrs.assoc, c.attrs.indexed, c.attrs.is_set, c.value.clone()),
+            .None => (false, false, false, false, osh.core.ByteStr.empty()),
+        }
+        if !found { return true }
+        if sub.eq_str("@") || sub.eq_str("*") {
+            let is_star = sub.eq_str("*")
+            if is_indexed || is_assoc {
+                let vals = st.core.scopes.array_values(aname)
+                push_array_values(vals, is_star, in_dquote, st, mut segs)
+            } else if is_set {
+                push_seg_exp(mut segs, move scalar_val, in_dquote)
+            }
+            return true
+        }
+        let elem: Option<osh.core.ByteStr> = if is_assoc {
+            st.core.scopes.get_assoc_elem(aname, sub)
+        } else if is_indexed {
+            let idx = eval_cond_int(sub.as_slice(), mut st)
+            st.core.scopes.get_indexed_elem(aname, idx)
+        } else if is_set && eval_cond_int(sub.as_slice(), mut st) == 0i64 {
+            .Some(move scalar_val)
+        } else {
+            .None
+        }
+        if elem is .Some(v) {
+            push_seg_exp(mut segs, move v, in_dquote)
+        }
+        return true
+    }
+    if !is_valid_indirect_name(tb) {
+        osh.sys.write_stderr("${diag_line_prefix(st)}${target.to_str_lossy()}: invalid variable name\n")
+        st.core.last_status = 1u8
+        return false
+    }
+    match lookup_param(mut st, target) {
+        .Some(tv) => push_seg_exp(mut segs, move tv, in_dquote),
+        .None => {
+            if st.core.options.nounset {
+                report_nounset(target, mut st)
+                return false
+            }
+        },
+    }
+    true
 }

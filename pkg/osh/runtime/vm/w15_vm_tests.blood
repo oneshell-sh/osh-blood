@@ -1,0 +1,160 @@
+namespace osh.vm
+
+priv fn w15_state() -> osh.state.ShellState {
+    osh.state.ShellState.new(
+        .Bash,
+        osh.core.ByteStr.from_str("./vredir.tests"),
+        2345,
+        osh.core.ByteStr.from_str("/tmp"),
+    )
+}
+
+priv fn w15_bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv struct W15FdLog {
+    closed: Vec<i32>
+    stderr: osh.core.ByteStr
+    fail_dup_above: bool
+}
+
+priv fn W15FdLog.new(fail_dup_above: bool) -> W15FdLog {
+    W15FdLog { closed: [], stderr: osh.core.ByteStr.empty(), fail_dup_above }
+}
+
+priv fn w15_log_close(inner: std.sync.Mutex<W15FdLog>, fd: i32) {
+    inner.with { mut l => l.closed.push(fd) }
+}
+
+priv fn w15_log_stderr(inner: std.sync.Mutex<W15FdLog>, buf: [u8]) {
+    inner.with { mut l => l.stderr.push_slice(buf) }
+}
+
+priv fn w15_should_fail_dup(inner: std.sync.Mutex<W15FdLog>) -> bool {
+    inner.with { l => l.fail_dup_above }
+}
+
+priv layer W15Fd(log: Shared<std.sync.Mutex<W15FdLog>>): osh.sys.FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { 5 }
+    fn close(fd: i32) fails { osh.sys.SysError } {
+        log.with { inner => w15_log_close(inner, fd) }
+    }
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0u64 }
+    fn write(fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        if fd == 2 { log.with { inner => w15_log_stderr(inner, buf) } }
+        buf.len
+    }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } {
+        let should_fail = log.with { inner => w15_should_fail_dup(inner) }
+        if should_fail {
+            fail osh.sys.SysError { kind: .Invalid, code: 22, detail: "Invalid argument" }
+        }
+        min_fd
+    }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd == 0 || fd == 1 || fd == 2 || fd == 60 || fd == 63 }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } {
+        osh.sys.PipeFds { read_fd: 3, write_fd: 4 }
+    }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+priv fn w15_has_closed(inner: std.sync.Mutex<W15FdLog>, target: i32) -> bool {
+    inner.with { l => {
+        for c in l.closed { if c == target { return true } }
+        false
+    } }
+}
+
+priv fn w15_stderr_str(inner: std.sync.Mutex<W15FdLog>) -> str {
+    inner.with { l => l.stderr.to_str_lossy() }
+}
+
+test "w15 on_coproc_fd_closed marks read and write slots -1" {
+    let st = w15_state()
+    let items: Vec<osh.core.ByteStr> = [w15_bs("63"), w15_bs("60")]
+    let _ = try { st.core.scopes.set_indexed_array(w15_bs("COPROC"), items, false, false)? } catch { _ => () }
+    st.session.coprocs.push(osh.state.CoprocEntry { name: w15_bs("COPROC"), pid: 99, read_fd: 63, write_fd: 60 })
+
+    on_coproc_fd_closed(mut st, 63)
+    assert st.core.scopes.get_indexed_elem(w15_bs("COPROC"), 0i64) is .Some(r0) && r0.eq_str("-1")
+    assert st.core.scopes.get_indexed_elem(w15_bs("COPROC"), 1i64) is .Some(w0) && w0.eq_str("60")
+
+    on_coproc_fd_closed(mut st, 60)
+    assert st.core.scopes.get_indexed_elem(w15_bs("COPROC"), 1i64) is .Some(w1) && w1.eq_str("-1")
+    assert st.session.coprocs[0].read_fd == -1 && st.session.coprocs[0].write_fd == -1
+}
+
+test "w15 close_reaped_coproc_fds closes only coprocs dropped from jobs" {
+    let log = Shared.new(std.sync.Mutex.new(W15FdLog.new(false)))
+    provide { W15Fd(log), osh.sys.ProcessOps.Null } {
+        let st = w15_state()
+        st.session.jobs.push(osh.state.JobEntry { id: 1u32, pid: 101, cmd: w15_bs("live") })
+        st.session.coprocs.push(osh.state.CoprocEntry { name: w15_bs("ALIVE"), pid: 101, read_fd: 62, write_fd: 59 })
+        st.session.coprocs.push(osh.state.CoprocEntry { name: w15_bs("DEAD"), pid: 202, read_fd: 63, write_fd: 60 })
+
+        close_reaped_coproc_fds(mut st)
+        assert st.session.coprocs.len() == 1u64
+        assert st.session.coprocs[0].pid == 101
+    }
+    assert log.with { inner => w15_has_closed(inner, 63) }
+    assert log.with { inner => w15_has_closed(inner, 60) }
+    assert !log.with { inner => w15_has_closed(inner, 62) }
+    std.sync.Shared.release_mutex(move log)
+}
+
+test "w15 apply_redirs move-close updates coproc array and reports raw bad-fd label" {
+    let log = Shared.new(std.sync.Mutex.new(W15FdLog.new(false)))
+    provide { W15Fd(log), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = w15_state()
+        st.core.cur_line = 51u32
+        let items: Vec<osh.core.ByteStr> = [w15_bs("63"), w15_bs("60")]
+        let _ = try { st.core.scopes.set_indexed_array(w15_bs("COPROC"), items, false, false)? } catch { _ => () }
+        st.session.coprocs.push(osh.state.CoprocEntry { name: w15_bs("COPROC"), pid: 77, read_fd: 63, write_fd: 60 })
+
+        let u = osh.hir.HirUnit.new()
+        let t_move = u.push_word(osh.hir.WordExpr.literal(w15_bs("63-")))
+        let r_move = u.push_redir(osh.hir.Redir { fd: .Some(4), op: .DupIn, target: t_move })
+        let (ok1, _) = apply_redirs(u, [r_move], mut st, .None)
+        assert ok1
+        assert st.core.scopes.get_indexed_elem(w15_bs("COPROC"), 0i64) is .Some(rv) && rv.eq_str("-1")
+
+        // Unbraced $v and braced ${output} bad-fd diagnostics include script/line and raw token.
+        let _ = try { st.core.scopes.set_var(w15_bs("v"), w15_bs("42"), false)? } catch { _ => () }
+        let _ = try { st.core.scopes.set_var(w15_bs("output"), w15_bs("11"), false)? } catch { _ => () }
+        let w_v = u.push_word(osh.hir.WordExpr {
+            parts: [.Param(osh.hir.ParamExpand { name: w15_bs("v"), op: .Plain, arg: .None, braced: false })],
+        })
+        let r_v = u.push_redir(osh.hir.Redir { fd: .Some(1), op: .DupOut, target: w_v })
+        let (ok2, _) = apply_redirs(u, [r_v], mut st, .None)
+        assert !ok2
+
+        let w_out = u.push_word(osh.hir.WordExpr {
+            parts: [.Param(osh.hir.ParamExpand { name: w15_bs("output"), op: .Plain, arg: .None, braced: true })],
+        })
+        let r_out = u.push_redir(osh.hir.Redir { fd: .Some(1), op: .DupOut, target: w_out })
+        let (ok3, _) = apply_redirs(u, [r_out], mut st, .None)
+        assert !ok3
+    }
+    let err = log.with { inner => w15_stderr_str(inner) }
+    assert err.contains("./vredir.tests: line 51: $$v: Bad file descriptor")
+    assert err.contains("./vredir.tests: line 51: $${output}: Bad file descriptor")
+    std.sync.Shared.release_mutex(move log)
+}
+
+test "w15 apply_var_redir prefixes redirection error with script name" {
+    let log = Shared.new(std.sync.Mutex.new(W15FdLog.new(true)))
+    provide { W15Fd(log), osh.sys.ProcessOps.Null } {
+        let st = w15_state()
+        st.core.cur_line = 13u32
+        let (ok, _, _) = apply_var_redir(.Read, w15_bs("/dev/null"), w15_bs("v"), mut st, .None)
+        assert !ok
+    }
+    let err = log.with { inner => w15_stderr_str(inner) }
+    assert err.contains("./vredir.tests: redirection error: cannot duplicate fd: ")
+    std.sync.Shared.release_mutex(move log)
+}

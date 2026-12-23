@@ -21,6 +21,72 @@ priv fn alloc_coproc_fd(src_fd: i32, pref: i32, st: osh.state.ShellState) -> i32
     moved
 }
 
+/// Closes parent-side pipe FDs for any previously tracked Bash coprocesses.
+priv fn close_stale_coprocs(mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    let i = st.session.coprocs.len()
+    while i > 0u64 {
+        i -= 1u64
+        let rf = st.session.coprocs[i].read_fd
+        let wf = st.session.coprocs[i].write_fd
+        if rf >= 0 { let _ = try { osh.sys.FdIo.close(rf)? } catch { _ => () } }
+        if wf >= 0 { let _ = try { osh.sys.FdIo.close(wf)? } catch { _ => () } }
+    }
+    st.session.coprocs.clear()
+}
+
+/// Closes FDs for tracked coprocesses whose job entry was reaped/dropped by `wait`.
+pub fn close_reaped_coproc_fds(mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if st.session.coprocs.len() == 0u64 { return }
+    let keep: Vec<osh.state.CoprocEntry> = []
+    for i in 0..st.session.coprocs.len() {
+        let e_pid = st.session.coprocs[i].pid
+        let rf = st.session.coprocs[i].read_fd
+        let wf = st.session.coprocs[i].write_fd
+        let alive = false
+        for ji in 0..st.session.jobs.len() {
+            if st.session.jobs[ji].pid == e_pid && !st.session.jobs[ji].done {
+                alive = true
+                break
+            }
+        }
+        if alive {
+            keep.push(osh.state.CoprocEntry {
+                name: st.session.coprocs[i].name.clone(),
+                pid: e_pid,
+                read_fd: rf,
+                write_fd: wf,
+            })
+        } else {
+            if rf >= 0 { let _ = try { osh.sys.FdIo.close(rf)? } catch { _ => () } }
+            if wf >= 0 { let _ = try { osh.sys.FdIo.close(wf)? } catch { _ => () } }
+        }
+    }
+    st.session.coprocs = move keep
+}
+
+/// Updates `<NAME>[0]` or `<NAME>[1]` to `-1` when a redirection closes a tracked coproc FD.
+pub fn on_coproc_fd_closed(mut st: osh.state.ShellState, fd: i32) {
+    if st.session.coprocs.len() == 0u64 { return }
+    for i in 0..st.session.coprocs.len() {
+        let hit_idx: i64 = if st.session.coprocs[i].read_fd == fd {
+            st.session.coprocs[i].read_fd = -1
+            0i64
+        } else if st.session.coprocs[i].write_fd == fd {
+            st.session.coprocs[i].write_fd = -1
+            1i64
+        } else {
+            -1i64
+        }
+        if hit_idx >= 0i64 {
+            let cname = st.session.coprocs[i].name.clone()
+            let _ = try {
+                st.core.scopes.set_indexed_elem(cname, hit_idx, osh.core.ByteStr.from_str("-1"), false)?
+            } catch { _ => () }
+            return
+        }
+    }
+}
+
 /// Executes a Bash `coproc [NAME] command [redirs]` statement.
 /// Sets `NAME=(read_fd write_fd)`, `NAME_PID=child_pid`, and registers the job.
 pub fn exec_coproc(
@@ -69,6 +135,7 @@ pub fn exec_coproc(
             let _ = try { osh.sys.FdIo.close(p_from_child.write_fd)? } catch { _ => () }
         }
         let _ = st.core.traps.remove(0)
+        st.session.coprocs.clear()
         let (rok, _) = apply_redirs(u, redirs, mut st, .None)
         if !rok { osh.sys.ProcessOps.exit_raw(1) }
         st.core.subshell_depth += 1
@@ -86,6 +153,7 @@ pub fn exec_coproc(
     }
     let _ = try { osh.sys.FdIo.close(p_to_child.read_fd)? } catch { _ => () }
     let _ = try { osh.sys.FdIo.close(p_from_child.write_fd)? } catch { _ => () }
+    close_stale_coprocs(mut st)
     let parent_read = alloc_coproc_fd(p_from_child.read_fd, 63, st)
     let parent_write = alloc_coproc_fd(p_to_child.write_fd, 60, st)
     let r_bs = osh.core.ByteStr.empty()
@@ -94,6 +162,12 @@ pub fn exec_coproc(
     w_bs.push_i64(parent_write.to_i64())
     let arr_items: Vec<osh.core.ByteStr> = [move r_bs, move w_bs]
     let _ = try { st.core.scopes.set_indexed_array(cname.clone(), arr_items, false, false)? } catch { _ => () }
+    st.session.coprocs.push(osh.state.CoprocEntry {
+        name: cname.clone(),
+        pid,
+        read_fd: parent_read,
+        write_fd: parent_write,
+    })
     let pid_name = cname.clone()
     pid_name.push_str("_PID")
     let pid_bs = osh.core.ByteStr.empty()
@@ -259,10 +333,11 @@ pub fn apply_var_redir(
             },
         }
         if !st.core.private_fds.check_user_fd(fd_num) {
-            osh.sys.write_stderr("${fd_num}: Bad file descriptor\n")
+            osh.sys.write_stderr("${diag_line_prefix(st)}${fd_num}: Bad file descriptor\n")
             return (false, frame_opt, .None)
         }
         let _ = try { osh.sys.FdIo.close(fd_num)? } catch { _ => () }
+        on_coproc_fd_closed(mut st, fd_num)
         return (true, frame_opt, .None)
     }
 
@@ -327,7 +402,7 @@ pub fn apply_var_redir(
                 },
             }
             if !st.core.private_fds.check_user_fd(sfd) || !osh.sys.FdIo.fd_valid(sfd) {
-                osh.sys.write_stderr("${sfd}: Bad file descriptor\n")
+                osh.sys.write_stderr("${diag_line_prefix(st)}${sfd}: Bad file descriptor\n")
                 return (false, frame_opt, .None)
             }
             if is_move { close_src_fd = .Some(sfd) }
@@ -354,7 +429,7 @@ pub fn apply_var_redir(
             if !is_dup {
                 let _ = try { osh.sys.FdIo.close(tmp_fd)? } catch { _ => () }
             }
-            osh.sys.write_stderr("redirection error: cannot duplicate fd: ${kind.message()}\n")
+            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: redirection error: cannot duplicate fd: ${kind.message()}\n")
             osh.sys.write_stderr("${diag_line_prefix(st)}${arg.to_str_lossy()}: ${kind.message()}\n")
             return (false, frame_opt, .None)
         },
@@ -364,6 +439,7 @@ pub fn apply_var_redir(
     }
     if close_src_fd is .Some(csfd) && csfd != new_fd {
         let _ = try { osh.sys.FdIo.close(csfd)? } catch { _ => () }
+        on_coproc_fd_closed(mut st, csfd)
     }
 
     if store_var_fd_value(base, sub_opt, new_fd, mut st) is .Some(osh.state.VarError { name, msg }) {

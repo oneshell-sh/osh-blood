@@ -57,6 +57,10 @@ Closing a 21x scope gap requires 7 sequenced, verifiable waves. Each wave ends w
     - Add `setpgid`/`getpgrp`/`tcsetpgrp`/`tcgetpgrp` to `pkg/osh/sys/osh_sys.c` and reset `SIGINT`/`SIGQUIT`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU` to `SIG_DFL` in `reset_signals_for_child()`.
     - Initialize the interactive shell PGID and ignore job-control signals in `app/main.blood`'s interactive loop.
     - Route normal external commands, `command <ext>`, `exec <ext>`, and `exec_pipeline` through a **single shared** foreground `setpgid` + `tcsetpgrp` handover + signal reset + TTY reclaim path (ref `osh/crates/osh-vm/src/vm/external.rs` `spawn_direct_fg`, `osh/crates/osh-builtins/src/system/lookup.rs`, `osh/crates/osh-vm/src/vm/step/exec_builtin.rs`, `osh/crates/osh/tests/pty_jobctl_tui.rs`).
+    - **`exec <external>` parity gaps synced from Rust `osh`**:
+      - Honor `shopt -s execfail` and interactive-mode non-exit on `execve` failure in `pkg/osh/runtime/vm/exec.blood` (currently unconditionally returns `.Some(.Exit(code))`).
+      - Save/restore `sigaction` on `execve` failure, roll back redirs via `f2.restore`, and rely on `O_CLOEXEC`/`FD_CLOEXEC` for private FDs instead of calling `close_private_fds` before `execve` (ref `osh/crates/osh-sys/src/unix/fork_exec.rs` `exec_replace_with_envp`, `osh/crates/osh-vm/src/vm/step/exec_builtin.rs`).
+      - Parse `exec -c`, `-l`, and `-a name` in `pkg/osh/runtime/builtins/meta.blood` (`builtin_exec`).
 - All 7 TLA+ state machines conformed via `verify.Spec.conform` (`HistFileSync`, `FgJobControl`, `OsrDeoptBridge`, `ZleFdWatchFairness`, `PipeAboveStdio`, `FdTableLifecycle`, `JitCodeArenaLifecycle`).
 
 ## Wave 7: ARM64 Tier-2 JIT & String/Glob/Array Lowering

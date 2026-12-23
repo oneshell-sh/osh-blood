@@ -1,0 +1,142 @@
+namespace osh.vm
+
+priv fn w15_exp_state() -> osh.state.ShellState {
+    let st = osh.state.ShellState.new(
+        .Bash,
+        osh.core.ByteStr.from_str("./w15.sh"),
+        5151,
+        osh.core.ByteStr.from_str("/tmp"),
+    )
+    st.core.options.braceexpand = true
+    st
+}
+
+priv fn w15_expand_fields(src: [u8], mut st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let u = match try { osh.parse.parse_script(src)? } {
+        .Ok(unit) => unit,
+        .Err(_) => return .None,
+    }
+    let .Simple { words, .. } = u.stmts[u.root.idx()] else { return .None }
+    if words.len() < 2u64 { return .None }
+    expand_word_to_fields(u, words[1], mut st)
+}
+
+test "w15 indirect array expansion and closest scope" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = w15_exp_state()
+        let rc = eval_script(mut st, r#"
+arrayA=("A" "B" "C")
+xx="arrayA[*]"
+b1=( ${!xx} )
+b2=( "${!xx}" )
+xx="arrayA[@]"
+b3=( ${!xx} )
+b4=( "${!xx}" )
+c1="${#b1[*]}:${b1[0]}:${b1[1]}:${b1[2]}"
+c2="${#b2[*]}:${b2[0]}"
+c3="${#b3[@]}:${b3[0]}:${b3[1]}:${b3[2]}"
+c4="${#b4[@]}:${b4[0]}:${b4[1]}:${b4[2]}"
+"#)
+        assert rc == 0u8
+        assert st.core.scopes.get_str("c1") is .Some(v) && v.eq_str("3:A:B:C")
+        assert st.core.scopes.get_str("c2") is .Some(v) && v.eq_str("1:A B C")
+        assert st.core.scopes.get_str("c3") is .Some(v) && v.eq_str("3:A:B:C")
+        assert st.core.scopes.get_str("c4") is .Some(v) && v.eq_str("3:A:B:C")
+
+        let rc2 = eval_script(mut st, r#"
+array_1=("PASS")
+array_2=("1 foo" "2 foo")
+unsafe_fn () {
+    local array_1=("HELLO")
+    local a=("${!1}") b=("${!2}")
+    r_unsafe="${#a[@]}:${a[0]}:${#b[@]}:${b[0]}:${b[1]}"
+}
+safe_fn () {
+    local a=("${!1}") b=("${!2}")
+    local array_1=("FAIL")
+    r_safe="${#a[@]}:${a[0]}:${#b[@]}:${b[0]}:${b[1]}"
+}
+unsafe_fn 'array_1[@]' 'array_2[@]'
+safe_fn 'array_1[@]' 'array_2[@]'
+"#)
+        assert rc2 == 0u8
+        assert st.core.scopes.get_str("r_unsafe") is .Some(v) && v.eq_str("1:HELLO:4:1:foo")
+        assert st.core.scopes.get_str("r_safe") is .Some(v) && v.eq_str("1:PASS:4:1:foo")
+    }
+}
+
+test "w15 indirect @, invalid var name, and unbraced nounset" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = w15_exp_state()
+        let _ = eval_script(mut st, r#"set -- a 'b c' d; foo=@"#)
+        let .Some(fs_u) = w15_expand_fields(r#"cmd ${!foo}"#, mut st) else { assert false; return }
+        assert fs_u.len() == 4u64 && fs_u[0].eq_str("a") && fs_u[1].eq_str("b") && fs_u[2].eq_str("c") && fs_u[3].eq_str("d")
+        let .Some(fs_q) = w15_expand_fields(r#"cmd "${!foo}""#, mut st) else { assert false; return }
+        assert fs_q.len() == 3u64 && fs_q[0].eq_str("a") && fs_q[1].eq_str("b c") && fs_q[2].eq_str("d")
+
+        let rc_bad = eval_script(mut st, r#"v=bad-var; x=${!v}"#)
+        assert rc_bad != 0u8
+    }
+}
+
+test "w15 utf8 multibyte IFS splitting and joining" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = w15_exp_state()
+        let rc = eval_script(mut st, r#"
+export LC_ALL=en_US.UTF-8
+a=$'A\303\251B'
+IFS=$'\303\251'
+set -- $a
+n_split=$#
+p1=$1
+p2=$2
+joined="$*"
+euro=$'\342\202\254'
+IFS=$'\254'
+t=+$euro+
+set -- $t
+n_euro=$#
+"#)
+        assert rc == 0u8
+        assert st.core.scopes.get_str("n_split") is .Some(v) && v.eq_str("2")
+        assert st.core.scopes.get_str("p1") is .Some(v) && v.eq_str("A")
+        assert st.core.scopes.get_str("p2") is .Some(v) && v.eq_str("B")
+        assert st.core.scopes.get_str("joined") is .Some(v) && v.len() == 4u64 && v.byte_at(1) == 0xc3u8 && v.byte_at(2) == 0xa9u8
+        assert st.core.scopes.get_str("n_euro") is .Some(v) && v.eq_str("1")
+    }
+}
+
+test "w15 cond regex lowers POSIX equiv and collating atoms without breaking quotes" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let eq_pat = escape_ere_masked(
+            std.bytes.of_str("[[=d=]]..").view_of(),
+            [false, false, false, false, false, false, false, false, false],
+        )
+        assert eq_pat.eq_str("[d]..")
+        let q_pat = escape_ere_masked(
+            std.bytes.of_str("['[=d=]']..").view_of(),
+            [false, true, true, true, true, true, false, false, false],
+        )
+        assert q_pat.eq_str("['[=d=]']..")
+        let st = w15_exp_state()
+        assert eval_script(mut st, r#"[[ dog =~ [[=d=]].. ]]"#) == 0u8
+        assert eval_script(mut st, r#"[[ dog =~ ([[.d.][.D.]])o(.) ]]; m1=${BASH_REMATCH[1]}"#) == 0u8
+        assert st.core.scopes.get_str("m1") is .Some(v) && v.eq_str("d")
+    }
+}
+
+test "w15 transform E decodes \\u and \\U and prompt P preserves escaped dollar" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let d1 = decode_ansi_c_transform(std.bytes.of_str(r#"\U00000001"#).view_of())
+        assert d1.len() == 1u64 && d1.byte_at(0) == 1u8
+        let d2 = decode_ansi_c_transform(std.bytes.of_str(r#"\u00e9"#).view_of())
+        assert d2.len() == 2u64 && d2.byte_at(0) == 0xc3u8 && d2.byte_at(1) == 0xa9u8
+
+        let st = w15_exp_state()
+        st.core.arg0 = osh.core.ByteStr.from_str("/bin/bash")
+        st.session.logical_cwd = osh.core.ByteStr.from_str("/tmp")
+        let _ = eval_script(mut st, r#"HOME=/tmp; NPS='\\$'; p_esc=${NPS@P}; set -o posix; NPS2='!\n'; p_pos=${NPS2@P}"#)
+        assert st.core.scopes.get_str("p_esc") is .Some(v) && v.eq_str(r#"\$"#)
+        assert st.core.scopes.get_str("p_pos") is .Some(v) && v.eq_str("1\n")
+    }
+}
