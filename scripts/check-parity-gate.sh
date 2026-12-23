@@ -32,7 +32,28 @@ check_forbidden "pkg/osh/parse" 'extern service|\bffi:'
 check_forbidden "pkg/osh/state" 'extern service|\bffi:'
 check_forbidden "pkg/osh/runtime" 'extern service|\bffi:'
 check_forbidden "app" 'extern service|\bffi:'
-echo "ok: layer DAG and FFI boundaries clean"
+bad_names=""
+while IFS= read -r f; do
+  base="$(basename "$f")"
+  case "$base" in
+    *_tests.blood)
+      if [[ "$base" =~ ^(w(1[7-9]|[2-9][0-9])_|wave[0-9]+|codex|challenger|audit_wave|phase[0-9]+) ]]; then
+        bad_names+="$f (new wave/temp test name)"$'\n'
+      fi
+      ;;
+    *)
+      if [[ "$base" =~ ^(w[0-9]+_|wave[0-9]+|codex|challenger|audit_wave|phase[0-9]+) ]]; then
+        bad_names+="$f (wave/temp production name)"$'\n'
+      fi
+      ;;
+  esac
+done < <(find app pkg -name '*.blood' | sort)
+if [ -n "$bad_names" ]; then
+  echo "FILENAME HYGIENE VIOLATION (use domain-based filenames):"
+  printf "%s" "$bad_names"
+  exit 1
+fi
+echo "ok: layer DAG, FFI boundaries, and filename hygiene clean"
 
 echo "=== [1/7] blood check ==="
 blood check

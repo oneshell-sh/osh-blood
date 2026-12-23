@@ -320,8 +320,24 @@ priv fn parse_mapfile_u64(v: osh.core.ByteStr, msg: str) -> Option<u64> needs { 
     }
 }
 
-/// Bash `mapfile` / `readarray` builtin (`-t`, `-d delim`, `-n count`, `-s count`, `-O origin`, `-u fd`).
+/// Returns a `BuiltinOutcome` for `mapfile` / `readarray` (delegating `-C` callback loops to `osh.vm`).
+pub fn builtin_mapfile_outcome(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> BuiltinOutcome needs { osh.sys.FdIo } {
+    run_mapfile_impl(args, mut st, true)
+}
+
+/// Bash `mapfile` / `readarray` builtin (`-t`, `-d delim`, `-n count`, `-s count`, `-O origin`, `-u fd`, `-c quantum`, `-C callback`).
 pub fn builtin_mapfile(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    match run_mapfile_impl(args, mut st, false) {
+        .Done(rc) => rc,
+        _ => 0u8,
+    }
+}
+
+priv fn run_mapfile_impl(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+    allow_callback: bool,
+) -> BuiltinOutcome needs { osh.sys.FdIo } {
     let strip_delim = false
     let delim: u8 = '\n'
     let max_count: u64 = 0u64
@@ -329,6 +345,8 @@ pub fn builtin_mapfile(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
     let origin: u64 = 0u64
     let has_origin = false
     let fd: i32 = 0
+    let quantum: u64 = 5000u64
+    let callback_opt: Option<osh.core.ByteStr> = .None
     let idx: u64 = 0
 
     while idx < args.len() {
@@ -343,54 +361,76 @@ pub fn builtin_mapfile(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
                 'd' => {
                     match take_mapfile_opt_arg(args, mut idx, j, ch) {
                         .Some(v) => delim = if v.len() == 0 { 0u8 } else { v.byte_at(0) },
-                        .None => return 2u8,
+                        .None => return .Done(2u8),
                     }
                     break
                 },
                 'n' => {
                     let v = match take_mapfile_opt_arg(args, mut idx, j, ch) {
                         .Some(x) => x,
-                        .None => return 2u8,
+                        .None => return .Done(2u8),
                     }
                     match parse_mapfile_u64(v, "invalid count argument") {
                         .Some(n) => max_count = n,
-                        .None => return 1u8,
+                        .None => return .Done(1u8),
                     }
                     break
                 },
                 's' => {
                     let v = match take_mapfile_opt_arg(args, mut idx, j, ch) {
                         .Some(x) => x,
-                        .None => return 2u8,
+                        .None => return .Done(2u8),
                     }
                     match parse_mapfile_u64(v, "invalid count argument") {
                         .Some(n) => skip_count = n,
-                        .None => return 1u8,
+                        .None => return .Done(1u8),
                     }
                     break
                 },
                 'O' => {
                     let v = match take_mapfile_opt_arg(args, mut idx, j, ch) {
                         .Some(x) => x,
-                        .None => return 2u8,
+                        .None => return .Done(2u8),
                     }
                     match parse_mapfile_u64(v, "invalid array origin argument") {
                         .Some(n) => {
                             origin = n
                             has_origin = true
                         },
-                        .None => return 1u8,
+                        .None => return .Done(1u8),
                     }
                     break
                 },
                 'u' => {
                     let v = match take_mapfile_opt_arg(args, mut idx, j, ch) {
                         .Some(x) => x,
-                        .None => return 2u8,
+                        .None => return .Done(2u8),
                     }
                     match parse_mapfile_u64(v, "invalid file descriptor specification") {
                         .Some(n) => fd = n.to_i32(),
-                        .None => return 1u8,
+                        .None => return .Done(1u8),
+                    }
+                    break
+                },
+                'c' => {
+                    let v = match take_mapfile_opt_arg(args, mut idx, j, ch) {
+                        .Some(x) => x,
+                        .None => return .Done(2u8),
+                    }
+                    match parse_mapfile_u64(v.clone(), "invalid callback quantum") {
+                        .Some(n) if n > 0u64 => quantum = n,
+                        .Some(_) => {
+                            osh.sys.write_stderr("mapfile: ${v.to_str_lossy()}: invalid callback quantum\n")
+                            return .Done(1u8)
+                        },
+                        .None => return .Done(1u8),
+                    }
+                    break
+                },
+                'C' => {
+                    match take_mapfile_opt_arg(args, mut idx, j, ch) {
+                        .Some(cb) => callback_opt = .Some(move cb),
+                        .None => return .Done(2u8),
                     }
                     break
                 },
@@ -398,7 +438,7 @@ pub fn builtin_mapfile(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
                     let ch_bs = osh.core.ByteStr.empty()
                     ch_bs.push_byte(ch)
                     osh.sys.write_stderr("mapfile: -${ch_bs.to_str_lossy()}: invalid option\n")
-                    return 2u8
+                    return .Done(2u8)
                 },
             }
         }
@@ -412,11 +452,25 @@ pub fn builtin_mapfile(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
     }
     if !osh.core.is_valid_name(name.as_slice()) {
         osh.sys.write_stderr("mapfile: `${name.to_str_lossy()}': not a valid identifier\n")
-        return 1u8
+        return .Done(1u8)
     }
     if !osh.sys.FdIo.fd_valid(fd) {
         osh.sys.write_stderr("mapfile: ${fd}: invalid file descriptor\n")
-        return 1u8
+        return .Done(1u8)
+    }
+    if allow_callback && callback_opt is .Some(cb) {
+        return .NeedMapfile {
+            name,
+            fd,
+            delim,
+            strip_delim,
+            max_count,
+            skip_count,
+            origin,
+            has_origin,
+            quantum,
+            callback: move cb,
+        }
     }
 
     let b1: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
@@ -471,11 +525,11 @@ pub fn builtin_mapfile(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
         } else {
             st.core.scopes.set_indexed_array(name, lines, false, false)?
         }
-        0u8
+        .Done(0u8)
     } catch {
         osh.state.VarError { name: vname, msg } => {
             osh.sys.write_stderr("mapfile: ${vname}: ${msg}\n")
-            1u8
+            .Done(1u8)
         },
     }
 }

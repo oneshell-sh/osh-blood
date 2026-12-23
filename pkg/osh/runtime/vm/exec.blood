@@ -57,12 +57,18 @@ priv fn exec_simple_inner(
     // and, outside POSIX mode, for assignment-shaped ordinary command arguments).
     let argv: Vec<osh.core.ByteStr> = []
     let is_decl = false
+    let decl_mask: u64 = 0u64
     for wi in 0..words.len() {
         let wid = words[wi]
         if is_decl {
             if split_decl_assign_parts(u.words[wid.idx()].parts) is .Some((prefix, rhs_parts)) {
+                let not_comp = !is_compound_decl_rhs(rhs_parts)
                 match expand_decl_assign_word(u, move prefix, rhs_parts, mut st) {
-                    .Some(word) => { argv.push(move word); continue },
+                    .Some(word) => {
+                        let arg_idx = argv.len() - 1u64
+                        if not_comp && arg_idx < 64u64 { decl_mask = decl_mask | (1u64 << arg_idx) }
+                        argv.push(move word); continue
+                    },
                     .None => {
                         if st.core.exit_requested is .Some(ec) { return (.Some(.Exit(ec)), false) }
                         return (.None, false)
@@ -102,30 +108,13 @@ priv fn exec_simple_inner(
     if argv.len() == 0 {
         return (exec_assign_only(u, assigns, redirs, mut st), false)
     }
-    // Expand prefix assignments into temporary overlay pairs
-    let extra_env: Vec<osh.core.ByteStr> = []
-    if assigns.len() > 0 {
-        for a in assigns {
-            if st.core.options.restricted && is_restricted_readonly_var(a.name) {
-                fail_restricted_var(a.name, mut st)
-                return (.None, false)
-            }
-            match expand_assign_value(u, a.value, mut st) {
-                .Some(rhs) => {
-                    let val = resolve_assign_rhs(a.name, move rhs, a.is_append, mut st)
-                    let kv = a.name.clone()
-                    kv.push_byte('=')
-                    kv.push_other(val)
-                    extra_env.push(move kv)
-                },
-                .None => {
-                    if st.core.exit_requested is .Some(ec) {
-                        return (.Some(.Exit(ec)), false)
-                    }
-                    return (.None, false)
-                },
-            }
-        }
+    // Expand prefix assignments left-to-right into temporary overlay pairs
+    let extra_env: Vec<osh.core.ByteStr> = match expand_prefix_assigns(u, assigns, mut st) {
+        .Some(ev) => ev,
+        .None => {
+            if st.core.exit_requested is .Some(ec) { return (.Some(.Exit(ec)), false) }
+            return (.None, false)
+        },
     }
     // Print xtrace if enabled (prefix assignments first, matching Bash)
     if st.core.options.xtrace {
@@ -141,7 +130,10 @@ priv fn exec_simple_inner(
     if bk_opt is .Some(bk) {
         if osh.builtins.is_special_builtin(bk) {
             let keep_ps = bk is .Exec && argv.len() == 1 && redirs.len() > 0
-            return (run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false), keep_ps)
+            if is_decl { st.session.decl_quoted_assign_mask = decl_mask }
+            let cf = run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false)
+            st.session.decl_quoted_assign_mask = 0u64
+            return (cf, keep_ps)
         }
     }
     // 2. Check shell functions
@@ -150,7 +142,10 @@ priv fn exec_simple_inner(
     }
     // 3. Check regular builtins
     if bk_opt is .Some(bk) {
-        return (run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false), false)
+        if is_decl { st.session.decl_quoted_assign_mask = decl_mask }
+        let cf = run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false)
+        st.session.decl_quoted_assign_mask = 0u64
+        return (cf, false)
     }
     // 4. External command
     if exec_direct {
@@ -270,6 +265,7 @@ priv fn run_builtin_with_redirs(
     let has_extra = extra_env.len() > 0
     let saved_env: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> = if has_extra { apply_temp_env(extra_env, persist_env, mut st) } else { [] }
     let outcome = osh.builtins.run_builtin(bk, args, mut st)
+    st.session.decl_quoted_assign_mask = 0u64
     let exec_noop = is_exec && (outcome is .Done(0u8))
     if bk is .Wait { close_reaped_coproc_fds(mut st) }
     if has_extra && !persist_env {
@@ -330,7 +326,7 @@ priv fn run_builtin_with_redirs(
             }
             .None
         },
-        .NeedSource { path, args: sargs } => {
+        .NeedSource { path, args: sargs, search_path } => {
             if st.core.options.restricted && path.contains_byte('/') {
                 osh.sys.write_stderr("${diag_line_prefix(st)}.: ${path.to_str_lossy()}: restricted\n")
                 st.core.last_status = 1u8
@@ -339,6 +335,8 @@ priv fn run_builtin_with_redirs(
             }
             let resolved: Option<osh.core.ByteStr> = if path.contains_byte('/') {
                 .Some(path.clone())
+            } else if search_path is .Some(sp) {
+                find_in_search_path(path.as_slice(), sp.as_slice())
             } else {
                 match find_in_path(path.as_slice(), st, false) {
                     .Some(p) => .Some(p),
@@ -440,6 +438,10 @@ priv fn run_builtin_with_redirs(
                     }
                 },
             }
+            .None
+        },
+        .NeedMapfile { name, fd, delim, strip_delim, max_count, skip_count, origin, has_origin, quantum, callback } => {
+            st.core.last_status = exec_mapfile(name, fd, delim, strip_delim, max_count, skip_count, origin, has_origin, quantum, callback, mut st)
             .None
         },
         .NeedType { argv: targv } => {

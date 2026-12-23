@@ -1,0 +1,286 @@
+namespace osh.vm
+
+/// Returns `true` when `rhs_parts` represents an unquoted compound literal `(...)`
+/// matching `expand_decl_assign_word`.
+pub fn is_compound_decl_rhs(rhs_parts: Vec<osh.hir.WordPart>) -> bool {
+    let n = rhs_parts.len()
+    if n < 1u64 { return false }
+    let starts = rhs_parts[0] is .Literal(b0) && b0.len() > 0u64 && b0.byte_at(0) == '('
+    let ends = rhs_parts[n - 1u64] is .Literal(bn) && bn.len() > 0u64 && bn.byte_at(bn.len() - 1u64) == ')'
+    if !starts || !ends { return false }
+    if n == 1u64 {
+        rhs_parts[0] is .Literal(b1) && b1.len() >= 2u64
+    } else {
+        true
+    }
+}
+
+/// Resolves `name` against a colon-separated `search_path` for `source -p path`.
+pub fn find_in_search_path(name: [u8], search_path: [u8]) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    if search_path.len == 0u64 { return .None }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= search_path.len {
+        if i == search_path.len || search_path[i] == ':' {
+            let dir = search_path[start..i]
+            let cand = if dir.len == 0u64 {
+                osh.core.ByteStr.from_bytes(name)
+            } else {
+                let c = osh.core.ByteStr.from_bytes(dir)
+                if dir[dir.len - 1u64] != '/' { c.push_byte('/') }
+                c.push_slice(name)
+                move c
+            }
+            if try { osh.sys.FsOps.stat(cand.as_slice())? } is .Ok(info) && !info.is_dir() {
+                return .Some(move cand)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn format_arith_ctrl_disp(bs: [u8]) -> str {
+    let out = osh.core.ByteStr.with_capacity(bs.len)
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == 0x7fu8 {
+            out.push_byte(' ')
+        } else if b >= 0x20u8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str_lossy()
+}
+
+/// Evaluates an indexed-array subscript as arithmetic, reporting syntax/eval errors
+/// instead of silently returning `0`.
+pub fn eval_array_index_checked(
+    sub: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<i64> needs { osh.sys.FdIo } {
+    let lo: u64 = 0u64
+    let hi = sub.len
+    while lo < hi && is_ascii_ws(sub[lo]) { lo += 1u64 }
+    while hi > lo && is_ascii_ws(sub[hi - 1u64]) { hi -= 1u64 }
+    if lo == hi { return .Some(0i64) }
+    let trimmed = sub[lo..hi]
+    let tmp = osh.hir.HirUnit.new()
+    let sp = osh.core.Span.new(0u32, trimmed.len.to_u32(), 1u32, 1u32)
+    let aid = try {
+        osh.parse.parse_arith_expr(mut tmp, trimmed, sp)?
+    } catch {
+        osh.parse.ParseError { diag, .. } => {
+            let disp = format_arith_ctrl_disp(trimmed)
+            osh.sys.write_stderr("${diag_line_prefix(st)}${disp}: arithmetic syntax error: ${diag.msg}\n")
+            return .None
+        },
+    }
+    try {
+        .Some(eval_arith(tmp, aid, mut st)?)
+    } catch {
+        ArithErr { msg } => {
+            let disp = format_arith_ctrl_disp(trimmed)
+            osh.sys.write_stderr("${diag_line_prefix(st)}${disp}: ${msg}\n")
+            .None
+        },
+    }
+}
+
+/// Relocates any saved private backup FD in `fr` that collides with `target_fd`.
+pub fn relocate_frame_private_fd(
+    mut fr: SavedFdFrame,
+    target_fd: i32,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo } {
+    if !st.core.private_fds.is_private(target_fd) { return }
+    for i in 0..fr.entries.len() {
+        if fr.entries[i].backup is .Some(bkp) && bkp == target_fd {
+            st.core.private_fds.enter_pending_target(target_fd)
+            let min_fd = st.core.private_fds.next_min_fd()
+            if (try { osh.sys.FdIo.dup_above(bkp, min_fd, true)? }).ok() is .Some(moved) {
+                st.core.private_fds.register_private(moved)
+                st.core.private_fds.unregister_private(bkp)
+                fr.entries[i].backup = .Some(moved)
+            }
+            st.core.private_fds.leave_pending_target(target_fd)
+        }
+    }
+}
+
+/// Expands prefix assignments left-to-right so later assignments observe earlier ones,
+/// restoring temporarily overwritten variables afterwards while preserving expansion side effects.
+pub fn expand_prefix_assigns(
+    u: osh.hir.HirUnit,
+    assigns: Vec<osh.hir.Assign>,
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let extra_env: Vec<osh.core.ByteStr> = []
+    if assigns.len() == 0 { return .Some(move extra_env) }
+    let temp_saved: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> = []
+    let track_temp = assigns.len() > 1u64
+    let i: u64 = 0u64
+    while i < assigns.len() {
+        let a = assigns[i]
+        if st.core.options.restricted && is_restricted_readonly_var(a.name) {
+            if track_temp && temp_saved.len() > 0 { restore_temp_env(temp_saved, mut st) }
+            fail_restricted_var(a.name, mut st)
+            return .None
+        }
+        match expand_assign_value(u, a.value, mut st) {
+            .Some(rhs) => {
+                let val = resolve_assign_rhs(a.name, move rhs, a.is_append, mut st)
+                let kv = a.name.clone()
+                kv.push_byte('=')
+                kv.push_other(val.clone())
+                extra_env.push(move kv)
+                if track_temp && i + 1u64 < assigns.len() {
+                    let already = false
+                    for s in temp_saved {
+                        if osh.core.bytes_eq(s.0.as_slice(), a.name.as_slice()) { already = true; break }
+                    }
+                    if !already {
+                        temp_saved.push((a.name.clone(), st.core.scopes.get_value(a.name)))
+                    }
+                    let _ = try { st.core.scopes.set_var(a.name.clone(), move val, st.core.options.allexport)? } catch { _ => () }
+                }
+            },
+            .None => {
+                if track_temp && temp_saved.len() > 0 { restore_temp_env(temp_saved, mut st) }
+                return .None
+            },
+        }
+        i += 1u64
+    }
+    if track_temp && temp_saved.len() > 0 { restore_temp_env(temp_saved, mut st) }
+    .Some(move extra_env)
+}
+
+priv fn truncate_at_nul(src: osh.core.ByteStr) -> osh.core.ByteStr {
+    match src.find_byte(0u8, 0u64) {
+        .Some(idx) => src.slice(0u64, idx),
+        .None => src,
+    }
+}
+
+priv fn read_mapfile_record(
+    fd: i32,
+    delim: u8,
+    strip_delim: bool,
+) -> (bool, bool, osh.core.ByteStr) needs { osh.sys.FdIo } {
+    let buf = osh.core.ByteStr.empty()
+    let b1: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
+    let got_any = false
+    loop {
+        let n = try { osh.sys.FdIo.read(fd, mut b1.slice_mut(0, 1))? } catch {
+            _ => return (got_any, !got_any, move buf),
+        }
+        if n == 0u64 {
+            return (got_any, false, move buf)
+        }
+        got_any = true
+        let ch = b1.byte(0)
+        if ch == delim {
+            if !strip_delim { buf.push_byte(ch) }
+            return (true, false, move buf)
+        }
+        buf.push_byte(ch)
+    }
+}
+
+/// Executes `mapfile` / `readarray` with record skipping, max count, origin index,
+/// delimiter stripping, and `-C` / `-c` callback invocation.
+pub fn exec_mapfile(
+    name: osh.core.ByteStr,
+    fd: i32,
+    delim: u8,
+    strip_delim: bool,
+    max_count: u64,
+    skip_count: u64,
+    origin: u64,
+    has_origin: bool,
+    quantum: u64,
+    callback: osh.core.ByteStr,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if !st.core.private_fds.check_user_fd(fd) || !osh.sys.FdIo.fd_valid(fd) {
+        osh.sys.write_stderr("${diag_line_prefix(st)}mapfile: ${fd}: invalid file descriptor\n")
+        return 1u8
+    }
+    if st.core.scopes.lookup_cell(name) is .Some(cell) {
+        if cell.attrs.assoc {
+            osh.sys.write_stderr("${diag_line_prefix(st)}mapfile: ${name.to_str_lossy()}: cannot assign to associative array\n")
+            return 1u8
+        }
+    }
+    if !has_origin {
+        match try { st.core.scopes.set_indexed_array(name.clone(), [], false, false)? } {
+            .Ok(_) => (),
+            .Err(osh.state.VarError { name: vn, msg }) => {
+                osh.sys.write_stderr("${diag_line_prefix(st)}${vn}: ${msg}\n")
+                return 1u8
+            },
+        }
+    }
+    let skipped: u64 = 0u64
+    while skipped < skip_count {
+        let (got, rerr, _) = read_mapfile_record(fd, delim, strip_delim)
+        if rerr { return 1u8 }
+        if !got { return 0u8 }
+        skipped += 1u64
+    }
+    let idx: u64 = if has_origin { origin } else { 0u64 }
+    let count: u64 = 0u64
+    let has_cb = !callback.is_empty() && quantum > 0u64
+    loop {
+        if max_count > 0u64 && count >= max_count { break }
+        let (got, rerr, raw_rec) = read_mapfile_record(fd, delim, strip_delim)
+        if rerr { return 1u8 }
+        if !got { break }
+        let rec = if delim == 0u8 { truncate_at_nul(raw_rec) } else { move raw_rec }
+        count += 1u64
+        if has_cb && (count % quantum) == 0u64 {
+            let cmd = callback.clone()
+            cmd.push_byte(' ')
+            cmd.push_u64(idx)
+            cmd.push_byte(' ')
+            let cb_arg = truncate_at_nul(rec.clone())
+            cmd.push_other(osh.core.posix_quote(cb_arg.as_slice()))
+            let _ = eval_script(mut st, cmd.as_slice())
+        }
+        match try { st.core.scopes.set_indexed_elem(name.clone(), idx.to_i64(), move rec, false)? } {
+            .Ok(_) => (),
+            .Err(osh.state.VarError { name: vn, msg }) => {
+                osh.sys.write_stderr("${diag_line_prefix(st)}${vn}: ${msg}\n")
+                return 1u8
+            },
+        }
+        idx += 1u64
+    }
+    0u8
+}
+
+/// Expands a redirection target word, rejecting unquoted multi-field/empty splits on
+/// file redirections with `ambiguous redirect` and suppressing globbing in POSIX mode.
+pub fn expand_redir_target(
+    u: osh.hir.HirUnit,
+    r: osh.hir.Redir,
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if r.op is .HereDoc { .. } | .HereString {
+        return expand_word_scalar(u, r.target, mut st)
+    }
+    let old_ng = st.core.options.noglob
+    if st.core.options.posix { st.core.options.noglob = true }
+    let flds_opt = expand_word_to_fields(u, r.target, mut st)
+    st.core.options.noglob = old_ng
+    let flds = flds_opt?
+    if flds.len() != 1u64 {
+        let lbl = format_redir_target_label(u, r.target, osh.core.ByteStr.empty())
+        osh.sys.write_stderr("${diag_line_prefix(st)}${lbl.to_str_lossy()}: ambiguous redirect\n")
+        return .None
+    }
+    .Some(flds[0].clone())
+}
+
