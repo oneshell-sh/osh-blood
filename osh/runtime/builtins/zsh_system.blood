@@ -555,68 +555,112 @@ pub fn builtin_strftime_bytes_sys(
     0u8
 }
 
-/// Zsh `zsh/system` `sysread [-i fd] [-o outfd] [-s size] [-c countvar] [var]`.
-/// Exit codes per Zsh `zsh/system`: 0 ok, 2 read error, 3 write error, 5 EOF.
-pub fn builtin_sysread(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
-    let in_fd: i32 = 0
-    let out_fd: i32 = -1
-    let max_bytes: u64 = 8192u64
-    let count_var: Option<osh.core.ByteStr> = .None
+priv struct SysreadOpts {
+    in_fd: i32
+    out_fd: i32
+    max_bytes: u64
+    timeout_ms: i32
+    count_var: Option<osh.core.ByteStr>
+    has_param: bool
+    dest: osh.core.ByteStr
+}
+
+priv fn parse_sysread_args(args: Vec<osh.core.ByteStr>) -> SysreadOpts {
+    let opts = SysreadOpts {
+        in_fd: 0, out_fd: -1, max_bytes: 8192u64, timeout_ms: -1,
+        count_var: .None, has_param: false, dest: osh.core.ByteStr.from_str("REPLY"),
+    }
     let idx: u64 = 0u64
     while idx < args.len() {
         let a = args[idx]
         if a.eq_str("--") { idx += 1u64; break }
         if a.eq_str("-i") && idx + 1u64 < args.len() {
             let p: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
-            if p is .Some(v) { in_fd = v.to_i32() }
+            if p is .Some(v) { opts.in_fd = v.to_i32() }
             idx += 2u64; continue
         }
         if a.eq_str("-o") && idx + 1u64 < args.len() {
             let p: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
-            if p is .Some(v) { out_fd = v.to_i32() }
+            if p is .Some(v) { opts.out_fd = v.to_i32() }
             idx += 2u64; continue
         }
         if a.eq_str("-s") && idx + 1u64 < args.len() {
             let p: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
-            if p is .Some(v) && v > 0i64 { max_bytes = v.to_u64() }
+            if p is .Some(v) && v > 0i64 { opts.max_bytes = v.to_u64() }
+            idx += 2u64; continue
+        }
+        if a.eq_str("-t") && idx + 1u64 < args.len() {
+            if parse_zsys_duration_ns(args[idx + 1u64].as_slice(), true) is .Some(ns) {
+                let ms = ns / 1000000i64
+                opts.timeout_ms = if ms > 2147483647i64 { 2147483647 } else { ms.to_i32() }
+            }
             idx += 2u64; continue
         }
         if a.eq_str("-c") && idx + 1u64 < args.len() {
-            count_var = .Some(args[idx + 1u64].clone())
+            opts.count_var = .Some(args[idx + 1u64].clone())
             idx += 2u64; continue
         }
         break
     }
-    let has_param = idx < args.len()
-    let dest = if has_param { args[idx].clone() } else { osh.core.ByteStr.from_str("REPLY") }
+    opts.has_param = idx < args.len()
+    if opts.has_param { opts.dest = args[idx].clone() }
+    move opts
+}
+
+priv fn sysread_do_io(opts: SysreadOpts, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
     let buf: Vec<u8> = []
     let bi: u64 = 0u64
-    while bi < max_bytes { buf.push(0u8); bi += 1u64 }
-    let n = try { osh.sys.FdIo.read(in_fd, mut buf.slice_mut(0u64, max_bytes))? } catch {
+    while bi < opts.max_bytes { buf.push(0u8); bi += 1u64 }
+    let n = try { osh.sys.FdIo.read(opts.in_fd, mut buf.slice_mut(0u64, opts.max_bytes))? } catch {
         _ => {
-            if count_var is .Some(cv) { let _ = zm_set_var(mut st, cv, zm_i64_bs(-1i64)) }
+            if opts.count_var is .Some(cv) { let _ = zm_set_var(mut st, cv, zm_i64_bs(-1i64)) }
             return 2u8
         },
     }
-    if count_var is .Some(cv) { let _ = zm_set_var(mut st, cv, zm_u64_bs(n)) }
+    if opts.count_var is .Some(cv) { let _ = zm_set_var(mut st, cv, zm_u64_bs(n)) }
     if n == 0u64 {
-        let _ = try { st.core.scopes.unset_var(dest)? } catch { _ => () }
+        let _ = try { st.core.scopes.unset_var(opts.dest)? } catch { _ => () }
         return 5u8
     }
     let data = osh.core.ByteStr.from_bytes(buf.view_of()[0..n])
-    if out_fd >= 0 {
+    if opts.out_fd >= 0 {
         let wrote_ok = try {
-            osh.sys.write_all(out_fd, data.as_slice())?
+            osh.sys.write_all(opts.out_fd, data.as_slice())?
             true
         } catch {
             _ => false,
         }
-        if wrote_ok {
-            return 0u8
-        }
-        if has_param { let _ = zm_set_var(mut st, dest, move data) }
-        else { let _ = try { st.core.scopes.unset_var(dest)? } catch { _ => () } }
+        if wrote_ok { return 0u8 }
+        if opts.has_param { let _ = zm_set_var(mut st, opts.dest, move data) }
+        else { let _ = try { st.core.scopes.unset_var(opts.dest)? } catch { _ => () } }
         return 3u8
     }
-    zm_set_var(mut st, dest, move data)
+    zm_set_var(mut st, opts.dest, move data)
+}
+
+/// Zsh `zsh/system` `sysread [-i fd] [-o outfd] [-s size] [-t secs] [-c countvar] [var]`.
+/// Exit codes per Zsh `zsh/system`: 0 ok, 2 read error, 3 write error, 4 timeout, 5 EOF.
+pub fn builtin_sysread(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    sysread_do_io(parse_sysread_args(args), mut st)
+}
+
+/// Zsh `zsh/system` `sysread` backed by `osh.sys.ZselectOps` for `-t <seconds>` timeout (`rc=4`).
+pub fn builtin_sysread_sys(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.ZselectOps } {
+    let opts = parse_sysread_args(args)
+    if opts.timeout_ms >= 0 {
+        let res = try { osh.sys.ZselectOps.poll_rwe([opts.in_fd], [osh.sys.ZSELECT_READ], opts.timeout_ms)? } catch {
+            _ => {
+                if opts.count_var is .Some(cv) { let _ = zm_set_var(mut st, cv, zm_i64_bs(-1i64)) }
+                return 2u8
+            },
+        }
+        if res.ready_count == 0u64 {
+            if opts.count_var is .Some(cv) { let _ = zm_set_var(mut st, cv, zm_u64_bs(0u64)) }
+            return 4u8
+        }
+    }
+    sysread_do_io(opts, mut st)
 }

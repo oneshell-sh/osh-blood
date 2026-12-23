@@ -714,6 +714,81 @@ int32_t osh_sys_signal_num_by_name(const uint8_t *name, uint64_t len, int32_t *o
     if (strcmp(buf, "TSTP") == 0) { *out_sig = SIGTSTP; return 0; }
     if (strcmp(buf, "TTIN") == 0) { *out_sig = SIGTTIN; return 0; }
     if (strcmp(buf, "TTOU") == 0) { *out_sig = SIGTTOU; return 0; }
+#ifdef SIGTRAP
+    if (strcmp(buf, "TRAP") == 0) { *out_sig = SIGTRAP; return 0; }
+#endif
+#ifdef SIGIOT
+    if (strcmp(buf, "IOT") == 0) { *out_sig = SIGIOT; return 0; }
+#endif
+#ifdef SIGBUS
+    if (strcmp(buf, "BUS") == 0) { *out_sig = SIGBUS; return 0; }
+#endif
+#ifdef SIGSTKFLT
+    if (strcmp(buf, "STKFLT") == 0) { *out_sig = SIGSTKFLT; return 0; }
+#endif
+#ifdef SIGCLD
+    if (strcmp(buf, "CLD") == 0) { *out_sig = SIGCLD; return 0; }
+#endif
+#ifdef SIGURG
+    if (strcmp(buf, "URG") == 0) { *out_sig = SIGURG; return 0; }
+#endif
+#ifdef SIGXCPU
+    if (strcmp(buf, "XCPU") == 0) { *out_sig = SIGXCPU; return 0; }
+#endif
+#ifdef SIGXFSZ
+    if (strcmp(buf, "XFSZ") == 0) { *out_sig = SIGXFSZ; return 0; }
+#endif
+#ifdef SIGVTALRM
+    if (strcmp(buf, "VTALRM") == 0) { *out_sig = SIGVTALRM; return 0; }
+#endif
+#ifdef SIGPROF
+    if (strcmp(buf, "PROF") == 0) { *out_sig = SIGPROF; return 0; }
+#endif
+#ifdef SIGWINCH
+    if (strcmp(buf, "WINCH") == 0) { *out_sig = SIGWINCH; return 0; }
+#endif
+#ifdef SIGIO
+    if (strcmp(buf, "IO") == 0) { *out_sig = SIGIO; return 0; }
+#endif
+#ifdef SIGPOLL
+    if (strcmp(buf, "POLL") == 0) { *out_sig = SIGPOLL; return 0; }
+#endif
+#ifdef SIGPWR
+    if (strcmp(buf, "PWR") == 0) { *out_sig = SIGPWR; return 0; }
+#endif
+#ifdef SIGSYS
+    if (strcmp(buf, "SYS") == 0) { *out_sig = SIGSYS; return 0; }
+#endif
+#ifdef SIGEMT
+    if (strcmp(buf, "EMT") == 0) { *out_sig = SIGEMT; return 0; }
+#endif
+#ifdef SIGINFO
+    if (strcmp(buf, "INFO") == 0) { *out_sig = SIGINFO; return 0; }
+#endif
+#if defined(SIGRTMIN) && defined(SIGRTMAX)
+    if (strcmp(buf, "RTMIN") == 0) { *out_sig = SIGRTMIN; return 0; }
+    if (strncmp(buf, "RTMIN+", 6) == 0 && len > 6) {
+        int off = 0;
+        for (uint64_t i = 6; i < len; ++i) {
+            if (buf[i] < '0' || buf[i] > '9' || off > 1000) return EINVAL;
+            off = off * 10 + (buf[i] - '0');
+        }
+        int s = SIGRTMIN + off;
+        if (s >= SIGRTMIN && s <= SIGRTMAX) { *out_sig = s; return 0; }
+        return EINVAL;
+    }
+    if (strcmp(buf, "RTMAX") == 0) { *out_sig = SIGRTMAX; return 0; }
+    if (strncmp(buf, "RTMAX-", 6) == 0 && len > 6) {
+        int off = 0;
+        for (uint64_t i = 6; i < len; ++i) {
+            if (buf[i] < '0' || buf[i] > '9' || off > 1000) return EINVAL;
+            off = off * 10 + (buf[i] - '0');
+        }
+        int s = SIGRTMAX - off;
+        if (s >= SIGRTMIN && s <= SIGRTMAX) { *out_sig = s; return 0; }
+        return EINVAL;
+    }
+#endif
     return EINVAL;
 }
 
