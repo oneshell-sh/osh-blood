@@ -1,97 +1,212 @@
 namespace osh.builtins
 
+priv struct TestParseErr {}
+
+priv struct TestCtx {
+    cmd: str
+    err_pfx: str
+    bracket: bool
+    euid: Option<u32>
+}
+
+priv fn test_err(ctx: TestCtx, msg: str) needs { osh.sys.FdIo } {
+    osh.sys.write_stderr("${ctx.err_pfx}${ctx.cmd}: ${msg}\n")
+}
+
 pub fn builtin_test(args: Vec<osh.core.ByteStr>, bracket: bool) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let ctx = TestCtx {
+        cmd: if bracket { "[" } else { "test" },
+        err_pfx: "",
+        bracket,
+        euid: .None,
+    }
+    run_test_impl(args, ctx, .None)
+}
+
+pub fn builtin_test_state(args: Vec<osh.core.ByteStr>, bracket: bool, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    let err_pfx = if !st.core.options.interactive && st.core.cur_line > 0u32 {
+        "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: "
+    } else {
+        ""
+    }
+    let ctx = TestCtx {
+        cmd: if bracket { "[" } else { "test" },
+        err_pfx,
+        bracket,
+        euid: .Some(osh.sys.ProcessOps.geteuid()),
+    }
+    run_test_impl(args, ctx, .Some(st))
+}
+
+priv fn is_test_operator(s: str) -> bool {
+    match s {
+        "-a" | "-o" | "=" | "==" | "!=" | "<" | ">" |
+        "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" |
+        "-ef" | "-nt" | "-ot" |
+        "-n" | "-z" | "-e" | "-f" | "-d" | "-s" | "-L" | "-h" |
+        "-p" | "-c" | "-b" | "-S" | "-g" | "-u" | "-k" | "-t" |
+        "-r" | "-w" | "-x" | "-O" | "-N" | "-o" | "-v" | "-R" => true,
+        _ => false,
+    }
+}
+
+priv fn eval_test_2(a0: osh.core.ByteStr, a1: osh.core.ByteStr, ctx: TestCtx, st_opt: Option<view osh.state.ShellState>) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
+    if a0.eq_str("!") {
+        return a1.is_empty()
+    }
+    if eval_unary(a0.as_slice(), a1.as_slice(), ctx, st_opt)? is .Some(ok) {
+        return ok
+    }
+    test_err(ctx, "${a0.to_str_lossy()}: unary operator expected")
+    fail TestParseErr {}
+}
+
+priv fn eval_test_3(a0: osh.core.ByteStr, a1: osh.core.ByteStr, a2: osh.core.ByteStr, ctx: TestCtx, st_opt: Option<view osh.state.ShellState>) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
+    if eval_binary(a0.as_slice(), a1.as_slice(), a2.as_slice(), ctx)? is .Some(ok) {
+        return ok
+    }
+    if a0.eq_str("!") {
+        return !eval_test_2(a1, a2, ctx, st_opt)?
+    }
+    if a0.eq_str("(") && a2.eq_str(")") {
+        return !a1.is_empty()
+    }
+    if a1.eq_str("-a") {
+        return !a0.is_empty() && !a2.is_empty()
+    }
+    if a1.eq_str("-o") {
+        return !a0.is_empty() || !a2.is_empty()
+    }
+    test_err(ctx, "${a1.to_str_lossy()}: binary operator expected")
+    fail TestParseErr {}
+}
+
+priv fn run_test_impl(args: Vec<osh.core.ByteStr>, ctx: TestCtx, st_opt: Option<view osh.state.ShellState>) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
     let end = args.len()
-    if bracket {
+    if ctx.bracket {
         if end == 0 || !args[end - 1].eq_str("]") {
-            osh.sys.write_stderr("[: missing ']'\n")
+            test_err(ctx, "missing `]'")
             return 2u8
         }
         end -= 1
     }
     let n = end
     if n == 0 { return 1u8 }
-    let pos: u64 = 0
     if n == 1 {
         return if !args[0].is_empty() { 0u8 } else { 1u8 }
     }
     if n == 2 {
+        let ok = try { eval_test_2(args[0], args[1], ctx, st_opt)? } catch { _ => return 2u8 }
+        return if ok { 0u8 } else { 1u8 }
+    }
+    if n == 3 {
+        let ok = try { eval_test_3(args[0], args[1], args[2], ctx, st_opt)? } catch { _ => return 2u8 }
+        return if ok { 0u8 } else { 1u8 }
+    }
+    if n == 4 {
         if args[0].eq_str("!") {
-            return if args[1].is_empty() { 0u8 } else { 1u8 }
+            let ok = try { !eval_test_3(args[1], args[2], args[3], ctx, st_opt)? } catch { _ => return 2u8 }
+            return if ok { 0u8 } else { 1u8 }
         }
-        let ures = try { eval_unary(args[0].as_slice(), args[1].as_slice())? } catch { _ => return 2u8 }
-        if ures is .Some(ok) {
+        if args[0].eq_str("(") && args[3].eq_str(")") {
+            let ok = try { eval_test_2(args[1], args[2], ctx, st_opt)? } catch { _ => return 2u8 }
             return if ok { 0u8 } else { 1u8 }
         }
     }
-    if n == 3 {
-        if args[0].eq_str("(") && args[2].eq_str(")") {
-            return if !args[1].is_empty() { 0u8 } else { 1u8 }
+    let pos: u64 = 0
+    let ok = try { eval_or(args, end, mut pos, ctx, st_opt)? } catch { _ => return 2u8 }
+    if pos != end {
+        let tok = args[pos].to_str_lossy()
+        if is_test_operator(tok) {
+            test_err(ctx, "syntax error: `${tok}' unexpected")
+        } else {
+            test_err(ctx, "too many arguments")
         }
+        return 2u8
     }
-    if n == 4 && args[0].eq_str("!") && args[1].eq_str("(") && args[3].eq_str(")") {
-        return if args[2].is_empty() { 0u8 } else { 1u8 }
-    }
-    let ok = try { eval_or(args, end, mut pos)? } catch { _ => return 2u8 }
-    if pos != end { return 2u8 }
     if ok { 0u8 } else { 1u8 }
 }
 
-priv struct TestParseErr {}
-
-priv fn eval_or(args: Vec<osh.core.ByteStr>, end: u64, mut pos: u64) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
-    let lhs = eval_and(args, end, mut pos)?
+priv fn eval_or(args: Vec<osh.core.ByteStr>, end: u64, mut pos: u64, ctx: TestCtx, st_opt: Option<view osh.state.ShellState>) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
+    let lhs = eval_and(args, end, mut pos, ctx, st_opt)?
     while pos < end && args[pos].eq_str("-o") {
         pos += 1
-        let rhs = eval_and(args, end, mut pos)?
+        let rhs = eval_and(args, end, mut pos, ctx, st_opt)?
         lhs = lhs || rhs
     }
     lhs
 }
 
-priv fn eval_and(args: Vec<osh.core.ByteStr>, end: u64, mut pos: u64) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
-    let lhs = eval_not(args, end, mut pos)?
+priv fn eval_and(args: Vec<osh.core.ByteStr>, end: u64, mut pos: u64, ctx: TestCtx, st_opt: Option<view osh.state.ShellState>) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
+    let lhs = eval_not(args, end, mut pos, ctx, st_opt)?
     while pos < end && args[pos].eq_str("-a") {
         pos += 1
-        let rhs = eval_not(args, end, mut pos)?
+        let rhs = eval_not(args, end, mut pos, ctx, st_opt)?
         lhs = lhs && rhs
     }
     lhs
 }
 
-priv fn eval_not(args: Vec<osh.core.ByteStr>, end: u64, mut pos: u64) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
+priv fn eval_not(args: Vec<osh.core.ByteStr>, end: u64, mut pos: u64, ctx: TestCtx, st_opt: Option<view osh.state.ShellState>) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
     if pos < end && args[pos].eq_str("!") {
         pos += 1
-        return !eval_not(args, end, mut pos)?
+        return !eval_not(args, end, mut pos, ctx, st_opt)?
     }
-    eval_primary(args, end, mut pos)?
+    eval_primary(args, end, mut pos, ctx, st_opt)?
 }
 
-priv fn eval_primary(args: Vec<osh.core.ByteStr>, end: u64, mut pos: u64) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
-    if pos >= end { fail TestParseErr {} }
+priv fn eval_primary(args: Vec<osh.core.ByteStr>, end: u64, mut pos: u64, ctx: TestCtx, st_opt: Option<view osh.state.ShellState>) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
+    if pos >= end {
+        test_err(ctx, "argument expected")
+        fail TestParseErr {}
+    }
     if args[pos].eq_str("(") {
         pos += 1
-        if pos >= end || args[pos].eq_str(")") { fail TestParseErr {} }
+        if pos >= end || args[pos].eq_str(")") {
+            if ctx.bracket && pos >= end {
+                test_err(ctx, "`)' expected, found ]")
+            } else {
+                test_err(ctx, "`)' expected")
+            }
+            fail TestParseErr {}
+        }
         if pos + 1 < end && args[pos + 1].eq_str(")") {
             let v = !args[pos].is_empty()
             pos += 2
             return v
         }
-        let inner = eval_or(args, end, mut pos)?
-        if pos >= end || !args[pos].eq_str(")") { fail TestParseErr {} }
+        if pos + 2 < end && args[pos + 2].eq_str(")") {
+            let v = eval_test_2(args[pos], args[pos + 1], ctx, st_opt)?
+            pos += 3
+            return v
+        }
+        if pos + 3 < end && args[pos + 3].eq_str(")") {
+            let v = eval_test_3(args[pos], args[pos + 1], args[pos + 2], ctx, st_opt)?
+            pos += 4
+            return v
+        }
+        let inner = eval_or(args, end, mut pos, ctx, st_opt)?
+        if pos >= end || !args[pos].eq_str(")") {
+            if ctx.bracket && pos >= end {
+                test_err(ctx, "`)' expected, found ]")
+            } else {
+                test_err(ctx, "`)' expected")
+            }
+            fail TestParseErr {}
+        }
         pos += 1
         return inner
     }
     // Check binary operators first (`a op b`)
     if pos + 2 < end {
-        if eval_binary(args[pos].as_slice(), args[pos + 1].as_slice(), args[pos + 2].as_slice())? is .Some(res) {
+        if eval_binary(args[pos].as_slice(), args[pos + 1].as_slice(), args[pos + 2].as_slice(), ctx)? is .Some(res) {
             pos += 3
             return res
         }
     }
     // Check unary operators (`op a`)
     if pos + 1 < end {
-        if eval_unary(args[pos].as_slice(), args[pos + 1].as_slice())? is .Some(res) {
+        if eval_unary(args[pos].as_slice(), args[pos + 1].as_slice(), ctx, st_opt)? is .Some(res) {
             pos += 2
             return res
         }
@@ -101,7 +216,37 @@ priv fn eval_primary(args: Vec<osh.core.ByteStr>, end: u64, mut pos: u64) -> boo
     val
 }
 
-priv fn eval_unary(op: [u8], arg: [u8]) -> Option<bool> needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
+priv fn is_shell_option_set(o: osh.core.ShellOptions, name: str) -> bool {
+    match name {
+        "allexport" => o.allexport,
+        "braceexpand" => o.braceexpand,
+        "emacs" => o.emacs,
+        "errexit" => o.errexit,
+        "errtrace" => o.errtrace,
+        "functrace" => o.functrace,
+        "hashall" => o.hashall,
+        "histexpand" => o.histexpand,
+        "history" => o.history,
+        "ignoreeof" => o.ignoreeof,
+        "keyword" => o.keyword,
+        "monitor" => o.monitor,
+        "noclobber" => o.noclobber,
+        "noexec" | "onecmd" => o.noexec,
+        "noglob" => o.noglob,
+        "notify" => o.notify,
+        "nounset" => o.nounset,
+        "physical" => o.physical,
+        "pipefail" => o.pipefail,
+        "posix" => o.posix,
+        "privileged" => o.privileged,
+        "verbose" => o.verbose,
+        "vi" => o.vi,
+        "xtrace" => o.xtrace,
+        _ => false,
+    }
+}
+
+priv fn eval_unary(op: [u8], arg: [u8], ctx: TestCtx, st_opt: Option<view osh.state.ShellState>) -> Option<bool> needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
     let s = std.text.from_utf8_lossy(op)
     match s {
         "-n" => .Some(arg.len > 0),
@@ -118,8 +263,37 @@ priv fn eval_unary(op: [u8], arg: [u8]) -> Option<bool> needs { osh.sys.FdIo, os
         "-g" => .Some(try { (osh.sys.FsOps.stat(arg)?.mode & 0o2000u32) != 0u32 } catch { _ => false }),
         "-u" => .Some(try { (osh.sys.FsOps.stat(arg)?.mode & 0o4000u32) != 0u32 } catch { _ => false }),
         "-k" => .Some(try { (osh.sys.FsOps.stat(arg)?.mode & 0o1000u32) != 0u32 } catch { _ => false }),
+        "-O" => match ctx.euid {
+            .Some(euid) => .Some(try { osh.sys.FsOps.stat(arg)?.uid == euid } catch { _ => false }),
+            .None => .Some(false),
+        },
+        "-N" => .Some(false),
+        "-o" => match st_opt {
+            .Some(st) => .Some(is_shell_option_set(st.core.options, std.text.from_utf8_lossy(arg))),
+            .None => .Some(false),
+        },
+        "-v" => match st_opt {
+            .Some(st) => {
+                let varname = osh.core.ByteStr.from_bytes(arg)
+                match st.core.scopes.lookup_cell(varname) {
+                    .Some(cell) => .Some(cell.attrs.is_set),
+                    .None => .Some(false),
+                }
+            },
+            .None => .Some(false),
+        },
+        "-R" => match st_opt {
+            .Some(st) => {
+                let varname = osh.core.ByteStr.from_bytes(arg)
+                match st.core.scopes.lookup_cell_raw(varname) {
+                    .Some(cell) => .Some(cell.attrs.nameref),
+                    .None => .Some(false),
+                }
+            },
+            .None => .Some(false),
+        },
         "-t" => {
-            let fd = parse_test_int(arg)?
+            let fd = parse_test_int(arg, ctx)?
             if fd < 0 || fd > 2147483647 { return .Some(false) }
             .Some(osh.sys.FdIo.isatty(fd.to_i32()))
         },
@@ -140,24 +314,37 @@ priv fn cmp_bytes(a: [u8], b: [u8]) -> i32 {
     if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
 }
 
-priv fn parse_test_int(bs: [u8]) -> i64 fails { TestParseErr } {
-    let txt = std.text.from_utf8_lossy(bs).trim()
-    if txt.is_empty() { fail TestParseErr {} }
+priv fn parse_test_int(bs: [u8], ctx: TestCtx) -> i64 needs { osh.sys.FdIo } fails { TestParseErr } {
+    let raw = std.text.from_utf8_lossy(bs)
+    let txt = raw.trim()
+    if txt.is_empty() {
+        test_err(ctx, "${raw}: integer expected")
+        fail TestParseErr {}
+    }
     let s: [u8] = txt
     let i: u64 = 0
     if s[0] == '+' || s[0] == '-' { i = 1 }
-    if i >= s.len { fail TestParseErr {} }
+    if i >= s.len {
+        test_err(ctx, "${raw}: integer expected")
+        fail TestParseErr {}
+    }
     for j in i..s.len {
-        if s[j] < '0' || s[j] > '9' { fail TestParseErr {} }
+        if s[j] < '0' || s[j] > '9' {
+            test_err(ctx, "${raw}: integer expected")
+            fail TestParseErr {}
+        }
     }
     let parsed: Option<i64> = try { std.num.parse_i64(txt)? }
     match parsed {
         .Some(v) => v,
-        .None => fail TestParseErr {},
+        .None => {
+            test_err(ctx, "${raw}: integer expected")
+            fail TestParseErr {}
+        },
     }
 }
 
-priv fn eval_binary(lhs: [u8], op: [u8], rhs: [u8]) -> Option<bool> needs { osh.sys.FsOps } fails { TestParseErr } {
+priv fn eval_binary(lhs: [u8], op: [u8], rhs: [u8], ctx: TestCtx) -> Option<bool> needs { osh.sys.FdIo, osh.sys.FsOps } fails { TestParseErr } {
     let s = std.text.from_utf8_lossy(op)
     match s {
         "=" | "==" => .Some(osh.core.bytes_eq(lhs, rhs)),
@@ -191,33 +378,33 @@ priv fn eval_binary(lhs: [u8], op: [u8], rhs: [u8]) -> Option<bool> needs { osh.
             }
         },
         "-eq" => {
-            let a = parse_test_int(lhs)?
-            let b = parse_test_int(rhs)?
+            let a = parse_test_int(lhs, ctx)?
+            let b = parse_test_int(rhs, ctx)?
             .Some(a == b)
         },
         "-ne" => {
-            let a = parse_test_int(lhs)?
-            let b = parse_test_int(rhs)?
+            let a = parse_test_int(lhs, ctx)?
+            let b = parse_test_int(rhs, ctx)?
             .Some(a != b)
         },
         "-lt" => {
-            let a = parse_test_int(lhs)?
-            let b = parse_test_int(rhs)?
+            let a = parse_test_int(lhs, ctx)?
+            let b = parse_test_int(rhs, ctx)?
             .Some(a < b)
         },
         "-le" => {
-            let a = parse_test_int(lhs)?
-            let b = parse_test_int(rhs)?
+            let a = parse_test_int(lhs, ctx)?
+            let b = parse_test_int(rhs, ctx)?
             .Some(a <= b)
         },
         "-gt" => {
-            let a = parse_test_int(lhs)?
-            let b = parse_test_int(rhs)?
+            let a = parse_test_int(lhs, ctx)?
+            let b = parse_test_int(rhs, ctx)?
             .Some(a > b)
         },
         "-ge" => {
-            let a = parse_test_int(lhs)?
-            let b = parse_test_int(rhs)?
+            let a = parse_test_int(lhs, ctx)?
+            let b = parse_test_int(rhs, ctx)?
             .Some(a >= b)
         },
         _ => .None,

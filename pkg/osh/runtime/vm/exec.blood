@@ -63,12 +63,11 @@ pub fn exec_external_here(
     let path = match find_in_path(prog, st, use_default_path) {
         .Some(p) => p,
         .None => {
-            osh.sys.write_stderr("${argv[0].to_str_lossy()}: command not found\n")
+            osh.sys.write_stderr("${diag_line_prefix(st)}${argv[0].to_str_lossy()}: command not found\n")
             return 127u8
         },
     }
-    let envp = st.core.scopes.exported_env_pairs()
-    for kv in extra_env { envp.push(kv.clone()) }
+    let envp = merge_env_pairs(st.core.scopes.exported_env_pairs(), extra_env)
     close_private_fds(st)
     reset_signals_for_child()
     let err = osh.sys.ProcessOps.execve(path.as_slice(), argv, envp)
@@ -76,7 +75,7 @@ pub fn exec_external_here(
     if err.kind is .ExecFormat {
         let sh_argv: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("/bin/sh"), path.clone()]
         for i in 1..argv.len() { sh_argv.push(argv[i].clone()) }
-        let _ = osh.sys.ProcessOps.execve("/bin/sh", sh_argv, st.core.scopes.exported_env_pairs())
+        let _ = osh.sys.ProcessOps.execve("/bin/sh", sh_argv, envp)
     }
     osh.sys.write_stderr("${path.to_str_lossy()}: ${err.kind.message()}\n")
     if err.kind is .NotFound { 127u8 } else { 126u8 }
@@ -112,7 +111,13 @@ priv fn exec_simple_inner(
     exec_direct: bool,
 ) -> (Option<osh.builtins.ControlFlow>, bool) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let .Simple { assigns, words, redirs, line } = u.stmts[sid.idx()] else { return (.None, false) }
-    if line > 0u32 { st.core.cur_line = line }
+    if !st.core.in_debug_trap {
+        if line > 0u32 { st.core.cur_line = line }
+        st.core.cur_command = format_hir_command(u, assigns, words)
+        if st.core.traps.len() > 0u64 && run_debug_trap(mut st) {
+            return (.None, false)
+        }
+    }
     // Expand words first (use assignment-mode tilde expansion for declaration builtins
     // and, outside POSIX mode, for assignment-shaped ordinary command arguments).
     let argv: Vec<osh.core.ByteStr> = []
@@ -325,7 +330,7 @@ priv fn run_builtin_with_redirs(
                 osh.parse.parse_script(expanded.as_slice())?
             } catch {
                 osh.parse.ParseError { diag } => {
-                    osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
+                    osh.sys.write_stderr(format_eval_syntax_error(st, src.as_slice(), diag))
                     st.core.last_status = 2u8
                     if f2 is .Some(fr) { fr.restore(mut st) }
                     if st.core.options.posix && !under_command && !st.core.options.interactive {
@@ -521,10 +526,16 @@ priv fn run_function_with_redirs(
     for i in 1..argv.len() { fargs.push(argv[i].clone()) }
     st.core.scopes.push_frame(fargs)
     let saved_env = apply_temp_env(extra_env, false, mut st)
+    let caller_line = st.core.cur_line
+    st.core.func_stack.push(argv[0].clone())
+    st.core.call_lines.push(caller_line)
     st.core.func_depth += 1
     let chunk = compile_hir(entry_unit, entry_body)
     let cf = exec_bytecode(entry_unit, chunk, mut st)
     st.core.func_depth -= 1
+    if st.core.func_stack.len() > 0 { let _ = try { st.core.func_stack.pop()? } }
+    if st.core.call_lines.len() > 0 { let _ = try { st.core.call_lines.pop()? } }
+    st.core.cur_line = caller_line
     st.core.scopes.pop_frame()
     restore_temp_env(saved_env, mut st)
     if f2 is .Some(fr) { fr.restore(mut st) }

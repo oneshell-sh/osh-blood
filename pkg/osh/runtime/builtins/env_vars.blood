@@ -236,6 +236,29 @@ priv fn merge_attr_flags(
     }
 }
 
+priv fn attr_err_pfx(st: osh.state.ShellState) -> str {
+    if !st.core.options.interactive && st.core.cur_line > 0u32 {
+        "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: "
+    } else {
+        ""
+    }
+}
+
+priv fn eval_attr_int(s: [u8], st: osh.state.ShellState) -> i64 {
+    let txt = std.text.from_utf8_lossy(s).trim()
+    if txt.len() == 0 { return 0 }
+    let parsed: Option<i64> = try { std.num.parse_i64(txt)? }
+    if parsed is .Some(n) { return n }
+    let tb: [u8] = txt
+    if osh.core.is_valid_name(tb) {
+        if st.core.scopes.get_value(osh.core.ByteStr.from_str(txt)) is .Some(v) {
+            let vtxt = v.to_str_lossy().trim()
+            return try { std.num.parse_i64(vtxt)? } catch { _ => 0 }
+        }
+    }
+    0
+}
+
 priv fn apply_attr_arg(
     mut st: osh.state.ShellState,
     a: [u8],
@@ -252,14 +275,14 @@ priv fn apply_attr_arg(
         let k = osh.core.ByteStr.from_bytes(a[0..(if is_append { eq - 1 } else { eq })])
         let rhs = osh.core.ByteStr.from_bytes(a[eq + 1..a.len])
         if !osh.core.is_valid_name(k.as_slice()) {
-            osh.sys.write_stderr("${cmd_name}: not a valid identifier\n")
+            osh.sys.write_stderr("${attr_err_pfx(st)}${cmd_name}: `${k.to_str_lossy()}': not a valid identifier\n")
             return 1u8
         }
         let fidx = find_var_frame(st, k)
         let old_attrs = osh.state.VarAttrs { is_set: false }
         if st.core.scopes.frames[fidx].vars.get_view(k) is .Some(old) { old_attrs = old.attrs }
         if old_attrs.readonly {
-            osh.sys.write_stderr("${cmd_name}: ${k.to_str_lossy()}: readonly variable\n")
+            osh.sys.write_stderr("${attr_err_pfx(st)}${cmd_name}: ${k.to_str_lossy()}: readonly variable\n")
             return 1u8
         }
         if nameref_flag { st.core.scopes.has_nameref = true }
@@ -272,8 +295,19 @@ priv fn apply_attr_arg(
         }
         let v = if is_append {
             let cur = st.core.scopes.get_value(k) ?? osh.core.ByteStr.empty()
-            cur.push_other(rhs)
-            move cur
+            if old_attrs.integer {
+                let sum = eval_attr_int(cur.as_slice(), st) + eval_attr_int(rhs.as_slice(), st)
+                let sum_bs = osh.core.ByteStr.empty()
+                sum_bs.push_i64(sum)
+                move sum_bs
+            } else {
+                cur.push_other(rhs)
+                move cur
+            }
+        } else if old_attrs.integer {
+            let val_bs = osh.core.ByteStr.empty()
+            val_bs.push_i64(eval_attr_int(rhs.as_slice(), st))
+            move val_bs
         } else {
             move rhs
         }
@@ -288,13 +322,14 @@ priv fn apply_attr_arg(
             0u8
         } catch {
             osh.state.VarError { name, msg } => {
-                osh.sys.write_stderr("${cmd_name}: ${name}: ${msg}\n")
+                osh.sys.write_stderr("${attr_err_pfx(st)}${cmd_name}: ${name}: ${msg}\n")
                 1u8
             },
         }
     } else {
         if !osh.core.is_valid_name(a) {
-            osh.sys.write_stderr("${cmd_name}: not a valid identifier\n")
+            let bad = osh.core.ByteStr.from_bytes(a)
+            osh.sys.write_stderr("${attr_err_pfx(st)}${cmd_name}: `${bad.to_str_lossy()}': not a valid identifier\n")
             return 1u8
         }
         let k = osh.core.ByteStr.from_bytes(a)
@@ -339,7 +374,7 @@ priv fn run_export_or_readonly(
                 _ => {
                     let ch = osh.core.ByteStr.empty()
                     ch.push_byte(s[j])
-                    osh.sys.write_stderr("${cmd_name}: -${ch.to_str_lossy()}: invalid option\n")
+                    osh.sys.write_stderr("${attr_err_pfx(st)}${cmd_name}: -${ch.to_str_lossy()}: invalid option\n")
                     return 2u8
                 },
             }
@@ -364,7 +399,7 @@ priv fn run_export_or_readonly(
         let rc: u8 = 0u8
         while idx < args.len() {
             if !st.core.functions.contains(args[idx]) {
-                osh.sys.write_stderr("${cmd_name}: ${args[idx].to_str_lossy()}: not a function\n")
+                osh.sys.write_stderr("${attr_err_pfx(st)}${cmd_name}: ${args[idx].to_str_lossy()}: not a function\n")
                 rc = 1u8
             }
             idx += 1
@@ -588,7 +623,7 @@ pub fn builtin_set(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) ->
                     }
                     i += 1
                     let name = args[i].to_str_lossy()
-                    if !st.core.options.set_named_option(name, enable) {
+                    if !set_set_o_option(mut st, name, enable) {
                         osh.sys.write_stderr("set: unknown option '${name}'\n")
                         return 2u8
                     }
@@ -632,111 +667,4 @@ priv fn print_named_options(o: osh.core.ShellOptions, reusable: bool) needs { os
         else { s.push("${names[idx]}\t${if vals[idx] { "on" } else { "off" }}\n") }
     }
     osh.sys.write_stdout(s)
-}
-
-pub fn builtin_trap(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.SignalOps } {
-    if args.len() == 0 || (args.len() == 1 && args[0].eq_str("-p")) {
-        let keys = st.core.traps.keys_view()
-        let out = osh.core.ByteStr.empty()
-        for sig in keys {
-            if st.core.traps.get_view(sig) is .Some(act) {
-                out.push_str("trap -- ")
-                out.push_other(osh.core.posix_quote(act.as_slice()))
-                out.push_byte(' ')
-                if sig == 0 { out.push_str("EXIT") } else { out.push_i64(sig.to_i64()) }
-                out.push_byte('\n')
-            }
-        }
-        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
-        return 0u8
-    }
-    let idx: u64 = 0
-    if args[0].eq_str("--") { idx = 1 }
-    if idx >= args.len() { return 0u8 }
-    let first = args[idx]
-    // Single numeric/reset argument clears trap
-    let action_opt: Option<osh.core.ByteStr> = .None
-    let sig_start = idx + 1
-    if args.len() == idx + 1 {
-        action_opt = .None
-        sig_start = idx
-    } else if first.eq_str("-") {
-        action_opt = .None
-    } else if (try { std.num.parse_i64(first.to_str_lossy())? } catch { _ => -1i64 }) >= 0 && args.len() >= idx + 1 {
-        action_opt = .Some(first.clone())
-    } else {
-        action_opt = .Some(first.clone())
-    }
-    let rc: u8 = 0u8
-    for j in sig_start..args.len() {
-        let sraw = args[j].as_slice()
-        let parsed_sig: Option<i64> = try { std.num.parse_i64(args[j].to_str_lossy())? }
-        let sig_num: Option<i32> = match parsed_sig {
-            .Some(n) => .Some(n.to_i32()),
-            .None => osh.sys.SignalOps.sig_num_by_name(sraw),
-        }
-        match sig_num {
-            .Some(sig) => {
-                match action_opt {
-                    .None => {
-                        st.set_trap(sig, .None)
-                        if sig > 0 {
-                            let _ = try { osh.sys.SignalOps.set_action(sig, osh.sys.SIG_ACTION_DEFAULT)? } catch { _ => () }
-                        }
-                    },
-                    .Some(act) => {
-                        st.set_trap(sig, .Some(act.clone()))
-                        if sig > 0 {
-                            let kind = if act.is_empty() { osh.sys.SIG_ACTION_IGNORE } else { osh.sys.SIG_ACTION_CATCH }
-                            let _ = try { osh.sys.SignalOps.set_action(sig, kind)? } catch { _ => () }
-                        }
-                    },
-                }
-            },
-            .None => {
-                osh.sys.write_stderr("trap: invalid signal specification\n")
-                rc = 1u8
-            },
-        }
-    }
-    rc
-}
-
-pub fn builtin_alias(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
-    if args.len() == 0 {
-        let keys = st.core.aliases.keys_view()
-        let out = osh.core.ByteStr.empty()
-        for k in keys {
-            if st.core.aliases.get_view(k) is .Some(v) {
-                out.push_other(k)
-                out.push_byte('=')
-                out.push_other(osh.core.posix_quote(v.as_slice()))
-                out.push_byte('\n')
-            }
-        }
-        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
-        return 0u8
-    }
-    for a in args {
-        if a.find_byte('=', 0) is .Some(eq) {
-            let k = a.slice(0, eq)
-            let v = a.slice(eq + 1, a.len())
-            st.core.aliases.insert(move k, move v)
-        }
-    }
-    0u8
-}
-
-pub fn builtin_unalias(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 {
-    if args.len() == 1 && args[0].eq_str("-a") {
-        st.core.aliases = Map.new()
-        return 0u8
-    }
-    let rc: u8 = 0u8
-    for a in args {
-        if st.core.aliases.remove(a).is_none() {
-            rc = 1u8
-        }
-    }
-    rc
 }

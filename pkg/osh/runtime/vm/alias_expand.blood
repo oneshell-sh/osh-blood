@@ -5,6 +5,36 @@ priv struct HeredocSpec {
     strip_tabs: bool
 }
 
+@derive(Copy)
+priv enum CaseState {
+    ExpectWord
+    ExpectIn
+    Pattern
+    Body
+}
+
+priv fn top_case_state(cs: Vec<CaseState>) -> Option<CaseState> {
+    if cs.len() == 0 { .None } else { .Some(cs[cs.len() - 1]) }
+}
+
+priv fn set_top_case_state(mut cs: Vec<CaseState>, s: CaseState) {
+    if cs.len() > 0 { cs[cs.len() - 1] = s }
+}
+
+priv fn note_case_non_bare_word(mut cs: Vec<CaseState>) {
+    if top_case_state(cs) is .Some(.ExpectWord) {
+        set_top_case_state(mut cs, .ExpectIn)
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ends_with_digit(s: [u8]) -> bool {
+    s.len > 0 && is_ascii_digit(s[s.len - 1])
+}
+
 priv fn is_word_break(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
         || b == ';' || b == '&' || b == '|'
@@ -302,6 +332,7 @@ priv fn scan_expand(
     st: osh.state.ShellState,
     mut active: Set<osh.core.ByteStr>,
     mut pending: Vec<HeredocSpec>,
+    mut case_stack: Vec<CaseState>,
     mut out: osh.core.ByteStr,
     start_cmd_pos: bool,
     depth: u32,
@@ -322,7 +353,10 @@ priv fn scan_expand(
             if pending.len() > 0 {
                 i = consume_heredocs(src, i, mut pending, mut out)
             }
-            cmd_pos = true
+            cmd_pos = match top_case_state(case_stack) {
+                .Some(.ExpectWord | .ExpectIn | .Pattern) => false,
+                _ => true,
+            }
             continue
         }
         if b == '#' {
@@ -333,11 +367,13 @@ priv fn scan_expand(
             continue
         }
         if b == ';' || b == '&' || b == '|' || b == '(' || b == ')' {
+            let is_case_term = false
             out.push_byte(b)
             i += 1
             if (b == '&' || b == '|' || b == ';') && i < n && src[i] == b {
                 out.push_byte(src[i])
                 i += 1
+                if b == ';' { is_case_term = true }
                 if b == ';' && i < n && src[i] == '&' {
                     out.push_byte('&')
                     i += 1
@@ -348,8 +384,25 @@ priv fn scan_expand(
             } else if b == ';' && i < n && src[i] == '&' {
                 out.push_byte('&')
                 i += 1
+                is_case_term = true
             }
-            cmd_pos = b != ')'
+            match top_case_state(case_stack) {
+                .Some(.Pattern) => {
+                    if b == ')' {
+                        set_top_case_state(mut case_stack, .Body)
+                        cmd_pos = true
+                    } else {
+                        cmd_pos = false
+                    }
+                },
+                .Some(.Body) if is_case_term => {
+                    set_top_case_state(mut case_stack, .Pattern)
+                    cmd_pos = false
+                },
+                _ => {
+                    cmd_pos = b != ')'
+                },
+            }
             continue
         }
         if b == '<' || b == '>' {
@@ -392,24 +445,28 @@ priv fn scan_expand(
         if b == '\'' {
             i = copy_single_quoted(src, i, mut out)
             i = copy_word_verbatim(src, i, mut out)
+            note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
         }
         if b == '$' && i + 1 < n && src[i + 1] == '\'' {
             i = copy_ansi_c_quoted(src, i, mut out)
             i = copy_word_verbatim(src, i, mut out)
+            note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
         }
         if b == '$' && i + 2 < n && src[i + 1] == '(' && src[i + 2] == '(' {
             i = copy_arith_subst(src, i, mut out)
             i = copy_word_verbatim(src, i, mut out)
+            note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
         }
         if b == '"' {
             i = copy_double_quoted(src, i, mut out)
             i = copy_word_verbatim(src, i, mut out)
+            note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
         }
@@ -421,6 +478,7 @@ priv fn scan_expand(
                 continue
             }
             i = copy_word_verbatim(src, i, mut out)
+            note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
         }
@@ -438,6 +496,7 @@ priv fn scan_expand(
         if has_special {
             out.push_slice(src[wstart..i])
             i = copy_word_verbatim(src, i, mut out)
+            note_case_non_bare_word(mut case_stack)
             cmd_pos = false
             continue
         }
@@ -445,6 +504,37 @@ priv fn scan_expand(
         // Preserve `cmd_pos` across fd-numbered redirections like `2>/dev/null`.
         if i < n && (src[i] == '<' || src[i] == '>') && is_all_digits(wslice) {
             out.push_slice(wslice)
+            continue
+        }
+        let case_blocks_alias = false
+        match top_case_state(case_stack) {
+            .Some(.ExpectWord) => {
+                set_top_case_state(mut case_stack, .ExpectIn)
+                case_blocks_alias = true
+            },
+            .Some(.ExpectIn) => {
+                if osh.core.bytes_eq(wslice, "in") {
+                    set_top_case_state(mut case_stack, .Pattern)
+                    case_blocks_alias = true
+                }
+            },
+            .Some(.Pattern) => {
+                if osh.core.bytes_eq(wslice, "esac") {
+                    let _ = try { case_stack.pop()? }
+                }
+                case_blocks_alias = true
+            },
+            .Some(.Body) => {
+                if cmd_pos && osh.core.bytes_eq(wslice, "esac") {
+                    let _ = try { case_stack.pop()? }
+                    case_blocks_alias = true
+                }
+            },
+            .None => {},
+        }
+        if case_blocks_alias {
+            out.push_slice(wslice)
+            cmd_pos = false
             continue
         }
         if cmd_pos {
@@ -470,16 +560,25 @@ priv fn scan_expand(
                     st,
                     mut active,
                     mut pending,
+                    mut case_stack,
                     mut out,
                     true,
                     depth + 1u32,
                 )
                 let _ = active.remove(key)
+                if ends_with_digit(repl.as_slice()) && i < n && (src[i] == '<' || src[i] == '>') {
+                    out.push_byte(' ')
+                }
                 cmd_pos = trailing_blank || sub_cmd_pos
                 continue
             }
             out.push_slice(wslice)
-            cmd_pos = is_reserved_cmd_prefix(wslice)
+            if osh.core.bytes_eq(wslice, "case") {
+                case_stack.push(.ExpectWord)
+                cmd_pos = false
+            } else {
+                cmd_pos = is_reserved_cmd_prefix(wslice)
+            }
         } else {
             out.push_slice(wslice)
         }
@@ -497,7 +596,8 @@ pub fn expand_aliases_in_source(src: [u8], st: osh.state.ShellState) -> osh.core
     }
     let active: Set<osh.core.ByteStr> = Set.new()
     let pending: Vec<HeredocSpec> = []
+    let case_stack: Vec<CaseState> = []
     let out = osh.core.ByteStr.with_capacity(src.len)
-    let _ = scan_expand(src, st, mut active, mut pending, mut out, true, 0u32)
+    let _ = scan_expand(src, st, mut active, mut pending, mut case_stack, mut out, true, 0u32)
     out
 }

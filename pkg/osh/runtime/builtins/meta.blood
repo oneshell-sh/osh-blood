@@ -61,3 +61,190 @@ pub fn builtin_command(args: Vec<osh.core.ByteStr>) -> BuiltinOutcome {
     }
     .NeedCommand { use_default_path, mode, argv: move argv }
 }
+
+priv fn meta_err_pfx(st: osh.state.ShellState) -> str {
+    if !st.core.options.interactive && st.core.cur_line > 0u32 {
+        "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: "
+    } else {
+        ""
+    }
+}
+
+priv fn parse_signal_spec(spec: [u8]) -> Option<i32> needs { osh.sys.SignalOps } {
+    let s = std.text.from_utf8_lossy(spec)
+    if s == "DEBUG" || s == "SIGDEBUG" { return .Some(1001) }
+    if s == "ERR" || s == "SIGERR" { return .Some(1002) }
+    if s == "RETURN" || s == "SIGRETURN" { return .Some(1003) }
+    let parsed_sig: Option<i64> = try { std.num.parse_i64(s)? }
+    match parsed_sig {
+        .Some(n) => .Some(n.to_i32()),
+        .None => osh.sys.SignalOps.sig_num_by_name(spec),
+    }
+}
+
+priv fn format_trap_signal(sig: i32) -> str {
+    match sig {
+        0 => "EXIT",
+        1001 => "DEBUG",
+        1002 => "ERR",
+        1003 => "RETURN",
+        _ => "",
+    }
+}
+
+priv fn append_trap_line(mut out: osh.core.ByteStr, sig: i32, act: [u8]) {
+    out.push_str("trap -- ")
+    out.push_other(osh.core.posix_quote(act))
+    out.push_byte(' ')
+    let name = format_trap_signal(sig)
+    if !name.is_empty() {
+        out.push_str(name)
+    } else {
+        out.push_i64(sig.to_i64())
+    }
+    out.push_byte('\n')
+}
+
+pub fn builtin_trap(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.SignalOps } {
+    if args.len() == 0 || (args.len() >= 1 && args[0].eq_str("-p")) {
+        let out = osh.core.ByteStr.empty()
+        if args.len() <= 1 {
+            let keys = st.core.traps.keys_view()
+            for sig in keys {
+                if st.core.traps.get_view(sig) is .Some(act) {
+                    append_trap_line(mut out, sig, act.as_slice())
+                }
+            }
+        } else {
+            for j in 1..args.len() {
+                if parse_signal_spec(args[j].as_slice()) is .Some(sig) {
+                    if st.core.traps.get_view(sig) is .Some(act) {
+                        append_trap_line(mut out, sig, act.as_slice())
+                    }
+                }
+            }
+        }
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        return 0u8
+    }
+    let idx: u64 = 0
+    if args[0].eq_str("--") { idx = 1 }
+    if idx >= args.len() { return 0u8 }
+    let first = args[idx]
+    let action_opt: Option<osh.core.ByteStr> = .None
+    let sig_start = idx + 1
+    if args.len() == idx + 1 {
+        action_opt = .None
+        sig_start = idx
+    } else if first.eq_str("-") {
+        action_opt = .None
+    } else {
+        action_opt = .Some(first.clone())
+    }
+    let rc: u8 = 0u8
+    for j in sig_start..args.len() {
+        let sig_num = parse_signal_spec(args[j].as_slice())
+        match sig_num {
+            .Some(sig) => {
+                match action_opt {
+                    .None => {
+                        st.set_trap(sig, .None)
+                        if sig > 0 && sig < 1000 {
+                            let _ = try { osh.sys.SignalOps.set_action(sig, osh.sys.SIG_ACTION_DEFAULT)? } catch { _ => () }
+                        }
+                    },
+                    .Some(act) => {
+                        st.set_trap(sig, .Some(act.clone()))
+                        if sig > 0 && sig < 1000 {
+                            let kind = if act.is_empty() { osh.sys.SIG_ACTION_IGNORE } else { osh.sys.SIG_ACTION_CATCH }
+                            let _ = try { osh.sys.SignalOps.set_action(sig, kind)? } catch { _ => () }
+                        }
+                    },
+                }
+            },
+            .None => {
+                osh.sys.write_stderr("trap: invalid signal specification\n")
+                rc = 1u8
+            },
+        }
+    }
+    rc
+}
+
+priv fn is_valid_alias_name(name: [u8]) -> bool {
+    if name.len == 0 { return false }
+    for i in 0..name.len {
+        let b = name[i]
+        if b == '/' || b == '$' || b == '`' || b == '=' || b == '\'' || b == '"' ||
+           b == '\\' || b == ' ' || b == '\t' || b == '\n' || b == '\r' ||
+           b == '|' || b == '&' || b == ';' || b == '(' || b == ')' ||
+           b == '<' || b == '>' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn builtin_alias(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let idx: u64 = 0
+    if args.len() > 0 && args[0].eq_str("--") { idx = 1 }
+    if idx >= args.len() {
+        let keys = st.core.aliases.keys_view()
+        let out = osh.core.ByteStr.empty()
+        for k in keys {
+            if st.core.aliases.get_view(k) is .Some(v) {
+                out.push_other(k)
+                out.push_byte('=')
+                out.push_other(osh.core.posix_quote(v.as_slice()))
+                out.push_byte('\n')
+            }
+        }
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        return 0u8
+    }
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let a = args[idx]
+        if a.find_byte('=', 0) is .Some(eq) {
+            let k = a.slice(0, eq)
+            let v = a.slice(eq + 1, a.len())
+            if !is_valid_alias_name(k.as_slice()) {
+                osh.sys.write_stderr("${meta_err_pfx(st)}alias: `${k.to_str_lossy()}': invalid alias name\n")
+                rc = 1u8
+            } else {
+                st.core.aliases.insert(move k, move v)
+            }
+        } else if st.core.aliases.get_view(a) is .Some(v) {
+            let out = osh.core.ByteStr.empty()
+            out.push_other(a)
+            out.push_byte('=')
+            out.push_other(osh.core.posix_quote(v.as_slice()))
+            out.push_byte('\n')
+            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        } else {
+            osh.sys.write_stderr("${meta_err_pfx(st)}alias: ${a.to_str_lossy()}: not found\n")
+            rc = 1u8
+        }
+        idx += 1
+    }
+    rc
+}
+
+pub fn builtin_unalias(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    if args.len() == 1 && args[0].eq_str("-a") {
+        st.core.aliases = Map.new()
+        return 0u8
+    }
+    let idx: u64 = 0
+    if args.len() > 0 && args[0].eq_str("--") { idx = 1 }
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let a = args[idx]
+        if st.core.aliases.remove(a).is_none() {
+            osh.sys.write_stderr("${meta_err_pfx(st)}unalias: ${a.to_str_lossy()}: not found\n")
+            rc = 1u8
+        }
+        idx += 1
+    }
+    rc
+}

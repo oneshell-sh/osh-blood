@@ -1,5 +1,85 @@
 namespace osh.vm
 
+/// Returns `${arg0}: line ${cur_line}: ` for non-interactive shell diagnostics.
+pub fn diag_line_prefix(st: osh.state.ShellState) -> str {
+    if !st.core.options.interactive && st.core.cur_line > 0u32 {
+        "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: "
+    } else {
+        ""
+    }
+}
+
+priv fn extract_diag_line(src: [u8], target_line: u32) -> str {
+    let want: u32 = if target_line == 0u32 { 1u32 } else { target_line }
+    let line: u32 = 1u32
+    let start: u64 = 0u64
+    for i in 0..src.len {
+        if src[i] == '\n' {
+            if line == want { return std.text.from_utf8_lossy(src[start..i]) }
+            line += 1u32
+            start = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(src[start..src.len])
+}
+
+/// Formats an `eval` parse error in Bash style outside POSIX/interactive mode.
+pub fn format_eval_syntax_error(st: osh.state.ShellState, src: [u8], diag: osh.core.Diag) -> str {
+    if st.core.options.interactive || st.core.options.posix {
+        return "osh: syntax error: ${diag.format()}\n"
+    }
+    let line_src = extract_diag_line(src, diag.span.line)
+    let mb = osh.core.ByteStr.from_str(diag.msg)
+    let ms = mb.as_slice()
+    let pbs = osh.core.ByteStr.from_str("unexpected token '").as_slice()
+    let pfx = "${st.core.arg0.to_str_lossy()}: eval: line ${st.core.cur_line}"
+    if ms.len > pbs.len + 1u64 && osh.core.bytes_eq(ms[0..pbs.len], pbs) && ms[ms.len - 1u64] == '\'' {
+        let tok = std.text.from_utf8_lossy(ms[pbs.len..ms.len - 1u64])
+        return "${pfx}: syntax error near unexpected token `${tok}'\n${pfx}: `${line_src}'\n"
+    }
+    "${pfx}: syntax error: ${diag.msg}\n${pfx}: `${line_src}'\n"
+}
+
+/// Merges `extra` `KEY=VALUE` pairs into `base`, replacing existing keys in place.
+pub fn merge_env_pairs(base: Vec<osh.core.ByteStr>, extra: Vec<osh.core.ByteStr>) -> Vec<osh.core.ByteStr> {
+    if extra.len() == 0u64 { return base.clone() }
+    let out: Vec<osh.core.ByteStr> = []
+    for kv in base { out.push(kv.clone()) }
+    for kv in extra {
+        let klen = match kv.find_byte('=', 0) { .Some(eq) => eq + 1u64, .None => { out.push(kv.clone()); continue } }
+        let kb = kv.as_slice()[0..klen]
+        let replaced = false
+        for i in 0..out.len() {
+            let cur = out[i].as_slice()
+            if cur.len >= klen && osh.core.bytes_eq(cur[0..klen], kb) {
+                out[i] = kv.clone(); replaced = true; break
+            }
+        }
+        if !replaced { out.push(kv.clone()) }
+    }
+    out
+}
+
+/// Fires the `DEBUG` pseudo-signal trap (ID 1001) before a simple command.
+/// Returns `true` when `extdebug` is active and the trap returned 2 (skip command).
+pub fn run_debug_trap(mut st: osh.state.ShellState) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if st.core.traps.len() == 0u64 || st.core.in_debug_trap { return false }
+    let handler: osh.core.ByteStr = match st.core.traps.get_view(1001) {
+        .Some(h) if !h.is_empty() => osh.core.ByteStr.from_bytes(h.as_slice()),
+        _ => return false,
+    }
+    let saved_status = st.core.last_status
+    let saved_line = st.core.cur_line
+    let saved_cmd = st.core.cur_command.clone()
+    st.core.in_debug_trap = true
+    let rc = eval_script(mut st, handler.as_slice())
+    st.core.in_debug_trap = false
+    st.core.cur_line = saved_line
+    st.core.cur_command = move saved_cmd
+    st.core.last_status = saved_status
+    ((st.core.shopt.extra_bits & (1u64 << 21u64)) != 0u64) && rc == 2u8
+}
+
 /// Evaluates `(( expr ))` command: exit status 0 if non-zero, 1 if zero.
 pub fn exec_arith_cmd(
     u: osh.hir.HirUnit,
@@ -411,7 +491,7 @@ priv fn apply_compound_assign(
             return true
         } catch {
             osh.state.VarError { name, msg } => {
-                osh.sys.write_stderr("${name}: ${msg}\n")
+                osh.sys.write_stderr("${diag_line_prefix(st)}${name}: ${msg}\n")
                 st.core.last_status = 1u8
                 return false
             },
@@ -455,7 +535,7 @@ priv fn apply_compound_assign(
         true
     } catch {
         osh.state.VarError { name, msg } => {
-            osh.sys.write_stderr("${name}: ${msg}\n")
+            osh.sys.write_stderr("${diag_line_prefix(st)}${name}: ${msg}\n")
             st.core.last_status = 1u8
             false
         },
@@ -483,7 +563,7 @@ pub fn apply_bash_assign(
             return true
         } catch {
             osh.state.VarError { name, msg } => {
-                osh.sys.write_stderr("${name}: ${msg}\n")
+                osh.sys.write_stderr("${diag_line_prefix(st)}${name}: ${msg}\n")
                 st.core.last_status = 1u8
                 return false
             },
@@ -513,7 +593,7 @@ pub fn apply_bash_assign(
         true
     } catch {
         osh.state.VarError { name, msg } => {
-            osh.sys.write_stderr("${name}: ${msg}\n")
+            osh.sys.write_stderr("${diag_line_prefix(st)}${name}: ${msg}\n")
             if a.is_append && !st.core.options.posix {
                 st.core.last_status = 1u8
                 return false

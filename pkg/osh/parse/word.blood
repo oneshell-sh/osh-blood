@@ -45,7 +45,7 @@ pub fn parse_word(mut u: osh.hir.HirUnit, raw: [u8], span: osh.core.Span, depth:
             parts.push(.Quoted(move qbuf))
         } else if ch == '$' {
             flush_lit(mut lit, mut parts)
-            let ppart = parse_dollar(mut u, raw, mut pos, span, depth, false, true)?
+            let ppart = parse_dollar(mut u, raw, mut pos, span, depth, .Word)?
             parts.push(move ppart)
         } else if (ch == '<' || ch == '>') && pos + 1 < raw.len && raw[pos + 1] == '(' {
             flush_lit(mut lit, mut parts)
@@ -89,7 +89,7 @@ pub fn parse_heredoc_word(mut u: osh.hir.HirUnit, raw: [u8], expand: bool, span:
             }
         } else if ch == '$' {
             flush_quoted(mut lit, mut parts)
-            parts.push(parse_dollar(mut u, raw, mut pos, span, 0, true, false)?)
+            parts.push(parse_dollar(mut u, raw, mut pos, span, 0, .Heredoc)?)
         } else if ch == '`' {
             flush_quoted(mut lit, mut parts)
             parts.push(.CmdSubst(read_backtick_inner(raw, mut pos)))
@@ -114,40 +114,24 @@ priv fn flush_quoted(mut lit: osh.core.ByteStr, mut parts: Vec<osh.hir.WordPart>
     }
 }
 
-priv enum DqMode {
-    Normal
-    ParamOuter
-    ParamInner
-}
+priv enum DqMode { Normal, ParamOuter, HeredocParamOuter, ParamInner }
 
-priv fn parse_dquoted(
-    mut u: osh.hir.HirUnit,
-    raw: [u8],
-    mut pos: u64,
-    span: osh.core.Span,
-    depth: u32,
-) -> Vec<osh.hir.WordPart> fails { ParseError } {
+priv enum DollarCtx { Word, Dq, DqArg, Heredoc }
+
+priv fn parse_dquoted(mut u: osh.hir.HirUnit, raw: [u8], mut pos: u64, span: osh.core.Span, depth: u32) -> Vec<osh.hir.WordPart> fails { ParseError } {
     let parts: Vec<osh.hir.WordPart> = []
     parse_dquoted_into(mut u, raw, mut pos, span, depth, .Normal, mut parts)?
     parts
 }
 
-priv fn parse_dquoted_into(
-    mut u: osh.hir.HirUnit,
-    raw: [u8],
-    mut pos: u64,
-    span: osh.core.Span,
-    depth: u32,
-    mode: DqMode,
-    mut parts: Vec<osh.hir.WordPart>,
-) fails { ParseError } {
+priv fn parse_dquoted_into(mut u: osh.hir.HirUnit, raw: [u8], mut pos: u64, span: osh.core.Span, depth: u32, mode: DqMode, mut parts: Vec<osh.hir.WordPart>) fails { ParseError } {
     if depth > 64 { fail parse_err(span, "word nesting depth exceeded") }
     let lit = osh.core.ByteStr.empty()
     while pos < raw.len {
         let ch = raw[pos]
         if ch == '"' {
             pos += 1
-            if !(mode is .ParamOuter) {
+            if !(mode is .ParamOuter | .HeredocParamOuter) {
                 break
             }
             flush_quoted(mut lit, mut parts)
@@ -156,7 +140,7 @@ priv fn parse_dquoted_into(
             let nxt = raw[pos + 1]
             if nxt == '\n' {
                 pos += 2
-            } else if mode is .ParamInner || nxt == '$' || nxt == '`' || nxt == '"' || nxt == '\\' || (mode is .ParamOuter && nxt == '}') {
+            } else if mode is .ParamInner || nxt == '$' || nxt == '`' || nxt == '"' || nxt == '\\' || ((mode is .ParamOuter | .HeredocParamOuter) && nxt == '}') {
                 lit.push_byte(nxt)
                 pos += 2
             } else {
@@ -166,8 +150,12 @@ priv fn parse_dquoted_into(
             }
         } else if ch == '$' {
             flush_quoted(mut lit, mut parts)
-            let allow_dq = mode is .ParamOuter
-            parts.push(parse_dollar(mut u, raw, mut pos, span, depth, true, allow_dq)?)
+            let dctx: DollarCtx = match mode {
+                .ParamOuter => .DqArg,
+                .HeredocParamOuter => .Heredoc,
+                _ => .Dq,
+            }
+            parts.push(parse_dollar(mut u, raw, mut pos, span, depth, dctx)?)
         } else if ch == '`' {
             flush_quoted(mut lit, mut parts)
             parts.push(.CmdSubst(read_backtick_inner(raw, mut pos)))
@@ -179,20 +167,15 @@ priv fn parse_dquoted_into(
     flush_quoted(mut lit, mut parts)
 }
 
-priv fn parse_dollar(
-    mut u: osh.hir.HirUnit,
-    raw: [u8],
-    mut pos: u64,
-    span: osh.core.Span,
-    depth: u32,
-    in_dquote: bool,
-    allow_dollar_quote: bool,
-) -> osh.hir.WordPart fails { ParseError } {
+priv fn parse_dollar(mut u: osh.hir.HirUnit, raw: [u8], mut pos: u64, span: osh.core.Span, depth: u32, ctx: DollarCtx) -> osh.hir.WordPart fails { ParseError } {
     if depth > 64 { fail parse_err(span, "expansion nesting depth exceeded") }
     if pos + 1 >= raw.len {
         pos += 1
         return .Literal(osh.core.ByteStr.from_str("$"))
     }
+    let in_dquote = !(ctx is .Word)
+    let allow_dollar_quote = ctx is .Word | .DqArg
+    let in_heredoc = ctx is .Heredoc
     let nxt = raw[pos + 1]
     if nxt == '\'' && allow_dollar_quote {
         return .Quoted(parse_ansi_c_word(raw, mut pos))
@@ -203,7 +186,7 @@ priv fn parse_dollar(
         return .DoubleQuoted(move inner)
     }
     if nxt == '{' {
-        return parse_braced_param(mut u, raw, mut pos, span, depth + 1, in_dquote)?
+        return parse_braced_param(mut u, raw, mut pos, span, depth + 1, in_dquote, in_heredoc)?
     }
     if nxt == '(' {
         if pos + 2 < raw.len && raw[pos + 2] == '(' {
@@ -304,14 +287,7 @@ priv fn skip_braced_param(raw: [u8], mut pos: u64, span: osh.core.Span, depth: u
     fail parse_err(span, r"unterminated '${...}' parameter expansion")
 }
 
-priv fn parse_braced_param(
-    mut u: osh.hir.HirUnit,
-    raw: [u8],
-    mut pos: u64,
-    span: osh.core.Span,
-    depth: u32,
-    in_dquote: bool,
-) -> osh.hir.WordPart fails { ParseError } {
+priv fn parse_braced_param(mut u: osh.hir.HirUnit, raw: [u8], mut pos: u64, span: osh.core.Span, depth: u32, in_dquote: bool, in_heredoc: bool) -> osh.hir.WordPart fails { ParseError } {
     if depth > 64 { fail parse_err(span, "expansion nesting depth exceeded") }
     pos += 2 // skip `${`
     let inner_start = pos
@@ -321,7 +297,7 @@ priv fn parse_braced_param(
         if ch == '}' {
             let inner_end = pos
             pos += 1
-            return parse_param_spec(mut u, raw[inner_start..inner_end], span, depth, in_dquote)?
+            return parse_param_spec(mut u, raw[inner_start..inner_end], span, depth, in_dquote, in_heredoc)?
         } else if ch == '$' && pos + 1 < raw.len && raw[pos + 1] == '{' {
             skip_braced_param(raw, mut pos, span, depth + 1, in_dquote)?
         } else if ch == '$' && pos + 1 < raw.len && raw[pos + 1] == '(' {
@@ -354,15 +330,10 @@ priv fn parse_braced_param(
     fail parse_err(span, r"unterminated '${...}' parameter expansion")
 }
 
-priv fn parse_dquoted_param_arg(
-    mut u: osh.hir.HirUnit,
-    raw: [u8],
-    span: osh.core.Span,
-    depth: u32,
-) -> osh.hir.WordId fails { ParseError } {
+priv fn parse_dquoted_param_arg(mut u: osh.hir.HirUnit, raw: [u8], span: osh.core.Span, depth: u32, mode: DqMode) -> osh.hir.WordId fails { ParseError } {
     let parts: Vec<osh.hir.WordPart> = []
     let pos: u64 = 0
-    parse_dquoted_into(mut u, raw, mut pos, span, depth, .ParamOuter, mut parts)?
+    parse_dquoted_into(mut u, raw, mut pos, span, depth, mode, mut parts)?
     u.push_word(osh.hir.WordExpr { parts: move parts })
 }
 
@@ -370,13 +341,7 @@ priv fn bad_subst_param(move name: osh.core.ByteStr) -> osh.hir.WordPart {
     .Param(osh.hir.ParamExpand { name: move name, op: .BadSubst, arg: .None })
 }
 
-priv fn parse_param_spec(
-    mut u: osh.hir.HirUnit,
-    spec: [u8],
-    span: osh.core.Span,
-    depth: u32,
-    in_dquote: bool,
-) -> osh.hir.WordPart fails { ParseError } {
+priv fn parse_param_spec(mut u: osh.hir.HirUnit, spec: [u8], span: osh.core.Span, depth: u32, in_dquote: bool, in_heredoc: bool) -> osh.hir.WordPart fails { ParseError } {
     if spec.len == 0 { return bad_subst_param(osh.core.ByteStr.empty()) }
     let i: u64 = 0
     if spec[0] == '#' && spec.len > 1 {
@@ -434,7 +399,28 @@ priv fn parse_param_spec(
     }
     let name = osh.core.ByteStr.empty()
     let subscript: Option<osh.hir.WordId> = .None
-    if is_special_param(spec[0]) {
+    if !in_heredoc && spec[0] == '$' && spec.len > 1 && spec[1] == '\'' {
+        while i < spec.len {
+            if spec[i] == '$' && i + 1 < spec.len && spec[i + 1] == '\'' {
+                let seg = parse_ansi_c_word(spec, mut i)
+                name.push_slice(seg.as_slice())
+            } else if osh.core.is_name_cont(spec[i]) {
+                name.push_byte(spec[i])
+                i += 1
+            } else { break }
+        }
+        if !osh.core.is_valid_name(name.as_slice()) {
+            return bad_subst_param(osh.core.ByteStr.from_bytes(spec))
+        }
+        if i < spec.len && spec[i] == '[' {
+            let close = match find_matching_bracket(spec, i) {
+                .Some(c) if c > i + 1 => c,
+                _ => return bad_subst_param(move name),
+            }
+            subscript = .Some(parse_word(mut u, spec[i + 1..close], span, depth)?)
+            i = close + 1
+        }
+    } else if is_special_param(spec[0]) {
         name.push_byte(spec[0])
         i = 1
         // Multi-digit positional parameter like ${10}
@@ -554,7 +540,8 @@ priv fn parse_param_spec(
     }
     let is_trim = op is .TrimPrefix { .. } | .TrimSuffix { .. }
     let arg_id = if in_dquote && !is_trim {
-        parse_dquoted_param_arg(mut u, spec[i..spec.len], span, depth)?
+        let mode: DqMode = if in_heredoc { .HeredocParamOuter } else { .ParamOuter }
+        parse_dquoted_param_arg(mut u, spec[i..spec.len], span, depth, mode)?
     } else {
         parse_word(mut u, spec[i..spec.len], span, depth)?
     }
