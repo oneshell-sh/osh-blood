@@ -152,7 +152,15 @@ def run_pty_zle_check(shell_path: str, mode: str) -> tuple[bool, str]:
             if b"redisplay_ok" not in out4a:
                 return False, f"inline Ctrl-L redisplay failed: got {out4a!r}"
 
-            # 5. Clean exit
+            # 5. History ghost-text suggestion sanity (must stay inline, zero clear-screen).
+            os.write(master, b"echo ghost_demo\r")
+            out5a = wait_for_bytes(master, b"ghost_demo", timeout=2.0)
+            transcript.extend(out5a)
+            os.write(master, b"echo gh\x1b[C\r")
+            out5b = read_until_quiet(master, timeout=0.6, quiet=0.15)
+            transcript.extend(out5b)
+
+            # 6. Clean exit
             os.write(master, b"exit\r")
             out4 = read_until_quiet(master, timeout=1.0, quiet=0.2)
             transcript.extend(out4)

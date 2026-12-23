@@ -15,8 +15,10 @@ import os
 import pty
 import re
 import select
+import shutil
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 
@@ -234,10 +236,79 @@ def check_interactive_pty(shell_path: str, home: str, timeout: float, no_rcs: bo
         print(f"  pty_blocker[{i}]: {b}")
 
 
+def make_zsh_symlink(shell_path: str) -> tuple[str, str]:
+    tmpdir = tempfile.mkdtemp(prefix="osh_dogfood_zbin_")
+    zpath = os.path.join(tmpdir, "zsh")
+    os.symlink(shell_path, zpath)
+    return tmpdir, zpath
+
+
+def check_parse_files(shell_path: str, home: str, timeout: float) -> tuple[int, int]:
+    targets = [
+        ("compaudit", "/usr/share/zsh/functions/Completion/compaudit"),
+        ("compinit", "/usr/share/zsh/functions/Completion/compinit"),
+        ("zrecompile", "/usr/share/zsh/functions/Misc/zrecompile"),
+        ("oh-my-zsh.sh", os.path.join(home, ".oh-my-zsh/oh-my-zsh.sh")),
+        ("git.plugin.zsh", os.path.join(home, ".oh-my-zsh/plugins/git/git.plugin.zsh")),
+        (
+            "zsh-autosuggestions.zsh",
+            os.path.join(home, ".config/zsh-custom/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh"),
+        ),
+        (
+            "zsh-syntax-highlighting.zsh",
+            os.path.join(home, ".config/zsh-custom/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"),
+        ),
+    ]
+    zdir, zbin = make_zsh_symlink(shell_path)
+    clean_count = 0
+    total_count = 0
+    failures = []
+    try:
+        for label, path in targets:
+            if not os.path.exists(path):
+                failures.append((label, "missing"))
+                continue
+            total_count += 1
+            try:
+                res = subprocess.run(
+                    [zbin, "-f", "-n", path],
+                    env=make_env(zbin, home),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout,
+                    check=False,
+                )
+                if res.returncode == 0 and not res.stderr.strip():
+                    clean_count += 1
+                else:
+                    err_text = res.stderr.decode("utf-8", errors="replace")
+                    first = ""
+                    for line in err_text.splitlines():
+                        s = sanitize_line(line)
+                        if s:
+                            first = s
+                            break
+                    failures.append((label, f"rc={res.returncode} {first}".strip()))
+            except subprocess.TimeoutExpired:
+                failures.append((label, "timeout"))
+    finally:
+        shutil.rmtree(zdir, ignore_errors=True)
+    print(f"parse_clean: {clean_count}/{total_count}")
+    for label, detail in failures:
+        print(f"  parse_fail[{label}]: {detail}")
+    return clean_count, total_count
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--shell", default="./osh-blood-release")
     parser.add_argument("--timeout", type=float, default=10.0)
+    parser.add_argument(
+        "--require-all-clean",
+        action="store_true",
+        help="Exit non-zero unless all real Zsh files parse cleanly",
+    )
     args = parser.parse_args()
 
     shell_path = os.path.abspath(args.shell)
@@ -245,9 +316,12 @@ def main() -> int:
         print(f"ERR: shell binary not found: {shell_path}", file=sys.stderr)
         return 2
     home = os.path.expanduser("~")
+    clean_count, total_count = check_parse_files(shell_path, home, args.timeout)
     check_source_rc(shell_path, home, args.timeout)
     check_interactive_pty(shell_path, home, args.timeout, no_rcs=True)
     check_interactive_pty(shell_path, home, args.timeout, no_rcs=False)
+    if args.require_all_clean and (total_count == 0 or clean_count != total_count):
+        return 1
     return 0
 
 

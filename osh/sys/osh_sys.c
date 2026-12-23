@@ -1287,3 +1287,31 @@ int32_t osh_sys_getgroups(
     if (heap_alloc) free(gids);
     return 0;
 }
+
+/* Resolves `path` via POSIX realpath(3) into `out_buf`.
+ * If `out_cap < needed`, writes `*out_needed` and returns ERANGE. */
+int32_t osh_sys_realpath(
+    const uint8_t *path, uint64_t path_len,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_written, uint64_t *out_needed
+) {
+    if (out_written == NULL || out_needed == NULL) return EINVAL;
+    *out_written = 0;
+    *out_needed = 0;
+    char *cpath = dup_cstr(path, path_len);
+    if (cpath == NULL) return path_len > 0 ? EINVAL : ENOENT;
+    char *resolved = realpath(cpath, NULL);
+    int err = (resolved == NULL) ? errno : 0;
+    free(cpath);
+    if (resolved == NULL) return err;
+    uint64_t n = (uint64_t)strlen(resolved);
+    *out_needed = n;
+    if (out_buf == NULL || out_cap < n) {
+        free(resolved);
+        return ERANGE;
+    }
+    if (n > 0) memcpy(out_buf, resolved, (size_t)n);
+    *out_written = n;
+    free(resolved);
+    return 0;
+}

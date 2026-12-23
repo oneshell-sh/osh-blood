@@ -1,0 +1,266 @@
+namespace osh.builtins
+
+priv fn zpf_parse_pos_spec(fmt: [u8], pos: u64) -> Option<(u64, u64)> {
+    let i = pos
+    if i >= fmt.len || fmt[i] < '0' || fmt[i] > '9' { return .None }
+    let val: u64 = 0u64
+    while i < fmt.len && fmt[i] >= '0' && fmt[i] <= '9' {
+        if val > 1000000000u64 { return .None }
+        val = val * 10u64 + (fmt[i] - '0').to_u64()
+        i += 1u64
+    }
+    if i < fmt.len && fmt[i] == '$' { return .Some((val, i + 1u64)) }
+    .None
+}
+
+priv fn zpf_parse_uint(fmt: [u8], mut i: u64) -> u64 {
+    let v: u64 = 0u64
+    while i < fmt.len && fmt[i] >= '0' && fmt[i] <= '9' {
+        if v < 100000u64 { v = v * 10u64 + (fmt[i] - '0').to_u64() }
+        i += 1u64
+    }
+    v
+}
+
+priv fn zpf_byte_str(b: u8) -> str {
+    let s = osh.core.ByteStr.empty()
+    s.push_byte(b)
+    s.to_str_lossy()
+}
+
+priv fn zpf_get_arg_i64(args: Vec<osh.core.ByteStr>, ai: u64, arg_base: u64, total_args: u64) -> i64 {
+    if ai >= args.len() || total_args == 0u64 { return 0i64 }
+    let idx = ai
+    if idx < arg_base { return 0i64 }
+    let (v, _, _) = parse_printf_i64_full_ex(args[idx].as_slice(), true, false)
+    v
+}
+
+/// Zsh `printf` core supporting `%N$` positional argument specifiers, `\c` literal format
+/// truncation, and Zsh invalid-directive / argument-specifier diagnostics (`B03print.ztst`).
+pub fn zsh_format_printf_core(
+    args: Vec<osh.core.ByteStr>,
+    fmt_idx: u64,
+    arg0: str,
+    now_sec: i64,
+    start_sec: i64,
+    tz_str: str,
+    uni_mode: UnicodeLocMode,
+) -> (osh.core.ByteStr, u8, Vec<PrintfNAssign>) needs { osh.sys.FdIo } {
+    let _ = now_sec; let _ = start_sec; let _ = tz_str; let _ = uni_mode
+    let fmt = args[fmt_idx].as_slice()
+    let arg_base = fmt_idx + 1u64
+    let n_args = if args.len() > arg_base { args.len() - arg_base } else { 0u64 }
+    let pfx = "${arg0}: printf: "
+    let out = osh.core.ByteStr.empty()
+    let n_assigns: Vec<PrintfNAssign> = []
+    let had_err = false
+    let stop = false
+    let ai = arg_base
+    let pass_num: u64 = 0u64
+
+    while !stop {
+        let start_ai = ai
+        let max_pos_used: u64 = 0u64
+        let used_pos = false
+        let i: u64 = 0u64
+        while i < fmt.len && !stop {
+            let b = fmt[i]
+            if b == '\\' {
+                i += 1u64
+                if i < fmt.len && fmt[i] == 'c' { stop = true; break }
+                if parse_c_escape(fmt, mut i, mut out, true) { stop = true; break }
+                continue
+            }
+            if b != '%' {
+                out.push_byte(b)
+                i += 1u64
+                continue
+            }
+            i += 1u64
+            if i >= fmt.len || fmt[i] == 0u8 {
+                osh.sys.write_stderr("${pfx}%: invalid directive\n")
+                had_err = true; stop = true; break
+            }
+            if fmt[i] == '%' { out.push_byte('%'); i += 1u64; continue }
+
+            let val_pos: Option<u64> = .None
+            if zpf_parse_pos_spec(fmt, i) is .Some((ps, np)) {
+                val_pos = .Some(ps); i = np; used_pos = true
+            }
+            let left_align = false; let plus_sign = false; let space_sign = false
+            let alt_form = false; let pad_zero = false
+            while i < fmt.len {
+                match fmt[i] {
+                    '-' => left_align = true,
+                    '+' => plus_sign = true,
+                    ' ' => space_sign = true,
+                    '#' => alt_form = true,
+                    '0' => pad_zero = true,
+                    _ => break,
+                }
+                i += 1u64
+            }
+            if val_pos.is_none() {
+                if zpf_parse_pos_spec(fmt, i) is .Some((ps, np)) {
+                    val_pos = .Some(ps); i = np; used_pos = true
+                }
+            }
+
+            let width: u64 = 0u64
+            if i < fmt.len && fmt[i] == '*' {
+                i += 1u64
+                let w_val: i64 = if zpf_parse_pos_spec(fmt, i) is .Some((wp, np)) {
+                    i = np; used_pos = true
+                    if wp == 0u64 || wp > n_args {
+                        osh.sys.write_stderr("${pfx}${wp}: argument specifier out of range\n")
+                        had_err = true; stop = true; break
+                    }
+                    if wp > max_pos_used { max_pos_used = wp }
+                    zpf_get_arg_i64(args, arg_base + wp - 1u64, arg_base, n_args)
+                } else {
+                    let v = zpf_get_arg_i64(args, ai, arg_base, n_args)
+                    if ai < args.len() { ai += 1u64 }
+                    v
+                }
+                if w_val < 0i64 { left_align = true; width = (0i64 - w_val).to_u64() } else { width = w_val.to_u64() }
+            } else {
+                width = zpf_parse_uint(fmt, mut i)
+            }
+
+            let prec: Option<u64> = .None
+            if i < fmt.len && fmt[i] == '.' {
+                i += 1u64
+                if i < fmt.len && fmt[i] == '*' {
+                    i += 1u64
+                    let p_val: i64 = if zpf_parse_pos_spec(fmt, i) is .Some((pp, np)) {
+                        i = np; used_pos = true
+                        if pp == 0u64 || pp > n_args {
+                            osh.sys.write_stderr("${pfx}${pp}: argument specifier out of range\n")
+                            had_err = true; stop = true; break
+                        }
+                        if pp > max_pos_used { max_pos_used = pp }
+                        zpf_get_arg_i64(args, arg_base + pp - 1u64, arg_base, n_args)
+                    } else {
+                        let v = zpf_get_arg_i64(args, ai, arg_base, n_args)
+                        if ai < args.len() { ai += 1u64 }
+                        v
+                    }
+                    if p_val >= 0i64 { prec = .Some(p_val.to_u64()) }
+                } else {
+                    prec = .Some(zpf_parse_uint(fmt, mut i))
+                }
+            }
+
+            if i >= fmt.len || fmt[i] == 0u8 {
+                osh.sys.write_stderr("${pfx}%: invalid directive\n")
+                had_err = true; stop = true; break
+            }
+            let spec = fmt[i]; i += 1u64
+            let arg_i = if val_pos is .Some(vp) {
+                if vp == 0u64 || vp > n_args {
+                    osh.sys.write_stderr("${pfx}${vp}: argument specifier out of range\n")
+                    had_err = true; stop = true; break
+                }
+                if vp > max_pos_used { max_pos_used = vp }
+                arg_base + vp - 1u64
+            } else {
+                let cur = ai
+                if ai < args.len() { ai += 1u64 }
+                cur
+            }
+            let has_arg = arg_i < args.len()
+            let arg_view: [u8] = if has_arg { args[arg_i].as_slice() } else { "" }
+            let prefix = osh.core.ByteStr.empty()
+            let rendered = osh.core.ByteStr.empty()
+            let is_int = spec == 'd' || spec == 'i' || spec == 'u' || spec == 'o' || spec == 'x' || spec == 'X'
+            let is_flt = spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G'
+
+            match spec {
+                's' => {
+                    let take = match prec { .Some(p) if p < arg_view.len => p, _ => arg_view.len }
+                    rendered.push_slice(arg_view[0..take])
+                },
+                'b' => {
+                    let bi: u64 = 0u64
+                    while bi < arg_view.len {
+                        if arg_view[bi] == '\\' {
+                            bi += 1u64
+                            if bi < arg_view.len && arg_view[bi] == 'c' { stop = true; break }
+                            if parse_c_escape(arg_view, mut bi, mut rendered, true) { stop = true; break }
+                        } else { rendered.push_byte(arg_view[bi]); bi += 1u64 }
+                    }
+                    if prec is .Some(p) && p < rendered.len() { rendered = rendered.slice(0u64, p) }
+                },
+                'c' => { if arg_view.len > 0u64 { rendered.push_byte(arg_view[0]) } else { rendered.push_byte(0u8) } },
+                'q' => {
+                    let q = if alt_form { format_printf_q_single(arg_view) } else { format_printf_q(arg_view) }
+                    rendered.push_other(q)
+                    if prec is .Some(p) && p < rendered.len() { rendered = rendered.slice(0u64, p) }
+                },
+                'n' => { n_assigns.push(PrintfNAssign { name: osh.core.ByteStr.from_bytes(arg_view), count: out.len() }); continue },
+                'd' | 'i' => {
+                    let (iv, ovf, inv) = parse_printf_i64_full_ex(arg_view, has_arg, false)
+                    if ovf { had_err = true }
+                    if inv {
+                        let (fv, finv) = parse_printf_f64(arg_view, has_arg)
+                        if !finv { iv = fv.to_i64() } else { osh.sys.write_stderr("${arg0}: bad math expression: operator expected\n"); had_err = true }
+                    }
+                    let mag: u64 = if iv < 0i64 { prefix.push_byte('-'); (0u64).wrapping_sub(iv.to_u64()) }
+                    else { if plus_sign { prefix.push_byte('+') } else if space_sign { prefix.push_byte(' ') }; iv.to_u64() }
+                    if !(prec is .Some(0u64) && mag == 0u64) { push_u64_base(mut rendered, mag, 10u64, false) }
+                },
+                'u' | 'o' | 'x' | 'X' => {
+                    let (iv, ovf, inv) = parse_printf_i64_full_ex(arg_view, has_arg, false)
+                    if ovf || inv { had_err = true }
+                    let uv = iv.to_u64()
+                    if alt_form && uv != 0u64 {
+                        if spec == 'o' { prefix.push_byte('0') }
+                        else if spec == 'x' { prefix.push_str("0x") }
+                        else if spec == 'X' { prefix.push_str("0X") }
+                    }
+                    let base: u64 = if spec == 'o' { 8u64 } else if spec == 'u' { 10u64 } else { 16u64 }
+                    if !(prec is .Some(0u64) && uv == 0u64) { push_u64_base(mut rendered, uv, base, spec == 'X') }
+                },
+                'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                    let (fv, inv) = parse_printf_f64(arg_view, has_arg)
+                    if inv { had_err = true }
+                    let (fp, fb) = format_printf_float(fv, spec, prec, alt_form, plus_sign, space_sign)
+                    prefix = move fp; rendered = move fb
+                },
+                _ => {
+                    osh.sys.write_stderr("${pfx}%${zpf_byte_str(spec)}: invalid directive\n")
+                    had_err = true; stop = true; break
+                },
+            }
+            if is_int && prec is .Some(p) && p > rendered.len() {
+                let zeros = osh.core.ByteStr.empty()
+                for _ in 0..(p - rendered.len()) { zeros.push_byte('0') }
+                zeros.push_other(rendered); rendered = move zeros
+            }
+            let total_len = prefix.len() + rendered.len()
+            let pad_len = if width > total_len { width - total_len } else { 0u64 }
+            let use_zero = pad_zero && !left_align && (is_flt || (prec.is_none() && is_int))
+            if use_zero {
+                out.push_other(prefix); for _ in 0..pad_len { out.push_byte('0') }; out.push_other(rendered)
+            } else {
+                if !left_align { for _ in 0..pad_len { out.push_byte(' ') } }
+                out.push_other(prefix); out.push_other(rendered)
+                if left_align { for _ in 0..pad_len { out.push_byte(' ') } }
+            }
+        }
+        if stop { break }
+        if used_pos {
+            if max_pos_used == 0u64 { break }
+            arg_base += max_pos_used
+            n_args = if args.len() > arg_base { args.len() - arg_base } else { 0u64 }
+            ai = arg_base
+            if n_args == 0u64 { break }
+        } else if ai >= args.len() || ai == start_ai {
+            break
+        }
+        pass_num += 1u64
+        if pass_num > 100000u64 { break }
+    }
+    (out, if had_err { 1u8 } else { 0u8 }, move n_assigns)
+}
