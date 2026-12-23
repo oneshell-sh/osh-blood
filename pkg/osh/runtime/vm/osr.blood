@@ -95,6 +95,7 @@ pub fn try_osr_while(
 
     // Read plan metadata without holding a long view into `cache.entries`.
     let var_names: Vec<osh.core.ByteStr> = []
+    let str_vars: Vec<osh.jit.OsrStrVar> = []
     let entry_addr: u64 = 0u64
     let read_mask: u64 = 0u64
     let write_mask: u64 = 0u64
@@ -106,15 +107,33 @@ pub fn try_osr_while(
             for i in 0..cl.plan.var_names.len() {
                 var_names.push(cl.plan.var_names[i].clone())
             }
+            for i in 0..cl.plan.str_vars.len() {
+                let sv = cl.plan.str_vars[i]
+                str_vars.push(osh.jit.OsrStrVar {
+                    name: sv.name.clone(),
+                    ptr_slot: sv.ptr_slot,
+                    len_slot: sv.len_slot,
+                })
+            }
         },
         _ => return .NotRun,
     }
 
-    // Pre-check & snapshot integer slots.
+    // Build bitmask of slots belonging to string variables.
+    let str_slot_mask: u64 = 0u64
+    for sv in str_vars {
+        str_slot_mask = str_slot_mask | (1u64 << sv.ptr_slot.to_u64()) | (1u64 << sv.len_slot.to_u64())
+    }
+
+    // Pre-check & snapshot integer slots (placeholders for string slots).
     let n = var_names.len()
     let slots: Vec<i64> = []
     for k in 0..n {
         let bit = 1u64 << k
+        if (str_slot_mask & bit) != 0u64 {
+            slots.push(0i64)
+            continue
+        }
         if (write_mask & bit) != 0u64 && st.core.scopes.is_readonly(var_names[k]) {
             return .NotRun
         }
@@ -132,6 +151,31 @@ pub fn try_osr_while(
         }
     }
 
+    // Pre-check readonly/nounset and pin all string variable buffers alive across `invoke_i64`
+    // and writeback. Two-pass: populate `pinned` fully before taking any raw slice pointers.
+    let pinned: Vec<osh.core.ByteStr> = []
+    for sv in str_vars {
+        let smask = (1u64 << sv.ptr_slot.to_u64()) | (1u64 << sv.len_slot.to_u64())
+        if (write_mask & smask) != 0u64 && st.core.scopes.is_readonly(sv.name) {
+            return .NotRun
+        }
+        match st.core.scopes.get_value(sv.name) {
+            .None => {
+                if st.core.options.nounset && (read_mask & smask) != 0u64 {
+                    return .NotRun
+                }
+                pinned.push(osh.core.ByteStr.empty())
+            },
+            .Some(val) => pinned.push(val.clone()),
+        }
+    }
+    for si in 0..str_vars.len() {
+        let sv = str_vars[si]
+        let s = pinned[si]
+        slots[sv.ptr_slot.to_u64()] = osh.jit.JitRuntime.slice_ptr(s.as_slice()).to_i64()
+        slots[sv.len_slot.to_u64()] = s.len().to_i64()
+    }
+
     let dirty_mask: u64 = 0u64
     let sig_addr = osh.sys.SignalOps.pending_flag_addr()
     let exit_rc = if n > 0 {
@@ -141,10 +185,11 @@ pub fn try_osr_while(
         osh.jit.JitRuntime.invoke_i64(entry_addr, mut dummy.slice_mut(0, 0), mut dirty_mask, sig_addr)
     }
 
-    // Commit ONLY slots marked dirty by the compiled code.
+    // Commit ONLY integer slots marked dirty by the compiled code.
     if dirty_mask != 0u64 {
         for k in 0..n {
             let bit = 1u64 << k
+            if (str_slot_mask & bit) != 0u64 { continue }
             if (dirty_mask & bit) != 0u64 {
                 let bs = osh.core.ByteStr.empty()
                 bs.push_i64(slots[k])
@@ -152,6 +197,28 @@ pub fn try_osr_while(
             }
         }
     }
+
+    // Commit dirty string vars only when JIT completed cleanly (`exit_rc == .Ok`).
+    if exit_rc is .Ok && dirty_mask != 0u64 {
+        for si in 0..str_vars.len() {
+            let sv = str_vars[si]
+            let smask = (1u64 << sv.ptr_slot.to_u64()) | (1u64 << sv.len_slot.to_u64())
+            if (dirty_mask & smask) != 0u64 {
+                let ptr = slots[sv.ptr_slot.to_u64()]
+                let len = slots[sv.len_slot.to_u64()]
+                let out_bs = if len <= 0i64 || ptr == 0i64 {
+                    osh.core.ByteStr.empty()
+                } else {
+                    let ulen = len.to_u64()
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(ulen)
+                    osh.jit.JitRuntime.read_slice(ptr.to_u64(), ulen, mut buf.slice_mut(0, ulen))
+                    osh.core.ByteStr.from_std_bytes(move buf)
+                }
+                let _ = try { st.core.scopes.set_var(sv.name.clone(), move out_bs, false)? } catch { _ => () }
+            }
+        }
+    }
+    let _ = pinned.len()
 
     match exit_rc {
         .Ok => .Completed,

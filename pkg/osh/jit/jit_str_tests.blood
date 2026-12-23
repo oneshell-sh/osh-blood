@@ -1,0 +1,350 @@
+namespace osh.jit
+
+priv fn sbstr(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv fn mk_str_lit(mut u: osh.hir.HirUnit, s: str) -> osh.hir.WordId {
+    u.push_word(osh.hir.WordExpr.literal(sbstr(s)))
+}
+
+priv fn mk_str_quoted(mut u: osh.hir.HirUnit, s: str) -> osh.hir.WordId {
+    u.push_word(osh.hir.WordExpr.quoted(sbstr(s)))
+}
+
+priv fn mk_str_param(mut u: osh.hir.HirUnit, name: str) -> osh.hir.WordId {
+    let parts: Vec<osh.hir.WordPart> = [
+        .Param(osh.hir.ParamExpand { name: sbstr(name), op: .Plain, arg: .None }),
+    ]
+    u.push_word(osh.hir.WordExpr { parts })
+}
+
+priv fn mk_str_trim(mut u: osh.hir.HirUnit, name: str, is_suffix: bool, longest: bool, pat_wid: osh.hir.WordId) -> osh.hir.WordId {
+    let op: osh.hir.ParamOp = if is_suffix {
+        .TrimSuffix { longest }
+    } else {
+        .TrimPrefix { longest }
+    }
+    let parts: Vec<osh.hir.WordPart> = [
+        .Param(osh.hir.ParamExpand { name: sbstr(name), op, arg: .Some(pat_wid) }),
+    ]
+    u.push_word(osh.hir.WordExpr { parts })
+}
+
+priv fn mk_str_assign(mut u: osh.hir.HirUnit, name: str, val_wid: osh.hir.WordId) -> osh.hir.StmtId {
+    let assigns: Vec<osh.hir.Assign> = [osh.hir.Assign { name: sbstr(name), value: val_wid }]
+    u.push_stmt(.Simple { assigns: move assigns, words: [], redirs: [], line: 1u32 })
+}
+
+priv fn mk_inc_assign(mut u: osh.hir.HirUnit, name: str, delta: i64) -> osh.hir.StmtId {
+    let v = u.push_arith(.Var(sbstr(name)))
+    let d = u.push_arith(.Num(delta))
+    let sum = u.push_arith(.Binary { op: .Add, lhs: v, rhs: d })
+    let parts: Vec<osh.hir.WordPart> = [.Arith(sum)]
+    let wid = u.push_word(osh.hir.WordExpr { parts })
+    mk_str_assign(mut u, name, wid)
+}
+
+priv fn mk_str_lt_cond(mut u: osh.hir.HirUnit, var_name: str, limit: str) -> osh.hir.StmtId {
+    let inner: Vec<osh.hir.WordPart> = [
+        .Param(osh.hir.ParamExpand { name: sbstr(var_name), op: .Plain, arg: .None }),
+    ]
+    let dq_var = u.push_word(osh.hir.WordExpr { parts: [.DoubleQuoted(move inner)] })
+    let words: Vec<osh.hir.WordId> = [
+        mk_str_lit(mut u, "["),
+        dq_var,
+        mk_str_lit(mut u, "-lt"),
+        mk_str_lit(mut u, limit),
+        mk_str_lit(mut u, "]"),
+    ]
+    u.push_stmt(.Simple { assigns: [], words: move words, redirs: [], line: 1u32 })
+}
+
+priv fn int_slot_of(plan: OsrPlan, name: str) -> u64 {
+    for i in 0..plan.var_names.len() {
+        if plan.var_names[i].eq_str(name) { return i }
+    }
+    assert false
+    0u64
+}
+
+priv fn str_var_idx(plan: OsrPlan, name: str) -> u64 {
+    for i in 0..plan.str_vars.len() {
+        if plan.str_vars[i].name.eq_str(name) { return i }
+    }
+    assert false
+    0u64
+}
+
+priv fn exec_native_with_strs(
+    plan: OsrPlan,
+    init_slots: Vec<i64>,
+    init_strs: Vec<osh.core.ByteStr>,
+) -> (JitExitCode, u64, Vec<i64>, Vec<osh.core.ByteStr>) needs { JitRuntime } {
+    let code = compile_x64(plan.mir)
+    let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+    defer arena.release_all()
+    let addr = try { arena.publish(code.view_of())? } catch { _ => return (.DeoptOther(-9), 0u64, init_slots.clone(), init_strs.clone()) }
+
+    let pinned: Vec<osh.core.ByteStr> = []
+    for k in 0..plan.str_vars.len() {
+        if k < init_strs.len() { pinned.push(init_strs[k].clone()) }
+        else { pinned.push(osh.core.ByteStr.empty()) }
+    }
+    let slots = init_slots.clone()
+    for k in 0..plan.str_vars.len() {
+        let sv = plan.str_vars[k]
+        let s = pinned[k]
+        slots[sv.ptr_slot.to_u64()] = JitRuntime.slice_ptr(s.as_slice()).to_i64()
+        slots[sv.len_slot.to_u64()] = s.len().to_i64()
+    }
+    let dirty: u64 = 0u64
+    let n = slots.len()
+    let exit_rc = JitRuntime.invoke_i64(addr, mut slots.slice_mut(0, n), mut dirty, 0u64)
+
+    let out_strs: Vec<osh.core.ByteStr> = []
+    for k in 0..plan.str_vars.len() {
+        let sv = plan.str_vars[k]
+        let ptr = slots[sv.ptr_slot.to_u64()]
+        let len = slots[sv.len_slot.to_u64()]
+        if len <= 0i64 || ptr == 0i64 {
+            out_strs.push(osh.core.ByteStr.empty())
+        } else {
+            let ulen = len.to_u64()
+            let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(ulen)
+            JitRuntime.read_slice(ptr.to_u64(), ulen, mut buf.slice_mut(0, ulen))
+            out_strs.push(osh.core.ByteStr.from_std_bytes(move buf))
+        }
+    }
+    let _ = pinned.len()
+    (exit_rc, dirty, move slots, move out_strs)
+}
+
+test "x64 encoder emits movzx_r64_mem_disp32_u8 and cmp_m8_imm8" {
+    let asm = X64Asm.new()
+    asm.movzx_r64_mem_disp32_u8(.Rax, .Rcx, 5)
+    asm.cmp_m8_imm8(.Rax, 0, 'p')
+    asm.cmp_m8_imm8(.R11, 2, '_')
+    asm.ret()
+    let code = asm.finish()
+    assert code.len() > 10u64
+    // cmp byte ptr [rax], 'p' -> 80 38 70
+    assert code.byte(5) == 0x80u8
+    assert code.byte(6) == 0x38u8
+    assert code.byte(7) == 'p'
+    // cmp byte ptr [r11 + 2], '_' -> 41 80 7B 02 5F
+    assert code.byte(8) == 0x41u8
+    assert code.byte(9) == 0x80u8
+    assert code.byte(10) == 0x7Bu8
+    assert code.byte(11) == 0x02u8
+    assert code.byte(12) == '_'
+}
+
+test "str trim prefix, suffix, and non-matching match between MIR interp and native x64" {
+    let u = osh.hir.HirUnit.new()
+    let cond = mk_str_lt_cond(mut u, "i", "3")
+    let s_a = mk_str_assign(mut u, "a", mk_str_trim(mut u, "v", false, false, mk_str_lit(mut u, "pre_")))
+    let s_b = mk_str_assign(mut u, "b", mk_str_trim(mut u, "a", true, true, mk_str_lit(mut u, "_suf")))
+    let s_c = mk_str_assign(mut u, "c", mk_str_trim(mut u, "b", false, true, mk_str_lit(mut u, "NOPE_")))
+    let s_d = mk_str_assign(mut u, "d", mk_str_trim(mut u, "b", true, false, mk_str_lit(mut u, "_NOPE")))
+    let s_e = mk_str_assign(mut u, "e", mk_str_param(mut u, "b"))
+    let s_i = mk_inc_assign(mut u, "i", 1i64)
+    let body = u.push_stmt(.List {
+        items: [
+            osh.hir.ListItem { stmt: s_a, background: false },
+            osh.hir.ListItem { stmt: s_b, background: false },
+            osh.hir.ListItem { stmt: s_c, background: false },
+            osh.hir.ListItem { stmt: s_d, background: false },
+            osh.hir.ListItem { stmt: s_e, background: false },
+            osh.hir.ListItem { stmt: s_i, background: false },
+        ],
+    })
+    let wsid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    u.root = wsid
+
+    let .Some(plan) = analyze_while_loop(u, wsid) else {
+        assert false
+        return
+    }
+    assert plan.str_vars.len() == 6u64
+
+    let init_slots: Vec<i64> = []
+    for _ in 0..plan.mir.num_slots.to_u64() { init_slots.push(0i64) }
+    let init_strs: Vec<osh.core.ByteStr> = []
+    for sv in plan.str_vars {
+        if sv.name.eq_str("v") { init_strs.push(sbstr("pre_mid_suf")) }
+        else { init_strs.push(sbstr("init")) }
+    }
+
+    let mir_res = run_mir_ref_with_strs(plan.mir, init_slots, init_strs, plan.str_vars, 10_000u64)
+    assert mir_res.exit is .Ok
+    assert mir_res.strs[str_var_idx(plan, "a")].eq_str("mid_suf")
+    assert mir_res.strs[str_var_idx(plan, "b")].eq_str("mid")
+    assert mir_res.strs[str_var_idx(plan, "c")].eq_str("mid")
+    assert mir_res.strs[str_var_idx(plan, "d")].eq_str("mid")
+    assert mir_res.strs[str_var_idx(plan, "e")].eq_str("mid")
+    assert mir_res.strs[str_var_idx(plan, "v")].eq_str("pre_mid_suf")
+    assert mir_res.slots[int_slot_of(plan, "i")] == 3i64
+
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        let (nat_exit, nat_dirty, nat_slots, nat_strs) = exec_native_with_strs(plan, init_slots, init_strs)
+        assert nat_exit is .Ok
+        assert nat_dirty == mir_res.dirty_mask
+        assert nat_slots[int_slot_of(plan, "i")] == 3i64
+        for k in 0..plan.str_vars.len() {
+            assert nat_strs[k] == mir_res.strs[k]
+        }
+        // `v` is read-only inside the loop, so neither slot should be dirty.
+        let v_sv = plan.str_vars[str_var_idx(plan, "v")]
+        let v_mask = (1u64 << v_sv.ptr_slot.to_u64()) | (1u64 << v_sv.len_slot.to_u64())
+        assert (nat_dirty & v_mask) == 0u64
+    }
+}
+
+test "multi-arm case (exact, prefix*, *suffix, quoted star, wildcard) matches MIR and native x64" {
+    let inputs: Vec<str> = ["alpha", "mid_xyz", "foo_end", "*", "other"]
+    let expected_code: Vec<i64> = [10i64, 20i64, 30i64, 40i64, 50i64]
+
+    for ti in 0..inputs.len() {
+        let u = osh.hir.HirUnit.new()
+        let cond = mk_str_lt_cond(mut u, "i", "5")
+
+        let a1 = u.push_case_arm(osh.hir.CaseArm {
+            patterns: [mk_str_lit(mut u, "alpha")],
+            body: mk_inc_assign(mut u, "acc", 10i64),
+        })
+        let a2 = u.push_case_arm(osh.hir.CaseArm {
+            patterns: [mk_str_lit(mut u, "mid*")],
+            body: mk_inc_assign(mut u, "acc", 20i64),
+        })
+        let a3 = u.push_case_arm(osh.hir.CaseArm {
+            patterns: [mk_str_lit(mut u, "*end")],
+            body: mk_inc_assign(mut u, "acc", 30i64),
+        })
+        let a4 = u.push_case_arm(osh.hir.CaseArm {
+            patterns: [mk_str_quoted(mut u, "*")],
+            body: mk_inc_assign(mut u, "acc", 40i64),
+        })
+        let a5 = u.push_case_arm(osh.hir.CaseArm {
+            patterns: [mk_str_lit(mut u, "*")],
+            body: mk_inc_assign(mut u, "acc", 50i64),
+        })
+        let s_case = u.push_stmt(.Case {
+            subject: mk_str_param(mut u, "x"),
+            arms: [a1, a2, a3, a4, a5],
+            redirs: [],
+        })
+        let s_i = mk_inc_assign(mut u, "i", 1i64)
+        let body = u.push_stmt(.List {
+            items: [
+                osh.hir.ListItem { stmt: s_case, background: false },
+                osh.hir.ListItem { stmt: s_i, background: false },
+            ],
+        })
+        let wsid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+        u.root = wsid
+
+        let .Some(plan) = analyze_while_loop(u, wsid) else {
+            assert false
+            return
+        }
+        let init_slots: Vec<i64> = []
+        for _ in 0..plan.mir.num_slots.to_u64() { init_slots.push(0i64) }
+        let init_strs: Vec<osh.core.ByteStr> = [sbstr(inputs[ti])]
+
+        let mir_res = run_mir_ref_with_strs(plan.mir, init_slots, init_strs, plan.str_vars, 10_000u64)
+        assert mir_res.exit is .Ok
+        assert mir_res.slots[int_slot_of(plan, "acc")] == expected_code[ti] * 5i64
+
+        provide { JitSysRaw, JitRuntime.Live } {
+            if !JitRuntime.arch_supported() { return }
+            let (nat_exit, nat_dirty, nat_slots, _) = exec_native_with_strs(plan, init_slots, init_strs)
+            assert nat_exit is .Ok
+            assert nat_dirty == mir_res.dirty_mask
+            assert nat_slots[int_slot_of(plan, "acc")] == expected_code[ti] * 5i64
+        }
+    }
+}
+
+test "B5_glob_trim_20k pattern runs accurately in MIR interp and native x64 JIT" {
+    let u = osh.hir.HirUnit.new()
+    let cond = mk_str_lt_cond(mut u, "i", "20000")
+    let s_a = mk_str_assign(mut u, "a", mk_str_trim(mut u, "v", false, false, mk_str_lit(mut u, "prefix_")))
+    let s_b = mk_str_assign(mut u, "b", mk_str_trim(mut u, "a", true, false, mk_str_lit(mut u, "_suffix")))
+    let arm_mid = u.push_case_arm(osh.hir.CaseArm {
+        patterns: [mk_str_lit(mut u, "mid*")],
+        body: mk_inc_assign(mut u, "hits", 1i64),
+    })
+    let arm_def = u.push_case_arm(osh.hir.CaseArm {
+        patterns: [mk_str_lit(mut u, "*")],
+        body: mk_inc_assign(mut u, "misses", 1i64),
+    })
+    let s_case = u.push_stmt(.Case {
+        subject: mk_str_param(mut u, "b"),
+        arms: [arm_mid, arm_def],
+        redirs: [],
+    })
+    let s_i = mk_inc_assign(mut u, "i", 1i64)
+    let body = u.push_stmt(.List {
+        items: [
+            osh.hir.ListItem { stmt: s_a, background: false },
+            osh.hir.ListItem { stmt: s_b, background: false },
+            osh.hir.ListItem { stmt: s_case, background: false },
+            osh.hir.ListItem { stmt: s_i, background: false },
+        ],
+    })
+    let wsid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    u.root = wsid
+
+    let .Some(plan) = analyze_while_loop(u, wsid) else {
+        assert false
+        return
+    }
+    let init_slots: Vec<i64> = []
+    for _ in 0..plan.mir.num_slots.to_u64() { init_slots.push(0i64) }
+    let init_strs: Vec<osh.core.ByteStr> = []
+    for sv in plan.str_vars {
+        if sv.name.eq_str("v") { init_strs.push(sbstr("prefix_middle_suffix")) }
+        else { init_strs.push(osh.core.ByteStr.empty()) }
+    }
+
+    let mir_res = run_mir_ref_with_strs(plan.mir, init_slots, init_strs, plan.str_vars, 600_000u64)
+    assert mir_res.exit is .Ok
+    assert mir_res.slots[int_slot_of(plan, "i")] == 20_000i64
+    assert mir_res.slots[int_slot_of(plan, "hits")] == 20_000i64
+    assert mir_res.slots[int_slot_of(plan, "misses")] == 0i64
+    assert mir_res.strs[str_var_idx(plan, "a")].eq_str("middle_suffix")
+    assert mir_res.strs[str_var_idx(plan, "b")].eq_str("middle")
+
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        let (nat_exit, nat_dirty, nat_slots, nat_strs) = exec_native_with_strs(plan, init_slots, init_strs)
+        assert nat_exit is .Ok
+        assert nat_dirty == mir_res.dirty_mask
+        assert nat_slots[int_slot_of(plan, "i")] == 20_000i64
+        assert nat_slots[int_slot_of(plan, "hits")] == 20_000i64
+        assert nat_slots[int_slot_of(plan, "misses")] == 0i64
+        assert nat_strs[str_var_idx(plan, "a")].eq_str("middle_suffix")
+        assert nat_strs[str_var_idx(plan, "b")].eq_str("middle")
+        assert nat_strs[str_var_idx(plan, "v")].eq_str("prefix_middle_suffix")
+    }
+}
+
+test "conservatively rejects unescaped glob metacharacters in trim and case" {
+    let u = osh.hir.HirUnit.new()
+    let cond = mk_str_lt_cond(mut u, "i", "5")
+    let s_bad_trim = mk_str_assign(mut u, "a", mk_str_trim(mut u, "v", false, false, mk_str_lit(mut u, "pre*")))
+    let wsid1 = u.push_stmt(.While { cond, body: s_bad_trim, is_until: false, redirs: [] })
+    assert analyze_while_loop(u, wsid1) is .None
+
+    let u2 = osh.hir.HirUnit.new()
+    let cond2 = mk_str_lt_cond(mut u2, "i", "5")
+    let arm_bad = u2.push_case_arm(osh.hir.CaseArm {
+        patterns: [mk_str_lit(mut u2, "*mid*")],
+        body: mk_inc_assign(mut u2, "c", 1i64),
+    })
+    let s_bad_case = u2.push_stmt(.Case { subject: mk_str_param(mut u2, "v"), arms: [arm_bad], redirs: [] })
+    let wsid2 = u2.push_stmt(.While { cond: cond2, body: s_bad_case, is_until: false, redirs: [] })
+    assert analyze_while_loop(u2, wsid2) is .None
+}

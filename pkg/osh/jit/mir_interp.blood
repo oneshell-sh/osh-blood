@@ -37,6 +37,39 @@ priv fn eval_unary_ref(op: MirUnaryOp, a: i64) -> i64 {
     }
 }
 
+/// Result of running `run_mir_ref_with_strs` over a `MirFunc` with string side state.
+@derive(Eq, Show)
+pub struct MirStrEvalResult {
+    pub exit: JitExitCode
+    pub dirty_mask: u64
+    pub slots: Vec<i64>
+    pub strs: Vec<osh.core.ByteStr>
+}
+
+priv fn decode_str_handle(ptr_val: i64) -> (u64, u64) {
+    let raw = ptr_val.to_u64()
+    let buf_id = (raw >> 32u64) & 0xffff_ffffu64
+    let off = raw & 0xffff_ffffu64
+    (buf_id, off)
+}
+
+priv fn encode_str_handle(buf_id: u64, off: u64) -> i64 {
+    (((buf_id & 0xffff_ffffu64) << 32u64) | (off & 0xffff_ffffu64)).to_i64()
+}
+
+priv fn match_lit_at(str_bufs: Vec<osh.core.ByteStr>, buf_id: u64, off: u64, slen: u64, lit: [u8], at_end: bool) -> bool {
+    if lit.len == 0u64 { return true }
+    if slen < lit.len { return false }
+    if buf_id == 0u64 || (buf_id - 1u64) >= str_bufs.len() { return false }
+    let src = str_bufs[buf_id - 1u64].as_slice()
+    let start = if at_end { off + slen - lit.len } else { off }
+    if start + lit.len > src.len { return false }
+    for j in 0..lit.len {
+        if src[start + j] != lit[j] { return false }
+    }
+    true
+}
+
 /// Pure-Blood reference interpreter for `MirFunc`.
 ///
 /// Matches `codegen_x64.blood` semantics bit-for-bit:
@@ -47,8 +80,21 @@ priv fn eval_unary_ref(op: MirUnaryOp, a: i64) -> i64 {
 /// - `StoreSlot` writes `slots[slot]` and sets bit `1u64 << slot` in
 ///   `dirty_mask` when `slot < 64`
 /// - `LoadSlot` reads `slots[slot]` without modifying `dirty_mask`
+/// - `StrTrimPrefixLit` / `StrTrimSuffixLit` / `StrMatchLit` operate over pure-Blood
+///   `str_bufs` using `(buf_id << 32) | offset` handles (zero raw pointers)
 /// - `step_limit` guards against non-termination by returning `.DeoptOther(-2)`
 pub fn eval_mir_ref(f: MirFunc, mut slots: Vec<i64>, mut dirty_mask: u64, step_limit: u64) -> JitExitCode {
+    let empty_bufs: Vec<osh.core.ByteStr> = []
+    eval_mir_ref_with_strs(f, mut slots, mut dirty_mask, empty_bufs, step_limit)
+}
+
+pub fn eval_mir_ref_with_strs(
+    f: MirFunc,
+    mut slots: Vec<i64>,
+    mut dirty_mask: u64,
+    str_bufs: Vec<osh.core.ByteStr>,
+    step_limit: u64,
+) -> JitExitCode {
     if f.blocks.len() == 0u64 { return .Ok }
     let vregs: Vec<i64> = []
     for _ in 0..f.num_vregs.to_u64() { vregs.push(0i64) }
@@ -89,6 +135,51 @@ pub fn eval_mir_ref(f: MirFunc, mut slots: Vec<i64>, mut dirty_mask: u64, step_l
                 .UnaryOp { dst, op, src } => {
                     vregs[dst.idx()] = eval_unary_ref(op, vregs[src.idx()])
                 },
+                .StrTrimPrefixLit { dst_ptr, dst_len, src_ptr, src_len, lit_idx } => {
+                    let sp = vregs[src_ptr.idx()]
+                    let sl = vregs[src_len.idx()]
+                    let (buf_id, off) = decode_str_handle(sp)
+                    let lit = f.str_lits[lit_idx.to_u64()].as_slice()
+                    let slen = if sl < 0i64 { 0u64 } else { sl.to_u64() }
+                    if sl >= 0i64 && match_lit_at(str_bufs, buf_id, off, slen, lit, false) {
+                        vregs[dst_ptr.idx()] = encode_str_handle(buf_id, off + lit.len)
+                        vregs[dst_len.idx()] = (slen - lit.len).to_i64()
+                    } else {
+                        vregs[dst_ptr.idx()] = sp
+                        vregs[dst_len.idx()] = sl
+                    }
+                },
+                .StrTrimSuffixLit { dst_ptr, dst_len, src_ptr, src_len, lit_idx } => {
+                    let sp = vregs[src_ptr.idx()]
+                    let sl = vregs[src_len.idx()]
+                    let (buf_id, off) = decode_str_handle(sp)
+                    let lit = f.str_lits[lit_idx.to_u64()].as_slice()
+                    let slen = if sl < 0i64 { 0u64 } else { sl.to_u64() }
+                    if sl >= 0i64 && match_lit_at(str_bufs, buf_id, off, slen, lit, true) {
+                        vregs[dst_ptr.idx()] = sp
+                        vregs[dst_len.idx()] = (slen - lit.len).to_i64()
+                    } else {
+                        vregs[dst_ptr.idx()] = sp
+                        vregs[dst_len.idx()] = sl
+                    }
+                },
+                .StrMatchLit { dst, src_ptr, src_len, lit_idx, mode } => {
+                    let sp = vregs[src_ptr.idx()]
+                    let sl = vregs[src_len.idx()]
+                    let (buf_id, off) = decode_str_handle(sp)
+                    let lit = f.str_lits[lit_idx.to_u64()].as_slice()
+                    let slen = if sl < 0i64 { 0u64 } else { sl.to_u64() }
+                    let ok = if sl < 0i64 {
+                        false
+                    } else {
+                        match mode {
+                            .Exact => slen == lit.len && match_lit_at(str_bufs, buf_id, off, slen, lit, false),
+                            .Prefix => match_lit_at(str_bufs, buf_id, off, slen, lit, false),
+                            .Suffix => match_lit_at(str_bufs, buf_id, off, slen, lit, true),
+                        }
+                    }
+                    vregs[dst.idx()] = if ok { 1i64 } else { 0i64 }
+                },
                 .Safepoint => (),
             }
         }
@@ -118,4 +209,39 @@ pub fn run_mir_ref(f: MirFunc, init_slots: Vec<i64>, step_limit: u64) -> MirEval
     let dirty: u64 = 0u64
     let exit = eval_mir_ref(f, mut slots, mut dirty, step_limit)
     MirEvalResult { exit, dirty_mask: dirty, slots }
+}
+
+/// Convenience wrapper for `MirFunc` containing string-slice variables.
+pub fn run_mir_ref_with_strs(
+    f: MirFunc,
+    init_slots: Vec<i64>,
+    init_strs: Vec<osh.core.ByteStr>,
+    str_vars: Vec<OsrStrVar>,
+    step_limit: u64,
+) -> MirStrEvalResult {
+    let slots = init_slots.clone()
+    let bufs: Vec<osh.core.ByteStr> = []
+    for k in 0..str_vars.len() {
+        let s = if k < init_strs.len() { init_strs[k].clone() } else { osh.core.ByteStr.empty() }
+        let buf_id = (k + 1u64)
+        let sv = str_vars[k]
+        slots[sv.ptr_slot.to_u64()] = if s.is_empty() { 0i64 } else { encode_str_handle(buf_id, 0u64) }
+        slots[sv.len_slot.to_u64()] = s.len().to_i64()
+        bufs.push(move s)
+    }
+    let dirty: u64 = 0u64
+    let exit = eval_mir_ref_with_strs(f, mut slots, mut dirty, bufs, step_limit)
+    let out_strs: Vec<osh.core.ByteStr> = []
+    for k in 0..str_vars.len() {
+        let sv = str_vars[k]
+        let (buf_id, off) = decode_str_handle(slots[sv.ptr_slot.to_u64()])
+        let sl = slots[sv.len_slot.to_u64()]
+        if sl <= 0i64 || buf_id == 0u64 || (buf_id - 1u64) >= bufs.len() {
+            out_strs.push(osh.core.ByteStr.empty())
+        } else {
+            let slen = sl.to_u64()
+            out_strs.push(bufs[buf_id - 1u64].slice(off, off + slen))
+        }
+    }
+    MirStrEvalResult { exit, dirty_mask: dirty, slots, strs: move out_strs }
 }

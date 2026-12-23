@@ -129,3 +129,13 @@ int32_t osh_jit_invoke_i64(
         (const volatile uint64_t *)(uintptr_t)pending_sig_addr
     );
 }
+
+uint64_t osh_jit_slice_ptr(const uint8_t *buf, uint64_t len) {
+    if (len == 0 || buf == NULL) return 0u;
+    return (uint64_t)(uintptr_t)buf;
+}
+
+void osh_jit_read_slice(uint64_t ptr, uint64_t len, uint8_t *dst, uint64_t dst_len) {
+    if (len == 0 || ptr == 0 || dst == NULL || len > dst_len) return;
+    memcpy(dst, (const void *)(uintptr_t)ptr, (size_t)len);
+}

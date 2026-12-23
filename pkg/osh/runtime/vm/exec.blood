@@ -88,8 +88,22 @@ pub fn exec_simple(
     sid: osh.hir.StmtId,
     mut st: osh.state.ShellState,
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    let .Simple { assigns, words, redirs, .. } = u.stmts[sid.idx()] else { return .None }
-    // Expand words first (use assignment-mode tilde expansion for declaration builtins)
+    let ps_mark = st.session.procsub_fds.len()
+    let (cf, keep_procsub) = exec_simple_inner(u, sid, mut st)
+    if !keep_procsub {
+        close_procsub_since(mut st, ps_mark, .None)
+    }
+    cf
+}
+
+priv fn exec_simple_inner(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) -> (Option<osh.builtins.ControlFlow>, bool) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let .Simple { assigns, words, redirs, .. } = u.stmts[sid.idx()] else { return (.None, false) }
+    // Expand words first (use assignment-mode tilde expansion for declaration builtins
+    // and, outside POSIX mode, for assignment-shaped ordinary command arguments).
     let argv: Vec<osh.core.ByteStr> = []
     let is_decl = false
     for wi in 0..words.len() {
@@ -99,8 +113,21 @@ pub fn exec_simple(
                 match expand_assign_parts(u, rhs_parts, mut st) {
                     .Some(rhs) => { prefix.push_other(rhs); argv.push(move prefix); continue },
                     .None => {
-                        if st.core.exit_requested is .Some(ec) { return .Some(.Exit(ec)) }
-                        return .None
+                        if st.core.exit_requested is .Some(ec) { return (.Some(.Exit(ec)), false) }
+                        return (.None, false)
+                    },
+                }
+            }
+        } else if argv.len() > 0 && !st.core.options.posix {
+            if split_decl_assign_parts(u.words[wid.idx()].parts) is .Some((prefix, rhs_parts)) {
+                match expand_assign_word_to_fields(u, prefix, rhs_parts, mut st) {
+                    .Some(fields) => {
+                        for f in fields { argv.push(f.clone()) }
+                        continue
+                    },
+                    .None => {
+                        if st.core.exit_requested is .Some(ec) { return (.Some(.Exit(ec)), false) }
+                        return (.None, false)
                     },
                 }
             }
@@ -114,9 +141,9 @@ pub fn exec_simple(
             },
             .None => {
                 if st.core.exit_requested is .Some(ec) {
-                    return .Some(.Exit(ec))
+                    return (.Some(.Exit(ec)), false)
                 }
-                return .None
+                return (.None, false)
             },
         }
     }
@@ -127,19 +154,30 @@ pub fn exec_simple(
         if !rok {
             if f2 is .Some(fr) { fr.restore(mut st) }
             st.core.last_status = 1u8
-            return .None
+            return (.None, false)
         }
+        let has_cmdsub = redirs.len() > 0
         for a in assigns {
+            if word_has_cmdsub(u, a.value) { has_cmdsub = true }
+            if a.subscript is .Some(sw) && word_has_cmdsub(u, sw) { has_cmdsub = true }
+            if a.array_items is .Some(items) {
+                for iw in items {
+                    if word_has_cmdsub(u, iw) { has_cmdsub = true }
+                }
+            }
             if !apply_bash_assign(u, a, mut st) {
                 if f2 is .Some(fr) { fr.restore(mut st) }
                 if st.core.exit_requested is .Some(ec) {
-                    return .Some(.Exit(ec))
+                    return (.Some(.Exit(ec)), false)
                 }
-                return .None
+                return (.None, false)
             }
         }
+        if !has_cmdsub {
+            st.core.last_status = 0u8
+        }
         if f2 is .Some(fr) { fr.restore(mut st) }
-        return .None
+        return (.None, false)
     }
     // Print xtrace if enabled
     if st.core.options.xtrace {
@@ -167,9 +205,9 @@ pub fn exec_simple(
             },
             .None => {
                 if st.core.exit_requested is .Some(ec) {
-                    return .Some(.Exit(ec))
+                    return (.Some(.Exit(ec)), false)
                 }
-                return .None
+                return (.None, false)
             },
         }
     }
@@ -177,23 +215,24 @@ pub fn exec_simple(
     // 1. Check special builtins
     if osh.builtins.lookup_builtin(cmd_name) is .Some(bk) {
         if osh.builtins.is_special_builtin(bk) {
-            return run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false)
+            let keep_ps = bk is .Exec && argv.len() == 1 && redirs.len() > 0
+            return (run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false), keep_ps)
         }
     }
     // 2. Check shell functions
     if st.core.functions.contains(argv[0]) {
-        return run_function_with_redirs(u, argv, extra_env, redirs, mut st)
+        return (run_function_with_redirs(u, argv, extra_env, redirs, mut st), false)
     }
     // 3. Check regular builtins
     if osh.builtins.lookup_builtin(cmd_name) is .Some(bk) {
-        return run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false)
+        return (run_builtin_with_redirs(u, bk, argv, extra_env, redirs, mut st, false, false), false)
     }
     // 4. External command
     let pid = try { osh.sys.ProcessOps.fork()? } catch {
         osh.sys.SysError { kind, .. } => {
             osh.sys.write_stderr("fork: ${kind.message()}\n")
             st.core.last_status = 1u8
-            return .None
+            return (.None, false)
         },
     }
     if pid == 0 {
@@ -206,7 +245,7 @@ pub fn exec_simple(
         _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
     }
     st.core.last_status = wait_status_code(wres.status)
-    .None
+    (.None, false)
 }
 
 priv fn wait_status_code(ws: osh.sys.WaitStatus) -> u8 {
@@ -215,6 +254,26 @@ priv fn wait_status_code(ws: osh.sys.WaitStatus) -> u8 {
         .Signaled(sig) => (128 + sig).to_u8(),
         _ => 1u8,
     }
+}
+
+priv fn parts_has_cmdsub(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>) -> bool {
+    for p in parts {
+        match p {
+            .CmdSubst(_) | .ProcSubst { .. } => return true,
+            .DoubleQuoted(inner) => if parts_has_cmdsub(u, inner) { return true },
+            .Param(pe) => {
+                if pe.arg is .Some(aw) && word_has_cmdsub(u, aw) { return true }
+                if pe.extra_arg is .Some(ew) && word_has_cmdsub(u, ew) { return true }
+                if pe.subscript is .Some(sw) && word_has_cmdsub(u, sw) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn word_has_cmdsub(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> bool {
+    parts_has_cmdsub(u, u.words[wid.idx()].parts)
 }
 
 priv fn apply_temp_env(
@@ -271,7 +330,7 @@ priv fn run_builtin_with_redirs(
     use_default_path: bool,
     under_command: bool,
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
-    let is_exec = bk is .Exec && argv.len() > 1
+    let is_exec = bk is .Exec
     let frame_opt: Option<SavedFdFrame> = if redirs.len() > 0 && !is_exec {
         .Some(SavedFdFrame.new())
     } else {
@@ -316,7 +375,7 @@ priv fn run_builtin_with_redirs(
                     osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
                     st.core.last_status = 2u8
                     if f2 is .Some(fr) { fr.restore(mut st) }
-                    if !under_command && !st.core.options.interactive {
+                    if st.core.options.posix && !under_command && !st.core.options.interactive {
                         st.core.exit_requested = .Some(2u8)
                         return .Some(.Exit(2u8))
                     }

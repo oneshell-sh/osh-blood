@@ -1,0 +1,152 @@
+namespace osh.parse
+
+/// Returns the numeric value (0..15) of an ASCII hex digit.
+pub fn hex_digit_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10u8).to_u32()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10u8).to_u32()) }
+    else { .None }
+}
+
+/// Encodes a Unicode code point as UTF-8 bytes into `out`.
+/// Surrogates follow Bash's direct encoding; code points above `U+10FFFF` emit U+FFFD.
+priv fn push_utf8(cp: u32, mut out: osh.core.ByteStr) {
+    if cp <= 0x7fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ffu32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0xffffu32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0x10ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte(0xefu8)
+        out.push_byte(0xbfu8)
+        out.push_byte(0xbdu8)
+    }
+}
+
+priv fn parse_hex_digits(raw: [u8], mut pos: u64, max_digits: i32) -> (u32, i32) {
+    let v: u32 = 0u32
+    let count: i32 = 0
+    while count < max_digits && pos < raw.len {
+        match hex_digit_val(raw[pos]) {
+            .Some(d) => {
+                v = v * 16u32 + d
+                pos += 1
+                count += 1
+            },
+            .None => break,
+        }
+    }
+    (v, count)
+}
+
+/// Advances `pos` past a `$'...'` ANSI-C quoted literal (starting at `$`).
+pub fn skip_ansi_c_quoted(raw: [u8], mut pos: u64) {
+    if pos + 2 > raw.len {
+        pos = raw.len
+        return
+    }
+    pos += 2 // skip `$'`
+    while pos < raw.len {
+        let ch = raw[pos]
+        if ch == '\'' {
+            pos += 1
+            return
+        }
+        if ch == '\\' && pos + 1 < raw.len {
+            pos += 2
+        } else {
+            pos += 1
+        }
+    }
+}
+
+/// Decodes a Bash ANSI-C `$'...'` quoted word starting at `$` and advances `pos`.
+pub fn parse_ansi_c_word(raw: [u8], mut pos: u64) -> osh.core.ByteStr {
+    pos += 2 // skip `$'`
+    let out = osh.core.ByteStr.empty()
+    while pos < raw.len {
+        let ch = raw[pos]
+        if ch == '\'' {
+            pos += 1
+            break
+        }
+        if ch == '\\' && pos + 1 < raw.len {
+            pos += 1
+            let e = raw[pos]
+            pos += 1
+            match e {
+                'n' => out.push_byte('\n'),
+                't' => out.push_byte('\t'),
+                'r' => out.push_byte('\r'),
+                'a' => out.push_byte(7u8),
+                'b' => out.push_byte(8u8),
+                'e' | 'E' => out.push_byte(27u8),
+                'f' => out.push_byte(12u8),
+                'v' => out.push_byte(11u8),
+                '\\' => out.push_byte('\\'),
+                '\'' => out.push_byte('\''),
+                '"' => out.push_byte('"'),
+                '?' => out.push_byte('?'),
+                'x' => {
+                    let (v, count) = parse_hex_digits(raw, mut pos, 2)
+                    if count > 0 { out.push_byte((v & 0xffu32).to_u8()) }
+                    else { out.push_byte('\\'); out.push_byte('x') }
+                },
+                'u' => {
+                    let (v, count) = parse_hex_digits(raw, mut pos, 4)
+                    if count > 0 { push_utf8(v, mut out) }
+                    else { out.push_byte('\\'); out.push_byte('u') }
+                },
+                'U' => {
+                    let (v, count) = parse_hex_digits(raw, mut pos, 8)
+                    if count > 0 { push_utf8(v, mut out) }
+                    else { out.push_byte('\\'); out.push_byte('U') }
+                },
+                'c' => {
+                    if pos < raw.len && raw[pos] != '\'' {
+                        let ctrl = raw[pos]
+                        pos += 1
+                        if ctrl == '\\' && pos < raw.len && raw[pos] == '\\' {
+                            pos += 1
+                            out.push_byte(0x1cu8)
+                        } else if ctrl == '?' {
+                            out.push_byte(0x7fu8)
+                        } else {
+                            out.push_byte(ctrl & 0x1fu8)
+                        }
+                    } else {
+                        out.push_byte('\\')
+                        out.push_byte('c')
+                    }
+                },
+                '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                    let v: u32 = (e - '0').to_u32()
+                    let count: i32 = 1
+                    while count < 3 && pos < raw.len && raw[pos] >= '0' && raw[pos] <= '7' {
+                        v = v * 8u32 + (raw[pos] - '0').to_u32()
+                        pos += 1
+                        count += 1
+                    }
+                    out.push_byte((v & 0xffu32).to_u8())
+                },
+                _ => {
+                    out.push_byte('\\')
+                    out.push_byte(e)
+                },
+            }
+        } else {
+            out.push_byte(ch)
+            pos += 1
+        }
+    }
+    out
+}

@@ -1,0 +1,150 @@
+namespace osh.vm
+
+/// Resolves a tilde prefix (`""`, `"+"`, `"-"`) against `HOME`, `PWD`, and `OLDPWD`.
+priv fn resolve_tilde_prefix(user: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
+    if user.len == 0 {
+        match st.core.scopes.get_str("HOME") {
+            .Some(h) => h,
+            .None => osh.core.ByteStr.from_str("~"),
+        }
+    } else if user.len == 1 && user[0] == '+' {
+        match st.core.scopes.get_str("PWD") {
+            .Some(p) => p,
+            .None => osh.core.ByteStr.from_str("~+"),
+        }
+    } else if user.len == 1 && user[0] == '-' {
+        match st.core.scopes.get_str("OLDPWD") {
+            .Some(p) => p,
+            .None => osh.core.ByteStr.from_str("~-"),
+        }
+    } else {
+        let lit = osh.core.ByteStr.from_str("~")
+        lit.push_slice(user)
+        move lit
+    }
+}
+
+/// Expands an assignment RHS word to a single scalar `ByteStr`, applying POSIX
+/// tilde expansion at position 0 (`PATH=~/bin`) and after every unquoted `:`
+/// (`PATH=~/bin:~/tmp/bin`, `foo=bar:~`).
+pub fn expand_assign_value(
+    u: osh.hir.HirUnit,
+    wid: osh.hir.WordId,
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    expand_assign_parts(u, u.words[wid.idx()].parts, mut st)
+}
+
+/// Expands assignment RHS word parts into `segs` with tilde expansion at
+/// position 0 and after every unquoted `:`, preserving quote masks.
+priv fn expand_assign_parts_to_segs(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let n = parts.len()
+    let at_tilde_start = true
+    for pi in 0..n {
+        let p = parts[pi]
+        match p {
+            .Literal(b) => {
+                let bs = b.as_slice()
+                let is_last = pi + 1 == n
+                let i: u64 = 0
+                let lit_start: u64 = 0
+                while i < bs.len {
+                    if at_tilde_start && bs[i] == '~' {
+                        if i > lit_start {
+                            push_seg(mut segs, osh.core.ByteStr.from_bytes(bs[lit_start..i]), false)
+                        }
+                        let tend = i + 1
+                        while tend < bs.len && bs[tend] != '/' && bs[tend] != ':' {
+                            tend += 1
+                        }
+                        if tend < bs.len || is_last {
+                            let expanded = resolve_tilde_prefix(bs[i + 1..tend], st)
+                            push_seg(mut segs, move expanded, true)
+                        } else {
+                            // Tilde prefix abuts a quoted/expanded part without `/` or `:`.
+                            push_seg(mut segs, osh.core.ByteStr.from_bytes(bs[i..tend]), false)
+                        }
+                        i = tend
+                        lit_start = tend
+                        at_tilde_start = false
+                    } else if bs[i] == ':' {
+                        at_tilde_start = true
+                        i += 1
+                    } else {
+                        at_tilde_start = false
+                        i += 1
+                    }
+                }
+                if bs.len > lit_start {
+                    push_seg(mut segs, osh.core.ByteStr.from_bytes(bs[lit_start..bs.len]), false)
+                }
+            },
+            .Tilde(user) => {
+                if at_tilde_start {
+                    let expanded = resolve_tilde_prefix(user.as_slice(), st)
+                    push_seg(mut segs, move expanded, true)
+                } else {
+                    let lit = osh.core.ByteStr.from_str("~")
+                    lit.push_other(user)
+                    push_seg(mut segs, move lit, false)
+                }
+                at_tilde_start = false
+            },
+            other => {
+                if !expand_one_part(u, other, false, mut st, mut segs) {
+                    return false
+                }
+                at_tilde_start = false
+            },
+        }
+    }
+    true
+}
+
+/// Expands assignment RHS word parts to a single scalar `ByteStr` with tilde expansion
+/// at position 0 and after every unquoted `:`, without splitting or globbing.
+pub fn expand_assign_parts(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let n = parts.len()
+    if n == 0 { return .Some(osh.core.ByteStr.empty()) }
+    if n == 1 && (parts[0] is .Literal(b) && !b.contains_byte('~')) { return .Some(b.clone()) }
+    let segs: Vec<ExpSeg> = []
+    if !expand_assign_parts_to_segs(u, parts, mut st, mut segs) {
+        return .None
+    }
+    let out = osh.core.ByteStr.empty()
+    for sg in segs {
+        if sg.field_break {
+            out.push_byte(' ')
+        } else {
+            out.push_other(sg.bytes)
+        }
+    }
+    .Some(move out)
+}
+
+/// Expands an assignment-shaped ordinary command word (`FOO=~/bar`, `foo=bar:~`)
+/// with tilde expansion after `=` and unquoted `:`, then applies splitting,
+/// brace expansion, and globbing.
+pub fn expand_assign_word_to_fields(
+    u: osh.hir.HirUnit,
+    prefix: osh.core.ByteStr,
+    rhs_parts: Vec<osh.hir.WordPart>,
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let segs: Vec<ExpSeg> = []
+    let had_quoted = parts_has_non_at_quote(rhs_parts)
+    push_seg(mut segs, prefix.clone(), false)
+    if !expand_assign_parts_to_segs(u, rhs_parts, mut st, mut segs) {
+        return .None
+    }
+    .Some(finalize_segs_to_fields(segs, had_quoted, st))
+}

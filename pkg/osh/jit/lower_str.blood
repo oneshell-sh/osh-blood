@@ -1,0 +1,417 @@
+namespace osh.jit
+
+/// Binds a shell string variable name to two consecutive `i64` slots (`ptr_slot`, `len_slot`)
+/// inside the existing `slots: [i64]` ABI.
+pub struct OsrStrVar {
+    pub name: osh.core.ByteStr
+    pub ptr_slot: u16
+    pub len_slot: u16
+}
+
+priv const MAX_STR_LIT_BYTES: u64 = 256u64
+
+priv enum StrTrimKind {
+    Prefix
+    Suffix
+}
+
+priv enum StrRhs {
+    Copy(osh.core.ByteStr)
+    Trim { src: osh.core.ByteStr, kind: StrTrimKind, lit: osh.core.ByteStr }
+}
+
+priv enum StrCasePat {
+    Wildcard
+    Exact(osh.core.ByteStr)
+    Prefix(osh.core.ByteStr)
+    Suffix(osh.core.ByteStr)
+}
+
+priv struct CopyEdge {
+    dst: osh.core.ByteStr
+    src: osh.core.ByteStr
+}
+
+priv fn has_glob_meta(bs: [u8]) -> bool {
+    for b in bs {
+        if b == '*' || b == '?' || b == '[' || b == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts a literal byte string from a trim pattern word (`#lit`, `##lit`, `%lit`, `%%lit`).
+/// Returns `.None` if the pattern contains any unescaped glob metacharacter or dynamic expansion.
+priv fn extract_literal_pat(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> Option<osh.core.ByteStr> {
+    let w = u.words[wid.idx()]
+    let out = osh.core.ByteStr.empty()
+    for part in w.parts {
+        match part {
+            .Literal(b) => {
+                if has_glob_meta(b.as_slice()) { return .None }
+                out.push_other(b)
+            },
+            .Quoted(b) => out.push_other(b),
+            .DoubleQuoted(inner) => {
+                for ip in inner {
+                    match ip {
+                        .Literal(b) => {
+                            if has_glob_meta(b.as_slice()) { return .None }
+                            out.push_other(b)
+                        },
+                        .Quoted(b) => out.push_other(b),
+                        _ => return .None,
+                    }
+                }
+            },
+            _ => return .None,
+        }
+        if out.len() > MAX_STR_LIT_BYTES { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn parse_plain_param_expand(pe: osh.hir.ParamExpand) -> Option<osh.core.ByteStr> {
+    if !(pe.op is .Plain) || pe.subscript is .Some(_) { return .None }
+    if !osh.core.is_valid_name(pe.name.as_slice()) { return .None }
+    .Some(pe.name.clone())
+}
+
+/// Extracts a plain shell variable name from `$x` or `"$x"`.
+priv fn parse_plain_param_word(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> Option<osh.core.ByteStr> {
+    let w = u.words[wid.idx()]
+    if w.parts.len() != 1 { return .None }
+    match w.parts[0] {
+        .Param(pe) => parse_plain_param_expand(pe),
+        .DoubleQuoted(inner) => {
+            if inner.len() != 1 { return .None }
+            match inner[0] {
+                .Param(pe) => parse_plain_param_expand(pe),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_str_rhs_expand(u: osh.hir.HirUnit, pe: osh.hir.ParamExpand) -> Option<StrRhs> {
+    if pe.subscript is .Some(_) || !osh.core.is_valid_name(pe.name.as_slice()) { return .None }
+    match pe.op {
+        .Plain => .Some(.Copy(pe.name.clone())),
+        .TrimPrefix { .. } => {
+            let lit = match pe.arg {
+                .Some(aid) => extract_literal_pat(u, aid)?,
+                .None => osh.core.ByteStr.empty(),
+            }
+            .Some(.Trim { src: pe.name.clone(), kind: .Prefix, lit: move lit })
+        },
+        .TrimSuffix { .. } => {
+            let lit = match pe.arg {
+                .Some(aid) => extract_literal_pat(u, aid)?,
+                .None => osh.core.ByteStr.empty(),
+            }
+            .Some(.Trim { src: pe.name.clone(), kind: .Suffix, lit: move lit })
+        },
+        _ => .None,
+    }
+}
+
+/// Parses `a=$v`, `a=${v#lit}`, `a=${v##lit}`, `a=${v%lit}`, `a=${v%%lit}` (or double-quoted).
+priv fn parse_str_rhs(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> Option<StrRhs> {
+    let w = u.words[wid.idx()]
+    if w.parts.len() != 1 { return .None }
+    match w.parts[0] {
+        .Param(pe) => parse_str_rhs_expand(u, pe),
+        .DoubleQuoted(inner) => {
+            if inner.len() != 1 { return .None }
+            match inner[0] {
+                .Param(pe) => parse_str_rhs_expand(u, pe),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Parses a `case` arm pattern: `*`, `lit`, `lit*`, or `*lit`.
+priv fn parse_case_pat(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> Option<StrCasePat> {
+    let w = u.words[wid.idx()]
+    let parts_len = w.parts.len()
+    if parts_len == 0u64 {
+        return .Some(.Exact(osh.core.ByteStr.empty()))
+    }
+    let leading_star = false
+    let trailing_star = false
+    let lit = osh.core.ByteStr.empty()
+    for pi in 0..parts_len {
+        match w.parts[pi] {
+            .Quoted(b) => lit.push_other(b),
+            .Literal(b) => {
+                let bs = b.as_slice()
+                for bi in 0..bs.len {
+                    let c = bs[bi]
+                    if c == '?' || c == '[' || c == '\\' { return .None }
+                    if c == '*' {
+                        let is_first = pi == 0u64 && bi == 0u64
+                        let is_last = pi + 1u64 == parts_len && bi + 1u64 == bs.len
+                        if is_first && !leading_star {
+                            leading_star = true
+                        } else if is_last && !trailing_star {
+                            trailing_star = true
+                        } else {
+                            return .None
+                        }
+                    } else {
+                        lit.push_byte(c)
+                    }
+                }
+            },
+            _ => return .None,
+        }
+        if lit.len() > MAX_STR_LIT_BYTES { return .None }
+    }
+    if leading_star && trailing_star { return .None }
+    if leading_star {
+        if lit.is_empty() { .Some(.Wildcard) } else { .Some(.Suffix(move lit)) }
+    } else if trailing_star {
+        if lit.is_empty() { .Some(.Wildcard) } else { .Some(.Prefix(move lit)) }
+    } else {
+        .Some(.Exact(move lit))
+    }
+}
+
+priv fn collect_str_vars_stmt(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut str_set: Map<osh.core.ByteStr, bool>,
+    mut copy_edges: Vec<CopyEdge>,
+) {
+    match u.stmts[sid.idx()] {
+        .BraceGroup { body, .. } => collect_str_vars_stmt(u, body, mut str_set, mut copy_edges),
+        .List { items } => {
+            for it in items {
+                collect_str_vars_stmt(u, it.stmt, mut str_set, mut copy_edges)
+            }
+        },
+        .AndOr { rhs, .. } => collect_str_vars_stmt(u, rhs, mut str_set, mut copy_edges),
+        .If { branches, else_body, .. } => {
+            for br in branches {
+                collect_str_vars_stmt(u, br.body, mut str_set, mut copy_edges)
+            }
+            if else_body is .Some(eb) {
+                collect_str_vars_stmt(u, eb, mut str_set, mut copy_edges)
+            }
+        },
+        .Case { subject, arms, .. } => {
+            if parse_plain_param_word(u, subject) is .Some(sname) {
+                str_set.insert(sname, true)
+            }
+            for aid in arms {
+                let arm = u.case_arms[aid.idx()]
+                collect_str_vars_stmt(u, arm.body, mut str_set, mut copy_edges)
+            }
+        },
+        .Simple { assigns, words, .. } if words.len() == 0 => {
+            for a in assigns {
+                if a.is_append || a.subscript is .Some(_) || a.array_items is .Some(_) { continue }
+                if !osh.core.is_valid_name(a.name.as_slice()) { continue }
+                match parse_str_rhs(u, a.value) {
+                    .Some(.Trim { src, .. }) => {
+                        str_set.insert(a.name.clone(), true)
+                        str_set.insert(src, true)
+                    },
+                    .Some(.Copy(src)) => {
+                        copy_edges.push(CopyEdge { dst: a.name.clone(), src })
+                    },
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Pre-scans the loop body for variables unequivocally used as strings (trim or case subject)
+/// and propagates transitively across `a=$v` copy edges.
+pub fn prescan_str_vars(u: osh.hir.HirUnit, body: osh.hir.StmtId, mut ctx: LowerCtx) {
+    let str_set: Map<osh.core.ByteStr, bool> = Map.new()
+    let copy_edges: Vec<CopyEdge> = []
+    collect_str_vars_stmt(u, body, mut str_set, mut copy_edges)
+    let changed = true
+    while changed {
+        changed = false
+        for e in copy_edges {
+            let dst_is = str_set.contains(e.dst)
+            let src_is = str_set.contains(e.src)
+            if dst_is && !src_is {
+                str_set.insert(e.src.clone(), true)
+                changed = true
+            } else if src_is && !dst_is {
+                str_set.insert(e.dst.clone(), true)
+                changed = true
+            }
+        }
+    }
+    let keys = str_set.keys_view()
+    for k in keys {
+        ctx.str_known.insert(k.clone(), true)
+    }
+}
+
+/// Allocates or fetches two consecutive `i64` slots (`ptr_slot`, `len_slot`) for a string variable.
+/// Returns `.None` if the variable is already interned as an integer slot or if slots exceed 64.
+pub fn intern_str_slot(mut ctx: LowerCtx, name: osh.core.ByteStr, is_write: bool) -> Option<(u16, u16)> {
+    if ctx.var_map.contains(name) { return .None }
+    let (ptr_slot, len_slot): (u16, u16) = match ctx.str_var_map.get_view(name) {
+        .Some(idx) => {
+            let i = idx.to_owned()
+            (ctx.str_vars[i].ptr_slot, ctx.str_vars[i].len_slot)
+        },
+        .None => {
+            if ctx.var_names.len() + 2u64 > 64u64 { return .None }
+            let ps = ctx.var_names.len().to_u16()
+            let ls = (ctx.var_names.len() + 1u64).to_u16()
+            ctx.var_names.push(osh.core.ByteStr.empty())
+            ctx.var_names.push(osh.core.ByteStr.empty())
+            let sv_idx = ctx.str_vars.len()
+            ctx.str_vars.push(OsrStrVar { name: name.clone(), ptr_slot: ps, len_slot: ls })
+            ctx.str_var_map.insert(name.clone(), sv_idx)
+            ctx.str_known.insert(name.clone(), true)
+            (ps, ls)
+        },
+    }
+    let mask = (1u64 << ptr_slot.to_u64()) | (1u64 << len_slot.to_u64())
+    if is_write {
+        ctx.mir.write_mask |= mask
+        if ctx.in_cond {
+            ctx.mir.cond_write_mask |= mask
+        }
+    } else {
+        ctx.mir.read_mask |= mask
+    }
+    .Some((ptr_slot, len_slot))
+}
+
+/// Lowers a string assignment (`a=$v`, `a=${v#lit}`, `a=${v##lit}`, `a=${v%lit}`, `a=${v%%lit}`).
+pub fn lower_str_assign(u: osh.hir.HirUnit, a: osh.hir.Assign, bb: BlockId, mut ctx: LowerCtx) -> bool {
+    if a.is_append || a.subscript is .Some(_) || a.array_items is .Some(_) { return false }
+    if !osh.core.is_valid_name(a.name.as_slice()) { return false }
+    let .Some(rhs) = parse_str_rhs(u, a.value) else { return false }
+    match rhs {
+        .Copy(src) => {
+            let .Some((sp, sl)) = intern_str_slot(mut ctx, src, false) else { return false }
+            let .Some((dp, dl)) = intern_str_slot(mut ctx, a.name, true) else { return false }
+            let vp = ctx.mir.new_vreg()
+            let vl = ctx.mir.new_vreg()
+            ctx.mir.emit(bb, .LoadSlot { dst: vp, slot: sp })
+            ctx.mir.emit(bb, .LoadSlot { dst: vl, slot: sl })
+            ctx.mir.emit(bb, .StoreSlot { slot: dp, src: vp })
+            ctx.mir.emit(bb, .StoreSlot { slot: dl, src: vl })
+            true
+        },
+        .Trim { src, kind, lit } => {
+            let .Some((sp, sl)) = intern_str_slot(mut ctx, src, false) else { return false }
+            let .Some((dp, dl)) = intern_str_slot(mut ctx, a.name, true) else { return false }
+            let lit_idx = ctx.mir.intern_str_lit(lit)
+            let vp = ctx.mir.new_vreg()
+            let vl = ctx.mir.new_vreg()
+            let op = ctx.mir.new_vreg()
+            let ol = ctx.mir.new_vreg()
+            ctx.mir.emit(bb, .LoadSlot { dst: vp, slot: sp })
+            ctx.mir.emit(bb, .LoadSlot { dst: vl, slot: sl })
+            match kind {
+                .Prefix => ctx.mir.emit(bb, .StrTrimPrefixLit { dst_ptr: op, dst_len: ol, src_ptr: vp, src_len: vl, lit_idx }),
+                .Suffix => ctx.mir.emit(bb, .StrTrimSuffixLit { dst_ptr: op, dst_len: ol, src_ptr: vp, src_len: vl, lit_idx }),
+            }
+            ctx.mir.emit(bb, .StoreSlot { slot: dp, src: op })
+            ctx.mir.emit(bb, .StoreSlot { slot: dl, src: ol })
+            true
+        },
+    }
+}
+
+/// Lowers `case $x in pat1) body1 ;; pat2) body2 ;; esac` with left-to-right first-match semantics.
+pub fn lower_case_stmt(
+    u: osh.hir.HirUnit,
+    subject: osh.hir.WordId,
+    arms: Vec<osh.hir.CaseArmId>,
+    bb: BlockId,
+    mut ctx: LowerCtx,
+    funcs: Vec<InlineFuncDef>,
+) -> Option<Option<BlockId>> {
+    let subj_name = parse_plain_param_word(u, subject)?
+    let (sp, sl) = intern_str_slot(mut ctx, subj_name, false)?
+
+    if arms.len() == 0u64 {
+        return .Some(.Some(bb))
+    }
+
+    let merge_bb = ctx.mir.new_block()
+    let any_fall = false
+    let hit_wildcard = false
+    let cur_bb = bb
+    let saved_cond = ctx.in_cond
+    ctx.in_cond = true
+
+    for aid in arms {
+        if hit_wildcard { break }
+        let arm = u.case_arms[aid.idx()]
+        let parsed_pats: Vec<StrCasePat> = []
+        let arm_has_wild = false
+        for pwid in arm.patterns {
+            let p = parse_case_pat(u, pwid)?
+            if p is .Wildcard { arm_has_wild = true }
+            parsed_pats.push(move p)
+        }
+        if arm_has_wild {
+            let after_body = lower_body_stmt(u, arm.body, cur_bb, mut ctx, funcs)?
+            if after_body is .Some(ebb) {
+                ctx.mir.set_term(ebb, .Br { target: merge_bb })
+                any_fall = true
+            }
+            hit_wildcard = true
+        } else if parsed_pats.len() == 0u64 {
+            continue
+        } else {
+            let body_bb = ctx.mir.new_block()
+            let next_arm_bb = ctx.mir.new_block()
+            let pat_bb = cur_bb
+            let vp = ctx.mir.new_vreg()
+            let vl = ctx.mir.new_vreg()
+            ctx.mir.emit(pat_bb, .LoadSlot { dst: vp, slot: sp })
+            ctx.mir.emit(pat_bb, .LoadSlot { dst: vl, slot: sl })
+            for pi in 0..parsed_pats.len() {
+                let (mode, lit) = match parsed_pats[pi] {
+                    .Exact(b) => (StrMatchMode.Exact, b.clone()),
+                    .Prefix(b) => (StrMatchMode.Prefix, b.clone()),
+                    .Suffix(b) => (StrMatchMode.Suffix, b.clone()),
+                    .Wildcard => (StrMatchMode.Prefix, osh.core.ByteStr.empty()),
+                }
+                let lit_idx = ctx.mir.intern_str_lit(lit)
+                let mv = ctx.mir.new_vreg()
+                ctx.mir.emit(pat_bb, .StrMatchLit { dst: mv, src_ptr: vp, src_len: vl, lit_idx, mode })
+                if pi + 1u64 == parsed_pats.len() {
+                    ctx.mir.set_term(pat_bb, .CondBr { cond: mv, then_bb: body_bb, else_bb: next_arm_bb })
+                } else {
+                    let try_next = ctx.mir.new_block()
+                    ctx.mir.set_term(pat_bb, .CondBr { cond: mv, then_bb: body_bb, else_bb: try_next })
+                    pat_bb = try_next
+                }
+            }
+            let after_body = lower_body_stmt(u, arm.body, body_bb, mut ctx, funcs)?
+            if after_body is .Some(ebb) {
+                ctx.mir.set_term(ebb, .Br { target: merge_bb })
+                any_fall = true
+            }
+            cur_bb = next_arm_bb
+        }
+    }
+
+    ctx.in_cond = saved_cond
+    if !hit_wildcard {
+        ctx.mir.set_term(cur_bb, .Br { target: merge_bb })
+        any_fall = true
+    }
+    if any_fall { .Some(.Some(merge_bb)) } else { .Some(.None) }
+}

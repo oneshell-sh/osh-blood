@@ -31,6 +31,7 @@ pub fn main() -> u8 {
         let pid = osh.sys.ProcessOps.getpid()
         let cwd = try { osh.sys.FsOps.getcwd()? } catch { _ => osh.core.ByteStr.from_str("/") }
         let st = osh.state.ShellState.new(dialect, arg0.clone(), pid, cwd.clone())
+        st.core.options.posix = dialect is .Posix
         st.import_environ(osh.sys.FsOps.read_environ())
         let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("PWD"), cwd, true)? } catch { _ => () }
 
@@ -50,7 +51,13 @@ pub fn main() -> u8 {
         if i + 1 < args.len() && (args[i].eq_str("sh") || args[i].eq_str("dash") || args[i].eq_str("bash")) {
             let nxt = args[i + 1].as_slice()
             if nxt.len > 0 && (nxt[0] == '-' || nxt[0] == '+') {
-                if args[i].eq_str("bash") { st.core.options.dialect = .Bash }
+                if args[i].eq_str("bash") {
+                    st.core.options.dialect = .Bash
+                    st.core.options.posix = false
+                } else {
+                    st.core.options.dialect = .Posix
+                    st.core.options.posix = true
+                }
                 st.core.arg0 = args[i].clone()
                 i += 1
             }
@@ -59,6 +66,7 @@ pub fn main() -> u8 {
             let a = args[i]
             if a.eq_str("--posix") {
                 st.core.options.dialect = .Posix
+                st.core.options.posix = true
                 i += 1
                 continue
             }
@@ -190,12 +198,212 @@ pub fn main() -> u8 {
                             }
                         }
                     } else {
-                        let script = try { osh.sys.read_all(0)? } catch { _ => osh.core.ByteStr.empty() }
-                        rc = osh.vm.eval_script(mut st, script.as_slice())
+                        let buf = osh.core.ByteStr.empty()
+                        loop {
+                            let line_opt = try { osh.sys.read_line_fd(0)? } catch { _ => .None }
+                            match line_opt {
+                                .None => break,
+                                .Some(line) => {
+                                    buf.push_other(line)
+                                    buf.push_byte('\n')
+                                    if is_stdin_cmd_complete(buf.as_slice()) {
+                                        if !is_blank_or_comment(buf.as_slice()) {
+                                            rc = osh.vm.eval_script(mut st, buf.as_slice())
+                                        }
+                                        buf = osh.core.ByteStr.empty()
+                                        if st.core.exit_requested is .Some(ec) {
+                                            rc = ec
+                                            break
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                        if !buf.is_empty() && st.core.exit_requested.is_none() && !is_blank_or_comment(buf.as_slice()) {
+                            rc = osh.vm.eval_script(mut st, buf.as_slice())
+                        }
                     }
                 }
             },
         }
         osh.vm.run_exit_trap(mut st, rc)
+    }
+}
+
+priv struct PendingHd {
+    delim: osh.core.ByteStr
+    strip_tabs: bool
+}
+
+priv fn ends_with_line_cont(src: [u8]) -> bool {
+    if src.len == 0 { return false }
+    let end = if src[src.len - 1] == '\n' { src.len - 1 } else { src.len }
+    let backslashes: u64 = 0
+    while end > backslashes && src[end - 1 - backslashes] == '\\' {
+        backslashes += 1
+    }
+    (backslashes % 2u64) == 1u64
+}
+
+priv fn is_hd_word_stop(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' ||
+    b == '|' || b == '&' || b == ';' || b == '(' || b == ')' ||
+    b == '<' || b == '>'
+}
+
+priv fn is_blank_or_comment(src: [u8]) -> bool {
+    let i: u64 = 0
+    while i < src.len {
+        let b = src[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+            continue
+        }
+        if b == '#' {
+            while i < src.len && src[i] != '\n' { i += 1 }
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn has_open_heredoc(src: [u8]) -> bool {
+    let pending: Vec<PendingHd> = []
+    let in_sq = false
+    let in_dq = false
+    let in_bt = false
+    let arith_depth: u32 = 0
+    let pos: u64 = 0
+    let n = src.len
+
+    while pos < n {
+        let c = src[pos]
+        if c == '\n' {
+            pos += 1
+            if pending.len() > 0 && !in_sq && !in_dq && !in_bt {
+                let consumed = std.mem.take(mut pending)
+                for hd in consumed {
+                    let matched = false
+                    while pos < n {
+                        let lstart = pos
+                        while pos < n && src[pos] != '\n' { pos += 1 }
+                        let lend = pos
+                        if pos < n && src[pos] == '\n' { pos += 1 }
+                        let cmp_start = lstart
+                        if hd.strip_tabs {
+                            while cmp_start < lend && src[cmp_start] == '\t' {
+                                cmp_start += 1
+                            }
+                        }
+                        if osh.core.bytes_eq(src[cmp_start..lend], hd.delim.as_slice()) {
+                            matched = true
+                            break
+                        }
+                    }
+                    if !matched { return true }
+                }
+            }
+            continue
+        }
+        if in_sq {
+            if c == '\'' { in_sq = false }
+            pos += 1
+            continue
+        }
+        if c == '\\' && pos + 1 < n {
+            pos += 2
+            continue
+        }
+        if in_dq {
+            if c == '"' { in_dq = false }
+            pos += 1
+            continue
+        }
+        if in_bt {
+            if c == '`' { in_bt = false }
+            pos += 1
+            continue
+        }
+        if c == '#' {
+            let is_comment = pos == 0 || is_hd_word_stop(src[pos - 1])
+            if is_comment {
+                while pos < n && src[pos] != '\n' { pos += 1 }
+                continue
+            }
+            pos += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; pos += 1; continue }
+        if c == '"' { in_dq = true; pos += 1; continue }
+        if c == '`' { in_bt = true; pos += 1; continue }
+        if c == '$' && n - pos >= 3 && src[pos + 1] == '(' && src[pos + 2] == '(' {
+            arith_depth += 2
+            pos += 3
+            continue
+        }
+        if arith_depth > 0 {
+            if c == '(' {
+                arith_depth += 1
+                pos += 1
+                continue
+            }
+            if c == ')' {
+                arith_depth -= 1
+                pos += 1
+                continue
+            }
+        }
+        if arith_depth == 0 && c == '<' && n - pos >= 2 && src[pos + 1] == '<' {
+            if n - pos >= 3 && src[pos + 2] == '<' {
+                pos += 3
+                continue
+            }
+            let strip_tabs = false
+            pos += 2
+            if pos < n && src[pos] == '-' {
+                strip_tabs = true
+                pos += 1
+            }
+            while pos < n && (src[pos] == ' ' || src[pos] == '\t') { pos += 1 }
+            let dstart = pos
+            while pos < n && !is_hd_word_stop(src[pos]) {
+                let dc = src[pos]
+                if dc == '\\' && pos + 1 < n {
+                    pos += 2
+                } else if dc == '\'' {
+                    pos += 1
+                    while pos < n && src[pos] != '\'' { pos += 1 }
+                    if pos < n { pos += 1 }
+                } else if dc == '"' {
+                    pos += 1
+                    while pos < n && src[pos] != '"' {
+                        if src[pos] == '\\' && pos + 1 < n { pos += 2 } else { pos += 1 }
+                    }
+                    if pos < n { pos += 1 }
+                } else {
+                    pos += 1
+                }
+            }
+            if pos > dstart {
+                let (delim, _) = osh.parse.strip_heredoc_delim(src[dstart..pos])
+                if !delim.is_empty() {
+                    pending.push(PendingHd { delim: move delim, strip_tabs })
+                }
+            }
+            continue
+        }
+        pos += 1
+    }
+    pending.len() > 0
+}
+
+priv fn is_stdin_cmd_complete(src: [u8]) -> bool {
+    if is_blank_or_comment(src) { return true }
+    if ends_with_line_cont(src) { return false }
+    if has_open_heredoc(src) { return false }
+    match try { osh.parse.parse_script(src)? } {
+        .Ok(_) => true,
+        .Err(_) => false,
     }
 }

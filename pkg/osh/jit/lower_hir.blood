@@ -10,6 +10,7 @@ pub struct InlineFuncDef {
 /// Analyzed OSR loop compilation plan binding shell variable names to flat `i64` slots.
 pub struct OsrPlan {
     pub var_names: Vec<osh.core.ByteStr>
+    pub str_vars: Vec<OsrStrVar>
     pub read_mask: u64
     pub write_mask: u64
     pub cond_write_mask: u64
@@ -19,22 +20,26 @@ pub struct OsrPlan {
 
 priv const MAX_INLINE_DEPTH: u32 = 4u32
 
-priv struct LowerCtx {
-    var_names: Vec<osh.core.ByteStr>
-    var_map: Map<osh.core.ByteStr, u16>
-    mir: MirFunc
-    header_bb: BlockId
-    exit_bb: BlockId
-    in_cond: bool
-    inline_depth: u32
-    active_funcs: Vec<osh.core.ByteStr>
-    inlined_funcs: Vec<osh.core.ByteStr>
-    arg_vregs: Vec<VReg>
-    in_callee: bool
-    callee_return_bb: Option<BlockId>
+pub struct LowerCtx {
+    pub var_names: Vec<osh.core.ByteStr>
+    pub var_map: Map<osh.core.ByteStr, u16>
+    pub str_vars: Vec<OsrStrVar>
+    pub str_var_map: Map<osh.core.ByteStr, u64>
+    pub str_known: Map<osh.core.ByteStr, bool>
+    pub mir: MirFunc
+    pub header_bb: BlockId
+    pub exit_bb: BlockId
+    pub in_cond: bool
+    pub inline_depth: u32
+    pub active_funcs: Vec<osh.core.ByteStr>
+    pub inlined_funcs: Vec<osh.core.ByteStr>
+    pub arg_vregs: Vec<VReg>
+    pub in_callee: bool
+    pub callee_return_bb: Option<BlockId>
 }
 
-priv fn intern_slot(mut ctx: LowerCtx, name: osh.core.ByteStr, is_write: bool) -> Option<u16> {
+pub fn intern_slot(mut ctx: LowerCtx, name: osh.core.ByteStr, is_write: bool) -> Option<u16> {
+    if ctx.str_var_map.contains(name) || ctx.str_known.contains(name) { return .None }
     let slot: u16 = match ctx.var_map.get_view(name) {
         .Some(existing) => existing.to_owned(),
         .None => {
@@ -88,6 +93,9 @@ pub fn analyze_while_loop_with_funcs(
     let ctx = LowerCtx {
         var_names: [],
         var_map: Map.new(),
+        str_vars: [],
+        str_var_map: Map.new(),
+        str_known: Map.new(),
         mir: move mir,
         header_bb,
         exit_bb,
@@ -99,6 +107,8 @@ pub fn analyze_while_loop_with_funcs(
         in_callee: false,
         callee_return_bb: .None,
     }
+
+    prescan_str_vars(u, body, mut ctx)
 
     let cond_vr_opt = lower_cond_stmt(u, cond, header_bb, mut ctx, funcs)?
     match cond_vr_opt {
@@ -131,6 +141,7 @@ pub fn analyze_while_loop_with_funcs(
     optimize_mir(mut ctx.mir)
     .Some(OsrPlan {
         var_names: move ctx.var_names,
+        str_vars: move ctx.str_vars,
         read_mask,
         write_mask,
         cond_write_mask,
@@ -392,7 +403,7 @@ priv fn lower_cond_stmt(
 
 /// Lowers a loop body statement. Returns `.Some(.Some(next_bb))` if control falls through,
 /// `.Some(.None)` if terminated by `break`/`continue`/`return`, or `.None` if ineligible.
-priv fn lower_body_stmt(
+pub fn lower_body_stmt(
     u: osh.hir.HirUnit,
     sid: osh.hir.StmtId,
     bb: BlockId,
@@ -420,9 +431,19 @@ priv fn lower_body_stmt(
         .Simple { assigns, words, redirs, .. } if redirs.len() == 0 => {
             if words.len() == 0 {
                 for a in assigns {
-                    let val_vr = lower_int_word(u, a.value, bb, mut ctx, funcs)?
-                    let slot = intern_slot(mut ctx, a.name, true)?
-                    ctx.mir.emit(bb, .StoreSlot { slot, src: val_vr })
+                    if ctx.str_known.contains(a.name) || ctx.str_var_map.contains(a.name) {
+                        if !lower_str_assign(u, a, bb, mut ctx) { return .None }
+                    } else {
+                        match lower_int_word(u, a.value, bb, mut ctx, funcs) {
+                            .Some(val_vr) => {
+                                let slot = intern_slot(mut ctx, a.name, true)?
+                                ctx.mir.emit(bb, .StoreSlot { slot, src: val_vr })
+                            },
+                            .None => {
+                                if !lower_str_assign(u, a, bb, mut ctx) { return .None }
+                            },
+                        }
+                    }
                 }
                 return .Some(.Some(bb))
             }
@@ -520,6 +541,9 @@ priv fn lower_body_stmt(
                 },
             }
             if any_fall { .Some(.Some(merge_bb)) } else { .Some(.None) }
+        },
+        .Case { subject, arms, redirs } if redirs.len() == 0 => {
+            lower_case_stmt(u, subject, arms, bb, mut ctx, funcs)
         },
         _ => .None,
     }

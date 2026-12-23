@@ -8,16 +8,8 @@ pub fn find_double_paren_end(src: [u8], start: u64, allow_semi: bool) -> Option<
     let pdepth: u32 = 0
     while pos < src.len {
         let ch = src[pos]
-        if ch == '\'' {
-            pos += 1
-            while pos < src.len && src[pos] != '\'' { pos += 1 }
-            if pos < src.len { pos += 1 }
-        } else if ch == '"' {
-            pos += 1
-            while pos < src.len && src[pos] != '"' {
-                if src[pos] == '\\' && pos + 1 < src.len { pos += 2 } else { pos += 1 }
-            }
-            if pos < src.len { pos += 1 }
+        if ch == '\'' || ch == '"' {
+            pos = find_closing_quote(src, pos, ch)
         } else if ch == '\\' && pos + 1 < src.len {
             pos += 2
         } else if ch == '(' {
@@ -101,16 +93,8 @@ priv fn split_arith_for_clauses(src: [u8], span: osh.core.Span) -> (Option<[u8]>
     let pdepth: u32 = 0
     while pos < src.len {
         let ch = src[pos]
-        if ch == '\'' {
-            pos += 1
-            while pos < src.len && src[pos] != '\'' { pos += 1 }
-            if pos < src.len { pos += 1 }
-        } else if ch == '"' {
-            pos += 1
-            while pos < src.len && src[pos] != '"' {
-                if src[pos] == '\\' && pos + 1 < src.len { pos += 2 } else { pos += 1 }
-            }
-            if pos < src.len { pos += 1 }
+        if ch == '\'' || ch == '"' {
+            pos = find_closing_quote(src, pos, ch)
         } else if ch == '\\' && pos + 1 < src.len {
             pos += 2
         } else if ch == '(' {
@@ -173,15 +157,20 @@ pub fn parse_arith_for(mut p: Parser, mut u: osh.hir.HirUnit, kw: Token, depth: 
         let _ = advance(mut p)
     }
     skip_newlines(mut p)
-    if !peek_word_eq(p, "do") {
-        fail parse_err(peek_tok(p).span, "expected 'do' in arithmetic for loop")
+    let body = if peek_word_eq(p, "{") {
+        parse_brace_group(mut p, mut u, depth)?
+    } else {
+        if !peek_word_eq(p, "do") {
+            fail parse_err(peek_tok(p).span, "expected 'do' in arithmetic for loop")
+        }
+        let _ = advance(mut p)
+        let b = parse_list_until(mut p, mut u, .Some("done"), depth)?
+        if !peek_word_eq(p, "done") {
+            fail parse_err(kw.span, "expected 'done' to close arithmetic for loop")
+        }
+        let _ = advance(mut p)
+        b
     }
-    let _ = advance(mut p)
-    let body = parse_list_until(mut p, mut u, .Some("done"), depth)?
-    if !peek_word_eq(p, "done") {
-        fail parse_err(kw.span, "expected 'done' to close arithmetic for loop")
-    }
-    let _ = advance(mut p)
     let redirs = parse_trailing_redirs(mut p, mut u, depth)?
     u.push_stmt(.ArithFor { init, cond, step, body, redirs: move redirs })
 }
@@ -276,31 +265,59 @@ priv fn is_cond_end_token(p: Parser) -> bool {
     k is .Eof || k is .AndIf || k is .OrIf || k is .RParen || k is .Newline || peek_word_eq(p, "]]")
 }
 
-priv fn parse_cond_regex_rhs(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.WordId fails { ParseError } {
+priv fn is_extglob_prefix(b: u8) -> bool {
+    b == '?' || b == '*' || b == '+' || b == '@' || b == '!'
+}
+
+priv fn find_closing_quote(src: [u8], pos: u64, q: u8) -> u64 {
+    let p = pos + 1
+    while p < src.len && src[p] != q {
+        if q == '"' && src[p] == '\\' && p + 1 < src.len { p += 2 } else { p += 1 }
+    }
+    if p < src.len { p + 1 } else { p }
+}
+
+priv fn scan_cond_rhs_depth(src: [u8], start: u64, end: u64, is_regex: bool, mut pdepth: u32, mut bdepth: u32) {
+    let pos = start
+    while pos < end && pos < src.len {
+        let ch = src[pos]
+        if ch == '\\' && pos + 1 < end { pos += 2 }
+        else if ch == '$' && pos + 1 < end && src[pos + 1] == '\'' { skip_ansi_c_quoted(src, mut pos) }
+        else if ch == '\'' || ch == '"' { pos = find_closing_quote(src, pos, ch) }
+        else if bdepth > 0 { if ch == ']' { bdepth = 0 }; pos += 1 }
+        else if ch == '[' { bdepth = 1; pos += 1 }
+        else if ch == '(' {
+            if is_regex || pdepth > 0 || (pos > 0 && is_extglob_prefix(src[pos - 1])) { pdepth += 1 }
+            pos += 1
+        } else if ch == ')' && pdepth > 0 { pdepth -= 1; pos += 1 }
+        else { pos += 1 }
+    }
+}
+
+priv fn parse_cond_rhs(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32, is_regex: bool) -> osh.hir.WordId fails { ParseError } {
     if is_cond_end_token(p) {
-        fail parse_err(peek_tok(p).span, "expected pattern after '=~'")
+        fail parse_err(peek_tok(p).span, if is_regex { "expected pattern after '=~'" } else { "expected right-hand operand in conditional expression" })
     }
     let first = advance(mut p)
     let start = first.span.start.to_u64()
     let end = first.span.end.to_u64()
     let pdepth: u32 = 0
-    for i in start..end {
-        if i < p.src.len {
-            if p.src[i] == '(' { pdepth += 1 }
-            else if p.src[i] == ')' && pdepth > 0 { pdepth -= 1 }
-        }
-    }
+    let bdepth: u32 = 0
+    scan_cond_rhs_depth(p.src, start, end, is_regex, mut pdepth, mut bdepth)
     loop {
         let k = peek_kind(p)
         let stop = k is .Eof || k is .AndIf || k is .OrIf || k is .Newline || peek_word_eq(p, "]]") ||
-            (k is .RParen && pdepth == 0)
-        if stop || peek_tok(p).span.start.to_u64() != end {
-            break
+            (k is .RParen && pdepth == 0 && bdepth == 0) || peek_tok(p).span.start.to_u64() != end
+        if stop { break }
+        if !is_regex && pdepth == 0 && bdepth == 0 {
+            let ext_open = k is .LParen && end > start && is_extglob_prefix(p.src[end - 1])
+            if k is .Pipe || (k is .LParen && !ext_open) { break }
         }
         let nxt = advance(mut p)
-        if nxt.kind is .LParen { pdepth += 1 }
-        else if nxt.kind is .RParen && pdepth > 0 { pdepth -= 1 }
-        end = nxt.span.end.to_u64()
+        let nstart = nxt.span.start.to_u64()
+        let nend = nxt.span.end.to_u64()
+        scan_cond_rhs_depth(p.src, nstart, nend, is_regex, mut pdepth, mut bdepth)
+        end = nend
     }
     let raw = if start <= end && end <= p.src.len { p.src[start..end] } else { first.text.as_slice() }
     parse_word(mut u, raw, first.span, depth)?
@@ -335,8 +352,9 @@ priv fn parse_cond_primary(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) ->
     if is_cond_bin_token(p) {
         let op_tok = advance(mut p)
         let is_regex = op_tok.kind is .Word && op_tok.text.eq_str("=~")
-        let rhs = if is_regex {
-            parse_cond_regex_rhs(mut p, mut u, depth)?
+        let is_pat = op_tok.kind is .Word && (op_tok.text.eq_str("=") || op_tok.text.eq_str("==") || op_tok.text.eq_str("!="))
+        let rhs = if is_regex || is_pat {
+            parse_cond_rhs(mut p, mut u, depth, is_regex)?
         } else {
             if !(peek_kind(p) is .Word) {
                 fail parse_err(peek_tok(p).span, "expected right-hand operand in conditional expression")
@@ -390,6 +408,7 @@ pub fn find_top_level_byte(s: [u8], start: u64, target: u8) -> Option<u64> {
             return .Some(pos)
         } else if ch == '\\' && pos + 1 < s.len {
             pos += 2
+        } else if ch == '$' && pos + 1 < s.len && s[pos + 1] == '\'' { skip_ansi_c_quoted(s, mut pos)
         } else if ch == '\'' {
             pos += 1
             while pos < s.len && s[pos] != '\'' { pos += 1 }
