@@ -1098,6 +1098,105 @@ int32_t osh_sys_pty_setup_ctty(int32_t slave_fd) {
     return EINTR;
 }
 
+int32_t osh_sys_zpty_spawn(
+    const uint8_t *argv_nul, uint64_t argv_len,
+    int32_t *out_master, int32_t *out_pid
+) {
+    if (out_master == NULL || out_pid == NULL) return EINVAL;
+    *out_master = -1;
+    *out_pid = -1;
+    char **argv = NULL;
+    int err = parse_nul_list(argv_nul, argv_len, &argv);
+    if (err != 0) return err;
+    if (argv[0] == NULL || argv[0][0] == '\0') {
+        free(argv);
+        return EINVAL;
+    }
+
+    int32_t master = -1;
+    int32_t slave = -1;
+    err = osh_sys_pty_open(&master, &slave);
+    if (err != 0) {
+        free(argv);
+        return err;
+    }
+
+    int32_t erp_r = -1;
+    int32_t erp_w = -1;
+    err = osh_sys_pipe(1, &erp_r, &erp_w);
+    if (err != 0) {
+        close(slave);
+        close(master);
+        free(argv);
+        return err;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        err = errno;
+        close(erp_r);
+        close(erp_w);
+        close(slave);
+        close(master);
+        free(argv);
+        return err;
+    }
+    if (pid == 0) {
+        close(erp_r);
+        close(master);
+        int32_t c_err = osh_sys_pty_setup_ctty(slave);
+        if (c_err == 0) {
+            if (dup2(slave, STDIN_FILENO) < 0 ||
+                dup2(slave, STDOUT_FILENO) < 0 ||
+                dup2(slave, STDERR_FILENO) < 0) {
+                c_err = errno;
+            }
+        }
+        if (slave > STDERR_FILENO) {
+            close(slave);
+        } else {
+            (void)fcntl(slave, F_SETFD, 0);
+        }
+        if (c_err == 0) {
+            (void)osh_sys_sig_reset_child();
+            execvp(argv[0], argv);
+            c_err = errno;
+        }
+        ssize_t wr = write(erp_w, &c_err, sizeof(c_err));
+        (void)wr;
+        _exit(127);
+    }
+
+    free(argv);
+    close(slave);
+    close(erp_w);
+
+    int32_t child_err = 0;
+    uint8_t *dst = (uint8_t *)&child_err;
+    size_t got = 0;
+    while (got < sizeof(child_err)) {
+        ssize_t n = read(erp_r, dst + got, sizeof(child_err) - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(erp_r);
+
+    if (got == sizeof(child_err) && child_err != 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        close(master);
+        return child_err;
+    }
+
+    *out_master = master;
+    *out_pid = (int32_t)pid;
+    return 0;
+}
+
 /* Polls multiple descriptors encoded as packed 32-bit little-endian integers in
  * `fds_le` (length = fd_count * 4). Writes per-fd readiness bitmask into
  * `out_ready` (1 = POLLIN, 2 = POLLHUP, 4 = POLLERR/POLLNVAL). */

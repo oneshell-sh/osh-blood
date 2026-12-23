@@ -1,0 +1,75 @@
+namespace osh.sys
+
+priv fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if hay.len < needle.len { return false }
+    let limit = hay.len - needle.len + 1u64
+    for i in 0..limit {
+        if hay[i..i + needle.len] == needle { return true }
+    }
+    false
+}
+
+priv fn read_pty_until(fd: i32, needle: [u8]) -> osh.core.ByteStr needs { FdIo, ZselectOps } fails { SysError } {
+    let out = osh.core.ByteStr.empty()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(256)
+    let fds: Vec<i32> = [fd]
+    let evs: Vec<u8> = [ZSELECT_READ]
+    for _ in 0..40 {
+        let r = ZselectOps.poll_rwe(fds, evs, 200)?
+        if r.ready_count == 0u64 { break }
+        if (r.revents[0] & ZSELECT_READ) == 0u8 { break }
+        let n = FdIo.read(fd, mut chunk.slice_mut(0, 256))?
+        if n == 0u64 { break }
+        out.push_slice(chunk.view_of()[0..n])
+        if contains_bytes(out.as_slice(), needle) { break }
+    }
+    out
+}
+
+test "ZptySpawnOps.Null and Live spawn PTY child exchange I/O and report exec error" {
+    provide { ZptySpawnOps.Null } {
+        let argv: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("/bin/true")]
+        let s = ZptySpawnOps.spawn(argv)?
+        assert s.master_fd == 3
+        assert s.pid == 4242
+    }
+    provide { OshSysRaw, FdIo.Live, ZselectOps.Live, JobWaitOps.Live, ZptySpawnOps.Live } {
+        let argv: Vec<osh.core.ByteStr> = [
+            osh.core.ByteStr.from_str("/bin/sh"),
+            osh.core.ByteStr.from_str("-c"),
+            osh.core.ByteStr.from_str("printf 'pty:%s\\n' \"$$1\" && read line && printf 'echo:%s\\n' \"$$line\""),
+            osh.core.ByteStr.from_str("_"),
+            osh.core.ByteStr.from_str("ok"),
+        ]
+        let child = ZptySpawnOps.spawn(argv)?
+        assert child.master_fd >= 0
+        assert child.pid > 0
+
+        let greet = read_pty_until(child.master_fd, "pty:ok")?
+        assert contains_bytes(greet.as_slice(), "pty:ok")
+
+        let reply_in: [u8] = "hello\n"
+        write_all(child.master_fd, reply_in)?
+        let echoed = read_pty_until(child.master_fd, "echo:hello")?
+        assert contains_bytes(echoed.as_slice(), "echo:hello")
+
+        let wr = JobWaitOps.waitpid_ex(child.pid, 0)?
+        assert wr.pid == child.pid
+        assert wr.status == .Exited(0)
+        FdIo.close(child.master_fd)?
+
+        // Missing executable returns ENOENT (2) without leaking a zombie or master fd.
+        let bad_argv: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("/no/such/osh_zpty_bin")]
+        let failed = false
+        let _ = try {
+            let _ = ZptySpawnOps.spawn(bad_argv)?
+            ()
+        } catch {
+            e => {
+                assert e.code == 2
+                failed = true
+            }
+        }
+        assert failed
+    }
+}
