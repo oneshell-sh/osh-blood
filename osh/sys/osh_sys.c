@@ -1854,6 +1854,22 @@ static void ensure_ctype_locale(void) {
     atomic_store_explicit(&g_ctype_locale_ready, 1, memory_order_release);
 }
 
+int32_t osh_sys_set_ctype_locale(const uint8_t *loc, uint64_t len) {
+    char buf[256];
+    if (len >= sizeof(buf)) return EINVAL;
+    if (len > 0) {
+        if (!loc) return EINVAL;
+        for (uint64_t i = 0; i < len; i++) {
+            if (loc[i] == 0) return EINVAL;
+        }
+        memcpy(buf, loc, (size_t)len);
+    }
+    buf[len] = '\0';
+    if (setlocale(LC_CTYPE, buf) == NULL) return EINVAL;
+    atomic_store_explicit(&g_ctype_locale_ready, 1, memory_order_release);
+    return 0;
+}
+
 int32_t osh_sys_iswclass(uint32_t codepoint, uint32_t class_id) {
     if (codepoint > 0x10FFFFu) return 0;
     ensure_ctype_locale();

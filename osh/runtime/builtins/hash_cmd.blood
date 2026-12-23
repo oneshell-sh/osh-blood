@@ -1,0 +1,212 @@
+namespace osh.builtins
+
+priv fn push_hit_count(mut out: osh.core.ByteStr, hits: u64) {
+    let digits = osh.core.ByteStr.empty()
+    digits.push_u64(hits)
+    let pad = if digits.len() < 4u64 { 4u64 - digits.len() } else { 0u64 }
+    let pi: u64 = 0u64
+    while pi < pad { out.push_byte(' '); pi += 1u64 }
+    out.push_other(digits)
+    out.push_byte('\t')
+}
+
+/// POSIX / Bash / Zsh `hash [-lr] [-p pathname] [-dt] [name ...]`.
+pub fn builtin_hash(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let list_mode = false
+    let reset_mode = false
+    let delete_mode = false
+    let print_path = false
+    let path_override: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1; break }
+        let s = a.as_slice()
+        if s.len < 2 || s[0] != '-' { break }
+        let j: u64 = 1
+        while j < s.len {
+            let ch = s[j]
+            match ch {
+                'l' => list_mode = true,
+                'r' => reset_mode = true,
+                'd' => delete_mode = true,
+                't' => print_path = true,
+                'p' => {
+                    if j + 1 < s.len {
+                        path_override = .Some(osh.core.ByteStr.from_bytes(s[j + 1..s.len]))
+                        j = s.len
+                        break
+                    }
+                    idx += 1
+                    if idx >= args.len() {
+                        osh.sys.write_stderr("${meta_err_pfx(st)}hash: -p: option requires an argument\nhash: usage: hash [-lr] [-p pathname] [-dt] [name ...]\n")
+                        return 2u8
+                    }
+                    path_override = .Some(args[idx].clone())
+                    j = s.len
+                    break
+                },
+                _ => {
+                    let ch_bs = osh.core.ByteStr.empty()
+                    ch_bs.push_byte(ch)
+                    osh.sys.write_stderr("${meta_err_pfx(st)}hash: -${ch_bs.to_str_lossy()}: invalid option\nhash: usage: hash [-lr] [-p pathname] [-dt] [name ...]\n")
+                    return 2u8
+                },
+            }
+            j += 1
+        }
+        idx += 1
+    }
+    if delete_mode && st.core.options.dialect == .Zsh { return zsh_hash_named_dir(args, idx, mut st) }
+    if reset_mode {
+        st.session.cmd_hash = Map.new()
+        st.core.cmd_hash_hits = Map.new()
+    }
+    if idx >= args.len() {
+        if reset_mode { return 0u8 }
+        if print_path {
+            osh.sys.write_stderr("${meta_err_pfx(st)}hash: -t: option requires an argument\n")
+            return 2u8
+        }
+        if delete_mode {
+            osh.sys.write_stderr("${meta_err_pfx(st)}hash: -d: option requires an argument\n")
+            return 2u8
+        }
+        if st.session.cmd_hash.len() == 0 {
+            osh.sys.write_stdout("hash: hash table empty\n")
+            return 0u8
+        }
+        let keys: Vec<osh.core.ByteStr> = []
+        for k in st.session.cmd_hash.keys_view() { keys.push(k.clone()) }
+        if st.core.options.dialect == .Zsh { keys.sort() } else { osh.state.sort_keys_bash_order(mut keys, osh.state.FILENAME_HASH_BUCKETS) }
+        let out = osh.core.ByteStr.empty()
+        if !list_mode {
+            out.push_str("hits\tcommand\n")
+        }
+        for k in keys {
+            if st.session.cmd_hash.get_view(k) is .Some(v) {
+                if list_mode {
+                    out.push_str("builtin hash -p ")
+                    out.push_other(osh.core.posix_quote(v.as_slice()))
+                    out.push_byte(' ')
+                    out.push_other(k)
+                    out.push_byte('\n')
+                } else {
+                    let hits = match st.core.cmd_hash_hits.get_view(k) {
+                        .Some(h) => h.to_owned(),
+                        .None => 0u64,
+                    }
+                    push_hit_count(mut out, hits)
+                    out.push_other(v)
+                    out.push_byte('\n')
+                }
+            }
+        }
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        return 0u8
+    }
+    if !st.core.options.hashall {
+        osh.sys.write_stderr("${meta_err_pfx(st)}hash: hashing disabled\n")
+        return 1u8
+    }
+    if path_override is .Some(p) {
+        let p_has_slash = p.find_byte('/', 0).is_some()
+        if st.core.options.restricted {
+            if p_has_slash {
+                osh.sys.write_stderr("${meta_err_pfx(st)}hash: ${p.to_str_lossy()}: restricted\n")
+                return 1u8
+            }
+            let path_env = match st.core.scopes.get_str("PATH") {
+                .Some(v) => v,
+                .None => osh.core.ByteStr.empty(),
+            }
+            match resolve_exec_in_path(path_env.as_slice(), p.as_slice()) {
+                .Some(resolved) => {
+                    while idx < args.len() {
+                        st.session.cmd_hash.insert(args[idx].clone(), resolved.clone())
+                        st.core.cmd_hash_hits.insert(args[idx].clone(), 0u64)
+                        idx += 1
+                    }
+                    return 0u8
+                },
+                .None => {
+                    osh.sys.write_stderr("${meta_err_pfx(st)}hash: ${p.to_str_lossy()}: not found\n")
+                    return 1u8
+                },
+            }
+        }
+        let is_dir = try { osh.sys.FsOps.stat(p.as_slice()).is_dir()? } catch { _ => false }
+        if is_dir {
+            osh.sys.write_stderr("${meta_err_pfx(st)}hash: ${p.to_str_lossy()}: Is a directory\n")
+            return 1u8
+        }
+        while idx < args.len() {
+            st.session.cmd_hash.insert(args[idx].clone(), p.clone())
+            st.core.cmd_hash_hits.insert(args[idx].clone(), 0u64)
+            idx += 1
+        }
+        return 0u8
+    }
+    if delete_mode {
+        let rc: u8 = 0u8
+        while idx < args.len() {
+            let name = args[idx]
+            let _ = st.core.cmd_hash_hits.remove(name.clone())
+            if st.session.cmd_hash.remove(name).is_none() {
+                osh.sys.write_stderr("${meta_err_pfx(st)}hash: ${name.to_str_lossy()}: not found\n")
+                rc = 1u8
+            }
+            idx += 1
+        }
+        return rc
+    }
+    if print_path {
+        let multi = args.len() - idx > 1u64
+        let rc: u8 = 0u8
+        while idx < args.len() {
+            let name = args[idx]
+            match st.session.cmd_hash.get_view(name) {
+                .Some(p) => {
+                    let out = osh.core.ByteStr.empty()
+                    if list_mode {
+                        out.push_str("builtin hash -p ")
+                        out.push_other(osh.core.posix_quote(p.as_slice()))
+                        out.push_byte(' ')
+                        out.push_other(name)
+                        out.push_byte('\n')
+                    } else {
+                        if multi {
+                            out.push_other(name)
+                            out.push_byte('\t')
+                        }
+                        out.push_other(p)
+                        out.push_byte('\n')
+                    }
+                    let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+                },
+                .None => {
+                    osh.sys.write_stderr("${meta_err_pfx(st)}hash: ${name.to_str_lossy()}: not found\n")
+                    rc = 1u8
+                },
+            }
+            idx += 1
+        }
+        return rc
+    }
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let name = args[idx]
+        if st.core.options.restricted && name.find_byte('/', 0).is_some() {
+            osh.sys.write_stderr("${meta_err_pfx(st)}hash: ${name.to_str_lossy()}: restricted\n")
+            rc = 1u8
+        } else if name.find_byte('/', 0).is_none() {
+            let path_env = st.core.scopes.get_str("PATH") ?? osh.core.ByteStr.empty()
+            if resolve_exec_in_path(path_env.as_slice(), name.as_slice()).is_none() {
+                osh.sys.write_stderr("${meta_err_pfx(st)}hash: ${name.to_str_lossy()}: not found\n")
+                rc = 1u8
+            }
+        }
+        idx += 1
+    }
+    rc
+}

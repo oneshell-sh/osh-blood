@@ -177,6 +177,151 @@ pub fn rewrite_zsh_arith_diag(msg: str) -> Option<str> {
     .None
 }
 
+/// Clones a Zsh option map (`zsh_opts`) for `sticky_func_opts` save/restore.
+pub fn clone_zsh_opts_map(src: Map<osh.core.ByteStr, bool>) -> Map<osh.core.ByteStr, bool> {
+    let out: Map<osh.core.ByteStr, bool> = Map.new()
+    for k in src.keys_view() {
+        if src.get_view(k) is .Some(v) { out.insert(k.clone(), v.to_owned()) }
+    }
+    move out
+}
+
+/// Writes Zsh `match`, `mbegin`, `mend` indexed arrays from `zsh_glob_match_ext_captures`.
+pub fn store_zsh_match_caps(
+    mut st: osh.state.ShellState,
+    caps: Vec<(osh.core.ByteStr, u64, u64)>,
+) {
+    let m_vals: Vec<osh.core.ByteStr> = []
+    let mb_vals: Vec<osh.core.ByteStr> = []
+    let me_vals: Vec<osh.core.ByteStr> = []
+    for (cbytes, mb, me) in caps {
+        m_vals.push(cbytes.clone())
+        let mbb = osh.core.ByteStr.empty()
+        mbb.push_u64(mb)
+        mb_vals.push(move mbb)
+        let meb = osh.core.ByteStr.empty()
+        meb.push_u64(me)
+        me_vals.push(move meb)
+    }
+    let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("match"), m_vals, false, false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("mbegin"), mb_vals, false, false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("mend"), me_vals, false, false)? } catch { _ => () }
+}
+
+priv fn find_sub_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0u64 { return .Some(from) }
+    if from + needle.len > hay.len { return .None }
+    let lim = hay.len - needle.len + 1u64
+    for i in from..lim {
+        if osh.core.bytes_eq(hay[i..i + needle.len], needle) { return .Some(i) }
+    }
+    .None
+}
+
+/// Populates Zsh `MATCH`/`MBEGIN`/`MEND`/`match`/`mbegin`/`mend` after `[[ s =~ re ]]`.
+pub fn store_zsh_regex_match(
+    mut st: osh.state.ShellState,
+    subj: [u8],
+    groups: Vec<osh.core.ByteStr>,
+) {
+    if groups.len() == 0u64 { return }
+    let g0 = groups[0]
+    let full_start = find_sub_bytes(subj, g0.as_slice(), 0u64) ?? 0u64
+    let full_end = full_start + g0.len()
+    let mbs = osh.core.ByteStr.empty()
+    mbs.push_u64(full_start + 1u64)
+    let mes = osh.core.ByteStr.empty()
+    mes.push_u64(full_end)
+    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("MATCH"), g0.clone(), false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("MBEGIN"), move mbs, false)? } catch { _ => () }
+    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("MEND"), move mes, false)? } catch { _ => () }
+    let caps: Vec<(osh.core.ByteStr, u64, u64)> = []
+    let cur = full_start
+    for i in 1u64..groups.len() {
+        let gi = groups[i]
+        match find_sub_bytes(subj, gi.as_slice(), cur) {
+            .Some(pos) => {
+                caps.push((gi.clone(), pos + 1u64, pos + gi.len()))
+                cur = pos + gi.len()
+            },
+            .None => caps.push((gi.clone(), 0u64, 0u64)),
+        }
+    }
+    store_zsh_match_caps(mut st, caps)
+}
+
+/// Evaluates Zsh `[[ -v ... ]]` covering positional params, arrays, ranges, `(i)`/`(I)`, and assocs.
+pub fn eval_zsh_cond_v(arg: [u8], mut st: osh.state.ShellState) -> bool {
+    if arg.len == 0u64 { return false }
+    if arg.len == 1u64 && arg[0] == '0' { return true }
+    let all_digits = true
+    for i in 0u64..arg.len {
+        if arg[i] < '0' || arg[i] > '9' { all_digits = false; break }
+    }
+    if all_digits {
+        let n = (try { std.num.parse_u64(std.text.from_utf8_lossy(arg))? }).ok() ?? 0u64
+        return n >= 1u64 && n <= st.core.scopes.current_pos_params().len()
+    }
+    let lb: u64 = 0u64
+    let found_lb = false
+    for i in 0u64..arg.len {
+        if arg[i] == '[' { lb = i; found_lb = true; break }
+    }
+    if !found_lb {
+        return st.core.scopes.lookup_cell(osh.core.ByteStr.from_bytes(arg)).is_some()
+    }
+    if lb == 0u64 || arg[arg.len - 1u64] != ']' { return false }
+    let sub = arg[lb + 1u64..arg.len - 1u64]
+    // Reject chained subscripts like arr[2][1] or trailing junk like arr[3]extra.
+    for i in 0u64..sub.len {
+        if sub[i] == '[' || sub[i] == ']' { return false }
+    }
+    let name = osh.core.ByteStr.from_bytes(arg[0u64..lb])
+    let (found, is_assoc, is_indexed) = match st.core.scopes.lookup_cell(name) {
+        .Some(c) => (true, c.attrs.assoc, c.attrs.indexed),
+        .None => (false, false, false),
+    }
+    if !found { return false }
+    if is_assoc {
+        if sub.len >= 3u64 && sub[0] == '(' && (sub[1] == 'i' || sub[1] == 'I') && sub[2] == ')' {
+            let pat = sub[3u64..sub.len]
+            let gpat = osh.pattern.compile_masked(pat, [])
+            for k in st.core.scopes.array_keys(name) {
+                if osh.pattern.glob_match(gpat, k.as_slice()) { return true }
+            }
+            return false
+        }
+        return st.core.scopes.get_assoc_elem(name, osh.core.ByteStr.from_bytes(sub)).is_some()
+    }
+    if is_indexed {
+        let len: i64 = 0i64
+        for k in st.core.scopes.array_keys(name) {
+            if parse_fast_decimal_i64(k.as_slice()) is .Some(kv) && kv + 1i64 > len { len = kv + 1i64 }
+        }
+        if len == 0i64 { return false }
+        if sub.len >= 3u64 && sub[0] == '(' && (sub[1] == 'i' || sub[1] == 'I') && sub[2] == ')' {
+            let pat = sub[3u64..sub.len]
+            let gpat = osh.pattern.compile_masked(pat, [])
+            for i in 0i64..len {
+                if st.core.scopes.get_indexed_elem(name, i) is .Some(v) && osh.pattern.glob_match(gpat, v.as_slice()) { return true }
+            }
+            return false
+        }
+        let comma: i64 = -1i64
+        for i in 0u64..sub.len { if sub[i] == ',' { comma = i.to_i64(); break } }
+        let idx_s = if comma >= 0i64 { sub[0u64..comma.to_u64()] } else { sub }
+        let raw = parse_fast_decimal_i64(idx_s) ?? {
+            let tmp = osh.hir.HirUnit.new()
+            let aid = (try { osh.parse.parse_arith_expr_strict(mut tmp, idx_s, osh.core.Span.zero())? }).ok() ?? return false
+            (try { eval_arith(tmp, aid, mut st)? }).ok() ?? return false
+        }
+        if raw == 0i64 { return false }
+        let zi = if raw < 0i64 { len + raw } else { raw - 1i64 }
+        return zi >= 0i64 && zi < len
+    }
+    false
+}
+
 /// Handles Zsh `name[sub]=val` / `name[sub]+=val` special rules:
 /// - assoc slice (`*`, `@`, `,`, `(I)`, `(i)`, `(R)`) -> error rc 1 (`A06assign #60`)
 /// - numeric (integer/float) var slice `+=` -> error rc 1 (`A06assign #61/#62`)
@@ -239,7 +384,7 @@ pub fn try_zsh_subscript_assign_special(
             }
             return .Some(true)
         }
-        if is_append || sub.contains_byte(',') {
+        if is_append || sub.contains_byte(',') || !is_num {
             return .Some(try_apply_zsh_scalar_sub_assign(name, sub, val, is_append, mut st))
         }
     }
