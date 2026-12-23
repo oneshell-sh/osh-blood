@@ -1,0 +1,143 @@
+namespace osh.parse
+
+/// Maximum statement and conditional nesting depth accepted by the parser.
+pub const MAX_PARSE_DEPTH: u32 = 512
+
+/// Returns true if `src[pos..]` starts a redirection operator (`<`, `>`, `&>`, `&>>`).
+pub fn is_redir_op_at(src: [u8], pos: u64) -> bool {
+    if pos >= src.len { return false }
+    let c = src[pos]
+    if c == '<' || c == '>' { return true }
+    c == '&' && pos + 1 < src.len && src[pos + 1] == '>'
+}
+
+/// Returns true if `raw` is an unquoted `{ident}` or `{ident[sub]}` varname redirect prefix.
+pub fn is_valid_var_redir_name(raw: [u8]) -> bool {
+    if raw.len < 3 || raw[0] != '{' || raw[raw.len - 1] != '}' { return false }
+    let inner = raw[1..raw.len - 1]
+    if inner.len == 0 || !osh.core.is_name_start(inner[0]) { return false }
+    let i: u64 = 1
+    while i < inner.len && osh.core.is_name_cont(inner[i]) { i += 1 }
+    if i == inner.len { return true }
+    if inner[i] != '[' || inner[inner.len - 1] != ']' || inner.len - 1 <= i + 1 { return false }
+    let bdepth: u32 = 1
+    let j = i + 1
+    while j < inner.len {
+        let ch = inner[j]
+        if ch == '\'' || ch == '"' || ch == '\\' || ch == '\n' || ch == '\r' { return false }
+        if ch == '[' { bdepth += 1 }
+        else if ch == ']' {
+            bdepth -= 1
+            if bdepth == 0 { return j == inner.len - 1 }
+        }
+        j += 1
+    }
+    false
+}
+
+/// Returns true when the next token terminates a standalone `!` pipeline.
+pub fn is_empty_pipeline_end(p: Parser) -> bool {
+    let k = peek_kind(p)
+    k is .Newline || k is .Semi || k is .Amp || k is .AndIf || k is .OrIf || is_stop_word(p, .None)
+}
+
+/// Appends `2>&1` to a `|&` pipeline stage's redirections (wrapping in a brace group if needed).
+pub fn append_pipe_and_redir(mut u: osh.hir.HirUnit, stage: osh.hir.StmtId) -> osh.hir.StmtId {
+    let one = u.push_word(osh.hir.WordExpr.literal(osh.core.ByteStr.from_str("1")))
+    let r21 = u.push_redir(osh.hir.Redir { fd: .Some(2), op: .DupOut, target: one, var_name: .None })
+    let s = osh.hir.clone_stmt(u.stmts[stage.idx()])
+    match s {
+        .Simple { assigns, words, redirs, line } => {
+            redirs.push(r21)
+            u.stmts[stage.idx()] = .Simple { assigns, words, redirs, line }
+            stage
+        },
+        .Subshell { body, redirs } => {
+            redirs.push(r21)
+            u.stmts[stage.idx()] = .Subshell { body, redirs }
+            stage
+        },
+        .BraceGroup { body, redirs } => {
+            redirs.push(r21)
+            u.stmts[stage.idx()] = .BraceGroup { body, redirs }
+            stage
+        },
+        .If { branches, else_body, redirs } => {
+            redirs.push(r21)
+            u.stmts[stage.idx()] = .If { branches, else_body, redirs }
+            stage
+        },
+        .While { cond, body, is_until, redirs } => {
+            redirs.push(r21)
+            u.stmts[stage.idx()] = .While { cond, body, is_until, redirs }
+            stage
+        },
+        .For { var, words, body, redirs } => {
+            redirs.push(r21)
+            u.stmts[stage.idx()] = .For { var, words, body, redirs }
+            stage
+        },
+        .Case { subject, arms, redirs } => {
+            redirs.push(r21)
+            u.stmts[stage.idx()] = .Case { subject, arms, redirs }
+            stage
+        },
+        .ArithCmd { expr, redirs, line } => {
+            redirs.push(r21)
+            u.stmts[stage.idx()] = .ArithCmd { expr, redirs, line }
+            stage
+        },
+        .CondCmd { expr, redirs } => {
+            redirs.push(r21)
+            u.stmts[stage.idx()] = .CondCmd { expr, redirs }
+            stage
+        },
+        .ArithFor { init, cond, step, body, redirs } => {
+            redirs.push(r21)
+            u.stmts[stage.idx()] = .ArithFor { init, cond, step, body, redirs }
+            stage
+        },
+        .Select { var, words, body, redirs } => {
+            redirs.push(r21)
+            u.stmts[stage.idx()] = .Select { var, words, body, redirs }
+            stage
+        },
+        .Coproc { name, body, redirs } => {
+            redirs.push(r21)
+            u.stmts[stage.idx()] = .Coproc { name, body, redirs }
+            stage
+        },
+        _ => u.push_stmt(.BraceGroup { body: stage, redirs: [r21] }),
+    }
+}
+
+/// Returns true if token at `idx` begins a compound command (`{`, `(`, `((`, `[[`, `if`, ...).
+pub fn is_compound_start(p: Parser, idx: u64) -> bool {
+    if idx >= p.tokens.len() { return false }
+    let t = p.tokens[idx]
+    if t.kind is .LParen { return true }
+    if !(t.kind is .Word) { return false }
+    let s = t.text.as_slice()
+    osh.core.bytes_eq(s, "{") ||
+    osh.core.bytes_eq(s, "[[") ||
+    osh.core.bytes_eq(s, "if") ||
+    osh.core.bytes_eq(s, "while") ||
+    osh.core.bytes_eq(s, "until") ||
+    osh.core.bytes_eq(s, "for") ||
+    osh.core.bytes_eq(s, "case") ||
+    osh.core.bytes_eq(s, "select")
+}
+
+/// Parses `coproc [NAME] command [redirs]`.
+pub fn parse_coproc(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let _ = advance(mut p) // `coproc`
+    let name = osh.core.ByteStr.from_str("COPROC")
+    let t = peek_tok(p)
+    if t.kind is .Word && osh.core.is_valid_name(t.text.as_slice()) && is_compound_start(p, p.pos + 1) {
+        let name_tok = advance(mut p)
+        name = move name_tok.text
+    }
+    let body = parse_command(mut p, mut u, depth)?
+    let redirs = parse_trailing_redirs(mut p, mut u, depth)?
+    u.push_stmt(.Coproc { name: move name, body, redirs: move redirs })
+}

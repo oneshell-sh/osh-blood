@@ -1,0 +1,145 @@
+namespace osh.vm
+
+priv fn w14_exp_state() -> osh.state.ShellState {
+    let st = osh.state.ShellState.new(
+        .Bash,
+        osh.core.ByteStr.from_str("./w14.sh"),
+        4242,
+        osh.core.ByteStr.from_str("/tmp"),
+    )
+    st.core.options.braceexpand = true
+    st
+}
+
+priv fn w14_expand_fields(src: [u8], mut st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let u = match try { osh.parse.parse_script(src)? } {
+        .Ok(unit) => unit,
+        .Err(_) => return .None,
+    }
+    let .Simple { words, .. } = u.stmts[u.root.idx()] else { return .None }
+    if words.len() < 2u64 { return .None }
+    expand_word_to_fields(u, words[1], mut st)
+}
+
+test "w14 non-ws IFS splitting preserves empty fields across field breaks" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = w14_exp_state()
+        let _ = eval_script(mut st, r#"arr=("'a'" "'b'" "'c'"); IFS="'""#)
+        let .Some(fs) = w14_expand_fields(r#"cmd ${arr[@]}"#, mut st) else { assert false; return }
+        assert fs.len() == 8u64
+        assert fs[0].eq_str("")
+        assert fs[1].eq_str("a")
+        assert fs[2].eq_str("")
+        assert fs[3].eq_str("")
+        assert fs[4].eq_str("b")
+        assert fs[5].eq_str("")
+        assert fs[6].eq_str("")
+        assert fs[7].eq_str("c")
+
+        let _ = eval_script(mut st, r#"arr2=("a:" "b:" "c:"); IFS=":""#)
+        let .Some(fs2) = w14_expand_fields(r#"cmd ${arr2[@]}"#, mut st) else { assert false; return }
+        assert fs2.len() == 5u64
+        assert fs2[0].eq_str("a") && fs2[1].eq_str("") && fs2[2].eq_str("b") && fs2[3].eq_str("") && fs2[4].eq_str("c")
+    }
+}
+
+test "w14 empty positional UseAlt yields zero fields and IFS assign snapshots" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = w14_exp_state()
+        let _ = eval_script(mut st, r#"set --"#)
+        let .Some(fs0) = w14_expand_fields(r#"cmd "${@:+nonnull}""#, mut st) else { assert false; return }
+        assert fs0.len() == 0u64
+        let .Some(fs1) = w14_expand_fields(r#"cmd "${@:-}""#, mut st) else { assert false; return }
+        assert fs1.len() == 1u64 && fs1[0].eq_str("")
+
+        let _ = eval_script(mut st, r#"set -f -- a b c; unset -v IFS"#)
+        let .Some(fs2) = w14_expand_fields(r#"cmd ${*}${IFS=}${*}${IFS:=-}"${*}""#, mut st) else { assert false; return }
+        assert fs2.len() == 5u64
+        assert fs2[0].eq_str("a")
+        assert fs2[1].eq_str("b")
+        assert fs2[2].eq_str("ca")
+        assert fs2[3].eq_str("b")
+        assert fs2[4].eq_str("c-a-b-c")
+
+        let _ = eval_script(mut st, r#"set -f -- a 'b c' d; unset -v IFS"#)
+        let .Some(fs3) = w14_expand_fields(r#"cmd ${*}${IFS=}${*}${IFS:=-}"${*}""#, mut st) else { assert false; return }
+        assert fs3.len() == 6u64
+        assert fs3[0].eq_str("a")
+        assert fs3[1].eq_str("b")
+        assert fs3[2].eq_str("c")
+        assert fs3[3].eq_str("da")
+        assert fs3[4].eq_str("b c")
+        assert fs3[5].eq_str("d-a-b c-d")
+    }
+}
+
+test "w14 cond regex quoting, rematch clear, and glob backslash escape" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let escaped = escape_ere_masked(std.bytes.of_str("a.[x](y)").view_of(), [true, true, true, false, true, true, true, true])
+        assert escaped.eq_str(r#"a\.\[x\]\(y\)"#)
+        let cls_dot = escape_ere_masked(std.bytes.of_str("[.]").view_of(), [false, true, false])
+        assert cls_dot.eq_str("[.]")
+        let cls_rb = escape_ere_masked(std.bytes.of_str("[]]").view_of(), [false, true, false])
+        assert cls_rb.eq_str("[]]")
+        let cls_neg = escape_ere_masked(std.bytes.of_str("[^].]").view_of(), [false, false, false, true, false])
+        assert cls_neg.eq_str("[^].]")
+
+        let st = w14_exp_state()
+        let rc1 = eval_script(mut st, r#"VAR='[[:alpha:]]'; [[ a =~ "$VAR" ]]"#)
+        assert rc1 == 1u8
+        let rc2 = eval_script(mut st, r#"[[ a =~ $VAR ]]"#)
+        assert rc2 == 0u8
+        let rc3 = eval_script(mut st, r#"[[ jbig2dec-0.9-i586-001.tgz =~ ([^-]+)-([^-]+)-([^-]+)-0*([1-9][0-9]*)\.tgz ]]; r1=${BASH_REMATCH[1]}; [[ jbig2dec-0.9-i586-001.tgz =~ \([^-]+\)-\([^-]+\)-\([^-]+\)-0*\([1-9][0-9]*\)\.tgz ]]; r2=${BASH_REMATCH[1]}"#)
+        assert rc3 == 0u8
+        assert st.core.scopes.get_str("r1") is .Some(v) && v.eq_str("jbig2dec")
+        assert st.core.scopes.get_str("r2") is .Some(v) && v.is_empty()
+        let rc4 = eval_script(mut st, r#"match() { [[ $1 == $2 ]]; }; match $'? *x\1y\177z' $'??\\*\\x\\\1\\y\\\177\\z'"#)
+        assert rc4 == 0u8
+    }
+}
+
+test "w14 cond unary ext and integer error checking" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = w14_exp_state()
+        let rc1 = eval_script(mut st, r#"arr=(x y); [[ -v arr[1] ]]"#)
+        assert rc1 == 0u8
+        let rc2 = eval_script(mut st, r#"[[ -v arr[9] ]]"#)
+        assert rc2 == 1u8
+        let _ = eval_script(mut st, r#"declare -n nr=arr"#)
+        assert eval_cond_unary_ext("-R", std.bytes.of_str("nr").view_of(), mut st) is .Some(true)
+        assert eval_cond_unary_ext("-R", std.bytes.of_str("arr").view_of(), mut st) is .Some(false)
+        let rc4 = eval_script(mut st, r#"[[ -t X ]]"#)
+        assert rc4 == 2u8
+        let rc5 = eval_script(mut st, r#"[[ 7 -eq 4+ ]]"#)
+        assert rc5 == 1u8
+        let _ = eval_script(mut st, r#"set -f"#)
+        assert eval_cond_unary_ext("-o", std.bytes.of_str("noglob").view_of(), mut st) is .Some(true)
+    }
+}
+
+test "w14 nocasematch replace, assign default attrs, unassignable param, and prompt P" {
+    provide { osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.jit.JitRuntime.Disabled } {
+        let st = w14_exp_state()
+        let rc = eval_script(mut st, r#"shopt -s nocasematch; s=abcd; r1=${s//A/z}; r2=${s//BC/x}; r3=${s//[BC]/x}; r4=${s//[bC]/x}"#)
+        assert rc == 0u8
+        assert st.core.scopes.get_str("r1") is .Some(v) && v.eq_str("zbcd")
+        assert st.core.scopes.get_str("r2") is .Some(v) && v.eq_str("axd")
+        assert st.core.scopes.get_str("r3") is .Some(v) && v.eq_str("axxd")
+        assert st.core.scopes.get_str("r4") is .Some(v) && v.eq_str("axxd")
+
+        let rc2 = eval_script(mut st, r#"declare -i ai; oi=${ai:=4+3}; declare -u au; au=; ou=${au:=foo}"#)
+        assert rc2 == 0u8
+        assert st.core.scopes.get_str("oi") is .Some(v) && v.eq_str("7")
+        assert st.core.scopes.get_str("ou") is .Some(v) && v.eq_str("FOO")
+
+        let rc3 = eval_script(mut st, r#"x=${6=arg6}"#)
+        assert rc3 != 0u8
+
+        st.core.arg0 = osh.core.ByteStr.from_str("/bin/bash")
+        st.session.logical_cwd = osh.core.ByteStr.from_str("/tmp")
+        let _ = eval_script(mut st, r#"HOST=host; SHELL_LEVEL=2; HOME=/tmp; NPS1='\[\]${HOST}($SHELL_LEVEL)[\v]\$ '; p1=${NPS1@P}; NPS2='\[\]\W\$\040'; p2=${NPS2@P}; NPS3='\[\001\][\j]\w\$\040'; p3=${NPS3@P}"#)
+        assert st.core.scopes.get_str("p1") is .Some(v) && v.eq_str("host(2)[5.3]$ ")
+        assert st.core.scopes.get_str("p2") is .Some(v) && v.eq_str("~$ ")
+        assert st.core.scopes.get_str("p3") is .Some(v) && v.eq_str("\x01\x01\x02[0]~$ ")
+    }
+}

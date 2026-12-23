@@ -1,0 +1,192 @@
+namespace osh.vm
+
+/// Evaluates `[[ expr ]]` conditional command.
+pub fn exec_cond_cmd(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let .CondCmd { expr, .. } = u.stmts[sid.idx()] else { return .None }
+    match eval_cond_expr(u, expr, mut st) {
+        .Some(ok) => st.core.last_status = if ok { 0u8 } else { 1u8 },
+        .None => st.core.last_status = 2u8,
+    }
+    .None
+}
+
+priv fn eval_cond_expr(
+    u: osh.hir.HirUnit,
+    cid: osh.hir.CondId,
+    mut st: osh.state.ShellState,
+) -> Option<bool> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    match u.conds[cid.idx()] {
+        .Word(wid) => {
+            let v = expand_word_scalar(u, wid, mut st)?
+            .Some(!v.is_empty())
+        },
+        .Not(inner) => {
+            let b = eval_cond_expr(u, inner, mut st)?
+            .Some(!b)
+        },
+        .And { lhs, rhs } => {
+            let l = eval_cond_expr(u, lhs, mut st)?
+            if !l { return .Some(false) }
+            eval_cond_expr(u, rhs, mut st)
+        },
+        .Or { lhs, rhs } => {
+            let l = eval_cond_expr(u, lhs, mut st)?
+            if l { return .Some(true) }
+            eval_cond_expr(u, rhs, mut st)
+        },
+        .Unary { op, arg } => {
+            let val = expand_word_scalar(u, arg, mut st)?
+            eval_cond_unary(op.as_slice(), val.as_slice(), mut st)
+        },
+        .Binary { op, lhs, rhs } => {
+            let lv = expand_word_scalar(u, lhs, mut st)?
+            let os = op.to_str_lossy()
+            if os == "=" || os == "==" || os == "!=" {
+                let (pv, pq) = expand_cond_glob_masked(u, rhs, mut st)?
+                let matched = osh.pattern.extglob_match(pv.as_slice(), pq.view_of(), lv.as_slice(), st.core.shopt.nocasematch)
+                return .Some(if os == "!=" { !matched } else { matched })
+            }
+            if os == "=~" {
+                let (rv, rq) = expand_word_masked(u, rhs, mut st)?
+                let pat = escape_ere_masked(rv.as_slice(), rq.view_of())
+                let m = try {
+                    osh.pattern.regex_match_ere(pat.as_slice(), lv.as_slice(), st.core.shopt.nocasematch)?
+                } catch {
+                    osh.pattern.RegexErr { msg } => {
+                        osh.sys.write_stderr("regex error: ${msg}\n")
+                        return .None
+                    },
+                }
+                match m {
+                    .Some(groups) => {
+                        let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("BASH_REMATCH"), groups, false, false)? } catch { _ => () }
+                        return .Some(true)
+                    },
+                    .None => {
+                        let empty: Vec<osh.core.ByteStr> = []
+                        let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("BASH_REMATCH"), empty, false, false)? } catch { _ => () }
+                        return .Some(false)
+                    },
+                }
+            }
+            let rv = expand_word_scalar(u, rhs, mut st)?
+            eval_cond_binary_scalar(os, lv.as_slice(), rv.as_slice(), mut st)
+        },
+    }
+}
+
+priv fn eval_cond_unary(op: [u8], arg: [u8], mut st: osh.state.ShellState) -> Option<bool> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    let s = std.text.from_utf8_lossy(op)
+    match s {
+        "-n" => .Some(arg.len > 0),
+        "-z" => .Some(arg.len == 0),
+        "-e" => .Some(try { let _ = osh.sys.FsOps.stat(arg)?; true } catch { _ => false }),
+        "-f" => .Some(try { osh.sys.FsOps.stat(arg)?.is_file() } catch { _ => false }),
+        "-d" => .Some(try { osh.sys.FsOps.stat(arg)?.is_dir() } catch { _ => false }),
+        "-s" => .Some(try { osh.sys.FsOps.stat(arg)?.is_nonempty() } catch { _ => false }),
+        "-L" | "-h" => .Some(try { osh.sys.FsOps.lstat(arg)?.is_symlink() } catch { _ => false }),
+        "-p" => .Some(try { osh.sys.FsOps.stat(arg)?.is_fifo() } catch { _ => false }),
+        "-c" => .Some(try { osh.sys.FsOps.stat(arg)?.is_chr() } catch { _ => false }),
+        "-b" => .Some(try { osh.sys.FsOps.stat(arg)?.is_blk() } catch { _ => false }),
+        "-S" => .Some(try { osh.sys.FsOps.stat(arg)?.is_socket() } catch { _ => false }),
+        "-r" => .Some(osh.sys.FsOps.access(arg, osh.sys.R_OK)),
+        "-w" => .Some(osh.sys.FsOps.access(arg, osh.sys.W_OK)),
+        "-x" => .Some(osh.sys.FsOps.access(arg, osh.sys.X_OK)),
+        _ => eval_cond_unary_ext(s, arg, mut st),
+    }
+}
+
+priv fn bytes_cmp_lex(a: [u8], b: [u8]) -> i32 {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+priv fn eval_cond_int(bs: [u8], mut st: osh.state.ShellState) -> i64 {
+    let tmp = osh.hir.HirUnit.new()
+    let sp = osh.core.Span.new(0u32, bs.len.to_u32(), 1u32, 1u32)
+    match try { osh.parse.parse_arith_expr(mut tmp, bs, sp)? } {
+        .Ok(aid) => match try { eval_arith(tmp, aid, mut st)? } { .Ok(v) => v, .Err(_) => 0 },
+        .Err(_) => std.num.parse_i64(std.text.from_utf8_lossy(bs).trim()) ?? 0,
+    }
+}
+
+priv fn eval_cond_binary_scalar(
+    op: str,
+    lv: [u8],
+    rv: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<bool> needs { osh.sys.FdIo, osh.sys.FsOps } {
+    match op {
+        "<" => .Some(bytes_cmp_lex(lv, rv) < 0),
+        ">" => .Some(bytes_cmp_lex(lv, rv) > 0),
+        "-eq" => {
+            let .Some(l) = eval_cond_int_checked(lv, mut st) else { return .Some(false) }
+            let .Some(r) = eval_cond_int_checked(rv, mut st) else { return .Some(false) }
+            .Some(l == r)
+        },
+        "-ne" => {
+            let .Some(l) = eval_cond_int_checked(lv, mut st) else { return .Some(false) }
+            let .Some(r) = eval_cond_int_checked(rv, mut st) else { return .Some(false) }
+            .Some(l != r)
+        },
+        "-lt" => {
+            let .Some(l) = eval_cond_int_checked(lv, mut st) else { return .Some(false) }
+            let .Some(r) = eval_cond_int_checked(rv, mut st) else { return .Some(false) }
+            .Some(l < r)
+        },
+        "-le" => {
+            let .Some(l) = eval_cond_int_checked(lv, mut st) else { return .Some(false) }
+            let .Some(r) = eval_cond_int_checked(rv, mut st) else { return .Some(false) }
+            .Some(l <= r)
+        },
+        "-gt" => {
+            let .Some(l) = eval_cond_int_checked(lv, mut st) else { return .Some(false) }
+            let .Some(r) = eval_cond_int_checked(rv, mut st) else { return .Some(false) }
+            .Some(l > r)
+        },
+        "-ge" => {
+            let .Some(l) = eval_cond_int_checked(lv, mut st) else { return .Some(false) }
+            let .Some(r) = eval_cond_int_checked(rv, mut st) else { return .Some(false) }
+            .Some(l >= r)
+        },
+        "-ef" => {
+            let ls = try { osh.sys.FsOps.stat(lv)? } catch { _ => return .Some(false) }
+            let rs = try { osh.sys.FsOps.stat(rv)? } catch { _ => return .Some(false) }
+            if ls.ino != 0u64 && rs.ino != 0u64 {
+                return .Some(ls.dev == rs.dev && ls.ino == rs.ino)
+            }
+            if osh.core.bytes_eq(lv, rv) { return .Some(true) }
+            .Some(ls.mode == rs.mode && ls.size == rs.size && ls.uid == rs.uid && ls.gid == rs.gid && ls.mtime_sec == rs.mtime_sec)
+        },
+        "-nt" => {
+            let ls = try { osh.sys.FsOps.stat(lv)? } catch { _ => return .Some(false) }
+            let rs = try { osh.sys.FsOps.stat(rv)? } catch { _ => return .Some(true) }
+            .Some(ls.mtime_sec > rs.mtime_sec)
+        },
+        "-ot" => {
+            let rs = try { osh.sys.FsOps.stat(rv)? } catch { _ => return .Some(false) }
+            let ls = try { osh.sys.FsOps.stat(lv)? } catch { _ => return .Some(true) }
+            .Some(ls.mtime_sec < rs.mtime_sec)
+        },
+        _ => .None,
+    }
+}
+
+priv fn int_to_bytestr(v: i64) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    out.push_i64(v)
+    move out
+}
+
+priv fn eval_int_opt(opt: Option<osh.core.ByteStr>, mut st: osh.state.ShellState) -> i64 {
+    match opt { .Some(o) => eval_cond_int(o.as_slice(), mut st), .None => 0i64 }
+}
+

@@ -88,7 +88,7 @@ priv fn parse_list_until(
     stop: Option<str>,
     depth: u32,
 ) -> osh.hir.StmtId fails { ParseError } {
-    if depth > 128 { fail parse_err(peek_tok(p).span, "parser nesting depth exceeded") }
+    if depth > MAX_PARSE_DEPTH { fail parse_err(peek_tok(p).span, "parser nesting depth exceeded") }
     let items: Vec<osh.hir.ListItem> = []
     loop {
         skip_newlines(mut p)
@@ -139,23 +139,41 @@ priv fn parse_and_or(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.h
 
 priv fn parse_pipeline(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
     let negated = false
-    if peek_word_eq(p, "!") {
-        negated = true
+    let has_bang = false
+    let bang_line = peek_tok(p).span.line
+    while peek_word_eq(p, "!") {
+        negated = !negated
+        has_bang = true
         let _ = advance(mut p)
     }
+    if has_bang && is_empty_pipeline_end(p) {
+        let noop_w = u.push_word(osh.hir.WordExpr.literal(osh.core.ByteStr.from_str(":")))
+        let noop = u.push_stmt(.Simple { assigns: [], words: [noop_w], redirs: [], line: bang_line })
+        if negated {
+            return u.push_stmt(.Pipeline { stages: [noop], negated: true })
+        }
+        return noop
+    }
     let first = parse_command(mut p, mut u, depth)?
-    if !(peek_kind(p) is .Pipe) {
+    if !(peek_kind(p) is .Pipe || peek_kind(p) is .PipeAnd) {
         if negated {
             return u.push_stmt(.Pipeline { stages: [first], negated: true })
         }
         return first
     }
-    let stages: Vec<osh.hir.StmtId> = [first]
-    while peek_kind(p) is .Pipe {
+    let stages: Vec<osh.hir.StmtId> = []
+    let prev = first
+    while peek_kind(p) is .Pipe || peek_kind(p) is .PipeAnd {
+        let is_pipe_and = peek_kind(p) is .PipeAnd
         let _ = advance(mut p)
         skip_newlines(mut p)
-        stages.push(parse_command(mut p, mut u, depth)?)
+        if is_pipe_and {
+            prev = append_pipe_and_redir(mut u, prev)
+        }
+        stages.push(prev)
+        prev = parse_command(mut p, mut u, depth)?
     }
+    stages.push(prev)
     u.push_stmt(.Pipeline { stages: move stages, negated })
 }
 
@@ -211,6 +229,9 @@ priv fn parse_command(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.
     }
     if peek_word_eq(p, "case") {
         return parse_case(mut p, mut u, depth + 1)?
+    }
+    if peek_word_eq(p, "coproc") {
+        return parse_coproc(mut p, mut u, depth + 1)?
     }
     // Check function definition: `NAME ( ) compound_command`
     if k is .Word && p.pos + 2 < p.tokens.len() &&
@@ -412,7 +433,7 @@ priv fn parse_simple(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.h
 
     loop {
         let k = peek_kind(p)
-        if k is .IoNumber || is_redir_op(k) {
+        if k is .IoNumber || k is .IoVarName || is_redir_op(k) {
             redirs.push(parse_redir(mut p, mut u, depth)?)
             continue
         }
@@ -452,7 +473,7 @@ priv fn is_redir_op(k: TokKind) -> bool {
 
 priv fn parse_trailing_redirs(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> Vec<osh.hir.RedirId> fails { ParseError } {
     let redirs: Vec<osh.hir.RedirId> = []
-    while peek_kind(p) is .IoNumber || is_redir_op(peek_kind(p)) {
+    while peek_kind(p) is .IoNumber || peek_kind(p) is .IoVarName || is_redir_op(peek_kind(p)) {
         redirs.push(parse_redir(mut p, mut u, depth)?)
     }
     redirs
@@ -460,10 +481,17 @@ priv fn parse_trailing_redirs(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32)
 
 priv fn parse_redir(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.RedirId fails { ParseError } {
     let fd: Option<i32> = .None
+    let var_name: Option<osh.core.ByteStr> = .None
     if peek_kind(p) is .IoNumber {
         let nt = advance(mut p)
         let n = std.num.parse_i64(nt.text.to_str_lossy()) ?? 0
         fd = .Some(n.to_i32())
+    } else if peek_kind(p) is .IoVarName {
+        let vt = advance(mut p)
+        let s = vt.text.as_slice()
+        if s.len >= 3 {
+            var_name = .Some(osh.core.ByteStr.from_bytes(s[1..s.len - 1]))
+        }
     }
     let op_tok = advance(mut p)
     let op: osh.hir.RedirOp = match op_tok.kind {
@@ -486,7 +514,7 @@ priv fn parse_redir(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hi
             let body = p.heredocs[slot].as_slice()
             let expand = p.heredoc_expand[slot]
             let wid = parse_heredoc_word(mut u, body, expand, op_tok.span)?
-            return u.push_redir(osh.hir.Redir { fd, op: .HereDoc { expand }, target: wid })
+            return u.push_redir(osh.hir.Redir { fd, op: .HereDoc { expand }, target: wid, var_name })
         },
         _ => fail parse_err(op_tok.span, "expected redirection operator"),
     }
@@ -495,5 +523,5 @@ priv fn parse_redir(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hi
     }
     let tgt = advance(mut p)
     let wid = parse_word(mut u, tgt.text.as_slice(), tgt.span, depth)?
-    u.push_redir(osh.hir.Redir { fd, op, target: wid })
+    u.push_redir(osh.hir.Redir { fd, op, target: wid, var_name })
 }

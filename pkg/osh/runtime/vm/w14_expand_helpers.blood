@@ -1,0 +1,568 @@
+namespace osh.vm
+
+priv fn is_ere_meta(b: u8) -> bool {
+    b == '^' || b == '$' || b == '.' || b == '*' || b == '+' || b == '?'
+        || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+        || b == '|' || b == '\\'
+}
+
+/// Escapes ERE metacharacters on quoted bytes (`qmask[i] == true`) so quoted
+/// segments inside `[[ lhs =~ rhs ]]` match literally while unquoted segments
+/// keep their ERE semantics.
+pub fn escape_ere_masked(pat: [u8], qmask: [bool]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(pat.len)
+    let in_class = false
+    let class_start = false
+    let class_caret = false
+    for i in 0..pat.len {
+        let b = pat[i]
+        let q = if i < qmask.len { qmask[i] } else { false }
+        if in_class {
+            if class_start && !q && b == '^' {
+                out.push_byte(b)
+                class_start = false
+                class_caret = true
+                continue
+            }
+            if (class_start || class_caret) && b == ']' {
+                out.push_byte(b)
+                class_start = false
+                class_caret = false
+                continue
+            }
+            if !class_start && !class_caret && !q && b == ']' {
+                in_class = false
+                out.push_byte(b)
+                continue
+            }
+            class_start = false
+            class_caret = false
+            if q && b == '\\' {
+                out.push_byte('\\')
+            }
+            out.push_byte(b)
+            continue
+        }
+        if !q && b == '[' {
+            in_class = true
+            class_start = true
+            class_caret = false
+            out.push_byte(b)
+            continue
+        }
+        if q && is_ere_meta(b) {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    move out
+}
+
+/// Expands a conditional glob pattern (`[[ lhs == rhs ]]` / `!=`) while
+/// unescaping unquoted backslashes into `qmask = true`, matching
+/// `compile_pattern_word` without compiling away extglob tokens.
+pub fn expand_cond_glob_masked(
+    u: osh.hir.HirUnit,
+    wid: osh.hir.WordId,
+    mut st: osh.state.ShellState,
+) -> Option<(osh.core.ByteStr, Vec<bool>)> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let w = u.words[wid.idx()]
+    let segs: Vec<ExpSeg> = []
+    if !expand_parts(u, w.parts, false, mut st, mut segs) { return .None }
+    let out = osh.core.ByteStr.empty()
+    let qmask: Vec<bool> = []
+    let ifs = st.get_ifs()
+    let pending_esc = false
+    for sg in segs {
+        if sg.field_break {
+            if pending_esc { out.push_byte('\\'); qmask.push(true); pending_esc = false }
+            push_field_break_masked(mut out, mut qmask, sg.star_break, false, ifs)
+        } else if sg.quoted {
+            let bs = sg.bytes.as_slice()
+            for i in 0..bs.len {
+                out.push_byte(bs[i])
+                qmask.push(true)
+                pending_esc = false
+            }
+        } else {
+            let bs = sg.bytes.as_slice()
+            for i in 0..bs.len {
+                let b = bs[i]
+                if pending_esc {
+                    out.push_byte(b)
+                    qmask.push(true)
+                    pending_esc = false
+                } else if b == '\\' {
+                    pending_esc = true
+                } else {
+                    out.push_byte(b)
+                    qmask.push(false)
+                }
+            }
+        }
+    }
+    if pending_esc { out.push_byte('\\'); qmask.push(true) }
+    .Some((move out, move qmask))
+}
+
+/// Returns true if `name` is a positional or special parameter that cannot be
+/// assigned via `${param=val}` / `${param:=val}`.
+pub fn is_unassignable_param(name: osh.core.ByteStr) -> bool {
+    let bs = name.as_slice()
+    if bs.len == 0u64 { return true }
+    if bs.len == 1u64 {
+        let c = bs[0]
+        if c == '@' || c == '*' || c == '#' || c == '?' || c == '-' || c == '$' || c == '!' {
+            return true
+        }
+    }
+    let all_digits = true
+    for i in 0..bs.len {
+        if bs[i] < '0' || bs[i] > '9' { all_digits = false; break }
+    }
+    all_digits
+}
+
+/// Assigns `val` for `${var:=val}` / `${var=val}`, evaluating arithmetic when
+/// `var` has `-i` and returning the post-transform stored value (`-u`/`-l`/`-c`).
+pub fn assign_default_var(
+    name: osh.core.ByteStr,
+    move val: osh.core.ByteStr,
+    mut st: osh.state.ShellState,
+) -> osh.core.ByteStr {
+    let is_int = match st.core.scopes.lookup_cell(name) {
+        .Some(cell) => cell.attrs.integer,
+        .None => false,
+    }
+    let to_set = if is_int {
+        let n = eval_cond_int(val.as_slice(), mut st)
+        let b = osh.core.ByteStr.empty()
+        b.push_i64(n)
+        move b
+    } else {
+        move val
+    }
+    let fallback = to_set.clone()
+    let _ = try { st.core.scopes.set_var(name.clone(), move to_set, st.core.options.allexport)? } catch { _ => () }
+    st.core.scopes.get_value(name) ?? fallback
+}
+
+/// Checks whether a word contains an assignment expansion targeting `IFS`.
+pub fn parts_has_ifs_assign(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>) -> bool {
+    for p in parts {
+        match p {
+            .Param(pe) => {
+                if pe.op is .AssignDefault { .. } && pe.name.eq_str("IFS") { return true }
+                if pe.arg is .Some(aw) && parts_has_ifs_assign(u, u.words[aw.idx()].parts) { return true }
+                if pe.extra_arg is .Some(ew) && parts_has_ifs_assign(u, u.words[ew.idx()].parts) { return true }
+            },
+            .DoubleQuoted(inner) => if parts_has_ifs_assign(u, inner) { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Expands a word part-by-part, snapshotting `IFS` onto every newly produced
+/// segment so `${*}${IFS=}${*}${IFS:=-}"${*}"` splits each segment using its
+/// expansion-time `IFS`.
+pub fn expand_parts_ifs_snap(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    for p in parts {
+        let before = segs.len()
+        let snap = st.get_ifs()
+        if !expand_one_part(u, p, false, mut st, mut segs) { return false }
+        let idx = before
+        while idx < segs.len() {
+            segs[idx].ifs_snap = .Some(snap.clone())
+            idx += 1u64
+        }
+    }
+    true
+}
+
+priv fn parse_cond_v_subscript(arg: [u8]) -> Option<(osh.core.ByteStr, osh.core.ByteStr)> {
+    let lb: u64 = 0u64
+    let found_lb = false
+    for i in 0..arg.len {
+        if arg[i] == '[' { lb = i; found_lb = true; break }
+    }
+    if !found_lb || lb == 0u64 || arg[arg.len - 1u64] != ']' { return .None }
+    let name = osh.core.ByteStr.from_bytes(arg[0..lb])
+    let sub = osh.core.ByteStr.from_bytes(arg[lb + 1u64..arg.len - 1u64])
+    .Some((move name, move sub))
+}
+
+priv fn eval_cond_v_test(arg: [u8], mut st: osh.state.ShellState) -> bool {
+    if parse_cond_v_subscript(arg) is .Some((name, sub)) {
+        let (found, is_assoc, is_indexed, is_set) = match st.core.scopes.lookup_cell(name) {
+            .Some(c) => (true, c.attrs.assoc, c.attrs.indexed, c.attrs.is_set),
+            .None => (false, false, false, false),
+        }
+        if !found { return false }
+        if sub.eq_str("@") || sub.eq_str("*") {
+            return st.core.scopes.array_len(name) > 0u64
+        }
+        if is_assoc {
+            return st.core.scopes.get_assoc_elem(name, sub).is_some()
+        }
+        if is_indexed {
+            let idx = eval_cond_int(sub.as_slice(), mut st)
+            return st.core.scopes.get_indexed_elem(name, idx).is_some()
+        }
+        let idx = eval_cond_int(sub.as_slice(), mut st)
+        return idx == 0i64 && is_set
+    }
+    st.core.scopes.lookup_cell(osh.core.ByteStr.from_bytes(arg)).is_some()
+}
+
+priv fn eval_cond_shell_opt(name: str, st: osh.state.ShellState) -> bool {
+    let o = st.core.options
+    match name {
+        "allexport" => o.allexport,
+        "errexit" => o.errexit,
+        "hashall" => o.hashall,
+        "ignoreeof" => o.ignoreeof,
+        "physical" => o.physical,
+        "functrace" => o.functrace,
+        "errtrace" => o.errtrace,
+        "keyword" => o.keyword,
+        "monitor" => o.monitor,
+        "noclobber" => o.noclobber,
+        "noexec" => o.noexec,
+        "noglob" => o.noglob,
+        "nounset" => o.nounset,
+        "notify" => o.notify,
+        "pipefail" => o.pipefail,
+        "posix" => o.posix,
+        "privileged" => o.privileged,
+        "verbose" => o.verbose,
+        "xtrace" => o.xtrace,
+        "braceexpand" => o.braceexpand,
+        "emacs" => o.emacs,
+        "vi" => o.vi,
+        "history" => o.history,
+        "histexpand" => o.histexpand,
+        _ => false,
+    }
+}
+
+/// Evaluates extended unary conditional operators (`-v`, `-R`, `-t`, `-o`,
+/// `-N`, `-O`, `-G`, `-g`, `-u`, `-k`, `-a`).
+pub fn eval_cond_unary_ext(
+    op: str,
+    arg: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<bool> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    match op {
+        "-v" => .Some(eval_cond_v_test(arg, mut st)),
+        "-R" => .Some(match st.core.scopes.lookup_cell_raw(osh.core.ByteStr.from_bytes(arg)) {
+            .Some(cell) => cell.attrs.nameref,
+            .None => false,
+        }),
+        "-t" => {
+            let trimmed = std.text.from_utf8_lossy(arg).trim()
+            let valid_int = trimmed.len() > 0u64 && try {
+                let _ = std.num.parse_i64(trimmed)?
+                true
+            } catch { _ => false }
+            if !valid_int {
+                osh.sys.write_stderr("${diag_line_prefix(st)}[[: ${trimmed}: integer expected\n")
+                return .None
+            }
+            .Some(false)
+        },
+        "-o" => .Some(eval_cond_shell_opt(std.text.from_utf8_lossy(arg), st)),
+        "-a" => .Some(try { let _ = osh.sys.FsOps.stat(arg)?; true } catch { _ => false }),
+        "-N" => .Some(try {
+            let s = osh.sys.FsOps.stat(arg)?
+            s.mtime_sec >= s.atime_sec
+        } catch { _ => false }),
+        "-O" => .Some(try {
+            let s = osh.sys.FsOps.stat(arg)?
+            s.uid == osh.sys.ProcessOps.geteuid()
+        } catch { _ => false }),
+        "-G" => .None,
+        "-g" => .Some(try { (osh.sys.FsOps.stat(arg)?.mode & 0o2000u32) != 0u32 } catch { _ => false }),
+        "-u" => .Some(try { (osh.sys.FsOps.stat(arg)?.mode & 0o4000u32) != 0u32 } catch { _ => false }),
+        "-k" => .Some(try { (osh.sys.FsOps.stat(arg)?.mode & 0o1000u32) != 0u32 } catch { _ => false }),
+        _ => .None,
+    }
+}
+
+/// Evaluates an integer operand inside `[[ ... ]]`, reporting Bash 5.3
+/// arithmetic syntax errors and returning `.None` (exit status 2) on failure.
+pub fn eval_cond_int_checked(
+    bs: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<i64> needs { osh.sys.FdIo } {
+    let lo: u64 = 0u64
+    let hi = bs.len
+    while lo < hi && (bs[lo] == ' ' || bs[lo] == '\t' || bs[lo] == '\n' || bs[lo] == '\r') { lo += 1u64 }
+    while hi > lo && (bs[hi - 1u64] == ' ' || bs[hi - 1u64] == '\t' || bs[hi - 1u64] == '\n' || bs[hi - 1u64] == '\r') { hi -= 1u64 }
+    if lo == hi { return .Some(0i64) }
+    let trimmed = bs[lo..hi]
+    let tmp = osh.hir.HirUnit.new()
+    let sp = osh.core.Span.new(0u32, trimmed.len.to_u32(), 1u32, 1u32)
+    let aid = try {
+        osh.parse.parse_arith_expr(mut tmp, trimmed, sp)?
+    } catch {
+        osh.parse.ParseError { diag, .. } => {
+            let es = std.text.from_utf8_lossy(trimmed)
+            let last = trimmed[trimmed.len - 1u64]
+            if last == '+' || last == '-' || last == '*' || last == '/' || last == '%' {
+                let tok = std.text.from_utf8_lossy(trimmed[trimmed.len - 1u64..trimmed.len])
+                osh.sys.write_stderr("${diag_line_prefix(st)}[[: ${es}: arithmetic syntax error: operand expected (error token is \"${tok}\")\n")
+            } else {
+                osh.sys.write_stderr("${diag_line_prefix(st)}[[: ${es}: arithmetic syntax error: ${diag.msg} (error token is \"${es}\")\n")
+            }
+            return .None
+        },
+    }
+    try {
+        .Some(eval_arith(tmp, aid, mut st)?)
+    } catch {
+        ArithErr { msg } => {
+            let es = std.text.from_utf8_lossy(trimmed)
+            osh.sys.write_stderr("${diag_line_prefix(st)}[[: ${es}: ${msg} (error token is \"${es}\")\n")
+            .None
+        },
+    }
+}
+
+priv fn find_longest_ci_from(pat: [u8], pq: [bool], text: [u8], from: u64) -> Option<(u64, u64)> {
+    let n = text.len
+    let s = from
+    while s <= n {
+        let e = n
+        loop {
+            if osh.pattern.extglob_match(pat, pq, text[s..e], true) {
+                return .Some((s, e))
+            }
+            if e == s { break }
+            e -= 1u64
+        }
+        s += 1u64
+    }
+    .None
+}
+
+priv fn push_repl_ci(mut out: osh.core.ByteStr, repl: [u8], rq: [bool], patsub: bool, matched: [u8]) {
+    if !patsub { out.push_slice(repl); return }
+    let i: u64 = 0u64
+    while i < repl.len {
+        let q = if i < rq.len { rq[i] } else { false }
+        if !q && repl[i] == '\\' && i + 1u64 < repl.len {
+            let nxt = repl[i + 1u64]
+            if nxt == '&' || nxt == '\\' {
+                out.push_byte(nxt)
+                i += 2u64
+                continue
+            }
+        }
+        if !q && repl[i] == '&' {
+            out.push_slice(matched)
+        } else {
+            out.push_byte(repl[i])
+        }
+        i += 1u64
+    }
+}
+
+/// Case-insensitive scalar pattern replacement for `shopt -s nocasematch`.
+pub fn pattern_replace_nocase(
+    pat: [u8],
+    pq: [bool],
+    text: [u8],
+    repl: [u8],
+    rq: [bool],
+    patsub: bool,
+    all: bool,
+    anchor: u8,
+) -> osh.core.ByteStr {
+    let n = text.len
+    if anchor == 1u8 {
+        let e = n
+        loop {
+            if osh.pattern.extglob_match(pat, pq, text[0..e], true) {
+                let out = osh.core.ByteStr.with_capacity(repl.len + n)
+                push_repl_ci(mut out, repl, rq, patsub, text[0..e])
+                out.push_slice(text[e..n])
+                return out
+            }
+            if e == 0u64 { break }
+            e -= 1u64
+        }
+        return osh.core.ByteStr.from_bytes(text)
+    }
+    if anchor == 2u8 {
+        for s in 0..n + 1u64 {
+            if osh.pattern.extglob_match(pat, pq, text[s..n], true) {
+                let out = osh.core.ByteStr.with_capacity(repl.len + n)
+                out.push_slice(text[0..s])
+                push_repl_ci(mut out, repl, rq, patsub, text[s..n])
+                return out
+            }
+        }
+        return osh.core.ByteStr.from_bytes(text)
+    }
+    let out = osh.core.ByteStr.with_capacity(n + repl.len)
+    let pos: u64 = 0u64
+    let matched_any = false
+    while pos <= n {
+        match find_longest_ci_from(pat, pq, text, pos) {
+            .Some((s, e)) => {
+                matched_any = true
+                out.push_slice(text[pos..s])
+                push_repl_ci(mut out, repl, rq, patsub, text[s..e])
+                if !all {
+                    out.push_slice(text[e..n])
+                    return out
+                }
+                if e == s {
+                    if s < n { out.push_byte(text[s]); pos = s + 1u64 } else { return out }
+                } else {
+                    pos = e
+                    if pos == n { return out }
+                }
+            },
+            .None => break,
+        }
+    }
+    if !matched_any { return osh.core.ByteStr.from_bytes(text) }
+    if pos < n { out.push_slice(text[pos..n]) }
+    out
+}
+
+priv fn abbreviate_home(cwd: [u8], home: Option<osh.core.ByteStr>, base_only: bool) -> osh.core.ByteStr {
+    let abbrev = osh.core.ByteStr.from_bytes(cwd)
+    if home is .Some(h) && !h.is_empty() {
+        let hs = h.as_slice()
+        if cwd.len == hs.len && osh.core.bytes_eq(cwd, hs) {
+            return osh.core.ByteStr.from_str("~")
+        }
+        if cwd.len > hs.len && osh.core.bytes_eq(cwd[0..hs.len], hs) && cwd[hs.len] == '/' {
+            let tilde = osh.core.ByteStr.from_str("~")
+            tilde.push_slice(cwd[hs.len..cwd.len])
+            abbrev = move tilde
+        }
+    }
+    if !base_only { return move abbrev }
+    let ab = abbrev.as_slice()
+    if ab.len == 1u64 && (ab[0] == '/' || ab[0] == '~') { return move abbrev }
+    let last_slash: Option<u64> = .None
+    for i in 0..ab.len {
+        if ab[i] == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(idx) if idx + 1u64 < ab.len => osh.core.ByteStr.from_bytes(ab[idx + 1u64..ab.len]),
+        _ => move abbrev,
+    }
+}
+
+priv fn expand_prompt_vars(src: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(src.len)
+    let i: u64 = 0u64
+    while i < src.len {
+        if src[i] == '\\' && i + 1u64 < src.len && src[i + 1u64] == '$' {
+            out.push_byte('$')
+            i += 2u64
+            continue
+        }
+        if src[i] == '$' && i + 1u64 < src.len {
+            if src[i + 1u64] == '{' {
+                let end = i + 2u64
+                while end < src.len && src[end] != '}' { end += 1u64 }
+                if end < src.len {
+                    let vname = osh.core.ByteStr.from_bytes(src[i + 2u64..end])
+                    if st.core.scopes.get_value(vname) is .Some(v) { out.push_other(v) }
+                    i = end + 1u64
+                    continue
+                }
+            } else if osh.core.is_name_start(src[i + 1u64]) {
+                let end = i + 2u64
+                while end < src.len && osh.core.is_name_cont(src[end]) { end += 1u64 }
+                let vname = osh.core.ByteStr.from_bytes(src[i + 1u64..end])
+                if st.core.scopes.get_value(vname) is .Some(v) { out.push_other(v) }
+                i = end
+                continue
+            }
+        }
+        out.push_byte(src[i])
+        i += 1u64
+    }
+    move out
+}
+
+/// Expands Bash prompt escapes (`${var@P}`) using shell state (`\W`, `\w`,
+/// `\s`, `\j`, `\!`, `\v`, `\[`/`\]` readline markers, octal, and `$VAR`).
+pub fn expand_prompt_with_state(raw: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(raw.len)
+    let pos: u64 = 0u64
+    while pos < raw.len {
+        let ch = raw[pos]
+        if ch == '\\' && pos + 1u64 < raw.len {
+            let e = raw[pos + 1u64]
+            pos += 2u64
+            match e {
+                'a' => out.push_byte(7u8),
+                'e' => out.push_byte(27u8),
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                '\\' => {
+                    if pos < raw.len && raw[pos] == '$' {
+                        out.push_byte('\\'); out.push_byte('$'); pos += 1u64
+                    } else {
+                        out.push_byte('\\')
+                    }
+                },
+                '[' => {
+                    if pos + 1u64 < raw.len && raw[pos] == '\\' && raw[pos + 1u64] == ']' {
+                        pos += 2u64
+                    } else {
+                        out.push_byte(0x01u8)
+                    }
+                },
+                ']' => out.push_byte(0x02u8),
+                '$' => out.push_byte('$'),
+                'v' => out.push_str("5.3"),
+                'V' => out.push_str("5.3.0"),
+                'j' => out.push_u64(st.session.jobs.len()),
+                '!' => out.push_byte('1'),
+                's' => {
+                    let a0 = st.core.arg0.as_slice()
+                    let base = a0
+                    for i in 0..a0.len { if a0[i] == '/' { base = a0[i + 1u64..a0.len] } }
+                    out.push_slice(base)
+                },
+                'w' => out.push_other(abbreviate_home(st.session.logical_cwd.as_slice(), st.core.scopes.get_str("HOME"), false)),
+                'W' => out.push_other(abbreviate_home(st.session.logical_cwd.as_slice(), st.core.scopes.get_str("HOME"), true)),
+                '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                    let v: u32 = (e - '0').to_u32()
+                    let count: i32 = 1
+                    while count < 3 && pos < raw.len && raw[pos] >= '0' && raw[pos] <= '7' {
+                        v = v * 8u32 + (raw[pos] - '0').to_u32()
+                        pos += 1u64
+                        count += 1
+                    }
+                    out.push_byte((v & 0xffu32).to_u8())
+                },
+                _ => {
+                    out.push_byte('\\')
+                    out.push_byte(e)
+                },
+            }
+        } else {
+            out.push_byte(ch)
+            pos += 1u64
+        }
+    }
+    if out.contains_byte('$') {
+        return expand_prompt_vars(out.as_slice(), st)
+    }
+    move out
+}

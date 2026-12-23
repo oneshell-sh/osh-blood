@@ -7,6 +7,7 @@ pub struct ExpSeg {
     split: bool
     field_break: bool
     star_break: bool = false
+    ifs_snap: Option<osh.core.ByteStr> = .None
 }
 
 priv fn push_seg(mut segs: Vec<ExpSeg>, move bytes: osh.core.ByteStr, quoted: bool) {
@@ -55,14 +56,8 @@ pub fn compile_pattern_word(
 ) -> Option<osh.pattern.GlobPattern> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let w = u.words[wid.idx()]
     let n = w.parts.len()
-    if n == 0 {
-        return .Some(osh.pattern.compile_masked([], []))
-    }
-    if n == 1 {
-        if w.parts[0] is .Literal(b) {
-            return .Some(osh.pattern.compile_masked(b.as_slice(), []))
-        }
-    }
+    if n == 0 { return .Some(osh.pattern.compile_masked([], [])) }
+    if n == 1 { if w.parts[0] is .Literal(b) { return .Some(osh.pattern.compile_masked(b.as_slice(), [])) } }
     let all_lit = true
     for p in w.parts {
         if !(p is .Literal(_)) { all_lit = false; break }
@@ -125,9 +120,7 @@ pub fn expand_word_masked(
 ) -> Option<(osh.core.ByteStr, Vec<bool>)> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     let w = u.words[wid.idx()]
     let segs: Vec<ExpSeg> = []
-    if !expand_parts(u, w.parts, false, mut st, mut segs) {
-        return .None
-    }
+    if !expand_parts(u, w.parts, false, mut st, mut segs) { return .None }
     let out = osh.core.ByteStr.empty()
     let qmask: Vec<bool> = []
     let ifs = st.get_ifs()
@@ -159,9 +152,12 @@ pub fn expand_word_to_fields(
     }
     let segs: Vec<ExpSeg> = []
     let had_quoted = parts_has_non_at_quote(u, w.parts)
-    if !expand_parts(u, w.parts, false, mut st, mut segs) {
-        return .None
+    let ok = if parts_has_ifs_assign(u, w.parts) {
+        expand_parts_ifs_snap(u, w.parts, mut st, mut segs)
+    } else {
+        expand_parts(u, w.parts, false, mut st, mut segs)
     }
+    if !ok { return .None }
     .Some(finalize_segs_to_fields(segs, had_quoted, st))
 }
 
@@ -211,7 +207,7 @@ pub fn is_at_list_param(u: osh.hir.HirUnit, pe: osh.hir.ParamExpand) -> bool {
     let op_ok = match pe.op {
         .Plain | .Substr | .TrimPrefix { .. } | .TrimSuffix { .. }
         | .Replace { .. } | .CaseMod { .. } | .CaseToggle { .. } | .ArrayKeys
-        | .Transform { .. } => true,
+        | .Transform { .. } | .UseAlt { .. } => true,
         _ => false,
     }
     if !op_ok { return false }
@@ -441,17 +437,20 @@ priv fn expand_param(
             }
         },
         .AssignDefault { colon } => {
-            let use_def = match val_opt {
-                .None => true,
-                .Some(v) => colon && v.is_empty(),
+            if is_unassignable_param(pe.name) {
+                let dollar = "$"
+                osh.sys.write_stderr("${diag_line_prefix(st)}${dollar}${pe.name.to_str_lossy()}: cannot assign in this way\n")
+                st.core.last_status = 1u8
+                return false
             }
+            let use_def = match val_opt { .None => true, .Some(v) => colon && v.is_empty() }
             if use_def {
                 let val = match pe.arg {
                     .Some(aid) => match expand_word_scalar(u, aid, mut st) { .Some(x) => x, .None => return false },
                     .None => osh.core.ByteStr.empty(),
                 }
-                let _ = try { st.core.scopes.set_var(pe.name.clone(), val.clone(), st.core.options.allexport)? } catch { _ => () }
-                push_seg_exp(mut segs, move val, in_dquote)
+                let stored = assign_default_var(pe.name, move val, mut st)
+                push_seg_exp(mut segs, move stored, in_dquote)
             } else if val_opt is .Some(v) {
                 push_seg_exp(mut segs, move v, in_dquote)
             }
@@ -636,10 +635,11 @@ priv fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellSta
     let cur_has_content = false
     let cur_had_quoted = false
     let after_ws_flush = false
+    let after_nonws = false
 
     for sg in segs {
         if sg.field_break {
-            if cur_has_content || cur_had_quoted {
+            if cur_has_content || cur_had_quoted || after_nonws {
                 out.push(MaskedField {
                     bytes: std.mem.replace(mut cur_bytes, osh.core.ByteStr.empty()),
                     quoted: std.mem.take(mut cur_q),
@@ -648,9 +648,13 @@ priv fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellSta
                 cur_had_quoted = false
             }
             after_ws_flush = false
+            after_nonws = false
             continue
         }
-        if !sg.split || no_split {
+        let seg_ifs = sg.ifs_snap ?? ifs
+        let seg_ifs_s = seg_ifs.as_slice()
+        let seg_no_split = match sg.ifs_snap { .Some(s) => s.is_empty(), .None => no_split }
+        if !sg.split || seg_no_split {
             if sg.quoted { cur_had_quoted = true }
             let bs = sg.bytes.as_slice()
             for i in 0..bs.len {
@@ -658,12 +662,12 @@ priv fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellSta
                 cur_q.push(sg.quoted)
                 cur_has_content = true
             }
-            if bs.len > 0 { after_ws_flush = false }
+            if bs.len > 0 { after_ws_flush = false; after_nonws = false }
         } else {
             let bs = sg.bytes.as_slice()
             for i in 0..bs.len {
                 let b = bs[i]
-                if is_in_ifs(ifs_s, b) {
+                if is_in_ifs(seg_ifs_s, b) {
                     if cur_has_content || cur_had_quoted {
                         out.push(MaskedField {
                             bytes: std.mem.replace(mut cur_bytes, osh.core.ByteStr.empty()),
@@ -671,12 +675,16 @@ priv fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellSta
                         })
                         cur_has_content = false
                         cur_had_quoted = false
-                        after_ws_flush = is_ws_byte(b)
+                        let ws = is_ws_byte(b)
+                        after_ws_flush = ws
+                        after_nonws = !ws
                     } else if !is_ws_byte(b) {
                         if after_ws_flush {
                             after_ws_flush = false
+                            after_nonws = true
                         } else {
                             out.push(MaskedField { bytes: osh.core.ByteStr.empty(), quoted: [] })
+                            after_nonws = true
                         }
                     }
                 } else {
@@ -684,6 +692,7 @@ priv fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellSta
                     cur_q.push(false)
                     cur_has_content = true
                     after_ws_flush = false
+                    after_nonws = false
                 }
             }
         }

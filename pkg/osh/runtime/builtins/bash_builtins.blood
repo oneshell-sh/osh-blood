@@ -140,6 +140,36 @@ priv fn apply_attr_delta(old: osh.state.VarAttrs, d: AttrDelta, is_set: bool) ->
     }
 }
 
+/// Returns `true` for a valid Bash nameref target (`name` or `name[subscript]`).
+pub fn is_valid_nameref_rhs(bs: [u8]) -> bool {
+    if bs.len == 0 { return false }
+    if osh.core.is_valid_name(bs) { return true }
+    if bs.len >= 4 && bs[bs.len - 1] == ']' {
+        let s = osh.core.ByteStr.from_bytes(bs)
+        if s.find_byte('[', 0) is .Some(lbr) && lbr > 0 && lbr + 1 < bs.len - 1 {
+            return osh.core.is_valid_name(bs[0..lbr])
+        }
+    }
+    false
+}
+
+priv fn attr_delta_has_set_flag(d: AttrDelta) -> bool {
+    d.set_exported || d.set_readonly || d.set_integer || d.set_lower ||
+    d.set_upper || d.set_capcase || d.set_nameref || d.set_indexed || d.set_assoc
+}
+
+priv fn attr_matches_delta(a: osh.state.VarAttrs, d: AttrDelta) -> bool {
+    (!d.set_exported || a.exported) &&
+    (!d.set_readonly || a.readonly) &&
+    (!d.set_integer || a.integer) &&
+    (!d.set_lower || a.lower) &&
+    (!d.set_upper || a.upper) &&
+    (!d.set_capcase || a.capcase) &&
+    (!d.set_nameref || a.nameref) &&
+    (!d.set_indexed || a.indexed) &&
+    (!d.set_assoc || a.assoc)
+}
+
 priv fn decl_err_pfx(st: osh.state.ShellState) -> str {
     if !st.core.options.interactive && st.core.cur_line > 0u32 {
         "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: "
@@ -283,7 +313,7 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
         return rc
     }
 
-    if args.len() == 0 || (print_mode && idx >= args.len()) {
+    if args.len() == 0 || ((print_mode || attr_delta_has_set_flag(delta)) && idx >= args.len()) {
         let seen: Set<osh.core.ByteStr> = Set.new()
         let names: Vec<osh.core.ByteStr> = []
         let fi = st.core.scopes.frames.len()
@@ -295,10 +325,13 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
             }
         }
         names.sort()
+        let filter_attrs = attr_delta_has_set_flag(delta)
         let out = osh.core.ByteStr.empty()
         for name in names {
             if st.core.scopes.lookup_cell_raw(name) is .Some(cell) {
-                osh.state.append_declare_line(mut out, name, cell)
+                if !filter_attrs || attr_matches_delta(cell.attrs, delta) {
+                    osh.state.append_declare_line(mut out, name, cell)
+                }
             }
         }
         let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
@@ -315,7 +348,7 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
                     osh.state.append_declare_line(mut out, name.clone(), cell)
                 },
                 .None => {
-                    osh.sys.write_stderr("declare: ${name.to_str_lossy()}: not found\n")
+                    osh.sys.write_stderr("${decl_err_pfx(st)}declare: ${name.to_str_lossy()}: not found\n")
                     rc = 1u8
                 },
             }
@@ -351,19 +384,27 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
             rhs = osh.core.ByteStr.from_bytes(a[eq + 1..a.len])
         }
 
+        let orig_name = name.clone()
         let sub_opt: Option<osh.core.ByteStr> = .None
-        if has_assign {
-            let nb = name.as_slice()
-            if nb.len >= 3 && nb[nb.len - 1] == ']' {
-                if name.find_byte('[', 0) is .Some(lbr) && lbr > 0 {
+        let nb = name.as_slice()
+        if nb.len >= 3 && nb[nb.len - 1] == ']' {
+            if name.find_byte('[', 0) is .Some(lbr) && lbr > 0 {
+                let base_slice = nb[0..lbr]
+                if osh.core.is_valid_name(base_slice) {
                     sub_opt = .Some(osh.core.ByteStr.from_bytes(nb[lbr + 1..nb.len - 1]))
-                    name = osh.core.ByteStr.from_bytes(nb[0..lbr])
+                    name = osh.core.ByteStr.from_bytes(base_slice)
                 }
             }
         }
 
         if !osh.core.is_valid_name(name.as_slice()) {
             osh.sys.write_stderr("${decl_err_pfx(st)}declare: `${name.to_str_lossy()}': not a valid identifier\n")
+            rc = 1u8
+            idx += 1
+            continue
+        }
+        if delta.set_nameref && sub_opt.is_some() {
+            osh.sys.write_stderr("${decl_err_pfx(st)}declare: ${orig_name.to_str_lossy()}: reference variable cannot be an array\n")
             rc = 1u8
             idx += 1
             continue
@@ -393,8 +434,60 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
         }
 
         if old_attrs.readonly && has_assign {
-            osh.sys.write_stderr("declare: ${name.to_str_lossy()}: readonly variable\n")
+            osh.sys.write_stderr("${decl_err_pfx(st)}declare: ${name.to_str_lossy()}: readonly variable\n")
             rc = 1u8
+            idx += 1
+            continue
+        }
+        if (old_attrs.assoc && delta.clr_assoc) || (old_attrs.indexed && delta.clr_indexed) {
+            osh.sys.write_stderr("${decl_err_pfx(st)}declare: ${name.to_str_lossy()}: cannot destroy array variables in this way\n")
+            rc = 1u8
+            idx += 1
+            continue
+        }
+        if delta.set_nameref {
+            if old_attrs.indexed || old_attrs.assoc {
+                osh.sys.write_stderr("${decl_err_pfx(st)}declare: ${name.to_str_lossy()}: reference variable cannot be an array\n")
+                rc = 1u8
+                idx += 1
+                continue
+            }
+            if has_assign {
+                if name.eq_str(rhs.to_str_lossy()) {
+                    osh.sys.write_stderr("${decl_err_pfx(st)}declare: ${name.to_str_lossy()}: nameref variable self references not allowed\n")
+                    rc = 1u8
+                    idx += 1
+                    continue
+                }
+                if !is_valid_nameref_rhs(rhs.as_slice()) {
+                    osh.sys.write_stderr("${decl_err_pfx(st)}declare: `${rhs.to_str_lossy()}': invalid variable name for name reference\n")
+                    rc = 1u8
+                    idx += 1
+                    continue
+                }
+            }
+        }
+        if old_attrs.nameref && delta.clr_nameref && has_assign {
+            let cleared_attrs = apply_attr_delta(old_attrs, delta, old_attrs.is_set)
+            if old_attrs.is_set && osh.core.is_valid_name(old_val.as_slice()) {
+                try {
+                    st.core.scopes.set_var(old_val.clone(), rhs.clone(), st.core.options.allexport)?
+                } catch {
+                    osh.state.VarError { name: ename, msg } => {
+                        osh.sys.write_stderr("${decl_err_pfx(st)}declare: ${ename}: ${msg}\n")
+                        rc = 1u8
+                    },
+                }
+            }
+            st.core.scopes.frames[target_idx].vars.insert(
+                name.clone(),
+                osh.state.VarCell {
+                    value: move old_val,
+                    attrs: cleared_attrs,
+                    indexed_elems: move old_idx,
+                    assoc_elems: move old_assoc,
+                },
+            )
             idx += 1
             continue
         }
@@ -408,23 +501,27 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
             new_attrs.exported = true
         }
         if sub_opt is .Some(sub) {
-            if !declare_subscript_assign(mut st, target_idx, name, sub, rhs, is_append, new_attrs, old_attrs, old_val, move old_idx, move old_assoc) {
-                rc = 1u8
+            if has_assign {
+                if !declare_subscript_assign(mut st, target_idx, name, sub, rhs, is_append, new_attrs, old_attrs, old_val, move old_idx, move old_assoc) {
+                    rc = 1u8
+                }
+                idx += 1
+                continue
             }
-            idx += 1
-            continue
         }
         if !new_attrs.indexed { old_idx = .None }
         if !new_attrs.assoc { old_assoc = .None }
         if has_assign && is_compound_array_literal(rhs.as_slice()) {
-            assign_compound_array_in_frame(mut st, target_idx, name, rhs.as_slice(), is_append, new_attrs)
+            if !assign_compound_array_in_frame(mut st, target_idx, name, rhs.as_slice(), is_append, new_attrs) {
+                rc = 1u8
+            }
             idx += 1
             continue
         }
 
         let new_val = if has_assign {
             if is_append {
-                if new_attrs.integer {
+                if new_attrs.integer && !new_attrs.nameref {
                     let sum = eval_int_str(old_val.as_slice(), st) + eval_int_str(rhs.as_slice(), st)
                     int_to_bytestr(sum)
                 } else {
@@ -432,7 +529,7 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
                     osh.state.apply_case_transform(move old_val, new_attrs)
                 }
             } else {
-                if new_attrs.integer {
+                if new_attrs.integer && !new_attrs.nameref {
                     int_to_bytestr(eval_int_str(rhs.as_slice(), st))
                 } else {
                     osh.state.apply_case_transform(rhs.clone(), new_attrs)
@@ -543,7 +640,7 @@ priv fn declare_subscript_assign(
         }
         let resolved = if found { mk.to_i64() + 1i64 + raw_idx } else { -1i64 }
         if resolved < 0i64 {
-            osh.sys.write_stderr("declare: ${name.to_str_lossy()}: bad array subscript\n")
+            osh.sys.write_stderr("${decl_err_pfx(st)}declare: ${name.to_str_lossy()}: bad array subscript\n")
             return false
         }
         resolved.to_u64()
