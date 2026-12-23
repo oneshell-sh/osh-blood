@@ -874,3 +874,78 @@ int32_t osh_sys_tty_winsize(int32_t fd, uint32_t *out_cols, uint32_t *out_rows) 
     *out_rows = (uint32_t)ws.ws_row;
     return 0;
 }
+
+int32_t osh_sys_pty_open(int32_t *out_master, int32_t *out_slave) {
+    if (out_master == NULL || out_slave == NULL) return EINVAL;
+    *out_master = -1;
+    *out_slave = -1;
+
+    int flags = O_RDWR | O_NOCTTY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int master = posix_openpt(flags);
+    if (master < 0) return errno;
+#ifndef O_CLOEXEC
+    {
+        int fl = fcntl(master, F_GETFD);
+        if (fl >= 0) fcntl(master, F_SETFD, fl | FD_CLOEXEC);
+    }
+#endif
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
+        int err = errno;
+        close(master);
+        return err;
+    }
+
+    char slave_name[256];
+#if defined(__linux__)
+    int prc = ptsname_r(master, slave_name, sizeof(slave_name));
+    if (prc != 0) {
+        close(master);
+        return prc;
+    }
+#else
+    char *pn = ptsname(master);
+    if (pn == NULL) {
+        int err = errno;
+        close(master);
+        return err;
+    }
+    size_t plen = strlen(pn);
+    if (plen >= sizeof(slave_name)) {
+        close(master);
+        return ERANGE;
+    }
+    memcpy(slave_name, pn, plen + 1);
+#endif
+
+    int slave = -1;
+    for (int attempt = 0; attempt <= OSH_TERMIOS_MAX_RETRIES; ++attempt) {
+        slave = open(slave_name, flags);
+        if (slave >= 0) break;
+        if (errno != EINTR || attempt == OSH_TERMIOS_MAX_RETRIES) {
+            int err = errno;
+            close(master);
+            return err;
+        }
+    }
+#ifndef O_CLOEXEC
+    {
+        int fl = fcntl(slave, F_GETFD);
+        if (fl >= 0) fcntl(slave, F_SETFD, fl | FD_CLOEXEC);
+    }
+#endif
+    *out_master = (int32_t)master;
+    *out_slave = (int32_t)slave;
+    return 0;
+}
+
+int32_t osh_sys_pty_setup_ctty(int32_t slave_fd) {
+    if (setsid() < 0) return errno;
+    for (int attempt = 0; attempt <= OSH_TERMIOS_MAX_RETRIES; ++attempt) {
+        if (ioctl(slave_fd, TIOCSCTTY, 0) == 0) return 0;
+        if (errno != EINTR || attempt == OSH_TERMIOS_MAX_RETRIES) return errno;
+    }
+    return EINTR;
+}

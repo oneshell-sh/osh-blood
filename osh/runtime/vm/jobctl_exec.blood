@@ -1,0 +1,131 @@
+namespace osh.vm
+
+/// Initializes interactive job control (ignores job-control signals, places shell
+/// in its own process group, and claims controlling TTY fd 0). No-op when non-interactive
+/// or when stdin is not a terminal.
+pub fn init_interactive_jobctl(
+    mut st: osh.state.ShellState,
+) needs { osh.sys.JobCtlOps, osh.sys.TtyOps } {
+    if !st.core.options.interactive || !osh.sys.TtyOps.isatty(0) { return }
+    let _ = try { osh.sys.JobCtlOps.sig_ignore_jobctl()? } catch { _ => () }
+    let shell_pid = st.core.shell_pid
+    let _ = try { osh.sys.JobCtlOps.setpgid(0, shell_pid)? } catch { _ => () }
+    let _ = try { osh.sys.JobCtlOps.tcsetpgrp(0, shell_pid)? } catch { _ => () }
+    st.core.options.monitor = true
+}
+
+/// Returns `true` when interactive job control owns controlling TTY fd 0.
+pub fn jobctl_active(st: osh.state.ShellState) -> bool needs { osh.sys.FdIo } {
+    st.core.options.interactive && st.core.options.monitor && osh.sys.FdIo.isatty(0)
+}
+
+/// Child-side setup after `fork()` when interactive job control is active:
+/// joins `pgid` (`0` starts a new process group), claims foreground TTY for the
+/// group leader, and resets job-control signals to `SIG_DFL`.
+pub fn prepare_child_jobctl(
+    st: osh.state.ShellState,
+    pgid: i32,
+) needs { osh.sys.FdIo, osh.sys.JobCtlOps, osh.sys.ProcessOps } {
+    if !jobctl_active(st) { return }
+    let target = if pgid > 0 { pgid } else { osh.sys.ProcessOps.getpid() }
+    let _ = try { osh.sys.JobCtlOps.setpgid(0, pgid)? } catch { _ => () }
+    if pgid == 0 {
+        let _ = try { osh.sys.JobCtlOps.tcsetpgrp(0, target)? } catch { _ => () }
+    }
+    let _ = try { osh.sys.JobCtlOps.sig_reset_child()? } catch { _ => () }
+}
+
+/// Parent-side race-free foreground process group and TTY handover after `fork()`.
+/// Returns `true` when the caller must call `reclaim_fg_tty(st)` after `waitpid`.
+pub fn handover_fg_tty(
+    st: osh.state.ShellState,
+    child_pid: i32,
+) -> bool needs { osh.sys.FdIo, osh.sys.JobCtlOps } {
+    if child_pid <= 0 || !jobctl_active(st) { return false }
+    let _ = try { osh.sys.JobCtlOps.setpgid(child_pid, child_pid)? } catch { _ => () }
+    let _ = try { osh.sys.JobCtlOps.tcsetpgrp(0, child_pid)? } catch { _ => () }
+    true
+}
+
+/// Parent-side pipeline stage process-group registration and leader TTY handover.
+pub fn register_pipeline_pgid(
+    st: osh.state.ShellState,
+    child_pid: i32,
+    pgid: i32,
+) -> bool needs { osh.sys.FdIo, osh.sys.JobCtlOps } {
+    if child_pid <= 0 || !jobctl_active(st) { return false }
+    let leader = if pgid > 0 { pgid } else { child_pid }
+    let _ = try { osh.sys.JobCtlOps.setpgid(child_pid, leader)? } catch { _ => () }
+    if pgid <= 0 {
+        let _ = try { osh.sys.JobCtlOps.tcsetpgrp(0, leader)? } catch { _ => () }
+    }
+    true
+}
+
+/// Reclaims controlling TTY fd 0 back to the shell's own process group.
+pub fn reclaim_fg_tty(st: osh.state.ShellState) needs { osh.sys.JobCtlOps } {
+    let _ = try { osh.sys.JobCtlOps.tcsetpgrp(0, st.core.shell_pid)? } catch { _ => () }
+}
+
+/// Computes the bitmask of trapped signals (`1..63`) that have non-empty handlers
+/// (and therefore should reset to `SIG_DFL` on `execve`, restoring on failure).
+pub fn compute_reset_sig_mask(st: osh.state.ShellState) -> u64 {
+    let mask: u64 = 0u64
+    if st.core.traps.len() == 0u64 { return mask }
+    for sig in st.core.traps.keys_view() {
+        if sig >= 1 && sig <= 63 {
+            if st.core.traps.get_view(sig) is .Some(action) && !action.is_empty() {
+                mask = mask | osh.sys.sig_bit(sig)
+            }
+        }
+    }
+    mask
+}
+
+/// Invokes `execve`, restoring trapped signal dispositions if `execve` fails.
+pub fn execve_with_sig_restore(
+    path: [u8],
+    call_argv: Vec<osh.core.ByteStr>,
+    envp: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> osh.sys.SysError needs { osh.sys.JobCtlOps, osh.sys.ProcessOps } {
+    let mask = compute_reset_sig_mask(st)
+    if mask != 0u64 {
+        osh.sys.JobCtlOps.execve_restore_sigs(path, call_argv, envp, mask)
+    } else {
+        osh.sys.ProcessOps.execve(path, call_argv, envp)
+    }
+}
+
+/// Shared foreground spawn/PGID/TTY-handover/wait/reclaim helper used by normal
+/// external commands, `time <ext>`, and `command <ext>`.
+pub fn spawn_and_wait_fg_ext(
+    u: osh.hir.HirUnit,
+    argv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
+    redirs: Vec<osh.hir.RedirId>,
+    use_default_path: bool,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let pid = try { osh.sys.ProcessOps.fork()? } catch {
+        osh.sys.SysError { kind, .. } => {
+            osh.sys.write_stderr("fork: ${kind.message()}\n")
+            return 1u8
+        },
+    }
+    if pid == 0 {
+        prepare_child_jobctl(st, 0)
+        if redirs.len() > 0 {
+            let (rok, _) = apply_redirs(u, redirs, mut st, .None)
+            if !rok { osh.sys.ProcessOps.exit_raw(1) }
+        }
+        let code = exec_external_here(argv, extra_env, st, use_default_path)
+        osh.sys.ProcessOps.exit_raw(code.to_i32())
+    }
+    let took_tty = handover_fg_tty(st, pid)
+    let wres = try { osh.sys.ProcessOps.waitpid(pid, false)? } catch {
+        _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
+    }
+    if took_tty { reclaim_fg_tty(st) }
+    wait_status_code(wres.status)
+}

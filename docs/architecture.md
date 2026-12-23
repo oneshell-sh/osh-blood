@@ -17,11 +17,11 @@ osh-blood/
 │   ├── pattern/           # Pure-Blood iterative binary-safe glob, extglob, ERE (pkg/regex), trim
 │   ├── parse/             # Lexer, word/arith/cond/histexpand parsers, func_fmt, POSIX/Bash grammar
 │   ├── state/             # ScopeStack, PrivateFdTable, ShellState, assoc/array/history/comp state, FdTableLifecycle model
-│   ├── sys/               # Package `osh.sys` (FFI #1): osh_sys.c + Typed Effects (FdIo/ProcessOps/FsOps/SignalOps/JobCtlOps/TtyOps) + FgJobControl verify model
-│   ├── jit/               # Package `osh.jit` (FFI #2): MIR, 4 opt passes, HIR OSR lowerer, x64 + ARM64 encoders/codegens, osh_jit.c W^X CodeArena, 2 verify models
+│   ├── sys/               # Package `osh.sys` (FFI #1): osh_sys.c + Typed Effects (FdIo/ProcessOps/FsOps/SignalOps/JobCtlOps/TtyOps) + FgJobControl/PipeAboveStdio/ZleFdWatchFairness verify models + PTY tests
+│   ├── jit/               # Package `osh.jit` (FFI #2): MIR, 4 opt passes, HIR OSR lowerer, x64 + ARM64 encoders/codegens, backend.blood dispatch, osh_jit.c W^X CodeArena, 2 verify models
 │   └── runtime/           # Package `osh.runtime`: static DAG-checked builtins + vm
-│       ├── builtins/      # Static enum-dispatched POSIX/Bash builtins returning BuiltinOutcome (zero osh.vm/osh.jit imports)
-│       └── vm/            # Tier-1 statement bytecode compiler/VM, OSR bridge, expansion, arith, redir, pipelines, coproc, JobTableLifecycle model
+│       ├── builtins/      # Static enum-dispatched POSIX/Bash builtins returning BuiltinOutcome (meta_state.blood state-aware wrappers; zero osh.vm/osh.jit imports)
+│       └── vm/            # Tier-1 statement bytecode compiler/VM, OSR bridge, jobctl_exec.blood foreground handover/reclaim, expansion, arith, redir, pipelines, coproc, JobTableLifecycle model
 ├── scripts/
 │   ├── check-parity-gate.sh # 7-step release gate (DAG/FFI/hygiene, check, test, build, smoke, diff-posix, rust-posix, bash focus)
 │   └── diff-posix.sh        # 65-case differential suite comparing ./osh-blood (JIT on & off) vs /bin/sh
@@ -84,7 +84,7 @@ Only `osh/sys` (FFI #1) and `osh/jit` (FFI #2) declare `ffi` and link C11 shims.
 | Unsafe / C isolation | `osh-sys` + `osh-jit` | `osh/sys/osh_sys.c` + `osh/jit/osh_jit.c` |
 | Builtin dispatch seam | `&mut dyn EvalHost<W>` callbacks | `BuiltinKind` + `BuiltinOutcome` enum (no closures, no `osh.builtins -> osh.vm` edge) |
 | Tier-2 JIT backend | `osh-forge-*` (`109k`L Rust) | Pure-Blood MIR + `x64.blood` + `arm64.blood`/`codegen_arm64.blood` encoders |
-| Formal verification | 7 TLA+ specs / `everystate` | 5 built-in `pkg/verify` models (`FdTableLifecycle`, `JitCodeArenaLifecycle`, `OsrDeoptBridge`, `JobTableLifecycle`, `FgJobControl` — `14` states / `29` edges / `depth = 6`) + 15 `verify.breaks` mutants, 2 real-impl `Spec.conform` proofs, 3-way JIT differential + `ReachTracker`, 8 PBT suites |
+| Formal verification | 7 TLA+ specs / `everystate` | 7 built-in `pkg/verify` models (`FdTableLifecycle`, `JitCodeArenaLifecycle`, `OsrDeoptBridge`, `JobTableLifecycle`, `FgJobControl` `14`/`29`/`6`, `PipeAboveStdio` `261`/`278`/`3`, `ZleFdWatchFairness` `280`/`1,580`/`8`) + 20 `verify.breaks` mutants, 2 real-impl `Spec.conform` proofs, 3-way JIT differential + `ReachTracker`, 8 PBT suites |
 
 ## Functional Requirements to Design Parameters Matrix
 

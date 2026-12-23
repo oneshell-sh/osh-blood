@@ -1,0 +1,117 @@
+namespace osh.sys
+
+test "PTY isatty raw_mode_enter and raw_mode_restore" {
+    provide { OshSysRaw, FdIo.Live, TtyOps.Live } {
+        let master: i32 = -1
+        let slave: i32 = -1
+        let rc = OshSysRaw.pty_open(mut master, mut slave)
+        if rc != 0 {
+            // /dev/ptmx unavailable in this environment; skip safely.
+            return
+        }
+        assert TtyOps.isatty(slave)
+        let saved = TtyOps.raw_mode_enter(slave)?
+        assert !saved.raw.is_empty()
+        TtyOps.raw_mode_restore(slave, saved)?
+        FdIo.close(slave)?
+        FdIo.close(master)?
+    }
+}
+
+test "PTY foreground setpgid tcsetpgrp handover and reclaim" {
+    provide { OshSysRaw, FdIo.Live, ProcessOps.Live, JobCtlOps.Live } {
+        let master: i32 = -1
+        let slave: i32 = -1
+        let rc = OshSysRaw.pty_open(mut master, mut slave)
+        if rc != 0 {
+            // /dev/ptmx unavailable in this environment; skip safely.
+            return
+        }
+        let go_pipe = FdIo.pipe(true)?
+        let ready_pipe = FdIo.pipe(true)?
+
+        let shell_pid = ProcessOps.fork()?
+        if shell_pid == 0 {
+            let me = ProcessOps.getpid()
+            let code = try {
+                FdIo.close(master)?
+                JobCtlOps.sig_ignore_jobctl()?
+                let ctty_rc = OshSysRaw.pty_setup_ctty(slave)
+                if ctty_rc != 0 {
+                    ProcessOps.exit_raw(10)
+                }
+                if JobCtlOps.tcgetpgrp(slave)? != me {
+                    ProcessOps.exit_raw(11)
+                }
+
+                let fg_pid = ProcessOps.fork()?
+                if fg_pid == 0 {
+                    let gme = ProcessOps.getpid()
+                    let gcode = try {
+                        FdIo.close(go_pipe.write_fd)?
+                        FdIo.close(ready_pipe.read_fd)?
+                        JobCtlOps.setpgid(0, 0)?
+                        JobCtlOps.sig_reset_child()?
+                        let one: [u8] = "r"
+                        write_all(ready_pipe.write_fd, one)?
+                        FdIo.close(ready_pipe.write_fd)?
+                        let ack: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
+                        let n = FdIo.read(go_pipe.read_fd, mut ack.slice_mut(0, 1))?
+                        FdIo.close(go_pipe.read_fd)?
+                        if n != 1u64 {
+                            ProcessOps.exit_raw(20)
+                        }
+                        if JobCtlOps.tcgetpgrp(slave)? != gme {
+                            ProcessOps.exit_raw(21)
+                        }
+                        0
+                    } catch { _ => 22 }
+                    ProcessOps.exit_raw(gcode)
+                }
+
+                FdIo.close(go_pipe.read_fd)?
+                FdIo.close(ready_pipe.write_fd)?
+                let rbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
+                let rn = FdIo.read(ready_pipe.read_fd, mut rbuf.slice_mut(0, 1))?
+                FdIo.close(ready_pipe.read_fd)?
+                if rn != 1u64 {
+                    ProcessOps.exit_raw(12)
+                }
+
+                // Hand controlling TTY to the foreground child group.
+                let _ = try { JobCtlOps.setpgid(fg_pid, fg_pid)? } catch { _ => () }
+                JobCtlOps.tcsetpgrp(slave, fg_pid)?
+                if JobCtlOps.tcgetpgrp(slave)? != fg_pid {
+                    ProcessOps.exit_raw(13)
+                }
+
+                let go: [u8] = "g"
+                write_all(go_pipe.write_fd, go)?
+                FdIo.close(go_pipe.write_fd)?
+
+                let fg_res = ProcessOps.waitpid(fg_pid, false)?
+                if !(fg_res.pid == fg_pid && fg_res.status is .Exited(0u8)) {
+                    ProcessOps.exit_raw(14)
+                }
+
+                // Reclaim controlling TTY back to the shell group.
+                JobCtlOps.tcsetpgrp(slave, me)?
+                if JobCtlOps.tcgetpgrp(slave)? != me {
+                    ProcessOps.exit_raw(15)
+                }
+                0
+            } catch { _ => 16 }
+            ProcessOps.exit_raw(code)
+        }
+
+        FdIo.close(go_pipe.read_fd)?
+        FdIo.close(go_pipe.write_fd)?
+        FdIo.close(ready_pipe.read_fd)?
+        FdIo.close(ready_pipe.write_fd)?
+        let res = ProcessOps.waitpid(shell_pid, false)?
+        FdIo.close(slave)?
+        FdIo.close(master)?
+        assert res.pid == shell_pid
+        assert res.status is .Exited(0u8)
+    }
+}

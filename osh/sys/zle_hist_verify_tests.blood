@@ -1,0 +1,323 @@
+namespace osh.sys
+
+/// Bounded formal model of `ZleFdWatchFairness` translated from
+/// `osh/docs/tla/ZleFdWatchFairness.tla` using Blood's built-in `pkg/verify`.
+/// Models `zle -F` fd multiplexing, burst throttling, consecutive-error
+/// eviction, `stdin` preemption over `fd_injected_unread`, and masked signal
+/// preservation, enforcing:
+/// - `healthy_handler_never_evicted`
+/// - `failing_handler_bounded_eviction`
+/// - `stdin_preempts_fd_burst`
+/// - `user_trapped_signals_preserved`
+@derive(Copy, Eq, Hash, Show)
+pub enum ZleWatchStep {
+    Init
+    FdHandled
+    FdThrottledBackoff
+    ReadStdin
+    ConsumeUnread
+    SignalPoll
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZleWatchState {
+    handler_registered: bool
+    handler_healthy: bool
+    fd_consec_errors: u8
+    fd_burst_cycles: u8
+    fd_injected_unread: bool
+    unread_queued: bool
+    stdin_ready: bool
+    pending_zle_sig: bool
+    pending_user_sig: bool
+    user_sig_lost: bool
+    healthy_evicted: bool
+    stdin_starved: bool
+    last_step: ZleWatchStep
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ZleWatchAct {
+    PollFdHealthyStillReadable(bool)
+    PollFdHealthyDrained
+    PollFdFailing
+    ThrottledBackoffTimeout
+    StdinArrives
+    ReadStdinPreempts
+    ConsumeFdInjectedUnread
+    InjectSignals(bool, bool)
+    PollMaskedSignals
+}
+
+@derive(Copy, Eq)
+pub struct ZleWatchModel {
+    evict_healthy_handler: bool
+    skip_error_eviction: bool
+    fd_starve_stdin: bool
+}
+
+priv const MAX_FD_ERRORS: u8 = 4u8
+priv const MAX_FD_BURST: u8 = 2u8
+
+impl verify.Model<ZleWatchState, ZleWatchAct> for ZleWatchModel {
+    fn init(_m: Self, mut out: Vec<ZleWatchState>) {
+        let h_idx: u8 = 0u8
+        while h_idx < 2u8 {
+            let s_idx: u8 = 0u8
+            while s_idx < 2u8 {
+                out.push(ZleWatchState {
+                    handler_registered: true,
+                    handler_healthy: h_idx == 1u8,
+                    fd_consec_errors: 0u8,
+                    fd_burst_cycles: 0u8,
+                    fd_injected_unread: false,
+                    unread_queued: false,
+                    stdin_ready: s_idx == 1u8,
+                    pending_zle_sig: false,
+                    pending_user_sig: false,
+                    user_sig_lost: false,
+                    healthy_evicted: false,
+                    stdin_starved: false,
+                    last_step: .Init,
+                })
+                s_idx += 1u8
+            }
+            h_idx += 1u8
+        }
+    }
+
+    fn actions(m: Self, s: ZleWatchState, mut out: Vec<ZleWatchAct>) {
+        if s.handler_registered && s.handler_healthy && s.fd_burst_cycles < MAX_FD_BURST {
+            if !(s.stdin_ready && s.fd_injected_unread && s.unread_queued) {
+                out.push(.PollFdHealthyStillReadable(false))
+                out.push(.PollFdHealthyStillReadable(true))
+            }
+            out.push(.PollFdHealthyDrained)
+        }
+        if s.handler_registered && !s.handler_healthy {
+            out.push(.PollFdFailing)
+        }
+        if s.handler_registered && s.fd_burst_cycles >= MAX_FD_BURST && !s.stdin_ready {
+            out.push(.ThrottledBackoffTimeout)
+        }
+        if !s.stdin_ready {
+            out.push(.StdinArrives)
+        } else {
+            out.push(.ReadStdinPreempts)
+        }
+        if s.unread_queued && s.fd_injected_unread && (!s.stdin_ready || m.fd_starve_stdin) {
+            out.push(.ConsumeFdInjectedUnread)
+        }
+        if !s.pending_zle_sig || !s.pending_user_sig {
+            out.push(.InjectSignals(true, false))
+            out.push(.InjectSignals(false, true))
+            out.push(.InjectSignals(true, true))
+        }
+        if s.pending_zle_sig || s.pending_user_sig {
+            out.push(.PollMaskedSignals)
+        }
+    }
+
+    fn step(m: Self, s: ZleWatchState, a: ZleWatchAct) -> Option<ZleWatchState> {
+        match a {
+            .PollFdHealthyStillReadable(inject_unread) => {
+                if !s.handler_registered || !s.handler_healthy || s.fd_burst_cycles >= MAX_FD_BURST {
+                    return .None
+                }
+                if s.stdin_ready && s.fd_injected_unread && s.unread_queued {
+                    return .None
+                }
+                let next_burst = s.fd_burst_cycles + 1u8
+                let evict = m.evict_healthy_handler && next_burst >= MAX_FD_BURST
+                .Some(ZleWatchState {
+                    handler_registered: if evict { false } else { s.handler_registered },
+                    fd_consec_errors: 0u8,
+                    fd_burst_cycles: next_burst,
+                    fd_injected_unread: if inject_unread { true } else { s.fd_injected_unread },
+                    unread_queued: if inject_unread { true } else { s.unread_queued },
+                    healthy_evicted: if evict { true } else { s.healthy_evicted },
+                    last_step: .FdHandled,
+                    ..s
+                })
+            },
+            .PollFdHealthyDrained => {
+                if !s.handler_registered || !s.handler_healthy || s.fd_burst_cycles >= MAX_FD_BURST {
+                    return .None
+                }
+                .Some(ZleWatchState {
+                    fd_consec_errors: 0u8,
+                    fd_burst_cycles: 0u8,
+                    last_step: .FdHandled,
+                    ..s
+                })
+            },
+            .PollFdFailing => {
+                if !s.handler_registered || s.handler_healthy {
+                    return .None
+                }
+                let next_err = s.fd_consec_errors + 1u8
+                if !m.skip_error_eviction && next_err >= MAX_FD_ERRORS {
+                    .Some(ZleWatchState {
+                        handler_registered: false,
+                        fd_consec_errors: 0u8,
+                        fd_burst_cycles: 0u8,
+                        last_step: .FdHandled,
+                        ..s
+                    })
+                } else if m.skip_error_eviction {
+                    let capped = if s.fd_consec_errors < MAX_FD_ERRORS + 1u8 { next_err } else { s.fd_consec_errors }
+                    .Some(ZleWatchState {
+                        fd_consec_errors: capped,
+                        last_step: .FdHandled,
+                        ..s
+                    })
+                } else {
+                    .Some(ZleWatchState {
+                        fd_consec_errors: next_err,
+                        last_step: .FdHandled,
+                        ..s
+                    })
+                }
+            },
+            .ThrottledBackoffTimeout => {
+                if !s.handler_registered || s.fd_burst_cycles < MAX_FD_BURST || s.stdin_ready {
+                    return .None
+                }
+                .Some(ZleWatchState {
+                    fd_burst_cycles: MAX_FD_BURST - 1u8,
+                    last_step: .FdThrottledBackoff,
+                    ..s
+                })
+            },
+            .StdinArrives => {
+                if s.stdin_ready { return .None }
+                .Some(ZleWatchState { stdin_ready: true, ..s })
+            },
+            .ReadStdinPreempts => {
+                if !s.stdin_ready { return .None }
+                .Some(ZleWatchState {
+                    stdin_ready: false,
+                    fd_burst_cycles: 0u8,
+                    last_step: .ReadStdin,
+                    ..s
+                })
+            },
+            .ConsumeFdInjectedUnread => {
+                if !s.unread_queued || !s.fd_injected_unread { return .None }
+                if s.stdin_ready && !m.fd_starve_stdin { return .None }
+                .Some(ZleWatchState {
+                    unread_queued: false,
+                    fd_injected_unread: false,
+                    stdin_starved: s.stdin_starved || s.stdin_ready,
+                    last_step: .ConsumeUnread,
+                    ..s
+                })
+            },
+            .InjectSignals(zle_sig, user_sig) => {
+                if !zle_sig && !user_sig { return .None }
+                if s.pending_zle_sig && s.pending_user_sig { return .None }
+                .Some(ZleWatchState {
+                    pending_zle_sig: s.pending_zle_sig || zle_sig,
+                    pending_user_sig: s.pending_user_sig || user_sig,
+                    ..s
+                })
+            },
+            .PollMaskedSignals => {
+                if !s.pending_zle_sig && !s.pending_user_sig { return .None }
+                .Some(ZleWatchState {
+                    pending_zle_sig: false,
+                    last_step: .SignalPoll,
+                    ..s
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: ZleWatchState, mut broken: Vec<verify.FailureId>) {
+        if s.healthy_evicted {
+            broken.push(verify.FailureId.invariant("healthy_handler_never_evicted", .Custom("healthy-evicted")))
+        }
+        if s.handler_registered && !s.handler_healthy && s.fd_consec_errors >= MAX_FD_ERRORS {
+            broken.push(verify.FailureId.invariant("failing_handler_bounded_eviction", .Custom("error-limit-exceeded")))
+        }
+        if s.stdin_starved || s.fd_burst_cycles > MAX_FD_BURST {
+            broken.push(verify.FailureId.invariant("stdin_preempts_fd_burst", .Custom("stdin-starved-or-burst-overflow")))
+        }
+        if s.user_sig_lost {
+            broken.push(verify.FailureId.invariant("user_trapped_signals_preserved", .Custom("user-sig-lost")))
+        }
+    }
+}
+
+impl verify.Named<ZleWatchAct> for ZleWatchModel {
+    fn action_name(_m: Self, a: ZleWatchAct) -> str {
+        match a {
+            .PollFdHealthyStillReadable(_) => "poll_fd_healthy_still_readable",
+            .PollFdHealthyDrained => "poll_fd_healthy_drained",
+            .PollFdFailing => "poll_fd_failing",
+            .ThrottledBackoffTimeout => "throttled_backoff_timeout",
+            .StdinArrives => "stdin_arrives",
+            .ReadStdinPreempts => "read_stdin_preempts",
+            .ConsumeFdInjectedUnread => "consume_fd_injected_unread",
+            .InjectSignals(_, _) => "inject_signals",
+            .PollMaskedSignals => "poll_masked_signals",
+        }
+    }
+}
+
+test "ZleFdWatchFairness model proved exhaustive" {
+    let model = ZleWatchModel {
+        evict_healthy_handler: false,
+        skip_error_eviction: false,
+        fd_starve_stdin: false,
+    }
+    let sp = verify.spec<ZleWatchModel, ZleWatchState, ZleWatchAct>(model)
+    let res = sp.try_explore(verify.ExploreOptions { name: "zle_fd_watch_fairness", deadlock: false })
+    res.verdict.assert_proved()
+    match res.verdict {
+        verify.Proof.Proved {
+            stats: verify.ProofStats.Graph { states, edges, depth, .. },
+            ..
+        } => {
+            assert states == 280u64
+            assert edges == 1580u64
+            assert depth == 8u32
+        },
+        _ => assert false,
+    }
+}
+
+test "ZleFdWatchFairness negative-control mutants are caught" {
+    let m1 = ZleWatchModel {
+        evict_healthy_handler: true,
+        skip_error_eviction: false,
+        fd_starve_stdin: false,
+    }
+    let r1 = verify.spec<ZleWatchModel, ZleWatchState, ZleWatchAct>(m1)
+        .try_explore(verify.ExploreOptions { name: "mut_evict_healthy_handler" })
+    verify.breaks("evict_healthy_handler", r1.verdict, verify.BreakOptions {
+        op: .Some("healthy_handler_never_evicted"),
+    }).assert_caught()
+
+    let m2 = ZleWatchModel {
+        evict_healthy_handler: false,
+        skip_error_eviction: true,
+        fd_starve_stdin: false,
+    }
+    let r2 = verify.spec<ZleWatchModel, ZleWatchState, ZleWatchAct>(m2)
+        .try_explore(verify.ExploreOptions { name: "mut_skip_error_eviction" })
+    verify.breaks("skip_error_eviction", r2.verdict, verify.BreakOptions {
+        op: .Some("failing_handler_bounded_eviction"),
+    }).assert_caught()
+
+    let m3 = ZleWatchModel {
+        evict_healthy_handler: false,
+        skip_error_eviction: false,
+        fd_starve_stdin: true,
+    }
+    let r3 = verify.spec<ZleWatchModel, ZleWatchState, ZleWatchAct>(m3)
+        .try_explore(verify.ExploreOptions { name: "mut_fd_starve_stdin" })
+    verify.breaks("fd_starve_stdin", r3.verdict, verify.BreakOptions {
+        op: .Some("stdin_preempts_fd_burst"),
+    }).assert_caught()
+}

@@ -1,0 +1,273 @@
+namespace osh.jit
+
+priv fn a64_str_has_word(code: [u8], target: u32) -> bool {
+    let i: u64 = 0u64
+    while i + 4u64 <= code.len {
+        if read_u32_le(code, i) == target { return true }
+        i += 4u64
+    }
+    false
+}
+
+priv fn a64_str_count_word(code: [u8], target: u32) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 4u64 <= code.len {
+        if read_u32_le(code, i) == target { n += 1u64 }
+        i += 4u64
+    }
+    n
+}
+
+priv fn a64_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn a64_bstr(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv fn a64_mk_lit(mut u: osh.hir.HirUnit, s: str) -> osh.hir.WordId {
+    u.push_word(osh.hir.WordExpr.literal(a64_bstr(s)))
+}
+
+priv fn a64_mk_trim(
+    mut u: osh.hir.HirUnit,
+    name: str,
+    is_suffix: bool,
+    longest: bool,
+    pat_wid: osh.hir.WordId,
+) -> osh.hir.WordId {
+    let op: osh.hir.ParamOp = if is_suffix {
+        .TrimSuffix { longest }
+    } else {
+        .TrimPrefix { longest }
+    }
+    let parts: Vec<osh.hir.WordPart> = [
+        .Param(osh.hir.ParamExpand { name: a64_bstr(name), op, arg: .Some(pat_wid) }),
+    ]
+    u.push_word(osh.hir.WordExpr { parts })
+}
+
+priv fn a64_mk_assign(mut u: osh.hir.HirUnit, name: str, val_wid: osh.hir.WordId) -> osh.hir.StmtId {
+    let assigns: Vec<osh.hir.Assign> = [osh.hir.Assign { name: a64_bstr(name), value: val_wid }]
+    u.push_stmt(.Simple { assigns: move assigns, words: [], redirs: [], line: 1u32 })
+}
+
+priv fn a64_mk_inc(mut u: osh.hir.HirUnit, name: str, delta: i64) -> osh.hir.StmtId {
+    let v = u.push_arith(.Var(a64_bstr(name)))
+    let d = u.push_arith(.Num(delta))
+    let sum = u.push_arith(.Binary { op: .Add, lhs: v, rhs: d })
+    let parts: Vec<osh.hir.WordPart> = [.Arith(sum)]
+    let wid = u.push_word(osh.hir.WordExpr { parts })
+    a64_mk_assign(mut u, name, wid)
+}
+
+priv fn a64_mk_lt_cond(mut u: osh.hir.HirUnit, var_name: str, limit: str) -> osh.hir.StmtId {
+    let inner: Vec<osh.hir.WordPart> = [
+        .Param(osh.hir.ParamExpand { name: a64_bstr(var_name), op: .Plain, arg: .None }),
+    ]
+    let dq_var = u.push_word(osh.hir.WordExpr { parts: [.DoubleQuoted(move inner)] })
+    let words: Vec<osh.hir.WordId> = [
+        a64_mk_lit(mut u, "["),
+        dq_var,
+        a64_mk_lit(mut u, "-lt"),
+        a64_mk_lit(mut u, limit),
+        a64_mk_lit(mut u, "]"),
+    ]
+    u.push_stmt(.Simple { assigns: [], words: move words, redirs: [], line: 1u32 })
+}
+
+priv fn a64_mk_param(mut u: osh.hir.HirUnit, name: str) -> osh.hir.WordId {
+    let parts: Vec<osh.hir.WordPart> = [
+        .Param(osh.hir.ParamExpand { name: a64_bstr(name), op: .Plain, arg: .None }),
+    ]
+    u.push_word(osh.hir.WordExpr { parts })
+}
+
+test "jit backend metadata and target dispatch match shared ABI contract" {
+    assert default_jit_target() == .X86_64
+    assert JitTarget.X86_64.name() == "x86_64"
+    assert JitTarget.AArch64.name() == "aarch64"
+    assert abi_promoted_slot_count(.X86_64) == 6u64
+    assert abi_promoted_slot_count(.AArch64) == 6u64
+    assert promoted_register_names(.X86_64).len() == 6u64
+    assert promoted_register_names(.AArch64).len() == 6u64
+    assert promoted_register_names(.AArch64)[0] == "x19"
+    assert promoted_register_names(.AArch64)[5] == "x24"
+
+    let x_info = backend_info(.X86_64)
+    let a_info = backend_info(.AArch64)
+    assert x_info.abi_promoted_slots == a_info.abi_promoted_slots
+    assert x_info.frame_align == 16u64
+    assert a_info.frame_align == 16u64
+    assert a_info.insn_align == 4u64
+    assert a_info.trap_word == 0xD420_0000u32
+    assert x_info.exit_ok == a_info.exit_ok
+    assert x_info.exit_deopt_div_zero == a_info.exit_deopt_div_zero
+    assert x_info.exit_deopt_signal == a_info.exit_deopt_signal
+
+    provide { JitRuntime.Disabled } {
+        assert !supports_native_exec(.X86_64)
+        assert !supports_native_exec(.AArch64)
+    }
+
+    let f = MirFunc.new()
+    f.num_slots = 1u16
+    f.read_mask = 1u64
+    f.write_mask = 1u64
+    let bb = f.new_block()
+    let v0 = f.new_vreg()
+    f.emit(bb, .ConstI64 { dst: v0, val: 7i64 })
+    f.emit(bb, .StoreSlot { slot: 0u16, src: v0 })
+    f.set_term(bb, .RetOk)
+
+    let x_via_dispatch = compile_for_target(.X86_64, f)
+    let x_direct = compile_x64(f)
+    assert a64_bytes_eq(x_via_dispatch.view_of(), x_direct.view_of())
+
+    let a_via_dispatch = compile_for_target(.AArch64, f)
+    let a_direct = compile_arm64(f)
+    assert a64_bytes_eq(a_via_dispatch.view_of(), a_direct.view_of())
+}
+
+test "compile_arm64 lowers lower_str trim prefix and suffix HIR loop" {
+    let u = osh.hir.HirUnit.new()
+    let cond = a64_mk_lt_cond(mut u, "i", "3")
+    let s_a = a64_mk_assign(mut u, "a", a64_mk_trim(mut u, "v", false, false, a64_mk_lit(mut u, "pre_")))
+    let s_b = a64_mk_assign(mut u, "b", a64_mk_trim(mut u, "a", true, true, a64_mk_lit(mut u, "_suf")))
+    let s_i = a64_mk_inc(mut u, "i", 1i64)
+    let body = u.push_stmt(.List {
+        items: [
+            osh.hir.ListItem { stmt: s_a, background: false },
+            osh.hir.ListItem { stmt: s_b, background: false },
+            osh.hir.ListItem { stmt: s_i, background: false },
+        ],
+    })
+    let while_sid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    u.root = while_sid
+    let plan = match analyze_while_loop(u, while_sid) {
+        .Some(p) => p,
+        .None => { assert false; return },
+    }
+    let code = compile_for_target(.AArch64, plan.mir)
+    let s = code.view_of()
+    assert (s.len & 3u64) == 0u64
+    assert read_u32_le(s, 0u64) == 0xA9BF_7BFDu32 // stp x29, x30, [sp, #-16]!
+    assert a64_str_count_word(s, 0xD65F_03C0u32) == 3u64 // 3 shared epilogues
+    // Prefix "pre_" (4 bytes): adjusts ptr (+4) and len (-4)
+    assert a64_str_has_word(s, 0xF101_C19Fu32) // cmp x12, #'p' (0x70)
+    assert a64_str_has_word(s, 0xF101_C99Fu32) // cmp x12, #'r' (0x72)
+    assert a64_str_has_word(s, 0xF101_959Fu32) // cmp x12, #'e' (0x65)
+    assert a64_str_has_word(s, 0xF101_7D9Fu32) // cmp x12, #'_' (0x5f)
+    assert a64_str_has_word(s, 0x9100_1129u32) // add x9, x9, #4
+    assert a64_str_has_word(s, 0xD100_114Au32) // sub x10, x10, #4
+    // Suffix "_suf" (4 bytes): computes x11 = x9 + x10 - 4 and compares against "_suf"
+    assert a64_str_has_word(s, 0x8B0A_012Bu32) // add x11, x9, x10
+    assert a64_str_has_word(s, 0xD100_116Bu32) // sub x11, x11, #4
+    assert a64_str_has_word(s, 0x3940_016Cu32) // ldrb w12, [x11]
+    assert a64_str_has_word(s, 0xF101_CD9Fu32) // cmp x12, #'s' (0x73)
+    assert a64_str_has_word(s, 0xF101_D59Fu32) // cmp x12, #'u' (0x75)
+    assert a64_str_has_word(s, 0xF101_999Fu32) // cmp x12, #'f' (0x66)
+}
+
+test "compile_arm64 lowers lower_str case loop with exact prefix and suffix branches" {
+    let u = osh.hir.HirUnit.new()
+    let cond = a64_mk_lt_cond(mut u, "i", "5")
+    let c_exact = u.push_case_arm(osh.hir.CaseArm {
+        patterns: [a64_mk_lit(mut u, "foo")],
+        body: a64_mk_inc(mut u, "h1", 1i64),
+    })
+    let c_pref = u.push_case_arm(osh.hir.CaseArm {
+        patterns: [a64_mk_lit(mut u, "ab*")],
+        body: a64_mk_inc(mut u, "h2", 1i64),
+    })
+    let c_suf = u.push_case_arm(osh.hir.CaseArm {
+        patterns: [a64_mk_lit(mut u, "*yz")],
+        body: a64_mk_inc(mut u, "h3", 1i64),
+    })
+    let c_wild = u.push_case_arm(osh.hir.CaseArm {
+        patterns: [a64_mk_lit(mut u, "*")],
+        body: a64_mk_inc(mut u, "h4", 1i64),
+    })
+    let s_case = u.push_stmt(.Case {
+        subject: a64_mk_param(mut u, "w"),
+        arms: [c_exact, c_pref, c_suf, c_wild],
+        redirs: [],
+    })
+    let s_i = a64_mk_inc(mut u, "i", 1i64)
+    let body = u.push_stmt(.List {
+        items: [
+            osh.hir.ListItem { stmt: s_case, background: false },
+            osh.hir.ListItem { stmt: s_i, background: false },
+        ],
+    })
+    let while_sid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    u.root = while_sid
+    let plan = match analyze_while_loop(u, while_sid) {
+        .Some(p) => p,
+        .None => { assert false; return },
+    }
+    let code = compile_arm64(plan.mir)
+    let s = code.view_of()
+    assert (s.len & 3u64) == 0u64
+    // Exact "foo" checks len == 3 and chars 'f', 'o', 'o'.
+    assert a64_str_has_word(s, 0xF100_0D5Fu32) // cmp x10, #3
+    assert a64_str_has_word(s, 0xF101_999Fu32) // cmp x12, #'f' (0x66)
+    assert a64_str_has_word(s, 0xF101_BD9Fu32) // cmp x12, #'o' (0x6f)
+    // Prefix "ab*" checks 'a', 'b'.
+    assert a64_str_has_word(s, 0xF101_859Fu32) // cmp x12, #'a' (0x61)
+    assert a64_str_has_word(s, 0xF101_899Fu32) // cmp x12, #'b' (0x62)
+    // Suffix "*yz" computes tail pointer and checks 'y', 'z'.
+    assert a64_str_has_word(s, 0xD100_096Bu32) // sub x11, x11, #2
+    assert a64_str_has_word(s, 0xF101_E59Fu32) // cmp x12, #'y' (0x79)
+    assert a64_str_has_word(s, 0xF101_E99Fu32) // cmp x12, #'z' (0x7a)
+}
+
+test "compile_arm64 handles empty literals spilled slots and large stack frames" {
+    let f = MirFunc.new()
+    f.num_slots = 8u16
+    f.read_mask = 0xFFu64
+    f.write_mask = 0xC0u64
+    let bb = f.new_block()
+    let empty_idx = f.intern_str_lit(a64_bstr(""))
+    let sp = f.new_vreg()
+    let sl = f.new_vreg()
+    let dp = f.new_vreg()
+    let dl = f.new_vreg()
+    let m1 = f.new_vreg()
+    let m2 = f.new_vreg()
+    let m3 = f.new_vreg()
+    f.emit(bb, .LoadSlot { dst: sp, slot: 6u16 }) // spilled slot (>6 promoted)
+    f.emit(bb, .LoadSlot { dst: sl, slot: 7u16 }) // spilled slot (>6 promoted)
+    f.emit(bb, .StrTrimPrefixLit { dst_ptr: dp, dst_len: dl, src_ptr: sp, src_len: sl, lit_idx: empty_idx })
+    f.emit(bb, .StrMatchLit { dst: m1, src_ptr: dp, src_len: dl, lit_idx: empty_idx, mode: .Exact })
+    f.emit(bb, .StrMatchLit { dst: m2, src_ptr: dp, src_len: dl, lit_idx: empty_idx, mode: .Prefix })
+    f.emit(bb, .StrMatchLit { dst: m3, src_ptr: dp, src_len: dl, lit_idx: empty_idx, mode: .Suffix })
+    f.emit(bb, .StoreSlot { slot: 6u16, src: m1 })
+    f.emit(bb, .StoreSlot { slot: 7u16, src: m2 })
+    // Force frame_size > 4095B (520 vregs => 4160B => 1 page + 64B).
+    while f.num_vregs < 520u32 {
+        let _ = f.new_vreg()
+    }
+    f.set_term(bb, .RetOk)
+
+    let code = compile_arm64(f)
+    let s = code.view_of()
+    assert (s.len & 3u64) == 0u64
+    // Large frame emits sub sp, sp, #1, lsl #12 and sub sp, sp, #64.
+    assert a64_str_has_word(s, 0xD140_07FFu32) // sub sp, sp, #1, lsl #12
+    assert a64_str_has_word(s, 0xD101_03FFu32) // sub sp, sp, #64
+    // Epilogue restores sp via add sp, sp, #1, lsl #12 and add sp, sp, #64.
+    assert a64_str_count_word(s, 0x9140_07FFu32) == 3u64
+    assert a64_str_count_word(s, 0x9101_03FFu32) == 3u64
+    // Spilled slots 6 and 7 loaded/stored directly via [x25, #48] and [x25, #56].
+    assert a64_str_has_word(s, 0xF940_1B29u32) // ldr x9, [x25, #48]
+    assert a64_str_has_word(s, 0xF940_1F29u32) // ldr x9, [x25, #56]
+    assert a64_str_has_word(s, 0xF900_1B29u32) // str x9, [x25, #48]
+    assert a64_str_has_word(s, 0xF900_1F29u32) // str x9, [x25, #56]
+}

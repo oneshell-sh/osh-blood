@@ -1,0 +1,283 @@
+namespace osh.sys
+
+/// Bounded formal model of `PipeAboveStdio` translated from
+/// `osh/docs/tla/PipeAboveStdio.tla` using Blood's built-in `pkg/verify`.
+/// Models `pipe_cloexec`, lifting descriptors `<= 2` above stdio via
+/// `dup_high_cloexec(..., 3)` + `close`, and error rollback, enforcing:
+/// - `returned_fds_above_stdio_and_distinct`: on `Done`, `r > 2`, `w > 2`, `r != w`, both open
+/// - `no_fd_leak_on_error`: on `Error`, `open_mask == init_open`
+/// - `original_fds_preserved`: `(init_open & open_mask) == init_open`
+@derive(Copy, Eq, Hash, Show)
+pub enum PipePhase {
+    Init
+    PipeCreated
+    ReadLifted
+    Done
+    Error
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PipeStdioState {
+    init_open: u8
+    open_mask: u8
+    phase: PipePhase
+    r_fd: i8
+    w_fd: i8
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PipeStdioAct {
+    PipeCloexecOk
+    PipeCloexecErr
+    LiftReadSkip
+    LiftReadDupOk
+    LiftReadDupErr
+    LiftWriteSkip
+    LiftWriteDupOk
+    LiftWriteDupErr
+}
+
+@derive(Copy, Eq)
+pub struct PipeStdioModel {
+    allow_stdio_fd: bool
+    leak_read_fd_on_dup_error: bool
+}
+
+priv const MAX_PIPE_FD: i8 = 5i8
+
+priv fn fd_bit(fd: i8) -> u8 {
+    1u8 << fd.to_u8()
+}
+
+priv fn fd_open(mask: u8, fd: i8) -> bool {
+    fd >= 0i8 && fd <= MAX_PIPE_FD && (mask & fd_bit(fd)) != 0u8
+}
+
+priv fn lowest_free(mask: u8, min_fd: i8) -> Option<i8> {
+    let f: i8 = min_fd
+    while f <= MAX_PIPE_FD {
+        if !fd_open(mask, f) {
+            return .Some(f)
+        }
+        f += 1i8
+    }
+    .None
+}
+
+impl verify.Model<PipeStdioState, PipeStdioAct> for PipeStdioModel {
+    fn init(_m: Self, mut out: Vec<PipeStdioState>) {
+        // Enumerate all subsets of descriptors 0..=5 (64 initial states).
+        let m: u8 = 0u8
+        while m < 64u8 {
+            out.push(PipeStdioState {
+                init_open: m,
+                open_mask: m,
+                phase: .Init,
+                r_fd: -1i8,
+                w_fd: -1i8,
+            })
+            m += 1u8
+        }
+    }
+
+    fn actions(m: Self, s: PipeStdioState, mut out: Vec<PipeStdioAct>) {
+        match s.phase {
+            .Init => {
+                if lowest_free(s.open_mask, 0i8) is .Some(r) {
+                    let after_r = s.open_mask | fd_bit(r)
+                    if lowest_free(after_r, 0i8).is_some() {
+                        out.push(.PipeCloexecOk)
+                    }
+                }
+                out.push(.PipeCloexecErr)
+            },
+            .PipeCreated => {
+                if s.r_fd > 2i8 || m.allow_stdio_fd {
+                    out.push(.LiftReadSkip)
+                }
+                if s.r_fd <= 2i8 && !m.allow_stdio_fd {
+                    if lowest_free(s.open_mask, 3i8).is_some() {
+                        out.push(.LiftReadDupOk)
+                    }
+                    out.push(.LiftReadDupErr)
+                }
+            },
+            .ReadLifted => {
+                if s.w_fd > 2i8 || m.allow_stdio_fd {
+                    out.push(.LiftWriteSkip)
+                }
+                if s.w_fd <= 2i8 && !m.allow_stdio_fd {
+                    if lowest_free(s.open_mask, 3i8).is_some() {
+                        out.push(.LiftWriteDupOk)
+                    }
+                    out.push(.LiftWriteDupErr)
+                }
+            },
+            .Done => (),
+            .Error => (),
+        }
+    }
+
+    fn step(m: Self, s: PipeStdioState, a: PipeStdioAct) -> Option<PipeStdioState> {
+        match a {
+            .PipeCloexecOk => {
+                if !(s.phase is .Init) { return .None }
+                let .Some(r) = lowest_free(s.open_mask, 0i8) else { return .None }
+                let after_r = s.open_mask | fd_bit(r)
+                let .Some(w) = lowest_free(after_r, 0i8) else { return .None }
+                .Some(PipeStdioState {
+                    open_mask: after_r | fd_bit(w),
+                    phase: .PipeCreated,
+                    r_fd: r,
+                    w_fd: w,
+                    ..s
+                })
+            },
+            .PipeCloexecErr => {
+                if !(s.phase is .Init) { return .None }
+                .Some(PipeStdioState { phase: .Error, ..s })
+            },
+            .LiftReadSkip => {
+                if !(s.phase is .PipeCreated) { return .None }
+                if !(s.r_fd > 2i8 || m.allow_stdio_fd) { return .None }
+                .Some(PipeStdioState { phase: .ReadLifted, ..s })
+            },
+            .LiftReadDupOk => {
+                if !(s.phase is .PipeCreated) || s.r_fd > 2i8 || m.allow_stdio_fd { return .None }
+                let .Some(hi) = lowest_free(s.open_mask, 3i8) else { return .None }
+                let next_mask = (s.open_mask | fd_bit(hi)) & ~fd_bit(s.r_fd)
+                .Some(PipeStdioState {
+                    open_mask: next_mask,
+                    phase: .ReadLifted,
+                    r_fd: hi,
+                    ..s
+                })
+            },
+            .LiftReadDupErr => {
+                if !(s.phase is .PipeCreated) || s.r_fd > 2i8 || m.allow_stdio_fd { return .None }
+                let next_mask = s.open_mask & ~(fd_bit(s.r_fd) | fd_bit(s.w_fd))
+                .Some(PipeStdioState {
+                    open_mask: next_mask,
+                    phase: .Error,
+                    r_fd: -1i8,
+                    w_fd: -1i8,
+                    ..s
+                })
+            },
+            .LiftWriteSkip => {
+                if !(s.phase is .ReadLifted) { return .None }
+                if !(s.w_fd > 2i8 || m.allow_stdio_fd) { return .None }
+                .Some(PipeStdioState { phase: .Done, ..s })
+            },
+            .LiftWriteDupOk => {
+                if !(s.phase is .ReadLifted) || s.w_fd > 2i8 || m.allow_stdio_fd { return .None }
+                let .Some(hi) = lowest_free(s.open_mask, 3i8) else { return .None }
+                let next_mask = (s.open_mask | fd_bit(hi)) & ~fd_bit(s.w_fd)
+                .Some(PipeStdioState {
+                    open_mask: next_mask,
+                    phase: .Done,
+                    w_fd: hi,
+                    ..s
+                })
+            },
+            .LiftWriteDupErr => {
+                if !(s.phase is .ReadLifted) || s.w_fd > 2i8 || m.allow_stdio_fd { return .None }
+                if m.leak_read_fd_on_dup_error {
+                    let next_mask = s.open_mask & ~fd_bit(s.w_fd)
+                    .Some(PipeStdioState {
+                        open_mask: next_mask,
+                        phase: .Error,
+                        w_fd: -1i8,
+                        ..s
+                    })
+                } else {
+                    let next_mask = s.open_mask & ~(fd_bit(s.r_fd) | fd_bit(s.w_fd))
+                    .Some(PipeStdioState {
+                        open_mask: next_mask,
+                        phase: .Error,
+                        r_fd: -1i8,
+                        w_fd: -1i8,
+                        ..s
+                    })
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: PipeStdioState, mut broken: Vec<verify.FailureId>) {
+        if s.phase is .Done {
+            let valid = s.r_fd > 2i8
+                && s.w_fd > 2i8
+                && s.r_fd != s.w_fd
+                && fd_open(s.open_mask, s.r_fd)
+                && fd_open(s.open_mask, s.w_fd)
+            if !valid {
+                broken.push(verify.FailureId.invariant("returned_fds_above_stdio_and_distinct", .Custom("stdio-or-invalid-fd")))
+            }
+        }
+        if s.phase is .Error && s.open_mask != s.init_open {
+            broken.push(verify.FailureId.invariant("no_fd_leak_on_error", .Custom("fd-leaked-on-error")))
+        }
+        if (s.init_open & s.open_mask) != s.init_open {
+            broken.push(verify.FailureId.invariant("original_fds_preserved", .Custom("clobbered-original-fd")))
+        }
+    }
+}
+
+impl verify.Named<PipeStdioAct> for PipeStdioModel {
+    fn action_name(_m: Self, a: PipeStdioAct) -> str {
+        match a {
+            .PipeCloexecOk => "pipe_cloexec_ok",
+            .PipeCloexecErr => "pipe_cloexec_err",
+            .LiftReadSkip => "lift_read_skip",
+            .LiftReadDupOk => "lift_read_dup_ok",
+            .LiftReadDupErr => "lift_read_dup_err",
+            .LiftWriteSkip => "lift_write_skip",
+            .LiftWriteDupOk => "lift_write_dup_ok",
+            .LiftWriteDupErr => "lift_write_dup_err",
+        }
+    }
+}
+
+test "PipeAboveStdio model proved exhaustive" {
+    let model = PipeStdioModel {
+        allow_stdio_fd: false,
+        leak_read_fd_on_dup_error: false,
+    }
+    let sp = verify.spec<PipeStdioModel, PipeStdioState, PipeStdioAct>(model)
+    let res = sp.try_explore(verify.ExploreOptions { name: "pipe_above_stdio", deadlock: false })
+    res.verdict.assert_proved()
+    match res.verdict {
+        verify.Proof.Proved {
+            stats: verify.ProofStats.Graph { states, edges, depth, .. },
+            ..
+        } => {
+            assert states == 261u64
+            assert edges == 278u64
+            assert depth == 3u32
+        },
+        _ => assert false,
+    }
+}
+
+test "PipeAboveStdio negative-control mutants are caught" {
+    let m1 = PipeStdioModel {
+        allow_stdio_fd: true,
+        leak_read_fd_on_dup_error: false,
+    }
+    let r1 = verify.spec<PipeStdioModel, PipeStdioState, PipeStdioAct>(m1)
+        .try_explore(verify.ExploreOptions { name: "mut_allow_stdio_fd" })
+    verify.breaks("allow_stdio_fd", r1.verdict, verify.BreakOptions {
+        op: .Some("returned_fds_above_stdio_and_distinct"),
+    }).assert_caught()
+
+    let m2 = PipeStdioModel {
+        allow_stdio_fd: false,
+        leak_read_fd_on_dup_error: true,
+    }
+    let r2 = verify.spec<PipeStdioModel, PipeStdioState, PipeStdioAct>(m2)
+        .try_explore(verify.ExploreOptions { name: "mut_leak_read_fd_on_dup_error" })
+    verify.breaks("leak_read_fd_on_dup_error", r2.verdict, verify.BreakOptions {
+        op: .Some("no_fd_leak_on_error"),
+    }).assert_caught()
+}
