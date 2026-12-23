@@ -23,6 +23,14 @@ pub struct ZshParamFlags {
     pub sort_nocase: bool = false
     pub capitalize: bool = false
     pub visible: bool = false
+    pub unquote: bool = false
+    pub count_chars: bool = false
+    pub sort_numeric: bool = false
+    pub sort_signed: bool = false
+    pub pad_left: bool = false
+    pub pad_width: u64 = 0u64
+    pub pad_s1: Option<osh.core.ByteStr> = .None
+    pub pad_s2: Option<osh.core.ByteStr> = .None
     pub quote_level: u8 = 0u8
     pub g_opts: Option<osh.core.ByteStr> = .None
     pub join_sep: Option<osh.core.ByteStr> = .None
@@ -75,6 +83,17 @@ pub fn parse_zsh_param_flags(raw: [u8]) -> Option<(ZshParamFlags, u64)> {
             'O' => { flags.sort_desc = true; flags.sort_asc = false },
             'q' | 'g' => { if !parse_zsh_q_or_g_flag(b, raw, mut i, mut flags) { return .None } },
             'V' => flags.visible = true,
+            'Q' => flags.unquote = true,
+            'c' => flags.count_chars = true,
+            'n' => { flags.sort_numeric = true; if !flags.sort_desc { flags.sort_asc = true } },
+            '-' => { flags.sort_signed = true; if !flags.sort_desc { flags.sort_asc = true } },
+            'l' | 'r' => {
+                let (is_left, w, s1, s2) = parse_zsh_pad_flag(b, raw, mut i)?
+                flags.pad_left = is_left
+                flags.pad_width = w
+                if !s1.is_empty() { flags.pad_s1 = .Some(move s1) }
+                if !s2.is_empty() { flags.pad_s2 = .Some(move s2) }
+            },
             'e' => flags.eval_vars = true,
             't' => flags.type_info = true,
             'k' => flags.keys = true,
@@ -125,35 +144,6 @@ priv fn zsh_split_by_sep(s: [u8], sep: [u8]) -> Vec<osh.core.ByteStr> {
         }
     }
     out.push(osh.core.ByteStr.from_bytes(s[start..s.len]))
-    move out
-}
-
-priv fn zsh_expand_vars_simple(s: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
-    let out = osh.core.ByteStr.with_capacity(s.len)
-    let i: u64 = 0u64
-    while i < s.len {
-        if s[i] == '$' && i + 1u64 < s.len {
-            if s[i + 1u64] == '{' {
-                let j = i + 2u64
-                while j < s.len && s[j] != '}' { j += 1u64 }
-                if j < s.len {
-                    let vn = osh.core.ByteStr.from_bytes(s[i + 2u64..j])
-                    if st.core.scopes.get_value(vn) is .Some(v) { out.push_other(v) }
-                    i = j + 1u64
-                    continue
-                }
-            } else if osh.core.is_name_start(s[i + 1u64]) {
-                let j = i + 2u64
-                while j < s.len && osh.core.is_name_cont(s[j]) { j += 1u64 }
-                let vn = osh.core.ByteStr.from_bytes(s[i + 1u64..j])
-                if st.core.scopes.get_value(vn) is .Some(v) { out.push_other(v) }
-                i = j
-                continue
-            }
-        }
-        out.push_byte(s[i])
-        i += 1u64
-    }
     move out
 }
 
@@ -230,7 +220,9 @@ pub fn apply_zsh_param_flags_to_list(
         }
         vals = move uniq
     }
-    if flags.sort_asc || flags.sort_desc {
+    if flags.sort_numeric || flags.sort_signed {
+        sort_zsh_numeric(mut vals, flags.sort_desc, flags.sort_signed)
+    } else if flags.sort_asc || flags.sort_desc {
         sort_zsh_vals(mut vals, flags.sort_desc, flags.sort_nocase)
     }
     vals = apply_zsh_gvq_flags(move vals, flags)
@@ -371,19 +363,6 @@ pub fn zsh_is_dyn_assoc_name(name: osh.core.ByteStr) -> bool {
         || name.eq_str("functions") || name.eq_str("parameters") || name.eq_str("widgets")
 }
 
-priv fn is_default_zsh_opt(norm: [u8]) -> bool {
-    let opts = [
-        "aliases", "allexport", "autocd", "autopushd", "errexit", "extendedglob",
-        "globdots", "interactivecomments", "ksharrays", "noclobber", "noglob",
-        "nomatch", "notify", "nounset", "nullglob", "promptsubst", "rcquotes",
-        "shwordsplit", "xtrace",
-    ]
-    for o in opts {
-        if osh.core.bytes_eq(norm, std.bytes.of_str(o).view_of()) { return true }
-    }
-    false
-}
-
 /// Looks up one key in a Zsh dynamic associative parameter (`$options[k]`, `$commands[k]`,
 /// `$aliases[k]`, `$functions[k]`, `$parameters[k]`).
 pub fn zsh_lookup_dyn_assoc(
@@ -510,7 +489,7 @@ pub fn expand_zsh_dyn_assoc_sub(
 ) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
     if !(st.core.options.dialect is .Zsh) { return false }
     if zsh_is_argv_alias(st, pe.name) { return expand_zsh_argv_sub(u, pe, sub, is_all, is_star, in_dquote, mut st, mut segs) }
-    if !zsh_is_dyn_assoc_name(pe.name) { return false }
+    if !zsh_dyn_assoc_active(st, pe.name) { return false }
     if st.core.scopes.lookup_cell(pe.name).is_some() { return false }
     if is_all || pe.op is .ArrayKeys {
         let m = zsh_dyn_assoc_map(st, pe.name) ?? return false
@@ -537,7 +516,7 @@ pub fn zsh_param_is_set(
     sub_opt: Option<osh.core.ByteStr>,
 ) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
     if sub_opt is .Some(sub) {
-        if zsh_is_dyn_assoc_name(name) && st.core.scopes.lookup_cell(name).is_none() {
+        if zsh_dyn_assoc_active(st, name) && st.core.scopes.lookup_cell(name).is_none() {
             return zsh_lookup_dyn_assoc(st, name, sub).is_some()
         }
         if st.core.scopes.lookup_cell(name) is .Some(c) {
@@ -569,7 +548,7 @@ pub fn zsh_param_is_set(
         }
         return false
     }
-    if zsh_is_dyn_assoc_name(name) { return true }
+    if zsh_dyn_assoc_active(st, name) { return true }
     if st.core.scopes.lookup_cell(name) is .Some(c) {
         if c.attrs.indexed || c.attrs.assoc || c.attrs.is_set { return true }
     }
@@ -652,6 +631,24 @@ pub fn eval_zsh_raw_param(
         idx = used
     }
     let rest = raw_body[idx..raw_body.len]
+    if rest.len > 0u64 && rest[0] == '#' && flags.count_chars {
+        let sub_buf = osh.core.ByteStr.from_bytes(raw_body[0..idx])
+        sub_buf.push_slice(rest[1..rest.len])
+        let inner_vals = eval_zsh_raw_param(sub_buf.as_slice(), mut st)?
+        let bs = osh.core.ByteStr.empty()
+        bs.push_u64(zsh_count_chars_joined(inner_vals, st))
+        return .Some([move bs])
+    }
+    if rest.len >= 2u64 && rest[0] == ':' && rest[1] == '-' {
+        let dv = zsh_strip_outer_quotes(rest[2..rest.len])
+        if dv.contains_byte('$') || dv.contains_byte('`') { return .None }
+        return .Some(apply_zsh_param_flags_to_list([move dv], flags, st))
+    }
+    if rest.len >= 1u64 && rest[0] == '-' {
+        let dv = zsh_strip_outer_quotes(rest[1..rest.len])
+        if dv.contains_byte('$') || dv.contains_byte('`') { return .None }
+        return .Some(apply_zsh_param_flags_to_list([move dv], flags, st))
+    }
     if rest.len > 0u64 && rest[0] == '=' {
         flags.word_split = true
         rest = rest[1..rest.len]
@@ -730,7 +727,7 @@ pub fn eval_zsh_raw_param(
     if flags.type_info {
         return .Some([zsh_param_type_str(st, name)])
     }
-    if zsh_is_dyn_assoc_name(name) && st.core.scopes.lookup_cell(name).is_none() {
+    if zsh_dyn_assoc_active(st, name) && st.core.scopes.lookup_cell(name).is_none() {
         let m = zsh_dyn_assoc_map(st, name)?
         let ks: Vec<osh.core.ByteStr> = []
         for k in m.keys_view() { ks.push(k.clone()) }

@@ -106,7 +106,7 @@ def report_component_health(stderr_text: str) -> None:
     print("  components: " + " ".join(parts))
 
 
-def check_source_rc(shell_path: str, home: str, timeout: float) -> None:
+def check_source_rc(shell_path: str, home: str, timeout: float) -> int:
     has_zshenv = os.path.exists(os.path.join(home, ".zshenv"))
     has_zshrc = os.path.exists(os.path.join(home, ".zshrc"))
     cmd = (
@@ -144,6 +144,7 @@ def check_source_rc(shell_path: str, home: str, timeout: float) -> None:
     report_component_health(stderr_text)
     for i, b in enumerate(blockers, 1):
         print(f"  source_blocker[{i}]: {b}")
+    return len(blockers)
 
 
 def check_interactive_pty(shell_path: str, home: str, timeout: float, no_rcs: bool) -> None:
@@ -380,6 +381,12 @@ def main() -> int:
         action="store_true",
         help="Exit non-zero unless all real Zsh files parse cleanly",
     )
+    parser.add_argument(
+        "--max-source-blockers",
+        type=int,
+        default=None,
+        help="Exit non-zero if dogfood-source-rc reports more than N unique blockers",
+    )
     args = parser.parse_args()
 
     shell_path = os.path.abspath(args.shell)
@@ -389,7 +396,7 @@ def main() -> int:
     home = os.path.expanduser("~")
     clean_count, total_count = check_parse_files(shell_path, home, args.timeout)
     lib_clean, lib_total, main_hl_clean = check_extra_parse_files(shell_path, home, args.timeout)
-    check_source_rc(shell_path, home, args.timeout)
+    source_blockers = check_source_rc(shell_path, home, args.timeout)
     check_interactive_pty(shell_path, home, args.timeout, no_rcs=True)
     check_interactive_pty(shell_path, home, args.timeout, no_rcs=False)
     if args.require_all_clean and (
@@ -398,6 +405,8 @@ def main() -> int:
         or (lib_total > 0 and lib_clean != lib_total)
         or not main_hl_clean
     ):
+        return 1
+    if args.max_source_blockers is not None and source_blockers > args.max_source_blockers:
         return 1
     return 0
 

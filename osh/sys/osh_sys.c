@@ -33,6 +33,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -1643,4 +1644,142 @@ int32_t osh_sys_mkfifo(const uint8_t *path, uint64_t len, uint32_t mode) {
 
 void osh_sys_sync(void) {
     sync();
+}
+
+/* Portable extended-attribute shims backing `zsh/attr` (Linux & macOS). */
+int32_t osh_sys_getxattr(
+    const uint8_t *path, uint64_t path_len,
+    const uint8_t *name, uint64_t name_len,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_written, uint64_t *out_needed
+) {
+    if (out_written == NULL || out_needed == NULL) return EINVAL;
+    *out_written = 0;
+    *out_needed = 0;
+    char *cpath = dup_cstr(path, path_len);
+    if (cpath == NULL) return EINVAL;
+    char *cname = dup_cstr(name, name_len);
+    if (cname == NULL) {
+        free(cpath);
+        return EINVAL;
+    }
+#ifdef __APPLE__
+    ssize_t need = getxattr(cpath, cname, NULL, 0, 0, 0);
+#else
+    ssize_t need = getxattr(cpath, cname, NULL, 0);
+#endif
+    if (need < 0) {
+        int err = errno;
+        free(cname);
+        free(cpath);
+        return err;
+    }
+    *out_needed = (uint64_t)need;
+    if (need == 0) {
+        free(cname);
+        free(cpath);
+        return 0;
+    }
+    if (out_buf == NULL || out_cap < (uint64_t)need) {
+        free(cname);
+        free(cpath);
+        return ERANGE;
+    }
+#ifdef __APPLE__
+    ssize_t got = getxattr(cpath, cname, out_buf, (size_t)out_cap, 0, 0);
+#else
+    ssize_t got = getxattr(cpath, cname, out_buf, (size_t)out_cap);
+#endif
+    int err = (got < 0) ? errno : 0;
+    free(cname);
+    free(cpath);
+    if (got < 0) return err;
+    *out_written = (uint64_t)got;
+    return 0;
+}
+
+int32_t osh_sys_setxattr(
+    const uint8_t *path, uint64_t path_len,
+    const uint8_t *name, uint64_t name_len,
+    const uint8_t *val, uint64_t val_len
+) {
+    char *cpath = dup_cstr(path, path_len);
+    if (cpath == NULL) return EINVAL;
+    char *cname = dup_cstr(name, name_len);
+    if (cname == NULL) {
+        free(cpath);
+        return EINVAL;
+    }
+#ifdef __APPLE__
+    int rc = setxattr(cpath, cname, val, (size_t)val_len, 0, 0);
+#else
+    int rc = setxattr(cpath, cname, val, (size_t)val_len, 0);
+#endif
+    int err = (rc < 0) ? errno : 0;
+    free(cname);
+    free(cpath);
+    return err;
+}
+
+int32_t osh_sys_removexattr(
+    const uint8_t *path, uint64_t path_len,
+    const uint8_t *name, uint64_t name_len
+) {
+    char *cpath = dup_cstr(path, path_len);
+    if (cpath == NULL) return EINVAL;
+    char *cname = dup_cstr(name, name_len);
+    if (cname == NULL) {
+        free(cpath);
+        return EINVAL;
+    }
+#ifdef __APPLE__
+    int rc = removexattr(cpath, cname, 0);
+#else
+    int rc = removexattr(cpath, cname);
+#endif
+    int err = (rc < 0) ? errno : 0;
+    free(cname);
+    free(cpath);
+    return err;
+}
+
+int32_t osh_sys_listxattr(
+    const uint8_t *path, uint64_t path_len,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_written, uint64_t *out_needed
+) {
+    if (out_written == NULL || out_needed == NULL) return EINVAL;
+    *out_written = 0;
+    *out_needed = 0;
+    char *cpath = dup_cstr(path, path_len);
+    if (cpath == NULL) return EINVAL;
+#ifdef __APPLE__
+    ssize_t need = listxattr(cpath, NULL, 0, 0);
+#else
+    ssize_t need = listxattr(cpath, NULL, 0);
+#endif
+    if (need < 0) {
+        int err = errno;
+        free(cpath);
+        return err;
+    }
+    *out_needed = (uint64_t)need;
+    if (need == 0) {
+        free(cpath);
+        return 0;
+    }
+    if (out_buf == NULL || out_cap < (uint64_t)need) {
+        free(cpath);
+        return ERANGE;
+    }
+#ifdef __APPLE__
+    ssize_t got = listxattr(cpath, (char *)out_buf, (size_t)out_cap, 0);
+#else
+    ssize_t got = listxattr(cpath, (char *)out_buf, (size_t)out_cap);
+#endif
+    int err = (got < 0) ? errno : 0;
+    free(cpath);
+    if (got < 0) return err;
+    *out_written = (uint64_t)got;
+    return 0;
 }
