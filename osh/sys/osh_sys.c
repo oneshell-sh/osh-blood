@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <locale.h>
 #include <math.h>
 #include <netdb.h>
 #include <poll.h>
@@ -38,6 +39,8 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
+#include <wctype.h>
 
 #ifdef __APPLE__
 #include <crt_externs.h>
@@ -1839,4 +1842,35 @@ double osh_sys_math_binary(int32_t op, double x, double y) {
 
 int32_t osh_sys_math_signgam(void) {
     return atomic_load_explicit(&g_last_signgam, memory_order_acquire);
+}
+
+static _Atomic int g_ctype_locale_ready = 0;
+
+static void ensure_ctype_locale(void) {
+    if (atomic_load_explicit(&g_ctype_locale_ready, memory_order_acquire) != 0) {
+        return;
+    }
+    (void)setlocale(LC_CTYPE, "");
+    atomic_store_explicit(&g_ctype_locale_ready, 1, memory_order_release);
+}
+
+int32_t osh_sys_iswclass(uint32_t codepoint, uint32_t class_id) {
+    if (codepoint > 0x10FFFFu) return 0;
+    ensure_ctype_locale();
+    wint_t wc = (wint_t)codepoint;
+    switch (class_id) {
+        case 0: return iswalnum(wc) != 0 ? 1 : 0;
+        case 1: return iswalpha(wc) != 0 ? 1 : 0;
+        case 2: return iswblank(wc) != 0 ? 1 : 0;
+        case 3: return iswcntrl(wc) != 0 ? 1 : 0;
+        case 4: return iswdigit(wc) != 0 ? 1 : 0;
+        case 5: return iswgraph(wc) != 0 ? 1 : 0;
+        case 6: return iswlower(wc) != 0 ? 1 : 0;
+        case 7: return iswprint(wc) != 0 ? 1 : 0;
+        case 8: return iswpunct(wc) != 0 ? 1 : 0;
+        case 9: return iswspace(wc) != 0 ? 1 : 0;
+        case 10: return iswupper(wc) != 0 ? 1 : 0;
+        case 11: return iswxdigit(wc) != 0 ? 1 : 0;
+        default: return 0;
+    }
 }

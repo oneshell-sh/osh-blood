@@ -1,0 +1,747 @@
+namespace osh.vm
+
+/// Character-class item compiled from a Zsh `[...]` bracket expression.
+priv enum ZClassItem {
+    Byte(u8),
+    Range(u8, u8),
+    Posix(u8),
+}
+
+priv struct ZCharClass {
+    negated: bool
+    items: Vec<ZClassItem>
+}
+
+/// One sequence of quantified atoms (plus optional `~` exclusion sequence IDs).
+priv struct ZSeq {
+    atoms: Vec<ZAtom>
+    excl_seqs: Vec<u64>
+    negated: bool = false
+}
+
+priv struct ZGroup {
+    capture_id: Option<u64>
+    branches: Vec<u64>
+}
+
+priv enum ZQuant {
+    Once,
+    Star,
+    Plus,
+}
+
+priv enum ZAtomKind {
+    Literal(u8),
+    Any,
+    WildStar,
+    Class(u64),
+    Group(u64),
+    StartAnchor,
+    EndAnchor,
+}
+
+priv struct ZAtom {
+    kind: ZAtomKind
+    quant: ZQuant
+    nocase: bool
+}
+
+priv struct ZPatProg {
+    classes: Vec<ZCharClass>
+    groups: Vec<ZGroup>
+    seqs: Vec<ZSeq>
+    num_caps: u64
+    has_backrefs: bool
+    capturing: bool
+    nocase: bool
+}
+
+priv fn z_to_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn z_byte_eq(a: u8, b: u8, nocase: bool) -> bool {
+    if nocase { z_to_lower(a) == z_to_lower(b) } else { a == b }
+}
+
+priv fn z_posix_id(raw: [u8]) -> Option<u8> {
+    let low = osh.core.ByteStr.with_capacity(raw.len)
+    for i in 0..raw.len { low.push_byte(z_to_lower(raw[i])) }
+    let name = low.as_slice()
+    if osh.core.bytes_eq(name, std.bytes.of_str("alnum").view_of()) { return .Some(1u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("alpha").view_of()) { return .Some(2u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("blank").view_of()) { return .Some(3u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("cntrl").view_of()) { return .Some(4u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("digit").view_of()) { return .Some(5u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("graph").view_of()) { return .Some(6u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("lower").view_of()) { return .Some(7u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("print").view_of()) { return .Some(8u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("punct").view_of()) { return .Some(9u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("space").view_of()) { return .Some(10u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("upper").view_of()) { return .Some(11u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("xdigit").view_of()) { return .Some(12u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("ident").view_of()) { return .Some(13u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("ifs").view_of()) { return .Some(14u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("ifsspace").view_of()) { return .Some(15u8) }
+    if osh.core.bytes_eq(name, std.bytes.of_str("word").view_of()) { return .Some(16u8) }
+    .None
+}
+
+priv fn z_is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn z_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn z_is_alnum(b: u8) -> bool { z_is_alpha(b) || z_is_digit(b) }
+priv fn z_is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+priv fn z_is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == 13u8 || b == 11u8 || b == 12u8 }
+priv fn z_is_ident(b: u8) -> bool { z_is_alnum(b) || b == '_' }
+
+priv fn z_match_posix(id: u8, b: u8, nocase: bool) -> bool {
+    match id {
+        1u8 => z_is_alnum(b),
+        2u8 => z_is_alpha(b),
+        3u8 => z_is_blank(b),
+        4u8 => b < 32u8 || b == 127u8,
+        5u8 => z_is_digit(b),
+        6u8 => b >= 33u8 && b <= 126u8,
+        7u8 => if nocase { z_is_alpha(b) } else { b >= 'a' && b <= 'z' },
+        8u8 => b >= 32u8 && b <= 126u8,
+        9u8 => b >= 33u8 && b <= 126u8 && !z_is_alnum(b),
+        10u8 => z_is_space(b),
+        11u8 => if nocase { z_is_alpha(b) } else { b >= 'A' && b <= 'Z' },
+        12u8 => z_is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F'),
+        13u8 => z_is_ident(b),
+        14u8 => b == ' ' || b == '\t' || b == '\n' || b == 0u8,
+        15u8 => b == ' ' || b == '\t' || b == '\n',
+        16u8 => z_is_ident(b),
+        _ => false,
+    }
+}
+
+priv fn z_match_class(cls: ZCharClass, b: u8, nocase: bool) -> bool {
+    let hit = false
+    let cb = if nocase { z_to_lower(b) } else { b }
+    for it in cls.items {
+        let ok = match it {
+            .Byte(x) => z_byte_eq(b, x, nocase),
+            .Range(lo, hi) => {
+                if nocase {
+                    let l1 = z_to_lower(lo)
+                    let h1 = z_to_lower(hi)
+                    (cb >= l1 && cb <= h1) || (b >= lo && b <= hi)
+                } else {
+                    b >= lo && b <= hi
+                }
+            },
+            .Posix(id) => z_match_posix(id, b, nocase),
+        }
+        if ok { hit = true; break }
+    }
+    if cls.negated { !hit } else { hit }
+}
+
+priv fn z_is_q(q: [bool], i: u64) -> bool {
+    i < q.len && q[i]
+}
+
+/// Returns `true` if `pat` contains any unquoted Zsh `EXTENDED_GLOB` metacharacter
+/// (`#`, `~`, or `(#...)` flag group).
+pub fn has_zsh_extglob_syntax(pat: [u8], q: [bool]) -> bool {
+    let i: u64 = 0u64
+    let in_br = false
+    while i < pat.len {
+        let iq = z_is_q(q, i)
+        let b = pat[i]
+        if !iq && b == '\\' { i += 2u64; continue }
+        if !iq && b == '[' && !in_br { in_br = true; i += 1u64; continue }
+        if !iq && b == ']' && in_br { in_br = false; i += 1u64; continue }
+        if !iq && !in_br {
+            if b == '#' || b == '~' || b == '^' { return true }
+            if b == '(' && i + 1u64 < pat.len && pat[i + 1u64] == '#' && !z_is_q(q, i + 1u64) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Parses a `[...]` bracket expression starting just after `[`. Returns `(class_id, next_pos)`.
+priv fn z_parse_class(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64) -> Option<(u64, u64)> {
+    let i = start
+    if i >= pat.len { return .None }
+    let neg = false
+    if !z_is_q(q, i) && (pat[i] == '^' || pat[i] == '!') {
+        neg = true
+        i += 1u64
+    }
+    let items: Vec<ZClassItem> = []
+    let first = true
+    while i < pat.len {
+        if !first && !z_is_q(q, i) && pat[i] == ']' {
+            let cid = prog.classes.len()
+            prog.classes.push(ZCharClass { negated: neg, items: move items })
+            return .Some((cid, i + 1u64))
+        }
+        first = false
+        // POSIX character class `[:name:]`
+        if !z_is_q(q, i) && pat[i] == '[' && i + 1u64 < pat.len && pat[i + 1u64] == ':' {
+            let k = i + 2u64
+            let found_end = false
+            while k + 1u64 < pat.len {
+                if pat[k] == ':' && pat[k + 1u64] == ']' { found_end = true; break }
+                k += 1u64
+            }
+            if found_end {
+                if z_posix_id(pat[i + 2u64..k]) is .Some(pid) {
+                    items.push(.Posix(pid))
+                    i = k + 2u64
+                    continue
+                }
+            }
+        }
+        let c: u8 = pat[i]
+        if !z_is_q(q, i) && pat[i] == '\\' && i + 1u64 < pat.len {
+            c = pat[i + 1u64]
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+        if i + 1u64 < pat.len && !z_is_q(q, i) && pat[i] == '-' && (z_is_q(q, i + 1u64) || pat[i + 1u64] != ']') {
+            i += 1u64
+            let hi: u8 = pat[i]
+            if !z_is_q(q, i) && pat[i] == '\\' && i + 1u64 < pat.len {
+                hi = pat[i + 1u64]
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            items.push(.Range(c, hi))
+        } else {
+            items.push(.Byte(c))
+        }
+    }
+    .None
+}
+
+/// Splits `pat[start..end]` on top-level unquoted `~` exclusions (only when `pos > start`).
+priv fn z_find_tildes(pat: [u8], q: [bool], start: u64, end: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let depth: u64 = 0u64
+    let in_br = false
+    let i = start
+    while i < end {
+        let iq = z_is_q(q, i)
+        let b = pat[i]
+        if !iq && b == '\\' { i += 2u64; continue }
+        if !iq && b == '[' && !in_br { in_br = true; i += 1u64; continue }
+        if !iq && b == ']' && in_br { in_br = false; i += 1u64; continue }
+        if !iq && !in_br {
+            if b == '(' { depth += 1u64 }
+            else if b == ')' && depth > 0u64 { depth -= 1u64 }
+            else if depth == 0u64 && b == '~' && i > start { out.push(i) }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+/// Splits `pat[start..end]` on top-level unquoted `|` alternation bars.
+priv fn z_split_pipes(pat: [u8], q: [bool], start: u64, end: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let depth: u64 = 0u64
+    let in_br = false
+    let seg_start = start
+    let i = start
+    while i < end {
+        let iq = z_is_q(q, i)
+        let b = pat[i]
+        if !iq && b == '\\' { i += 2u64; continue }
+        if !iq && b == '[' && !in_br { in_br = true; i += 1u64; continue }
+        if !iq && b == ']' && in_br { in_br = false; i += 1u64; continue }
+        if !iq && !in_br {
+            if b == '(' { depth += 1u64 }
+            else if b == ')' && depth > 0u64 { depth -= 1u64 }
+            else if depth == 0u64 && b == '|' {
+                out.push((seg_start, i))
+                seg_start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    out.push((seg_start, end))
+    move out
+}
+
+/// Finds matching unquoted `)` for `(` at `open_i`.
+priv fn z_find_close_paren(pat: [u8], q: [bool], open_i: u64, end: u64) -> Option<u64> {
+    let depth: u64 = 1u64
+    let in_br = false
+    let i = open_i + 1u64
+    while i < end {
+        let iq = z_is_q(q, i)
+        let b = pat[i]
+        if !iq && b == '\\' { i += 2u64; continue }
+        if !iq && b == '[' && !in_br { in_br = true; i += 1u64; continue }
+        if !iq && b == ']' && in_br { in_br = false; i += 1u64; continue }
+        if !iq && !in_br {
+            if b == '(' { depth += 1u64 }
+            else if b == ')' {
+                depth -= 1u64
+                if depth == 0u64 { return .Some(i) }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn z_parse_quant(pat: [u8], q: [bool], pos: u64, end: u64) -> (ZQuant, u64) {
+    if pos < end && !z_is_q(q, pos) && pat[pos] == '#' {
+        if pos + 1u64 < end && !z_is_q(q, pos + 1u64) && pat[pos + 1u64] == '#' {
+            return (.Plus, pos + 2u64)
+        }
+        return (.Star, pos + 1u64)
+    }
+    (.Once, pos)
+}
+
+/// Compiles `pat[start..end]` into a `ZSeq` and returns its ID.
+priv fn z_compile_seq(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, end: u64) -> u64 {
+    let tildes = z_find_tildes(pat, q, start, end)
+    if tildes.len() > 0u64 {
+        let lhs_id = z_compile_seq(mut prog, pat, q, start, tildes[0])
+        let excl_ids: Vec<u64> = []
+        let k: u64 = 0u64
+        while k < tildes.len() {
+            let e_start = tildes[k] + 1u64
+            let e_end = if k + 1u64 < tildes.len() { tildes[k + 1u64] } else { end }
+            excl_ids.push(z_compile_seq(mut prog, pat, q, e_start, e_end))
+            k += 1u64
+        }
+        prog.seqs[lhs_id].excl_seqs = move excl_ids
+        return lhs_id
+    }
+    if start < end && !z_is_q(q, start) && pat[start] == '^' {
+        let sid = z_compile_seq(mut prog, pat, q, start + 1u64, end)
+        prog.seqs[sid].negated = !prog.seqs[sid].negated
+        return sid
+    }
+    z_compile_atoms(mut prog, pat, q, start, end)
+}
+
+priv fn z_compile_atoms(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, end: u64) -> u64 {
+    let atoms: Vec<ZAtom> = []
+    let i = start
+    while i < end {
+        let iq = z_is_q(q, i)
+        let b = pat[i]
+        if !iq && b == '\\' && i + 1u64 < end {
+            let lit = pat[i + 1u64]
+            let (qt, ni) = z_parse_quant(pat, q, i + 2u64, end)
+            atoms.push(ZAtom { kind: .Literal(lit), quant: qt, nocase: prog.nocase })
+            i = ni
+            continue
+        }
+        if !iq && b == '*' {
+            atoms.push(ZAtom { kind: .WildStar, quant: .Once, nocase: prog.nocase })
+            i += 1u64
+            continue
+        }
+        if !iq && b == '?' {
+            let (qt, ni) = z_parse_quant(pat, q, i + 1u64, end)
+            atoms.push(ZAtom { kind: .Any, quant: qt, nocase: prog.nocase })
+            i = ni
+            continue
+        }
+        if !iq && b == '[' {
+            if z_parse_class(mut prog, pat, q, i + 1u64) is .Some((cid, after)) {
+                if after <= end {
+                    let (qt, ni) = z_parse_quant(pat, q, after, end)
+                    atoms.push(ZAtom { kind: .Class(cid), quant: qt, nocase: prog.nocase })
+                    i = ni
+                    continue
+                }
+            }
+        }
+        if !iq && b == '(' {
+            if z_find_close_paren(pat, q, i, end) is .Some(close_i) {
+                // Inline glob flags `(#b)`, `(#B)`, `(#i)`, `(#I)`, `(#s)`, `(#e)`.
+                if i + 1u64 < close_i && pat[i + 1u64] == '#' && !z_is_q(q, i + 1u64) {
+                    let f = i + 2u64
+                    while f < close_i {
+                        let fb = pat[f]
+                        if fb == 'b' { prog.capturing = true; prog.has_backrefs = true }
+                        else if fb == 'B' { prog.capturing = false }
+                        else if fb == 'i' { prog.nocase = true }
+                        else if fb == 'I' { prog.nocase = false }
+                        else if fb == 's' { atoms.push(ZAtom { kind: .StartAnchor, quant: .Once, nocase: false }) }
+                        else if fb == 'e' { atoms.push(ZAtom { kind: .EndAnchor, quant: .Once, nocase: false }) }
+                        f += 1u64
+                    }
+                    i = close_i + 1u64
+                    continue
+                }
+                let cap_id: Option<u64> = if prog.capturing {
+                    let id = prog.num_caps
+                    prog.num_caps += 1u64
+                    .Some(id)
+                } else {
+                    .None
+                }
+                let saved_nc = prog.nocase
+                let saved_cap = prog.capturing
+                let parts = z_split_pipes(pat, q, i + 1u64, close_i)
+                let branch_ids: Vec<u64> = []
+                for (bs, be) in parts {
+                    prog.nocase = saved_nc
+                    prog.capturing = saved_cap
+                    branch_ids.push(z_compile_seq(mut prog, pat, q, bs, be))
+                }
+                prog.nocase = saved_nc
+                prog.capturing = saved_cap
+                let gid = prog.groups.len()
+                prog.groups.push(ZGroup { capture_id: cap_id, branches: move branch_ids })
+                let (qt, ni) = z_parse_quant(pat, q, close_i + 1u64, end)
+                atoms.push(ZAtom { kind: .Group(gid), quant: qt, nocase: prog.nocase })
+                i = ni
+                continue
+            }
+        }
+        let (qt, ni) = z_parse_quant(pat, q, i + 1u64, end)
+        atoms.push(ZAtom { kind: .Literal(b), quant: qt, nocase: prog.nocase })
+        i = ni
+    }
+    let sid = prog.seqs.len()
+    prog.seqs.push(ZSeq { atoms: move atoms, excl_seqs: [] })
+    sid
+}
+
+priv struct ZMatcher {
+    prog: ZPatProg
+    text: Vec<u8>
+    cap_set: Vec<bool>
+    cap_start: Vec<u64>
+    cap_end: Vec<u64>
+    fail_memo: Set<u64>
+    steps: u64
+    max_steps: u64
+}
+
+priv fn zm_key(seq_id: u64, ai: u64, ti: u64) -> Option<u64> {
+    if seq_id < 65536u64 && ai < 65536u64 && ti < 1048576u64 {
+        return .Some((seq_id << 36u64) | (ai << 20u64) | ti)
+    }
+    .None
+}
+
+priv fn zm_single_match(m: ZMatcher, kind: ZAtomKind, nocase: bool, b: u8) -> bool {
+    match kind {
+        .Literal(x) => z_byte_eq(b, x, nocase),
+        .Any => true,
+        .Class(cid) => z_match_class(m.prog.classes[cid], b, nocase),
+        _ => false,
+    }
+}
+
+priv fn zm_match_group_once(mut m: ZMatcher, gid: u64, ti: u64, stop_ti: u64) -> bool {
+    let g = m.prog.groups[gid]
+    let saved_set: Option<bool> = .None
+    let saved_s: u64 = 0u64
+    let saved_e: u64 = 0u64
+    if g.capture_id is .Some(cid) {
+        saved_set = .Some(m.cap_set[cid])
+        saved_s = m.cap_start[cid]
+        saved_e = m.cap_end[cid]
+    }
+    for bid in g.branches {
+        if zm_match_seq_full(mut m, bid, ti, stop_ti) {
+            if g.capture_id is .Some(cid) {
+                m.cap_set[cid] = true
+                m.cap_start[cid] = ti
+                m.cap_end[cid] = stop_ti
+            }
+            return true
+        }
+    }
+    if g.capture_id is .Some(cid) && saved_set is .Some(ss) {
+        m.cap_set[cid] = ss
+        m.cap_start[cid] = saved_s
+        m.cap_end[cid] = saved_e
+    }
+    false
+}
+
+priv fn zm_match_excl(mut m: ZMatcher, excl_ids: Vec<u64>, ti: u64, stop_ti: u64) -> bool {
+    if excl_ids.len() == 0u64 { return true }
+    let s_set: Vec<bool> = []
+    let s_st: Vec<u64> = []
+    let s_en: Vec<u64> = []
+    for k in 0..m.cap_set.len() {
+        s_set.push(m.cap_set[k])
+        s_st.push(m.cap_start[k])
+        s_en.push(m.cap_end[k])
+    }
+    let excluded = false
+    for eid in excl_ids {
+        if zm_match_seq_full(mut m, eid, ti, stop_ti) {
+            excluded = true
+            break
+        }
+    }
+    for k in 0..m.cap_set.len() {
+        m.cap_set[k] = s_set[k]
+        m.cap_start[k] = s_st[k]
+        m.cap_end[k] = s_en[k]
+    }
+    !excluded
+}
+
+priv fn zm_match_seq_full(mut m: ZMatcher, seq_id: u64, ti: u64, stop_ti: u64) -> bool {
+    let is_neg = m.prog.seqs[seq_id].negated
+    if !is_neg {
+        if !zm_match_excl(mut m, m.prog.seqs[seq_id].excl_seqs, ti, stop_ti) { return false }
+        return zm_match_atoms(mut m, seq_id, 0u64, ti, stop_ti)
+    }
+    let s_set: Vec<bool> = []; let s_st: Vec<u64> = []; let s_en: Vec<u64> = []
+    for k in 0..m.cap_set.len() { s_set.push(m.cap_set[k]); s_st.push(m.cap_start[k]); s_en.push(m.cap_end[k]) }
+    let inner = zm_match_excl(mut m, m.prog.seqs[seq_id].excl_seqs, ti, stop_ti)
+        && zm_match_atoms(mut m, seq_id, 0u64, ti, stop_ti)
+    for k in 0..m.cap_set.len() { m.cap_set[k] = s_set[k]; m.cap_start[k] = s_st[k]; m.cap_end[k] = s_en[k] }
+    !inner
+}
+
+priv fn zm_match_group_reps(
+    mut m: ZMatcher,
+    seq_id: u64,
+    ai: u64,
+    gid: u64,
+    ti: u64,
+    stop_ti: u64,
+    reps: u64,
+    min_reps: u64,
+) -> bool {
+    if m.steps >= m.max_steps { return false }
+    m.steps += 1u64
+    // Greedy: try matching one more repetition first (longest end position first).
+    let end_i = stop_ti
+    while end_i > ti {
+        if zm_match_group_once(mut m, gid, ti, end_i) {
+            if zm_match_group_reps(mut m, seq_id, ai, gid, end_i, stop_ti, reps + 1u64, min_reps) {
+                return true
+            }
+        }
+        end_i -= 1u64
+    }
+    // Empty match for this group only allowed if we haven't satisfied min_reps yet.
+    if reps < min_reps && zm_match_group_once(mut m, gid, ti, ti) {
+        if zm_match_atoms(mut m, seq_id, ai + 1u64, ti, stop_ti) { return true }
+    }
+    if reps >= min_reps {
+        if zm_match_atoms(mut m, seq_id, ai + 1u64, ti, stop_ti) { return true }
+    }
+    false
+}
+
+priv fn zm_match_atoms(mut m: ZMatcher, seq_id: u64, ai: u64, ti: u64, stop_ti: u64) -> bool {
+    if m.steps >= m.max_steps { return false }
+    m.steps += 1u64
+    let atoms = m.prog.seqs[seq_id].atoms
+    if ai >= atoms.len() { return ti == stop_ti }
+    let key_opt: Option<u64> = if stop_ti == m.text.len() { zm_key(seq_id, ai, ti) } else { .None }
+    if key_opt is .Some(k) && m.fail_memo.contains(k) { return false }
+    let atom = atoms[ai]
+    let ok = false
+    match atom.kind {
+        .StartAnchor => {
+            if ti == 0u64 { ok = zm_match_atoms(mut m, seq_id, ai + 1u64, ti, stop_ti) }
+        },
+        .EndAnchor => {
+            if ti == m.text.len() { ok = zm_match_atoms(mut m, seq_id, ai + 1u64, ti, stop_ti) }
+        },
+        .WildStar => {
+            let p = stop_ti
+            while true {
+                if zm_match_atoms(mut m, seq_id, ai + 1u64, p, stop_ti) { ok = true; break }
+                if p == ti { break }
+                p -= 1u64
+            }
+        },
+        .Group(gid) => {
+            match atom.quant {
+                .Once => {
+                    let p = stop_ti
+                    while true {
+                        if zm_match_group_once(mut m, gid, ti, p) {
+                            if zm_match_atoms(mut m, seq_id, ai + 1u64, p, stop_ti) { ok = true; break }
+                        }
+                        if p == ti { break }
+                        p -= 1u64
+                    }
+                },
+                .Star => { ok = zm_match_group_reps(mut m, seq_id, ai, gid, ti, stop_ti, 0u64, 0u64) },
+                .Plus => { ok = zm_match_group_reps(mut m, seq_id, ai, gid, ti, stop_ti, 0u64, 1u64) },
+            }
+        },
+        _ => {
+            match atom.quant {
+                .Once => {
+                    if ti < stop_ti && zm_single_match(m, atom.kind, atom.nocase, m.text[ti]) {
+                        ok = zm_match_atoms(mut m, seq_id, ai + 1u64, ti + 1u64, stop_ti)
+                    }
+                },
+                .Star | .Plus => {
+                    let min_r: u64 = if atom.quant is .Plus { 1u64 } else { 0u64 }
+                    let hi = ti
+                    while hi < stop_ti && zm_single_match(m, atom.kind, atom.nocase, m.text[hi]) {
+                        hi += 1u64
+                    }
+                    let count = hi - ti
+                    while count >= min_r {
+                        if zm_match_atoms(mut m, seq_id, ai + 1u64, ti + count, stop_ti) {
+                            ok = true
+                            break
+                        }
+                        if count == min_r { break }
+                        count -= 1u64
+                    }
+                },
+            }
+        },
+    }
+    if !ok && key_opt is .Some(k) { m.fail_memo.insert(k) }
+    ok
+}
+
+/// Matches `text` against a Zsh pattern with optional `EXTENDED_GLOB` (`#`, `##`, `~`,
+/// `(#b)`/`(#B)`, `(#i)`/`(#I)`, `(#s)`/`(#e)`, POSIX classes).
+/// Returns `(matched, has_backrefs, captures)` where each capture is `(bytes, mbegin_1based, mend_1based)`.
+/// An empty match at 0-based offset `s` reports `(empty, s + 1, s)`.
+/// An unmatched optional group reports `(empty, 0, 0)`.
+pub fn zsh_glob_match_ext_captures(
+    pat: [u8],
+    q: [bool],
+    text: [u8],
+    extglob: bool,
+) -> (bool, bool, Vec<(osh.core.ByteStr, u64, u64)>) {
+    if !extglob || !has_zsh_extglob_syntax(pat, q) {
+        return (zsh_glob_match_ext(pat, q, text), false, [])
+    }
+    let prog = ZPatProg {
+        classes: [],
+        groups: [],
+        seqs: [],
+        num_caps: 0u64,
+        has_backrefs: false,
+        capturing: false,
+        nocase: false,
+    }
+    let root_id = z_compile_seq(mut prog, pat, q, 0u64, pat.len)
+    let tvec: Vec<u8> = []
+    for i in 0..text.len { tvec.push(text[i]) }
+    let cap_set: Vec<bool> = []
+    let cap_start: Vec<u64> = []
+    let cap_end: Vec<u64> = []
+    for _ in 0..prog.num_caps {
+        cap_set.push(false)
+        cap_start.push(0u64)
+        cap_end.push(0u64)
+    }
+    let m = ZMatcher {
+        prog: move prog,
+        text: move tvec,
+        cap_set: move cap_set,
+        cap_start: move cap_start,
+        cap_end: move cap_end,
+        fail_memo: Set.new(),
+        steps: 0u64,
+        max_steps: 200000u64,
+    }
+    let matched = zm_match_seq_full(mut m, root_id, 0u64, text.len)
+    if !matched {
+        return (false, m.prog.has_backrefs, [])
+    }
+    if !m.prog.has_backrefs {
+        return (true, false, [])
+    }
+    let caps: Vec<(osh.core.ByteStr, u64, u64)> = []
+    for k in 0..m.prog.num_caps {
+        if m.cap_set[k] {
+            let s = m.cap_start[k]
+            let e = m.cap_end[k]
+            caps.push((osh.core.ByteStr.from_bytes(text[s..e]), s + 1u64, e))
+        } else {
+            caps.push((osh.core.ByteStr.empty(), 0u64, 0u64))
+        }
+    }
+    (true, true, move caps)
+}
+
+/// Walks path segments matching each segment with `zsh_glob_match_ext_captures(..., true)`
+/// for Zsh `EXTENDED_GLOB` pathname globbing (`a#`, `a##`, `(#i)foo*`, `[[:alnum:]]##`).
+priv fn walk_zsh_extglob_path(
+    segs: Vec<(osh.core.ByteStr, Vec<bool>)>,
+    idx: u64,
+    prefix: [u8],
+    is_abs: bool,
+    dotglob: bool,
+    mut out: Vec<osh.core.ByteStr>,
+) needs { osh.sys.FsOps } {
+    if idx >= segs.len() {
+        if prefix.len > 0u64 { out.push(osh.core.ByteStr.from_bytes(prefix)) }
+        else if is_abs { out.push(osh.core.ByteStr.from_str("/")) }
+        return
+    }
+    let (sb, sq) = segs[idx]
+    let is_last = idx + 1u64 == segs.len()
+    let has_m = has_glob_meta(sb.as_slice(), sq.view_of()) || has_zsh_extglob_syntax(sb.as_slice(), sq.view_of())
+    if !has_m {
+        let child = join_glob_path(prefix, is_abs, sb.as_slice())
+        if is_last {
+            if path_exists_lstat(child.as_slice()) { out.push(move child) }
+        } else if is_dir_stat(child.as_slice()) {
+            walk_zsh_extglob_path(segs, idx + 1u64, child.as_slice(), is_abs, dotglob, mut out)
+        }
+        return
+    }
+    let fs_dir = fs_dir_for_prefix(prefix, is_abs)
+    let entries = try { osh.sys.FsOps.readdir(fs_dir.as_slice())? } catch { _ => return }
+    for ent in entries {
+        let es = ent.as_slice()
+        if (es.len == 1u64 && es[0] == '.') || (es.len == 2u64 && es[0] == '.' && es[1] == '.') { continue }
+        if !dotglob && es.len > 0u64 && es[0] == '.' && (sb.len() == 0u64 || sb.byte_at(0) != '.') { continue }
+        let (hit, _, _) = zsh_glob_match_ext_captures(sb.as_slice(), sq.view_of(), es, true)
+        if !hit { continue }
+        let child = join_glob_path(prefix, is_abs, es)
+        if is_last { out.push(move child) }
+        else if is_dir_stat(child.as_slice()) {
+            walk_zsh_extglob_path(segs, idx + 1u64, child.as_slice(), is_abs, dotglob, mut out)
+        }
+    }
+}
+
+/// Expands a pathname glob containing Zsh `EXTENDED_GLOB` metacharacters (`#`, `##`, `(#...)`).
+pub fn expand_zsh_extglob_field(
+    pat_bytes: [u8],
+    quoted: [bool],
+    eff: osh.state.ShoptOptions,
+) -> (Vec<osh.core.ByteStr>, bool) needs { osh.sys.FsOps } {
+    let is_abs = pat_bytes.len > 0u64 && pat_bytes[0] == '/'
+    let segs: Vec<(osh.core.ByteStr, Vec<bool>)> = []
+    let i: u64 = if is_abs { 1u64 } else { 0u64 }
+    while i < pat_bytes.len {
+        while i < pat_bytes.len && pat_bytes[i] == '/' { i += 1u64 }
+        if i >= pat_bytes.len { break }
+        let st_i = i
+        while i < pat_bytes.len && pat_bytes[i] != '/' { i += 1u64 }
+        let qs: Vec<bool> = []
+        for k in st_i..i { qs.push(k < quoted.len && quoted[k]) }
+        segs.push((osh.core.ByteStr.from_bytes(pat_bytes[st_i..i]), move qs))
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    walk_zsh_extglob_path(segs, 0u64, [], is_abs, eff.dotglob, mut out)
+    if out.len() == 0u64 {
+        if eff.nullglob { return ([], false) }
+        return ([osh.core.ByteStr.from_bytes(pat_bytes)], false)
+    }
+    out.sort()
+    (move out, false)
+}

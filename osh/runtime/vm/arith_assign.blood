@@ -177,6 +177,75 @@ pub fn rewrite_zsh_arith_diag(msg: str) -> Option<str> {
     .None
 }
 
+/// Handles Zsh `name[sub]=val` / `name[sub]+=val` special rules:
+/// - assoc slice (`*`, `@`, `,`, `(I)`, `(i)`, `(R)`) -> error rc 1 (`A06assign #60`)
+/// - numeric (integer/float) var slice `+=` -> error rc 1 (`A06assign #61/#62`)
+/// - unset var indexed `+=` -> create 1-based array element (`A06assign #63`)
+/// - scalar `+=` or `,` slice -> `try_apply_zsh_scalar_sub_assign` (`A06assign #50..#53`)
+/// - indexed `[@]+=` / `[*]+=` -> `append_zsh_indexed_elem` (`A06assign #38`)
+pub fn try_zsh_subscript_assign_special(
+    u: osh.hir.HirUnit,
+    name: osh.core.ByteStr,
+    sub_wid: osh.hir.WordId,
+    sub: osh.core.ByteStr,
+    val: osh.core.ByteStr,
+    is_append: bool,
+    is_assoc: bool,
+    is_indexed: bool,
+    is_int: bool,
+    mut st: osh.state.ShellState,
+) -> Option<bool> needs { osh.sys.FdIo } {
+    if is_assoc {
+        let wparts = u.words[sub_wid.idx()].parts
+        let is_lit_slice = wparts.len() == 1u64 && match wparts[0] {
+            .Literal(lit) => lit.eq_str("*") || lit.eq_str("@") || lit.contains_byte(',')
+                || osh.parse.bytes_contains(lit.as_slice(), "(I)")
+                || osh.parse.bytes_contains(lit.as_slice(), "(i)")
+                || osh.parse.bytes_contains(lit.as_slice(), "(R)"),
+            _ => false,
+        }
+        if is_lit_slice {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${name.to_str_lossy()}: attempt to set slice of associative array\n")
+            st.core.last_status = 1u8
+            return .Some(false)
+        }
+        return .None
+    }
+    if is_indexed && is_append && (sub.eq_str("@") || sub.eq_str("*")) {
+        return .Some(append_zsh_indexed_elem(name, val.clone(), mut st))
+    }
+    if !is_indexed {
+        let is_num = is_int || match st.core.scopes.lookup_cell(name) {
+            .Some(c) => c.attrs.float_fmt > 0u8,
+            .None => false,
+        }
+        if is_num && is_append {
+            osh.sys.write_stderr("${diag_line_prefix(st)}attempt to add to slice of a numeric variable\n")
+            st.core.last_status = 1u8
+            return .Some(false)
+        }
+        if is_append && st.core.scopes.lookup_cell(name).is_none() {
+            let iv = eval_array_index_checked(sub.as_slice(), mut st) ?? {
+                st.core.last_status = 1u8
+                return .Some(false)
+            }
+            let zidx = adjust_zsh_write_index(st, name, iv)
+            let _ = try { st.core.scopes.set_indexed_elem(name.clone(), zidx, val.clone(), false)? } catch {
+                osh.state.VarError { name: en, msg } => {
+                    osh.sys.write_stderr("${diag_line_prefix(st)}${en}: ${msg}\n")
+                    st.core.last_status = 1u8
+                    return .Some(false)
+                },
+            }
+            return .Some(true)
+        }
+        if is_append || sub.contains_byte(',') {
+            return .Some(try_apply_zsh_scalar_sub_assign(name, sub, val, is_append, mut st))
+        }
+    }
+    .None
+}
+
 /// Handles Zsh scalar subscript/slice assignment (`s[i]+=val`, `s[i,j]+=val`, `s[i,j]=val`).
 pub fn try_apply_zsh_scalar_sub_assign(
     name: osh.core.ByteStr,
