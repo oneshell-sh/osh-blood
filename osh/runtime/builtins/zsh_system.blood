@@ -266,3 +266,192 @@ pub fn builtin_zsystem_flock_sys(
     }
     1u8
 }
+
+// --- `zsh/zselect` (`zselect [-rwe] [-t cs] [-a arr] [-A hash] fd ...`) ---
+
+priv struct ZselectParsed {
+    fds: Vec<i32>
+    events: Vec<u8>
+    timeout_ms: i32
+    arr_var: osh.core.ByteStr
+    assoc_var: Option<osh.core.ByteStr>
+}
+
+priv fn zsel_err_pfx(st: osh.state.ShellState) -> str {
+    let a0 = st.core.arg0.as_slice()
+    let bstart: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < a0.len { if a0[bi] == '/' { bstart = bi + 1u64 }; bi += 1u64 }
+    let who = std.text.from_utf8_lossy(a0[bstart..a0.len])
+    let rel = if !st.core.options.interactive && st.core.cur_line > 0u32 {
+        let r = if st.core.func_start_line > 0u32 && st.core.cur_line > st.core.func_start_line {
+            st.core.cur_line - st.core.func_start_line
+        } else { st.core.cur_line }
+        ":${r}"
+    } else { "" }
+    "${who}:zselect${rel}: "
+}
+
+priv fn parse_zselect_args(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> Result<ZselectParsed, u8> needs { osh.sys.FdIo } {
+    let fds: Vec<i32> = []
+    let events: Vec<u8> = []
+    let timeout_ms: i32 = -1
+    let arr_var = osh.core.ByteStr.from_str("reply")
+    let assoc_var: Option<osh.core.ByteStr> = .None
+    let cur_ev: u8 = 0u8
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len >= 2u64 && s[0] == '-' {
+            let j: u64 = 1u64
+            while j < s.len {
+                let ch = s[j]
+                if ch == 'r' { cur_ev = osh.sys.ZSELECT_READ }
+                else if ch == 'w' { cur_ev = osh.sys.ZSELECT_WRITE }
+                else if ch == 'e' { cur_ev = osh.sys.ZSELECT_EXCEPT }
+                else if ch == 't' {
+                    let tv = match zsys_take_opt_arg(args, mut idx, j, s) {
+                        .Some(v) => v,
+                        .None => { osh.sys.write_stderr("${zsel_err_pfx(st)}argument expected: -t\n"); return .Err(2u8) },
+                    }
+                    let parsed: Option<i64> = try { std.num.parse_i64(tv.to_str_lossy().trim())? }
+                    match parsed {
+                        .Some(cs) if cs >= 0i64 && cs <= 214748364i64 => timeout_ms = (cs * 10i64).to_i32(),
+                        _ => { osh.sys.write_stderr("${zsel_err_pfx(st)}invalid timeout: ${tv.to_str_lossy()}\n"); return .Err(2u8) },
+                    }
+                    break
+                } else if ch == 'a' {
+                    let av = match zsys_take_opt_arg(args, mut idx, j, s) {
+                        .Some(v) => v,
+                        .None => { osh.sys.write_stderr("${zsel_err_pfx(st)}argument expected: -a\n"); return .Err(2u8) },
+                    }
+                    arr_var = av
+                    break
+                } else if ch == 'A' {
+                    let hv = match zsys_take_opt_arg(args, mut idx, j, s) {
+                        .Some(v) => v,
+                        .None => { osh.sys.write_stderr("${zsel_err_pfx(st)}argument expected: -A\n"); return .Err(2u8) },
+                    }
+                    assoc_var = .Some(move hv)
+                    break
+                } else {
+                    osh.sys.write_stderr("${zsel_err_pfx(st)}bad option: -${zsh_byte_str(ch)}\n")
+                    return .Err(2u8)
+                }
+                j += 1u64
+            }
+            idx += 1u64
+            continue
+        }
+        if cur_ev == 0u8 {
+            osh.sys.write_stderr("${zsel_err_pfx(st)}error: no -r, -w or -e before fd ${a.to_str_lossy()}\n")
+            return .Err(2u8)
+        }
+        let fdp: Option<i64> = try { std.num.parse_i64(a.to_str_lossy().trim())? }
+        match fdp {
+            .Some(fv) if fv >= 0i64 => { fds.push(fv.to_i32()); events.push(cur_ev) },
+            _ => { osh.sys.write_stderr("${zsel_err_pfx(st)}invalid file descriptor: ${a.to_str_lossy()}\n"); return .Err(2u8) },
+        }
+        idx += 1u64
+    }
+    .Ok(ZselectParsed { fds, events, timeout_ms, arr_var, assoc_var })
+}
+
+/// Lightweight `zselect` fallback (no `ZselectOps` in `run_builtin`'s `needs` row).
+pub fn builtin_zselect(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let parsed = match parse_zselect_args(args, st) { .Ok(p) => p, .Err(rc) => return rc }
+    let _ = try { st.core.scopes.set_indexed_array(parsed.arr_var, [], false, false)? } catch { _ => () }
+    1u8
+}
+
+/// Zsh `zsh/zselect` backed by `osh.sys.ZselectOps.poll_rwe`.
+/// Returns `0` when >= 1 fd is ready (populating `-a`/`reply` or `-A`), `1` on timeout, `2` on error.
+pub fn builtin_zselect_sys(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.ZselectOps, osh.sys.FdIo } {
+    let p = match parse_zselect_args(args, st) { .Ok(v) => v, .Err(rc) => return rc }
+    let res = try { osh.sys.ZselectOps.poll_rwe(p.fds.clone(), p.events.clone(), p.timeout_ms)? } catch {
+        osh.sys.SysError { kind, .. } => {
+            osh.sys.write_stderr("${zsel_err_pfx(st)}error on poll: ${kind.message()}\n")
+            return 2u8
+        },
+    }
+    let out_arr: Vec<osh.core.ByteStr> = []
+    let out_map: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+    let i: u64 = 0u64
+    while i < p.fds.len() && i < res.revents.len() {
+        let rev = res.revents[i]
+        let req = p.events[i]
+        let fbs = osh.core.ByteStr.empty()
+        fbs.push_i64(p.fds[i].to_i64())
+        let flags = osh.core.ByteStr.empty()
+        if (rev & osh.sys.ZSELECT_READ) != 0u8 && (req & osh.sys.ZSELECT_READ) != 0u8 {
+            out_arr.push(osh.core.ByteStr.from_str("-r")); out_arr.push(fbs.clone()); flags.push_byte('r')
+        }
+        if (rev & osh.sys.ZSELECT_WRITE) != 0u8 && (req & osh.sys.ZSELECT_WRITE) != 0u8 {
+            out_arr.push(osh.core.ByteStr.from_str("-w")); out_arr.push(fbs.clone()); flags.push_byte('w')
+        }
+        if (rev & osh.sys.ZSELECT_EXCEPT) != 0u8 && (req & osh.sys.ZSELECT_EXCEPT) != 0u8 {
+            out_arr.push(osh.core.ByteStr.from_str("-e")); out_arr.push(fbs.clone()); flags.push_byte('e')
+        }
+        if !flags.is_empty() { out_map.insert(fbs, move flags) }
+        i += 1u64
+    }
+    if p.assoc_var is .Some(hn) {
+        let fidx = st.core.scopes.frames.len() - 1u64
+        st.core.scopes.frames[fidx].vars.insert(hn, osh.state.VarCell {
+            value: osh.core.ByteStr.empty(), attrs: osh.state.VarAttrs { is_set: true, assoc: true },
+            indexed_elems: .None, assoc_elems: .Some(move out_map),
+        })
+    } else {
+        let _ = try { st.core.scopes.set_indexed_array(p.arr_var, out_arr, false, false)? } catch { _ => return 2u8 }
+    }
+    if res.ready_count > 0u64 { 0u8 } else { 1u8 }
+}
+
+/// Zsh `zsh/datetime` `strftime` backed by `osh.sys.StrftimeBytesOps` (preserves embedded `\0`).
+pub fn builtin_strftime_bytes_sys(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.StrftimeBytesOps, osh.sys.ProcessOps } {
+    let target_var: Option<osh.core.ByteStr> = .None
+    let trailing_nl = true
+    let is_rev = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        if a.eq_str("-s") {
+            idx += 1u64
+            if idx >= args.len() { osh.sys.write_stderr("${zsh_err_pfx(st)}strftime: argument expected for -s\n"); return 1u8 }
+            target_var = .Some(args[idx].clone()); idx += 1u64; continue
+        }
+        if a.eq_str("-n") { trailing_nl = false; idx += 1u64; continue }
+        if a.eq_str("-r") { is_rev = true; idx += 1u64; continue }
+        if a.eq_str("-q") { idx += 1u64; continue }
+        osh.sys.write_stderr("${zsh_err_pfx(st)}strftime: bad option: -${zsh_byte_str(s[1])}\n")
+        return 1u8
+    }
+    if idx >= args.len() || (is_rev && idx + 1u64 >= args.len()) { return 1u8 }
+    let fmt = args[idx].as_slice()
+    let now_sec = osh.sys.ProcessOps.clock_realtime_us().sec
+    let epoch = if idx + 1u64 < args.len() {
+        if args[idx + 1u64].is_empty() { return 1u8 }
+        let parsed: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
+        match parsed { .Some(v) => v, .None => return 1u8 }
+    } else { now_sec }
+    let tz_bs = st.core.scopes.get_str("TZ") ?? osh.core.ByteStr.empty()
+    let formatted = match osh.sys.StrftimeBytesOps.format_time_bytes(epoch, fmt, tz_bs.as_slice()) {
+        .Some(b) => b,
+        .None => return builtin_strftime_at(args, mut st, now_sec),
+    }
+    if target_var is .Some(vn) { return zsh_set_scalar_var(mut st, vn, move formatted) }
+    if trailing_nl { formatted.push_byte('\n') }
+    let _ = try { osh.sys.write_all(1, formatted.as_slice())? } catch { _ => return 1u8 }
+    0u8
+}

@@ -1930,6 +1930,70 @@ int32_t osh_sys_strftime(
     return 0;
 }
 
+int32_t osh_sys_strftime_bytes(
+    int64_t epoch_sec,
+    const uint8_t *fmt,
+    uint64_t fmt_len,
+    const uint8_t *tz,
+    uint64_t tz_len,
+    uint8_t *out_buf,
+    uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (!out_len) return EINVAL;
+    *out_len = 0;
+    if (fmt_len == 0) return 0;
+    if (!fmt || fmt_len >= 4096 || tz_len >= 256) return EINVAL;
+    if (tz_len > 0 && !tz) return EINVAL;
+    for (uint64_t i = 0; i < tz_len; i++) {
+        if (tz[i] == 0) return EINVAL;
+    }
+
+    int is_utc = 0;
+    if (tz_len == 1 && tz[0] == 'Z') {
+        is_utc = 1;
+    } else if (tz_len == 3 && (memcmp(tz, "UTC", 3) == 0 || memcmp(tz, "GMT", 3) == 0)) {
+        is_utc = 1;
+    } else if (tz_len == 4 && (memcmp(tz, "UTC0", 4) == 0 || memcmp(tz, "GMT0", 4) == 0)) {
+        is_utc = 1;
+    }
+
+    ensure_time_locale();
+    time_t t = (time_t)epoch_sec;
+    struct tm tm_buf;
+    struct tm *tp = is_utc ? gmtime_r(&t, &tm_buf) : localtime_r(&t, &tm_buf);
+    if (!tp) return EINVAL;
+
+    char seg_fmt[1024];
+    char seg_out[4096];
+    uint64_t written = 0;
+    uint64_t pos = 0;
+    for (;;) {
+        uint64_t end = pos;
+        while (end < fmt_len && fmt[end] != 0) end++;
+        uint64_t seg_len = end - pos;
+        if (seg_len > 0) {
+            if (seg_len >= sizeof(seg_fmt)) return EINVAL;
+            memcpy(seg_fmt, fmt + pos, (size_t)seg_len);
+            seg_fmt[seg_len] = '\0';
+            size_t n = strftime(seg_out, sizeof(seg_out), seg_fmt, tp);
+            if (written + (uint64_t)n > out_cap) return ERANGE;
+            if (n > 0) {
+                if (!out_buf) return EINVAL;
+                memcpy(out_buf + written, seg_out, n);
+                written += (uint64_t)n;
+            }
+        }
+        if (end >= fmt_len) break;
+        if (written + 1 > out_cap) return ERANGE;
+        if (!out_buf) return EINVAL;
+        out_buf[written++] = 0;
+        pos = end + 1;
+    }
+    *out_len = written;
+    return 0;
+}
+
 int32_t osh_sys_gethostname(uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
     if (!out_buf || !out_len || out_cap == 0) return EINVAL;
     *out_len = 0;

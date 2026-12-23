@@ -1,0 +1,126 @@
+namespace osh.vm
+
+/// Handles Zsh `${(A)name=rhs}` / `${(A)name::=rhs}` array assignment flags (`D04parameter #93`).
+pub fn try_eval_zsh_assign_flag(
+    flags: ZshParamFlags,
+    rest: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> {
+    if !flags.assign_array { return .None }
+    let eq_idx: Option<u64> = .None
+    let eq_len: u64 = 1u64
+    for i in 0..rest.len {
+        if rest[i] == '=' {
+            if i >= 2u64 && rest[i - 2u64] == ':' && rest[i - 1u64] == ':' {
+                eq_idx = .Some(i - 2u64)
+                eq_len = 3u64
+            } else {
+                eq_idx = .Some(i)
+            }
+            break
+        }
+    }
+    let pos = eq_idx?
+    let name = osh.core.ByteStr.from_bytes(rest[0..pos])
+    if !osh.core.is_valid_name(name.as_slice()) { return .None }
+    let rhs = rest[pos + eq_len..rest.len]
+    let vals: Vec<osh.core.ByteStr> = if rhs.len == 0u64 {
+        []
+    } else if osh.core.bytes_eq(rhs, std.bytes.of_str("$@").view_of()) || osh.core.bytes_eq(rhs, std.bytes.of_str("$*").view_of()) {
+        let pp: Vec<osh.core.ByteStr> = []
+        let pview = st.core.scopes.current_pos_params()
+        for k in 0..pview.len() { pp.push(pview[k].clone()) }
+        move pp
+    } else if flags.word_split {
+        let ifs = st.get_ifs()
+        let is_s = ifs.as_slice()
+        let out: Vec<osh.core.ByteStr> = []
+        let cur = osh.core.ByteStr.empty()
+        for i in 0..rhs.len {
+            let b = rhs[i]
+            if is_in_ifs(is_s, b) {
+                if !cur.is_empty() {
+                    out.push(std.mem.replace(mut cur, osh.core.ByteStr.empty()))
+                }
+            } else {
+                cur.push_byte(b)
+            }
+        }
+        if !cur.is_empty() { out.push(move cur) }
+        move out
+    } else {
+        [osh.core.ByteStr.from_bytes(rhs)]
+    }
+    let _ = try { st.core.scopes.set_indexed_array(name, vals, false, false)? } catch { _ => () }
+    .Some(move vals)
+}
+
+priv fn extract_zsh_rc_inner(raw: osh.core.ByteStr) -> Option<osh.core.ByteStr> {
+    let s = raw.as_slice()
+    if s.len > 1u64 && s[0] == '^' {
+        return .Some(raw.slice(1u64, raw.len()))
+    }
+    if s.len > 4u64 && s[0] == '$' && s[1] == '{' && s[2] == '^' && s[s.len - 1u64] == '}' {
+        return .Some(raw.slice(3u64, raw.len() - 1u64))
+    }
+    .None
+}
+
+/// Expands a word containing Zsh `${^array}` rc-expand-param (`IF${^array}THEN`).
+pub fn try_expand_zsh_rc_word(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) { return .None }
+    let rc_idx: Option<u64> = .None
+    let raw_name = osh.core.ByteStr.empty()
+    let rc_opt = st.session.zsh.get_opt("rcexpandparam")
+    for i in 0..parts.len() {
+        if parts[i] is .Param(pe) {
+            if (pe.op is .BadSubst) && extract_zsh_rc_inner(pe.name) is .Some(rn) {
+                rc_idx = .Some(i)
+                raw_name = move rn
+                break
+            }
+            if rc_opt && (pe.op is .Plain) && pe.subscript is .None && zsh_bare_array_values(st, pe.name).is_some() {
+                rc_idx = .Some(i)
+                raw_name = pe.name.clone()
+                break
+            }
+        }
+    }
+    let idx = rc_idx?
+    let p_segs: Vec<ExpSeg> = []
+    for i in 0..idx {
+        if !expand_parts(u, [parts[i].clone()], false, mut st, mut p_segs) { return .Some([]) }
+    }
+    let vals = eval_zsh_raw_param(raw_name.as_slice(), mut st) ?? []
+    let suf_parts: Vec<osh.hir.WordPart> = []
+    for i in (idx + 1u64)..parts.len() { suf_parts.push(parts[i].clone()) }
+    let out: Vec<osh.core.ByteStr> = if suf_parts.len() == 0u64 {
+        zsh_rc_expand_pfx_braces(p_segs, vals)
+    } else if try_expand_zsh_rc_word(u, suf_parts.clone(), mut st) is .Some(rs) {
+        let pfx = osh.core.ByteStr.empty()
+        for sg in p_segs { pfx.push_other(sg.bytes) }
+        let ro: Vec<osh.core.ByteStr> = []
+        for v in vals { for sf in rs { let it = pfx.clone(); it.push_other(v); it.push_other(sf); ro.push(move it) } }
+        move ro
+    } else {
+        let pfx = osh.core.ByteStr.empty()
+        for sg in p_segs { pfx.push_other(sg.bytes) }
+        let s_segs: Vec<ExpSeg> = []
+        if !expand_parts(u, suf_parts, false, mut st, mut s_segs) { return .Some([]) }
+        zsh_rc_expand_with_braces(pfx, vals, s_segs)
+    }
+    let final_out: Vec<osh.core.ByteStr> = []
+    for item in out {
+        if st.session.zsh.get_opt("bareglobqual") && eval_zsh_mode_glob_qual(item.as_slice(), []) is .Some(mq) {
+            for m in mq { final_out.push(m.clone()) }
+        } else if !st.core.options.noglob && (item.contains_byte('*') || item.contains_byte('?') || item.contains_byte('[') || (st.session.zsh.get_opt("bareglobqual") && item.len() > 0u64 && item.byte_at(item.len() - 1u64) == ')')) {
+            let (ms, failed) = expand_zsh_glob_field(item.as_slice(), [], st, .None, .None)
+            if !failed { for m in ms { final_out.push(m.clone()) } } else { final_out.push(item.clone()) }
+        } else { final_out.push(item.clone()) }
+    }
+    .Some(move final_out)
+}

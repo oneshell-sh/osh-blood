@@ -1,0 +1,356 @@
+namespace osh.zle
+
+/// Completion matcher mode used by `filter_menu_items` and interactive `menu-select` search.
+@derive(Copy, Eq, Show)
+pub enum MatcherMode {
+    Prefix
+    CaseInsensitivePrefix
+    Substring
+    Fuzzy
+}
+
+priv fn mf_eq_str(a: [u8], s: str) -> bool {
+    let t = osh.core.ByteStr.from_str(s).as_slice()
+    if a.len != t.len { return false }
+    let i = 0u64
+    while i < a.len {
+        if a[i] != t[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mf_fold_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn mf_is_boundary(bytes: [u8], pos: u64) -> bool {
+    if pos == 0u64 { return true }
+    let prev = bytes[pos - 1u64]
+    if prev == '_' || prev == '-' || prev == '/' || prev == '.' || prev == ' ' {
+        return true
+    }
+    let cur = bytes[pos]
+    (cur >= 'A' && cur <= 'Z') && (prev >= 'a' && prev <= 'z')
+}
+
+priv fn mf_clone_item(item: CompMenuItem) -> CompMenuItem {
+    CompMenuItem {
+        insertion: item.insertion.clone(),
+        display: item.display.clone(),
+        is_dir: item.is_dir,
+        no_space: item.no_space,
+    }
+}
+
+/// Parses a matcher specification name (including Zsh `m:{a-zA-Z}={A-Za-z}`).
+pub fn parse_matcher_mode(spec: [u8]) -> MatcherMode {
+    if mf_eq_str(spec, "prefix") { .Prefix }
+    else if mf_eq_str(spec, "substring") { .Substring }
+    else if mf_eq_str(spec, "fuzzy") { .Fuzzy }
+    else { .CaseInsensitivePrefix }
+}
+
+/// Matches `pattern` against `candidate` under `mode`, returning a ranking score (higher is better).
+pub fn match_candidate_score(pattern: [u8], candidate: [u8], mode: MatcherMode) -> Option<i64> {
+    if pattern.len == 0u64 {
+        return .Some(0i64)
+    }
+    if pattern.len > candidate.len {
+        return .None
+    }
+    match mode {
+        .Prefix => {
+            let i = 0u64
+            while i < pattern.len {
+                if candidate[i] != pattern[i] { return .None }
+                i += 1u64
+            }
+            .Some(1000i64 - candidate.len.to_i64())
+        },
+        .CaseInsensitivePrefix => {
+            let exact = true
+            let i = 0u64
+            while i < pattern.len {
+                if mf_fold_ascii(candidate[i]) != mf_fold_ascii(pattern[i]) {
+                    return .None
+                }
+                if candidate[i] != pattern[i] { exact = false }
+                i += 1u64
+            }
+            let bonus: i64 = if exact { 50i64 } else { 0i64 }
+            .Some(900i64 + bonus - candidate.len.to_i64())
+        },
+        .Substring => {
+            let best: Option<i64> = .None
+            let pos = 0u64
+            while pos + pattern.len <= candidate.len {
+                let matched = true
+                let j = 0u64
+                while j < pattern.len && matched {
+                    if mf_fold_ascii(candidate[pos + j]) != mf_fold_ascii(pattern[j]) {
+                        matched = false
+                    }
+                    j += 1u64
+                }
+                if matched {
+                    let score = 700i64 - (pos.to_i64() * 4i64) - candidate.len.to_i64()
+                    if pos == 0u64 { score += 100i64 }
+                    else if mf_is_boundary(candidate, pos) { score += 40i64 }
+                    match best {
+                        .None => { best = .Some(score) },
+                        .Some(prev) => if score > prev { best = .Some(score) },
+                    }
+                }
+                pos += 1u64
+            }
+            best
+        },
+        .Fuzzy => {
+            let score: i64 = 0i64
+            let pi = 0u64
+            let ci = 0u64
+            let last_match: Option<u64> = .None
+            while pi < pattern.len && ci < candidate.len {
+                if mf_fold_ascii(candidate[ci]) == mf_fold_ascii(pattern[pi]) {
+                    score += 10i64
+                    if ci == 0u64 {
+                        score += 20i64
+                    } else if mf_is_boundary(candidate, ci) {
+                        score += 12i64
+                    }
+                    if last_match is .Some(prev) {
+                        if ci == prev + 1u64 {
+                            score += 15i64
+                        } else {
+                            score -= (ci - prev - 1u64).to_i64()
+                        }
+                    }
+                    last_match = .Some(ci)
+                    pi += 1u64
+                }
+                ci += 1u64
+            }
+            if pi < pattern.len { return .None }
+            .Some(score - candidate.len.to_i64())
+        },
+    }
+}
+
+priv struct ScoredMenuItem {
+    item: CompMenuItem
+    score: i64
+}
+
+/// Filters and stably ranks `items` by descending score under `mode`.
+pub fn filter_menu_items(items: Vec<CompMenuItem>, pattern: [u8], mode: MatcherMode) -> Vec<CompMenuItem> {
+    let scored: Vec<ScoredMenuItem> = []
+    for it in items {
+        let hay = if !it.display.is_empty() { it.display.as_slice() } else { it.insertion.as_slice() }
+        if match_candidate_score(pattern, hay, mode) is .Some(sc) {
+            scored.push(ScoredMenuItem { item: mf_clone_item(it), score: sc })
+        }
+    }
+    // Stable insertion sort descending by score.
+    let i = 1u64
+    while i < scored.len() {
+        let cur_item = mf_clone_item(scored[i].item)
+        let cur_score = scored[i].score
+        let j = i
+        while j > 0u64 && scored[j - 1u64].score < cur_score {
+            scored[j] = ScoredMenuItem {
+                item: mf_clone_item(scored[j - 1u64].item),
+                score: scored[j - 1u64].score,
+            }
+            j -= 1u64
+        }
+        scored[j] = ScoredMenuItem { item: cur_item, score: cur_score }
+        i += 1u64
+    }
+    let out: Vec<CompMenuItem> = []
+    for s in scored {
+        out.push(mf_clone_item(s.item))
+    }
+    out
+}
+
+/// Filters completion groups while preserving groups that carry diagnostic messages.
+pub fn filter_menu_groups(groups: Vec<CompMenuGroup>, pattern: [u8], mode: MatcherMode) -> Vec<CompMenuGroup> {
+    let out: Vec<CompMenuGroup> = []
+    for g in groups {
+        let filtered = filter_menu_items(g.items, pattern, mode)
+        if filtered.len() > 0u64 || !g.message.is_empty() {
+            out.push(CompMenuGroup {
+                header: g.header.clone(),
+                message: g.message.clone(),
+                one_per_line: g.one_per_line,
+                items: move filtered,
+            })
+        }
+    }
+    out
+}
+
+/// Pure non-FFI state for interactive `menu-select` incremental filtering.
+pub struct MenuSearchState {
+    pub active: bool
+    pub mode: MatcherMode
+    pub query: osh.core.ByteStr
+    pub word_start: u64
+    pub all_items: Vec<CompMenuItem>
+    pub filtered: Vec<CompMenuItem>
+    pub saved_line: osh.core.ByteStr
+    pub saved_cursor: u64
+}
+
+pub fn MenuSearchState.new() -> MenuSearchState {
+    MenuSearchState {
+        active: false,
+        mode: .CaseInsensitivePrefix,
+        query: osh.core.ByteStr.empty(),
+        word_start: 0u64,
+        all_items: [],
+        filtered: [],
+        saved_line: osh.core.ByteStr.empty(),
+        saved_cursor: 0u64,
+    }
+}
+
+priv fn ms_refilter(mut s: MenuSearchState) {
+    s.filtered = filter_menu_items(s.all_items, s.query.as_slice(), s.mode)
+}
+
+pub fn MenuSearchState.start(
+    mut s: MenuSearchState,
+    buf: LineBuffer,
+    word_start: u64,
+    items: Vec<CompMenuItem>,
+    mode: MatcherMode,
+) {
+    s.active = true
+    s.mode = mode
+    s.query = osh.core.ByteStr.empty()
+    s.word_start = word_start
+    s.saved_line = buf.text_str()
+    s.saved_cursor = buf.cursor
+    let copied: Vec<CompMenuItem> = []
+    for it in items { copied.push(mf_clone_item(it)) }
+    s.all_items = move copied
+    ms_refilter(mut s)
+}
+
+pub fn MenuSearchState.reset(mut s: MenuSearchState) {
+    s.active = false
+    s.query = osh.core.ByteStr.empty()
+    s.all_items.clear()
+    s.filtered.clear()
+    s.saved_line = osh.core.ByteStr.empty()
+    s.saved_cursor = 0u64
+}
+
+pub fn MenuSearchState.push_codepoint(mut s: MenuSearchState, cp: u32) {
+    let tmp: Vec<u8> = []
+    encode_utf8_into(cp, mut tmp)
+    for b in tmp { s.query.push_byte(b) }
+    ms_refilter(mut s)
+}
+
+pub fn MenuSearchState.pop_char(mut s: MenuSearchState) -> bool {
+    let qbs = s.query.as_slice()
+    if qbs.len == 0u64 { return false }
+    let p = qbs.len - 1u64
+    while p > 0u64 && is_utf8_cont(qbs[p]) {
+        p -= 1u64
+    }
+    s.query = osh.core.ByteStr.from_bytes(qbs[0..p])
+    ms_refilter(mut s)
+    true
+}
+
+pub fn MenuSearchState.prompt_str(s: MenuSearchState) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.from_str("menu-search: ")
+    out.push_other(s.query)
+    out.push_byte('_')
+    out
+}
+
+/// Processes a key event during interactive `menu-select` incremental filtering.
+pub fn handle_menu_search_key(
+    mut s: MenuSearchState,
+    key: Key,
+    mut buf: LineBuffer,
+    mut menu: CompMenu,
+    cols: u64,
+) -> Option<EditOutcome> {
+    match key {
+        .Esc => {
+            let saved = s.saved_line.clone()
+            let cur = s.saved_cursor
+            s.reset()
+            menu.clear()
+            buf.set_text_and_cursor(saved.as_slice(), cur)
+            .None
+        },
+        .Ctrl('g') => {
+            let saved = s.saved_line.clone()
+            let cur = s.saved_cursor
+            s.reset()
+            menu.clear()
+            buf.set_text_and_cursor(saved.as_slice(), cur)
+            .None
+        },
+        .Ctrl('c') => {
+            s.reset()
+            menu.clear()
+            buf.clear()
+            .Some(.Interrupted)
+        },
+        .Tab => {
+            if menu.is_active() { let _ = menu.cycle(mut buf, 1i64) }
+            .None
+        },
+        .BackTab => {
+            if menu.is_active() { let _ = menu.cycle(mut buf, -1i64) }
+            .None
+        },
+        .Down => {
+            if menu.is_active() { let _ = menu.move_vertical(mut buf, 1i64, cols) }
+            .None
+        },
+        .Up => {
+            if menu.is_active() { let _ = menu.move_vertical(mut buf, -1i64, cols) }
+            .None
+        },
+        .Enter => {
+            if s.filtered.len() > 0u64 && !menu.is_selecting() {
+                let first = s.filtered[0u64].insertion.clone()
+                buf.set_text_and_cursor(s.saved_line.as_slice(), s.saved_cursor)
+                buf.replace_range(s.word_start, buf.cursor, first.as_slice())
+            }
+            s.reset()
+            menu.accept()
+            .None
+        },
+        .Backspace => {
+            let _ = s.pop_char()
+            buf.set_text_and_cursor(s.saved_line.as_slice(), s.saved_cursor)
+            if s.filtered.len() > 0u64 {
+                menu.trigger_items(mut buf, s.word_start, s.filtered)
+            } else {
+                menu.clear()
+            }
+            .None
+        },
+        .Char(cp) => {
+            s.push_codepoint(cp)
+            buf.set_text_and_cursor(s.saved_line.as_slice(), s.saved_cursor)
+            if s.filtered.len() > 0u64 {
+                menu.trigger_items(mut buf, s.word_start, s.filtered)
+            } else {
+                menu.clear()
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
