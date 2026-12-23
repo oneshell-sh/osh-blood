@@ -339,3 +339,152 @@ pub fn format_hir_command(
     }
     out
 }
+
+/// Evaluates `src` with statement line numbers offset to start at `base_line`
+/// so command substitutions report outer script line numbers.
+pub fn eval_script_at_line(
+    mut st: osh.state.ShellState,
+    src: [u8],
+    base_line: u32,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let delta = if base_line > 1u32 { base_line - 1u32 } else { 0u32 }
+    if delta == 0u32 {
+        return eval_script(mut st, src)
+    }
+    if osh.parse.bytes_contains(src, "\n") && (osh.parse.bytes_contains(src, "alias") || (st.core.aliases.len() > 0 && (st.core.options.interactive || st.core.shopt.expand_aliases))) {
+        return eval_script_smart_delta(mut st, src, delta)
+    }
+    let expanded = expand_aliases_in_source(src, st)
+    let unit = try { osh.parse.parse_script(expanded.as_slice())? } catch {
+        osh.parse.ParseError { diag, .. } => {
+            osh.sys.write_stderr("osh: syntax error: ${diag.format()}\n")
+            st.core.last_status = 2u8
+            return 2u8
+        },
+    }
+    osh.parse.shift_unit_lines(mut unit, delta, 0u32)
+    if st.core.options.noexec { return 0u8 }
+    let chunk = compile_hir(unit, unit.root)
+    match exec_bytecode(unit, chunk, mut st) {
+        .Some(.Exit(c)) => { st.core.exit_requested = .Some(c); st.core.last_status = c; c },
+        .Some(.Return(c)) => { st.core.last_status = c; c },
+        _ => st.core.last_status,
+    }
+}
+
+/// Returns dynamic `BASH_SOURCE` frame values (innermost frame first).
+pub fn dyn_bash_source_values(st: osh.state.ShellState) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    let n = st.core.func_stack.len()
+    if n > 0u64 {
+        for _ in 0..(n + 1u64) {
+            out.push(st.core.arg0.clone())
+        }
+        return move out
+    }
+    if !st.core.arg0.is_empty() {
+        out.push(st.core.arg0.clone())
+    }
+    move out
+}
+
+/// Returns the first physical source line inside `sid`.
+pub fn first_stmt_line_pub(u: osh.hir.HirUnit, sid: osh.hir.StmtId) -> u32 {
+    match u.stmts[sid.idx()] {
+        .Simple { line, .. } => line,
+        .ArithCmd { line, .. } => line,
+        .List { items } if items.len() > 0 => first_stmt_line_pub(u, items[0].stmt),
+        .AndOr { lhs, .. } => first_stmt_line_pub(u, lhs),
+        .Pipeline { stages, .. } if stages.len() > 0 => first_stmt_line_pub(u, stages[0]),
+        .BraceGroup { body, .. } => first_stmt_line_pub(u, body),
+        .Subshell { body, .. } => first_stmt_line_pub(u, body),
+        .If { branches, .. } if branches.len() > 0 => first_stmt_line_pub(u, branches[0].cond),
+        .While { cond, .. } => first_stmt_line_pub(u, cond),
+        .For { body, .. } => first_stmt_line_pub(u, body),
+        .Case { arms, .. } if arms.len() > 0 => first_stmt_line_pub(u, u.case_arms[arms[0].idx()].body),
+        _ => 0u32,
+    }
+}
+
+/// Computes the `LINENO` reported inside a `RETURN` trap when a function exits.
+pub fn calc_fn_return_line(
+    u: osh.hir.HirUnit,
+    body: osh.hir.StmtId,
+    cf: Option<osh.builtins.ControlFlow>,
+    cur_line: u32,
+) -> u32 {
+    if cf is .Some(.Return(_)) {
+        return cur_line
+    }
+    let fl = first_stmt_line_pub(u, body)
+    if fl > 1u32 { fl - 1u32 } else { cur_line }
+}
+
+/// Runs the `DEBUG` trap at `line` when `functrace` is active and not already in a trap.
+pub fn trace_at_line(
+    mut st: osh.state.ShellState,
+    line: u32,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if st.core.options.functrace && st.core.traps.len() > 0u64 && !st.core.in_debug_trap {
+        let saved = st.core.cur_line
+        st.core.cur_line = line
+        let _ = run_debug_trap(mut st)
+        st.core.cur_line = saved
+    }
+}
+
+/// Fires the `RETURN` pseudo-signal trap (ID 1003) when a function or sourced script returns.
+pub fn run_return_trap(
+    mut st: osh.state.ShellState,
+    ret_line: u32,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    if st.core.traps.len() == 0u64 || st.core.in_debug_trap { return }
+    let handler: osh.core.ByteStr = match st.core.traps.get_view(1003) {
+        .Some(h) if !h.is_empty() => osh.core.ByteStr.from_bytes(h.as_slice()),
+        _ => return,
+    }
+    let saved_status = st.core.last_status
+    let saved_line = st.core.cur_line
+    let saved_cmd = st.core.cur_command.clone()
+    st.core.in_debug_trap = true
+    let _ = eval_debug_trap_script(mut st, handler.as_slice(), ret_line)
+    st.core.in_debug_trap = false
+    st.core.cur_line = saved_line
+    st.core.cur_command = move saved_cmd
+    st.core.last_status = saved_status
+}
+
+/// Executes a sourced script with `"source"` frame tracking, `functrace` trap gating,
+/// and `RETURN` trap dispatch.
+pub fn exec_sourced_script(
+    mut st: osh.state.ShellState,
+    content: [u8],
+    sargs: Vec<osh.core.ByteStr>,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.jit.JitRuntime } {
+    let saved_params: Vec<osh.core.ByteStr> = []
+    if sargs.len() > 0 {
+        let cur = st.core.scopes.current_pos_params()
+        for i in 0..cur.len() { saved_params.push(cur[i].clone()) }
+        st.core.scopes.set_pos_params(sargs.clone())
+    }
+    let caller_line = st.core.cur_line
+    let saved_in_dbg = st.core.in_debug_trap
+    st.core.func_stack.push(osh.core.ByteStr.from_str("source"))
+    st.core.call_lines.push(caller_line)
+    st.core.func_depth += 1
+    if !st.core.options.functrace { st.core.in_debug_trap = true }
+    let rc = eval_script(mut st, content)
+    st.core.in_debug_trap = saved_in_dbg
+    st.core.func_depth -= 1
+    if st.core.func_stack.len() > 0 { let _ = try { st.core.func_stack.pop()? } }
+    if st.core.call_lines.len() > 0 { let _ = try { st.core.call_lines.pop()? } }
+    st.core.cur_line = caller_line
+    if saved_params.len() > 0 {
+        st.core.scopes.set_pos_params(move saved_params)
+    }
+    if st.core.func_stack.len() == 0u64 || st.core.options.functrace {
+        trace_at_line(mut st, caller_line)
+        run_return_trap(mut st, caller_line)
+    }
+    rc
+}
