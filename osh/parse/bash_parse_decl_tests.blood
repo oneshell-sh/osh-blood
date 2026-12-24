@@ -1,0 +1,371 @@
+namespace osh.parse
+
+test "parse declaration builtins with array literals" {
+    let script = """
+declare -a a=(1 2 3)
+local b=(one two)
+typeset c+=(3 4)
+readonly d=(x y)
+export e=(1)
+declare -A m=([k]="v 1" [a + b]="v 2")
+"""
+    let u = parse_script(script)?
+    osh.hir.verify_unit(u)?
+    match u.stmts[u.root.idx()] {
+        .List { items } => {
+            assert items.len() == 6
+            match u.stmts[items[0].stmt.idx()] {
+                .Simple { words, .. } => {
+                    assert words.len() == 3
+                    assert word_lit(u, words[2]).eq_str("a=(1 2 3)")
+                },
+                _ => assert false,
+            }
+            match u.stmts[items[1].stmt.idx()] {
+                .Simple { words, .. } => {
+                    assert words.len() == 2
+                    assert word_lit(u, words[1]).eq_str("b=(one two)")
+                },
+                _ => assert false,
+            }
+            match u.stmts[items[2].stmt.idx()] {
+                .Simple { words, .. } => {
+                    assert words.len() == 2
+                    assert word_lit(u, words[1]).eq_str("c+=(3 4)")
+                },
+                _ => assert false,
+            }
+            match u.stmts[items[5].stmt.idx()] {
+                .Simple { words, .. } => {
+                    assert words.len() == 3
+                    assert word_lit(u, words[2]).eq_str("m=([k]=v 1 [a + b]=v 2)")
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let bad = try { let _ = parse_script("declare -a a=(1 2")?; true } catch { ParseError { .. } => false }
+    assert !bad
+}
+
+priv fn dquoted_param_arg(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> osh.core.ByteStr {
+    match u.words[wid.idx()].parts[0] {
+        .DoubleQuoted(dq) => match dq[0] {
+            .Param(pe) => word_lit(u, pe.arg ?? osh.hir.WordId.new(0)),
+            _ => osh.core.ByteStr.empty(),
+        },
+        _ => osh.core.ByteStr.empty(),
+    }
+}
+
+test "parse rhs-exp and quote1 double-quoted param escapes" {
+    let u = parse_script(r#"echo "${v:+"\p"}" "${v:+\p}" "${v:+"\'x\'"}" "${v:+\'}" "${x//\'/\'}" "'${t//"'"/\'\\'\'}'""#)?
+    osh.hir.verify_unit(u)?
+    let w = match u.stmts[u.root.idx()] {
+        .Simple { words, .. } => words,
+        _ => { assert false; return },
+    }
+    assert dquoted_param_arg(u, w[1]).eq_str("p")
+    assert dquoted_param_arg(u, w[2]).eq_str(r"\p")
+    assert dquoted_param_arg(u, w[3]).eq_str("'x'")
+    assert dquoted_param_arg(u, w[4]).eq_str(r"\'")
+    match u.words[w[5].idx()].parts[0] {
+        .DoubleQuoted(dq) => match dq[0] {
+            .Param(pe) => assert word_lit(u, pe.extra_arg ?? osh.hir.WordId.new(0)).eq_str("'"),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    match u.words[w[6].idx()].parts[0] {
+        .DoubleQuoted(dq) => match dq[1] {
+            .Param(pe) => assert word_lit(u, pe.extra_arg ?? osh.hir.WordId.new(0)).eq_str(r"'\\"),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "parse heredoc eof and comsub-eof forms" {
+    let u1 = parse_script("cat <<EOF\nhi")?
+    osh.hir.verify_unit(u1)?
+    assert u1.redirs.len() == 1
+    assert word_lit(u1, u1.redirs[0].target).eq_str("hi\n")
+
+    let u2 = parse_script("foo=$$(cat <<EOF\nhi\nEOF )")?
+    osh.hir.verify_unit(u2)?
+    match u2.stmts[u2.root.idx()] {
+        .Simple { assigns, .. } => {
+            match u2.words[assigns[0].value.idx()].parts[0] {
+                .CmdSubst(cmd) => assert cmd.eq_str("cat <<EOF\nhi\nEOF"),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let u3 = parse_script("echo $$(\ncat <<\\)\nhi\n))")?
+    osh.hir.verify_unit(u3)?
+    match u3.stmts[u3.root.idx()] {
+        .Simple { words, .. } => {
+            assert words.len() == 2
+            match u3.words[words[1].idx()].parts[0] {
+                .CmdSubst(cmd) => assert cmd.eq_str("\ncat <<\\)\nhi\n)"),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let u4 = parse_script("echo \"$$(\ncat <<\\)\nhi\n))\"")?
+    osh.hir.verify_unit(u4)?
+    match u4.stmts[u4.root.idx()] {
+        .Simple { words, .. } => {
+            assert words.len() == 2
+            match u4.words[words[1].idx()].parts[0] {
+                .DoubleQuoted(dq) => assert dq.len() == 1 && dq[0] is .CmdSubst(_),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let bad = try { let _ = parse_script("foo=$$(cat <<EOF\nhi\n)")?; true } catch { ParseError { .. } => false }
+    assert !bad
+}
+
+test "parse ansi-c escapes ctrl unicode and escaped quote in lexer" {
+    let u = parse_script(r#"echo $'\a\b\e\E\f\n\r\t\v\\\'\"\?\101\x42\cA\ca\c?\c\\\u00e9\U0001f600\Z'"#)?
+    osh.hir.verify_unit(u)?
+    let out = match u.stmts[u.root.idx()] {
+        .Simple { words, .. } => word_lit(u, words[1]),
+        _ => { assert false; return },
+    }
+    let s = out.as_slice()
+    assert s.len == 27
+    assert s[0] == 7u8 && s[1] == 8u8 && s[2] == 27u8 && s[3] == 27u8
+    assert s[4] == 12u8 && s[5] == 10u8 && s[6] == 13u8 && s[7] == 9u8 && s[8] == 11u8
+    assert s[9] == '\\' && s[10] == '\'' && s[11] == '"' && s[12] == '?'
+    assert s[13] == 'A' && s[14] == 'B'
+    assert s[15] == 1u8 && s[16] == 1u8 && s[17] == 127u8 && s[18] == 28u8
+    assert s[19] == 0xc3u8 && s[20] == 0xa9u8
+    assert s[21] == 0xf0u8 && s[22] == 0x9fu8 && s[23] == 0x98u8 && s[24] == 0x80u8
+    assert s[25] == '\\' && s[26] == 'Z'
+
+    let u2 = parse_script("echo \"$$'\\t'\"; echo \"$$(set -- $$'a b'; echo $$#)\"; echo $$(echo a$$'\\01)'b)")?
+    osh.hir.verify_unit(u2)?
+    match u2.stmts[u2.root.idx()] {
+        .List { items } => {
+            assert items.len() == 3
+            match u2.stmts[items[0].stmt.idx()] {
+                .Simple { words, .. } => {
+                    assert words.len() == 2
+                    assert word_lit(u2, words[1]).eq_str(r"$'\t'")
+                },
+                _ => assert false,
+            }
+            match u2.stmts[items[1].stmt.idx()] {
+                .Simple { words, .. } => assert words.len() == 2,
+                _ => assert false,
+            }
+            match u2.stmts[items[2].stmt.idx()] {
+                .Simple { words, .. } => {
+                    assert words.len() == 2
+                    match u2.words[words[1].idx()].parts[0] {
+                        .CmdSubst(cmd) => assert cmd.eq_str(r"echo a$'\01)'b"),
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "parse locale string quoting and dollar quoting rules" {
+    let u = parse_script("echo $$\"hello $$world\" \"hello, $$\"world\"\" \"$${u:-$$'\\t'}\" \"$${u:-$$\"hi\"}\"")?
+    osh.hir.verify_unit(u)?
+    let w = match u.stmts[u.root.idx()] {
+        .Simple { words, .. } => words,
+        _ => { assert false; return },
+    }
+    assert w.len() == 5
+    // w[1]: $"hello $world" parses identically to DoubleQuoted
+    match u.words[w[1].idx()].parts[0] {
+        .DoubleQuoted(dq) => {
+            assert dq.len() == 2
+            assert dq[0] is .Quoted(_)
+            assert dq[1] is .Param(_)
+        },
+        _ => assert false,
+    }
+    // w[2]: "hello, $"world"" keeps outer $ literal
+    assert word_lit(u, w[2]).eq_str("hello, $$world")
+    // w[3]: "${u:-$'\t'}" expands ANSI-C tab inside param arg
+    assert dquoted_param_arg(u, w[3]).eq_str("\t")
+    // w[4]: "${u:-$"hi"}" parses locale string inside param arg
+    assert dquoted_param_arg(u, w[4]).eq_str("hi")
+}
+
+test "parse extglob cond rhs and brace arith for" {
+    let u1 = parse_script("[[ ab/../ == @(ab|+([^/]))/..?(/) ]]")?
+    osh.hir.verify_unit(u1)?
+    match u1.stmts[u1.root.idx()] {
+        .CondCmd { expr, .. } => {
+            match u1.conds[expr.idx()] {
+                .Binary { op, rhs, .. } => {
+                    assert op.eq_str("==")
+                    assert word_lit(u1, rhs).eq_str("@(ab|+([^/]))/..?(/)")
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let u2 = parse_script("[[ x == @([a|b]|c) && y != !(foo|bar) ]]")?
+    osh.hir.verify_unit(u2)?
+    assert u2.stmts[u2.root.idx()] is .CondCmd { .. }
+    let u3 = parse_script("for (( i = 0; i < 5; i++ )) { : ; }")?
+    osh.hir.verify_unit(u3)?
+    match u3.stmts[u3.root.idx()] { .ArithFor { body, .. } => assert u3.stmts[body.idx()] is .BraceGroup { .. }, _ => assert false }
+}
+
+test "parse case terminators break fallthrough and continue" {
+    let script = """
+case $$x in
+    a) echo 1 ;;
+    b) echo 2 ;&
+    c) echo 3 ;;&
+    d) echo 4
+esac
+"""
+    let u = parse_script(script)?
+    osh.hir.verify_unit(u)?
+    match u.stmts[u.root.idx()] {
+        .Case { arms, .. } => {
+            assert arms.len() == 4
+            assert u.case_arms[arms[0].idx()].term is .Break
+            assert u.case_arms[arms[1].idx()].term is .Fallthrough
+            assert u.case_arms[arms[2].idx()].term is .Continue
+            assert u.case_arms[arms[3].idx()].term is .Break
+        },
+        _ => assert false,
+    }
+
+    let u2 = parse_script("case a in a) ;& esac")?
+    osh.hir.verify_unit(u2)?
+    match u2.stmts[u2.root.idx()] {
+        .Case { arms, .. } => assert arms.len() == 1 && u2.case_arms[arms[0].idx()].term is .Fallthrough,
+        _ => assert false,
+    }
+}
+
+test "parse case toggle param expansions" {
+    let u = parse_script(r"echo ${v~} ${v~~} ${v~[a-z]} ${v~~[AEIOU]}")?
+    osh.hir.verify_unit(u)?
+    let p1 = get_param(u, 1)?
+    assert p1.op is .CaseToggle { all: false } && p1.arg is .None
+    let p2 = get_param(u, 2)?
+    assert p2.op is .CaseToggle { all: true } && p2.arg is .None
+    let p3 = get_param(u, 3)?
+    assert p3.op is .CaseToggle { all: false } && word_lit(u, p3.arg ?? osh.hir.WordId.new(0)).eq_str("[a-z]")
+    let p4 = get_param(u, 4)?
+    assert p4.op is .CaseToggle { all: true } && word_lit(u, p4.arg ?? osh.hir.WordId.new(0)).eq_str("[AEIOU]")
+}
+
+test "parse bash function names with hyphens and decl array words" {
+    let u1 = parse_script("foo-a () { echo ok; }")?
+    osh.hir.verify_unit(u1)?
+    match u1.stmts[u1.root.idx()] {
+        .FuncDef { name, body, .. } => {
+            assert name.eq_str("foo-a")
+            assert u1.stmts[body.idx()] is .BraceGroup { .. }
+        },
+        _ => assert false,
+    }
+
+    let u2 = parse_script("function foo-b () { echo ok; }")?
+    osh.hir.verify_unit(u2)?
+    match u2.stmts[u2.root.idx()] {
+        .FuncDef { name, .. } => assert name.eq_str("foo-b"),
+        _ => assert false,
+    }
+
+    let u3 = parse_script("declare -ar a=(1 2)\nreadonly -a b=(2)\nlocal x=(a b)")?
+    osh.hir.verify_unit(u3)?
+    match u3.stmts[u3.root.idx()] {
+        .List { items } => {
+            assert items.len() == 3
+            match u3.stmts[items[0].stmt.idx()] {
+                .Simple { words, .. } => assert words.len() == 3 && word_lit(u3, words[2]).eq_str("a=(1 2)"),
+                _ => assert false,
+            }
+            match u3.stmts[items[1].stmt.idx()] {
+                .Simple { words, .. } => assert words.len() == 3 && word_lit(u3, words[2]).eq_str("b=(2)"),
+                _ => assert false,
+            }
+            match u3.stmts[items[2].stmt.idx()] {
+                .Simple { words, .. } => assert words.len() == 2 && word_lit(u3, words[1]).eq_str("x=(a b)"),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "parse braces quoted words and single quotes inside dquoted trim params" {
+    let u = parse_script("echo {\"klklkl\"}{1,2,3}\necho {\"x,x\"}\necho \"$${a#'$$('\\'}\"\necho \"$${a#aaaa'$$(aaaa'aaa)aaa\\'}\"\necho \"$${a#aaaa'$$(aaaa)'aaaa\\'}\"\n")?
+    osh.hir.verify_unit(u)?
+    match u.stmts[u.root.idx()] {
+        .List { items } => assert items.len() == 5,
+        _ => assert false,
+    }
+}
+
+test "defer invalid param operators to BadSubst while rejecting unclosed" {
+    let u = parse_script(r"echo ${H*} ${} ${a:} ${!foo* } ${!+}")?
+    osh.hir.verify_unit(u)?
+    assert get_param(u, 1)?.op is .BadSubst
+    assert get_param(u, 2)?.op is .BadSubst
+    assert get_param(u, 3)?.op is .BadSubst
+    assert get_param(u, 4)?.op is .BadSubst
+    assert get_param(u, 5)?.op is .BadSubst
+
+    let uc = parse_script(r"[[ -n $TDIR || $HOME -ef ${H*} ]]")?
+    osh.hir.verify_unit(uc)?
+    assert uc.stmts[uc.root.idx()] is .CondCmd { .. }
+
+    let bad = try { let _ = parse_script(r"echo ${foo")?; true } catch { ParseError { .. } => false }
+    assert !bad
+}
+
+test "parse heredoc5 tab-stripped comsub form" {
+    let u = parse_script("cat <<- EOF > out\n\t\t$$(cat in)\nEOF\n")?
+    osh.hir.verify_unit(u)?
+    assert u.redirs.len() == 2 && u.redirs[0].op is .HereDoc { expand: true }
+}
+
+test "parse extglob words and arith raw fallback" {
+    let ue = parse_script("printf -v var \"%b\" @(hugo) *.@(m3|i3); ! (true); f() { :; }; (true)")?
+    osh.hir.verify_unit(ue)?
+    match ue.stmts[ue.root.idx()] {
+        .List { items } => {
+            assert items.len() == 4
+            match ue.stmts[items[0].stmt.idx()] {
+                .Simple { words, .. } => assert words.len() == 6 && word_lit(ue, words[4]).eq_str("@(hugo)") && word_lit(ue, words[5]).eq_str("*.@(m3|i3)"),
+                _ => assert false,
+            }
+            assert ue.stmts[items[1].stmt.idx()] is .Pipeline { negated: true, .. } && ue.stmts[items[2].stmt.idx()] is .FuncDef { .. } && ue.stmts[items[3].stmt.idx()] is .Subshell { .. }
+        },
+        _ => assert false,
+    }
+    let ua = parse_script(r"echo $(( 1 ? 20 : x+=2 )) $(( ${a} + 1 )) $(( $a + 1 ))")?
+    osh.hir.verify_unit(ua)?
+    let ws = match ua.stmts[ua.root.idx()] { .Simple { words, .. } => words, _ => { assert false; return } }
+    match ua.words[ws[1].idx()].parts[0] { .Arith(id) => assert ua.ariths[id.idx()] is .Raw(_), _ => assert false }
+    match ua.words[ws[2].idx()].parts[0] { .Arith(id) => assert ua.ariths[id.idx()] is .Raw(_), _ => assert false }
+    match ua.words[ws[3].idx()].parts[0] { .Arith(id) => assert ua.ariths[id.idx()] is .Binary { op: .Add, .. }, _ => assert false }
+}

@@ -155,6 +155,174 @@ priv fn zm_replace_sub(move val: osh.core.ByteStr, pat: [u8], rep: [u8], global:
     move out
 }
 
+priv fn zm_unescape_hist_pat(pat: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < pat.len {
+        if pat[i] == '\\' && i + 1u64 < pat.len {
+            let nxt = pat[i + 1u64]
+            if nxt == '\\' { out.push_byte('\\'); i += 2u64; continue }
+        }
+        out.push_byte(pat[i])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn zm_expand_hist_rep(
+    rep_in: [u8],
+    match_full: [u8],
+    caps: Vec<(osh.core.ByteStr, u64, u64)>,
+    st: osh.state.ShellState,
+) -> osh.core.ByteStr {
+    let rep = if rep_in.len >= 2u64 && ((rep_in[0] == '\'' && rep_in[rep_in.len - 1u64] == '\'') || (rep_in[0] == '"' && rep_in[rep_in.len - 1u64] == '"')) {
+        rep_in[1..rep_in.len - 1u64]
+    } else {
+        rep_in
+    }
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < rep.len {
+        if rep[i] == '$' && i + 1u64 < rep.len && rep[i + 1u64] == '{' {
+            let j = i + 2u64
+            while j < rep.len && rep[j] != '}' { j += 1u64 }
+            if j < rep.len {
+                let expr = rep[i + 2u64..j]
+                if expr.len >= 8u64 && osh.core.bytes_eq(expr[0..6], std.bytes.of_str("match[").view_of()) && expr[expr.len - 1u64] == ']' {
+                    let idx_s = std.text.from_utf8_lossy(expr[6..expr.len - 1u64]).trim()
+                    let parsed: Option<u64> = try { std.num.parse_u64(idx_s)? }
+                    if parsed is .Some(ix) && ix >= 1u64 && ix <= caps.len() {
+                        out.push_other(caps[ix - 1u64].0)
+                    }
+                    i = j + 1u64
+                    continue
+                }
+                if osh.core.bytes_eq(expr, std.bytes.of_str("MATCH").view_of()) {
+                    out.push_slice(match_full)
+                    i = j + 1u64
+                    continue
+                }
+                if st.core.scopes.get_value(osh.core.ByteStr.from_bytes(expr)) is .Some(vv) {
+                    out.push_other(vv)
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        out.push_byte(rep[i])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn zm_hist_subst_pattern_once(
+    move val: osh.core.ByteStr,
+    raw_pat: [u8],
+    rep_b: [u8],
+    is_g: bool,
+    st: osh.state.ShellState,
+) -> (osh.core.ByteStr, bool) {
+    let unesc = zm_unescape_hist_pat(raw_pat)
+    let pb = unesc.as_slice()
+    let req_s = false
+    let req_e = false
+    let off: u64 = 0u64
+    if pb.len >= 2u64 && pb[0] == '#' && pb[1] == '%' { req_s = true; req_e = true; off = 2u64 }
+    else if pb.len >= 1u64 && pb[0] == '#' { req_s = true; off = 1u64 }
+    else if pb.len >= 1u64 && pb[0] == '%' { req_e = true; off = 1u64 }
+    let pat = pb[off..pb.len]
+    let vs = val.as_slice()
+    let out = osh.core.ByteStr.empty()
+    let pos: u64 = 0u64
+    let changed = false
+    let extg = st.session.zsh.get_opt("extendedglob") || has_zsh_extglob_syntax(pat, [])
+    while pos <= vs.len {
+        if req_s && pos > 0u64 { break }
+        let hit: Option<(u64, Vec<(osh.core.ByteStr, u64, u64)>)> = .None
+        let end = vs.len
+        while end > pos {
+            if req_e && end != vs.len { break }
+            let (gm, _, _, caps) = zsh_glob_match_ext_full(pat, [], vs[pos..end], extg)
+            if gm { hit = .Some((end, move caps)); break }
+            end -= 1u64
+        }
+        if hit is .Some((he, caps)) {
+            changed = true
+            out.push_other(zm_expand_hist_rep(rep_b, vs[pos..he], caps, st))
+            pos = he
+            if !is_g { out.push_slice(vs[pos..vs.len]); return (move out, true) }
+            if he == pos { if pos < vs.len { out.push_byte(vs[pos]); pos += 1u64 } else { break } }
+        } else if pos < vs.len {
+            out.push_byte(vs[pos]); pos += 1u64
+        } else {
+            break
+        }
+    }
+    if !changed { return (move val, false) }
+    if pos < vs.len { out.push_slice(vs[pos..vs.len]) }
+    (move out, true)
+}
+
+/// Applies chained Zsh history/path modifiers respecting `HIST_SUBST_PATTERN` (`:s`, `:gs`, `:fs`).
+pub fn apply_zsh_hist_mods_pat(move in_val: osh.core.ByteStr, mods: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
+    if !st.session.zsh.get_opt("histsubstpattern") {
+        return apply_zsh_hist_mods_cwd(move in_val, mods, st.session.logical_cwd.as_slice())
+    }
+    let val = move in_val
+    let i: u64 = 0u64
+    while i < mods.len {
+        if mods[i] != ':' { i += 1u64; continue }
+        let seg_start = i
+        i += 1u64
+        if i >= mods.len { break }
+        let m = mods[i]
+        let is_rep = false
+        let is_g = false
+        let skip: u64 = 0u64
+        if m == 's' { skip = 1u64 }
+        else if m == 'g' && i + 1u64 < mods.len && mods[i + 1u64] == 's' { is_g = true; skip = 2u64 }
+        else if m == 'f' && i + 1u64 < mods.len && mods[i + 1u64] == 's' { is_rep = true; skip = 2u64 }
+        if skip > 0u64 {
+            i += skip
+            if i >= mods.len { break }
+            let dlen = zm_utf8_char_len(mods, i)
+            let delim = mods[i..i + dlen]
+            i += dlen
+            let pat_start = i
+            while i < mods.len && !zm_bytes_match_at(mods, i, delim) {
+                if mods[i] == '\\' && i + 1u64 < mods.len { i += 2u64 } else { i += 1u64 }
+            }
+            let pat_end = i
+            if i < mods.len { i += dlen }
+            let rep_start = i
+            while i < mods.len && !zm_bytes_match_at(mods, i, delim) {
+                if mods[i] == '\\' && i + 1u64 < mods.len { i += 2u64 } else { i += 1u64 }
+            }
+            let rep_end = i
+            if i < mods.len { i += dlen }
+            let pat_b = mods[pat_start..pat_end]
+            let rep_b = mods[rep_start..rep_end]
+            if is_rep {
+                let guard: u64 = 0u64
+                while guard < 64u64 {
+                    let (nxt, ch) = zm_hist_subst_pattern_once(val.clone(), pat_b, rep_b, false, st)
+                    if !ch || nxt == val { break }
+                    val = move nxt
+                    guard += 1u64
+                }
+            } else {
+                let (nxt, _) = zm_hist_subst_pattern_once(move val, pat_b, rep_b, is_g, st)
+                val = move nxt
+            }
+            continue
+        }
+        i += 1u64
+        while i < mods.len && mods[i] != ':' { i += 1u64 }
+        val = apply_zsh_hist_mods_cwd(move val, mods[seg_start..i], st.session.logical_cwd.as_slice())
+    }
+    move val
+}
+
 /// Applies chained Zsh history/path modifiers (`:A`, `:a`, `:h`, `:t`, `:r`, `:e`, `:s`, `:gs`, `:u`, `:l`).
 pub fn apply_zsh_hist_mods_cwd(move in_val: osh.core.ByteStr, mods: [u8], cwd: [u8]) -> osh.core.ByteStr {
     let val = move in_val
@@ -258,7 +426,7 @@ pub fn apply_zsh_hist_mods_cwd(move in_val: osh.core.ByteStr, mods: [u8], cwd: [
 }
 
 priv fn is_zsh_hist_mod_lead(b: u8) -> bool {
-    b == 'A' || b == 'a' || b == 'P' || b == 'h' || b == 't' || b == 'r' || b == 'e' || b == 's' || b == 'g' || b == 'u' || b == 'l'
+    b == 'A' || b == 'a' || b == 'P' || b == 'h' || b == 't' || b == 'r' || b == 'e' || b == 's' || b == 'g' || b == 'f' || b == 'u' || b == 'l'
 }
 
 /// Evaluates `${0:A:h}` / `${path_var:t:r}` / `${array:t}` style Zsh modifier expansions,
@@ -276,13 +444,13 @@ pub fn eval_zsh_param_mods_raw_list(body: [u8], st: osh.state.ShellState) -> Opt
     let cwd = st.session.logical_cwd.as_slice()
     if name_b.len == 1u64 && name_b[0] == '0' {
         let v = match st.core.bash_argv0_override { .Some(ov) => ov.clone(), .None => st.core.arg0.clone() }
-        return .Some([apply_zsh_hist_mods_cwd(move v, mods, cwd)])
+        return .Some([apply_zsh_hist_mods_pat(move v, mods, st)])
     }
     if name_b.len >= 1u64 && name_b[0] >= '1' && name_b[0] <= '9' {
         let pp_opt: Option<u64> = try { std.num.parse_u64(std.text.from_utf8_lossy(name_b))? }
         let pp = st.core.scopes.current_pos_params()
         let v = match pp_opt { .Some(ix) if ix >= 1u64 && ix <= pp.len() => pp[ix - 1u64].clone(), _ => osh.core.ByteStr.empty() }
-        return .Some([apply_zsh_hist_mods_cwd(move v, mods, cwd)])
+        return .Some([apply_zsh_hist_mods_pat(move v, mods, st)])
     }
     let is_arr_sub = name_b.len >= 4u64 && name_b[name_b.len - 3u64] == '['
         && (name_b[name_b.len - 2u64] == '@' || name_b[name_b.len - 2u64] == '*')
@@ -294,13 +462,13 @@ pub fn eval_zsh_param_mods_raw_list(body: [u8], st: osh.state.ShellState) -> Opt
         let vals = st.core.scopes.array_values(nm)
         let out: Vec<osh.core.ByteStr> = []
         for elem in vals {
-            out.push(apply_zsh_hist_mods_cwd(elem.clone(), mods, cwd))
+            out.push(apply_zsh_hist_mods_pat(elem.clone(), mods, st))
         }
         return .Some(move out)
     }
     if is_arr_sub { return .None }
     let val = st.core.scopes.get_value(nm) ?? osh.core.ByteStr.empty()
-    .Some([apply_zsh_hist_mods_cwd(move val, mods, cwd)])
+    .Some([apply_zsh_hist_mods_pat(move val, mods, st)])
 }
 
 /// Evaluates `${0:A:h}` / `${path_var:t:r}` style Zsh modifier expansions on a raw body.

@@ -82,9 +82,86 @@ priv fn vi_exec_indent_motion(mut e: ZleEditor, key: Key, count: u64) -> bool {
     false
 }
 
+/// Clamps `buf.cursor` onto a valid character inside a line when in `ViNormal`.
+pub fn vi_clamp_normal_cursor(mut buf: LineBuffer) {
+    let len = buf.bytes.len()
+    if len == 0u64 { buf.cursor = 0u64; return }
+    if buf.cursor >= len {
+        buf.cursor = prev_char_boundary(buf.bytes, len)
+    } else if buf.bytes[buf.cursor] == '\n' && buf.cursor > 0u64 && buf.bytes[buf.cursor - 1u64] != '\n' {
+        buf.cursor = prev_char_boundary(buf.bytes, buf.cursor)
+    }
+}
+
+/// Maps an `ESC+<byte>` decoded as `.Alt(cp)` in `ViInsert` to the command key after exiting insert mode.
+pub fn vi_insert_alt_key(cp: u32) -> Option<Key> {
+    if cp >= 32u32 && cp <= 126u32 { return .Some(.Char(cp)) }
+    if cp >= 1u32 && cp <= 26u32 { return .Some(.Ctrl((cp + 96u32).to_u8())) }
+    .None
+}
+
+priv fn vi_set_mark(mut r: ZleRuntimeState, name: u8, pos: u64) {
+    let i = 0u64
+    while i < r.vi_marks.len() {
+        if r.vi_marks[i].0 == name {
+            r.vi_marks[i] = (name, pos)
+            return
+        }
+        i += 1u64
+    }
+    r.vi_marks.push((name, pos))
+}
+
+priv fn vi_get_mark(r: ZleRuntimeState, name: u8) -> Option<u64> {
+    for pair in r.vi_marks {
+        if pair.0 == name { return .Some(pair.1) }
+    }
+    .None
+}
+
 /// Handles pending Vi `>` indent motion and numeric count prefixes in `ViNormal`.
 /// Returns `(consumed, outcome)`.
 pub fn handle_vi_normal_prefix(mut e: ZleEditor, key: Key) -> (bool, Option<EditOutcome>) {
+    if e.runtime.vi_wait_mark != 0u8 {
+        let mode = e.runtime.vi_wait_mark
+        e.runtime.vi_wait_mark = 0u8
+        if key is .Char(cp) {
+            let name = cp.to_u8()
+            if mode == 'm' {
+                if (name >= 'a' && name <= 'z') || (name >= 'A' && name <= 'Z') {
+                    vi_set_mark(mut e.runtime, name, e.buf.cursor)
+                }
+            } else {
+                let lookup = if name == '\'' { '`' } else { name }
+                if vi_get_mark(e.runtime, lookup) is .Some(pos) {
+                    let prev_cur = e.buf.cursor
+                    let target = if pos > e.buf.bytes.len() { e.buf.bytes.len() } else { pos }
+                    if mode == '\'' {
+                        let bs = e.buf.text_str()
+                        let s = bs.as_slice()
+                        let ls = line_start_at(s, target)
+                        let le = line_end_at(s, ls)
+                        target = vi_first_nonblank_on_line(s, ls, le)
+                    }
+                    vi_set_mark(mut e.runtime, '`', prev_cur)
+                    e.buf.cursor = clamp_char_boundary(e.buf.bytes, target)
+                    vi_clamp_normal_cursor(mut e.buf)
+                }
+            }
+        }
+        return (true, .None)
+    }
+    if (key == .Char('m') || key == .Char('`') || key == .Char('\''))
+        && e.runtime.vi_op_pending == 0u8
+        && e.runtime.vi_replace_count == 0u64
+        && e.runtime.vi_indent_count == 0u64
+        && !e.runtime.vi_wait_reg
+    {
+        if key is .Char(cp) {
+            e.runtime.vi_wait_mark = cp.to_u8()
+            return (true, .None)
+        }
+    }
     if e.runtime.vi_wait_reg {
         e.runtime.vi_wait_reg = false
         if key is .Char(cp) {
@@ -262,6 +339,17 @@ pub fn handle_vi_normal_prefix(mut e: ZleEditor, key: Key) -> (bool, Option<Edit
                 return (true, .None)
             }
         }
+        if key == .Char('|') {
+            let n = e.prefix_arg.take_count()
+            let col = if n > 0 { n.to_u64() - 1u64 } else { 0u64 }
+            let bs = e.buf.text_str()
+            let s = bs.as_slice()
+            let (cur_line, _) = cursor_line_col(s, e.buf.cursor)
+            let np = pos_at_line_col(s, cur_line, col)
+            e.buf.cursor = clamp_char_boundary(e.buf.bytes, np)
+            vi_clamp_normal_cursor(mut e.buf)
+            return (true, .None)
+        }
         if key == .Char('J') {
             let raw_n = e.prefix_arg.take_count()
             let joins = if raw_n > 2 { raw_n.to_u64() - 1u64 } else { 1u64 }
@@ -368,12 +456,13 @@ pub fn handle_vi_normal_key(mut e: ZleEditor, key: Key) -> Option<EditOutcome> {
                 e.buf.cursor = p
             }
         },
-        .Char('i') => e.buf.vi_enter_insert(),
-        .Char('a') => e.buf.vi_append(),
-        .Char('I') => { e.buf.move_home(); e.buf.vi_enter_insert() },
-        .Char('A') => { e.buf.move_end(); e.buf.vi_append() },
+        .Char('i') => { e.undo_ring.split_undo(); e.buf.vi_enter_insert() },
+        .Char('a') => { e.undo_ring.split_undo(); e.buf.vi_append() },
+        .Char('I') => { e.undo_ring.split_undo(); e.buf.move_home(); e.buf.vi_enter_insert() },
+        .Char('A') => { e.undo_ring.split_undo(); e.buf.move_end(); e.buf.vi_append() },
         .Char('R') => {
             e.runtime.overwrite_mode = true
+            e.undo_ring.split_undo()
             e.buf.vi_enter_insert()
         },
         .Char('o') => {
@@ -431,7 +520,11 @@ pub fn handle_vi_normal_key(mut e: ZleEditor, key: Key) -> Option<EditOutcome> {
             }
         },
         .Char('p') => { let _ = e.buf.yank() },
-        .Char('u') => { let _ = e.undo() },
+        .Char('u') => {
+            if e.undo() {
+                vi_clamp_normal_cursor(mut e.buf)
+            }
+        },
         .Char('k') => {
             let bs = e.buf.text_str()
             let s = bs.as_slice()
