@@ -197,19 +197,28 @@ pub fn set_set_o_option(mut st: osh.state.ShellState, name: str, val: bool) -> b
         let _ = set_shopt(mut st.core.shopt, "shift_verbose", val)
         return true
     }
-    if st.core.options.set_named_option(name, val) { return true }
+    if st.core.options.set_named_option(name, val) {
+        if st.core.options.dialect != .Zsh && name == "ignoreeof" {
+            if val {
+                let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("IGNOREEOF"), osh.core.ByteStr.from_str("10"), false)? } catch { _ => () }
+            } else {
+                let _ = try { st.core.scopes.unset_var_raw(osh.core.ByteStr.from_str("IGNOREEOF"))? } catch { _ => () }
+            }
+        }
+        return true
+    }
     if st.core.options.dialect == .Zsh { return zsh_apply_opt(mut st, name, val) }
     false
 }
 
-priv fn format_shopt_line(name: str, val: bool, print_reusable: bool, opt_o: bool) -> str {
+priv fn format_shopt_line(name: str, val: bool, print_reusable: bool, opt_o: bool, wide: bool = false) -> str {
     if print_reusable {
         if opt_o {
             return "set ${if val { "-o" } else { "+o" }} ${name}\n"
         }
         return "shopt ${if val { "-s" } else { "-u" }} ${name}\n"
     }
-    let width: u64 = if opt_o { 15u64 } else { 20u64 }
+    let width: u64 = if opt_o && !wide { 15u64 } else { 20u64 }
     let out = ""
     out.push(name)
     let nb: [u8] = name
@@ -319,7 +328,7 @@ pub fn builtin_shopt(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) 
             match val_opt {
                 .Some(v) => {
                     if !quiet {
-                        osh.sys.write_stdout(format_shopt_line(name, v, print_reusable, opt_o))
+                        osh.sys.write_stdout(format_shopt_line(name, v, print_reusable, opt_o, true))
                     }
                     if !v { rc = 1u8 }
                 },
@@ -380,335 +389,4 @@ pub fn assign_var_or_elem(
     }
     osh.sys.write_stderr("${err_pfx}${cmd_name}: `${target.to_str_lossy()}': not a valid identifier\n")
     1u8
-}
-
-priv fn expand_assoc_unset_sub(sub: osh.core.ByteStr, st: osh.state.ShellState) -> osh.core.ByteStr {
-    if is_assoc_expand_once(st) {
-        return sub.clone()
-    }
-    let s = sub.as_slice()
-    let out = osh.core.ByteStr.empty()
-    let in_sq = false
-    let in_dq = false
-    let i: u64 = 0u64
-    while i < s.len {
-        let b = s[i]
-        if in_sq {
-            if b == '\'' { in_sq = false } else { out.push_byte(b) }
-            i += 1u64
-            continue
-        }
-        if b == '\\' && i + 1u64 < s.len {
-            let nxt = s[i + 1u64]
-            if !in_dq || nxt == '\\' || nxt == '"' || nxt == '$' || nxt == '`' {
-                out.push_byte(nxt)
-                i += 2u64
-                continue
-            }
-        }
-        if b == '\'' && !in_dq { in_sq = true; i += 1u64; continue }
-        if b == '"' { in_dq = !in_dq; i += 1u64; continue }
-        if b == '$' && i + 1u64 < s.len {
-            let b1 = s[i + 1u64]
-            if b1 == '{' {
-                if sub.find_byte('}', i + 2u64) is .Some(end) {
-                    let vn = osh.core.ByteStr.from_bytes(s[i + 2u64..end])
-                    if osh.core.is_valid_name(vn.as_slice()) {
-                        if st.core.scopes.get_value(vn) is .Some(val) { out.push_other(val) }
-                        i = end + 1u64
-                        continue
-                    }
-                }
-            } else if (b1 >= 'a' && b1 <= 'z') || (b1 >= 'A' && b1 <= 'Z') || b1 == '_' {
-                let end = i + 2u64
-                while end < s.len {
-                    let bc = s[end]
-                    if (bc >= 'a' && bc <= 'z') || (bc >= 'A' && bc <= 'Z') || (bc >= '0' && bc <= '9') || bc == '_' { end += 1u64 }
-                    else { break }
-                }
-                let vn = osh.core.ByteStr.from_bytes(s[i + 1u64..end])
-                if st.core.scopes.get_value(vn) is .Some(val) { out.push_other(val) }
-                i = end
-                continue
-            }
-        }
-        out.push_byte(b)
-        i += 1u64
-    }
-    out
-}
-
-priv fn bash_compat_le_51(st: osh.state.ShellState) -> bool {
-    match st.core.scopes.get_str("BASH_COMPAT") {
-        .Some(v) => {
-            let s = v.to_str_lossy()
-            if s.len() == 0 { return false }
-            let digits = ""
-            let bs: [u8] = s
-            for b in bs {
-                if b >= '0' && b <= '9' { digits.push(osh.core.ByteStr.from_bytes([b]).to_str_lossy()) }
-                else if b != '.' { return false }
-            }
-            let n_opt: Option<i64> = try { std.num.parse_i64(digits)? }
-            match n_opt {
-                .Some(n) => n > 0i64 && n <= 51i64,
-                .None => false,
-            }
-        },
-        .None => false,
-    }
-}
-
-/// Unsets a variable or `base[subscript]` array element, following namerefs up to depth 8.
-pub fn unset_var_or_elem(
-    mut st: osh.state.ShellState,
-    err_pfx: str,
-    arg: osh.core.ByteStr,
-    is_quoted_arg: bool = false,
-) -> u8 needs { osh.sys.FdIo } {
-    let target = arg.clone()
-    if st.core.scopes.has_nameref {
-        let res = st.core.scopes.resolve_nameref_raw(arg, 8u64)
-        if res.circular {
-            osh.sys.write_stderr("${err_pfx}warning: ${res.base.to_str_lossy()}: circular name reference\n")
-        } else if res.max_depth_exceeded {
-            osh.sys.write_stderr("${err_pfx}warning: ${res.base.to_str_lossy()}: maximum nameref depth (8) exceeded\n")
-        }
-        target = match res.sub {
-            .Some(s) => {
-                let comb = res.base.clone()
-                comb.push_byte('[')
-                comb.push_other(s)
-                comb.push_byte(']')
-                move comb
-            },
-            .None => res.base,
-        }
-    }
-    if osh.state.split_array_ref(target) is .Some((base, sub)) {
-        let is_star = sub.eq_str("*") || sub.eq_str("@")
-        match st.core.scopes.lookup_cell_raw(base) {
-            .Some(cell) if cell.attrs.readonly => {
-                osh.sys.write_stderr("${err_pfx}unset: ${base.to_str_lossy()}: cannot unset: readonly variable\n")
-                return 1u8
-            },
-            .Some(cell) if cell.attrs.assoc => {
-                let key = if is_quoted_arg && !is_star { expand_assoc_unset_sub(sub.clone(), st) } else { sub.clone() }
-                try {
-                    st.core.scopes.unset_elem(base, key)?
-                    return 0u8
-                } catch {
-                    osh.state.VarError { name, msg } => {
-                        if msg == "bad array subscript" {
-                            osh.sys.write_stderr("${err_pfx}unset: [${sub.to_str_lossy()}]: bad array subscript\n")
-                        } else {
-                            osh.sys.write_stderr("${err_pfx}unset: ${name}: cannot unset: ${msg}\n")
-                        }
-                        return 1u8
-                    },
-                }
-            },
-            .Some(cell) if cell.attrs.indexed => {
-                if is_star {
-                    if bash_compat_le_51(st) && sub.eq_str("@") {
-                        let _ = try { st.core.scopes.unset_var_raw(base)? } catch { _ => return 1u8 }
-                        return 0u8
-                    }
-                    let fidx = find_var_frame(st, base)
-                    if st.core.scopes.frames[fidx].vars.index_of_opt(base) is .Some(slot) {
-                        st.core.scopes.frames[fidx].vars.with_value_mut(slot) { mut c =>
-                            c.value = osh.core.ByteStr.empty()
-                            c.indexed_elems = .Some(Map.new())
-                        }
-                    }
-                    return 0u8
-                }
-                if !cell.attrs.is_set {
-                    let idx = eval_int_str(sub.as_slice(), st)
-                    if idx < 0i64 {
-                        osh.sys.write_stderr("${err_pfx}unset: [${sub.to_str_lossy()}]: bad array subscript\n")
-                        return 1u8
-                    }
-                    return 0u8
-                }
-                let idx_bs = int_to_bytestr(eval_int_str(sub.as_slice(), st))
-                try {
-                    st.core.scopes.unset_elem(base, idx_bs)?
-                    return 0u8
-                } catch {
-                    osh.state.VarError { name, msg } => {
-                        if msg == "bad array subscript" {
-                            osh.sys.write_stderr("${err_pfx}unset: [${sub.to_str_lossy()}]: bad array subscript\n")
-                        } else {
-                            osh.sys.write_stderr("${err_pfx}unset: ${name}: cannot unset: ${msg}\n")
-                        }
-                        return 1u8
-                    },
-                }
-            },
-            .Some(cell) if cell.attrs.is_set => {
-                if is_star {
-                    let _ = try { st.core.scopes.unset_var_raw(base)? } catch { _ => return 1u8 }
-                    return 0u8
-                }
-                let idx = eval_int_str(sub.as_slice(), st)
-                if idx == 0i64 || idx == -1i64 {
-                    let _ = try { st.core.scopes.unset_elem(base, int_to_bytestr(idx))? } catch { _ => return 1u8 }
-                    return 0u8
-                }
-                osh.sys.write_stderr("${err_pfx}unset: ${base.to_str_lossy()}: not an array variable\n")
-                return 1u8
-            },
-            _ => {
-                if !is_star && eval_int_str(sub.as_slice(), st) < 0i64 {
-                    osh.sys.write_stderr("${err_pfx}unset: [${sub.to_str_lossy()}]: bad array subscript\n")
-                    return 1u8
-                }
-                return 0u8
-            },
-        }
-    }
-    let localvar_unset = ((st.core.shopt.extra_bits >> 36u64) & 1u64) != 0u64
-    let flen = st.core.scopes.frames.len()
-    if flen > 1u64 && (st.core.options.dialect != .Zsh || st.session.zsh.private_vars.contains(target)) {
-        let stop_frame = if st.core.options.dialect != .Zsh && localvar_unset { 1u64 } else { flen - 1u64 }
-        let i = flen
-        while i > stop_frame {
-            i -= 1u64
-            if st.core.scopes.frames[i].vars.index_of_opt(target) is .Some(slot) {
-                let is_ro = false
-                st.core.scopes.frames[i].vars.with_value_mut(slot) { mut cell =>
-                    if cell.attrs.readonly {
-                        is_ro = true
-                    } else {
-                        cell.value = osh.core.ByteStr.empty()
-                        cell.attrs.is_set = false
-                        cell.indexed_elems = .None
-                        cell.assoc_elems = .None
-                    }
-                }
-                if is_ro {
-                    osh.sys.write_stderr("${err_pfx}unset: ${target.to_str_lossy()}: cannot unset: readonly variable\n")
-                    return 1u8
-                }
-                return 0u8
-            }
-        }
-    }
-    try {
-        st.core.scopes.unset_var_raw(target)?
-        0u8
-    } catch {
-        osh.state.VarError { name, msg } => {
-            osh.sys.write_stderr("${err_pfx}unset: ${name}: cannot unset: ${msg}\n")
-            1u8
-        },
-    }
-}
-
-priv fn is_non_unsettable_var(name: osh.core.ByteStr) -> bool {
-    name.eq_str("BASH_LINENO") || name.eq_str("BASH_SOURCE") || name.eq_str("FUNCNAME") || name.eq_str("BASH_ARGV") || name.eq_str("BASH_ARGC")
-}
-
-/// Implements Bash `unset [-f] [-v] [-n] [name ...]` with full option/identifier diagnostics.
-pub fn unset_builtin_impl(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
-    let pfx = shopt_err_pfx(st)
-    let saw_f = false
-    let saw_v = false
-    let unset_nameref = false
-    let match_glob = false
-    let i: u64 = 0u64
-    while i < args.len() {
-        let a = args[i]
-        if a.eq_str("--") { i += 1u64; break }
-        let s = a.as_slice()
-        if s.len < 2 || s[0] != '-' { break }
-        let j: u64 = 1u64
-        while j < s.len {
-            match s[j] {
-                'f' => { saw_f = true; unset_nameref = false },
-                'v' => { saw_v = true; unset_nameref = false },
-                'n' => { saw_f = false; saw_v = false; unset_nameref = true },
-                'm' => if st.core.options.dialect == .Zsh { match_glob = true } else {
-                    osh.sys.write_stderr("${pfx}unset: -m: invalid option\nunset: usage: unset [-f] [-v] [-n] [name ...]\n")
-                    return 2u8
-                },
-                _ => {
-                    let ch = osh.core.ByteStr.empty()
-                    ch.push_byte(s[j])
-                    osh.sys.write_stderr("${pfx}unset: -${ch.to_str_lossy()}: invalid option\nunset: usage: unset [-f] [-v] [-n] [name ...]\n")
-                    return 2u8
-                },
-            }
-            j += 1u64
-        }
-        i += 1u64
-    }
-    if match_glob && !saw_f {
-        let fidx = st.core.scopes.frames.len() - 1u64
-        while i < args.len() {
-            let pat = args[i].as_slice()
-            let to_rm: Vec<osh.core.ByteStr> = []
-            for k in st.core.scopes.frames[fidx].vars.keys_view() {
-                if zp_glob_match(pat, k.as_slice(), false) {
-                    let is_ro = match st.core.scopes.frames[fidx].vars.get_view(k) {
-                        .Some(c) => c.attrs.readonly,
-                        .None => false,
-                    }
-                    if !is_ro { to_rm.push(k.clone()) }
-                }
-            }
-            let ri: u64 = 0u64
-            while ri < to_rm.len() {
-                let _ = st.core.scopes.frames[fidx].vars.remove(to_rm[ri])
-                ri += 1u64
-            }
-            i += 1u64
-        }
-        return 0u8
-    }
-    if saw_f && saw_v {
-        osh.sys.write_stderr("${pfx}unset: cannot simultaneously unset a function and a variable\n")
-        return 1u8
-    }
-    let rc: u8 = 0u8
-    while i < args.len() {
-        let arg = args[i]
-        if saw_f {
-            if st.core.readonly_funcs.contains(arg) {
-                osh.sys.write_stderr("${pfx}unset: ${arg.to_str_lossy()}: cannot unset: readonly function\n")
-                rc = 1u8
-            } else {
-                let _ = st.core.functions.remove(arg)
-            }
-        } else if unset_nameref {
-            try {
-                st.core.scopes.unset_var_raw(arg)?
-            } catch {
-                osh.state.VarError { name, msg } => {
-                    osh.sys.write_stderr("${pfx}unset: ${name}: cannot unset: ${msg}\n")
-                    rc = 1u8
-                },
-            }
-        } else if is_non_unsettable_var(arg) {
-            osh.sys.write_stderr("${pfx}unset: ${arg.to_str_lossy()}: cannot unset\n")
-            rc = 1u8
-        } else if !osh.core.is_valid_name(arg.as_slice()) && osh.state.split_array_ref(arg).is_none() {
-            if saw_v {
-                osh.sys.write_stderr("${pfx}unset: `${arg.to_str_lossy()}': not a valid identifier\n")
-                rc = 1u8
-            }
-        } else if !saw_v && !unset_nameref && osh.state.split_array_ref(arg).is_none() && st.core.scopes.lookup_cell_raw(arg).is_none() {
-            if st.core.readonly_funcs.contains(arg) {
-                osh.sys.write_stderr("${pfx}unset: ${arg.to_str_lossy()}: cannot unset: readonly function\n")
-                rc = 1u8
-            } else {
-                let _ = st.core.functions.remove(arg)
-            }
-        } else if unset_var_or_elem(mut st, pfx, arg, i < 64u64 && ((st.session.unset_quoted_mask >> i) & 1u64) != 0u64) != 0u8 {
-            rc = 1u8
-        }
-        i += 1u64
-    }
-    rc
 }

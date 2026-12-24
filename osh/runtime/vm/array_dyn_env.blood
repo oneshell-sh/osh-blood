@@ -1,0 +1,225 @@
+namespace osh.vm
+
+@overflow(wrap)
+pub fn next_random(mut st: osh.state.ShellState) -> u64 { next_random_seeded(mut st) }
+
+pub fn expand_assoc_map_sub_pub(u: osh.hir.HirUnit, pe: osh.hir.ParamExpand, map: Map<osh.core.ByteStr, osh.core.ByteStr>, sub: osh.core.ByteStr, is_all: bool, is_star: bool, in_dquote: bool, mut st: osh.state.ShellState, mut segs: Vec<ExpSeg>) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if pe.op is .Length {
+        let bs = osh.core.ByteStr.empty()
+        bs.push_u64(if is_all { map.len() } else { match map.get_view(sub) { .Some(v) => param_str_len(v.as_slice(), st), .None => 0u64 } })
+        push_seg(mut segs, move bs, true); return true
+    }
+    if pe.op is .ArrayKeys || is_all {
+        let keys = sort_map_keys_for_dialect(pe.name, map, st)
+        if pe.op is .ArrayKeys { push_array_values(keys, is_star, in_dquote, st, mut segs); return true }
+        let vals: Vec<osh.core.ByteStr> = []
+        for k in keys { if map.get_view(k) is .Some(v) { vals.push(v.to_owned()) } }
+        push_array_values(vals, is_star, in_dquote, st, mut segs); return true
+    }
+    let elem: Option<osh.core.ByteStr> = match map.get_view(sub) { .Some(v) => .Some(v.to_owned()), .None => .None }
+    if pe.op is .Plain { if elem is .Some(v) { push_seg_exp(mut segs, move v, in_dquote) }; return true }
+    apply_param_op_with_val(u, pe, elem, in_dquote, mut st, mut segs)
+}
+
+pub fn expand_dyn_array_subscript(
+    u: osh.hir.HirUnit, pe: osh.hir.ParamExpand, sub: osh.core.ByteStr, is_all: bool, is_star: bool, in_dquote: bool, mut st: osh.state.ShellState, mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let vals = if pe.name.eq_str("BASH_SOURCE") && st.core.source_stack.len() > 0u64 {
+        dyn_bash_source_from_stack(st)
+    } else {
+        dyn_array_values(st, pe.name) ?? return false
+    }
+    if pe.op is .Length {
+        let bs = osh.core.ByteStr.empty()
+        if is_all { bs.push_u64(vals.len()) }
+        else {
+            let idx = eval_cond_int(sub.as_slice(), mut st)
+            bs.push_u64(if idx >= 0i64 && idx.to_u64() < vals.len() { vals[idx.to_u64()].len() } else { 0u64 })
+        }
+        push_seg(mut segs, move bs, true)
+        return true
+    }
+    if pe.op is .ArrayKeys {
+        let keys: Vec<osh.core.ByteStr> = []
+        for i in 0..vals.len() { let kb = osh.core.ByteStr.empty(); kb.push_u64(i); keys.push(move kb) }
+        push_array_values(keys, is_star, in_dquote, st, mut segs)
+        return true
+    }
+    if is_all {
+        if vals.len() == 0u64 && !(pe.op is .Plain) {
+            return apply_param_op_with_val(u, pe, .None, in_dquote, mut st, mut segs)
+        }
+        push_array_values(vals, is_star, in_dquote, st, mut segs)
+        return true
+    }
+    let idx = eval_cond_int(sub.as_slice(), mut st)
+    let elem: Option<osh.core.ByteStr> = if idx >= 0i64 && idx.to_u64() < vals.len() { .Some(vals[idx.to_u64()].clone()) } else { .None }
+    if pe.op is .Plain {
+        if elem is .Some(v) { push_seg_exp(mut segs, move v, in_dquote) }
+        return true
+    }
+    apply_param_op_with_val(u, pe, elem, in_dquote, mut st, mut segs)
+}
+
+/// Resolves dynamic Bash shell variables (`BASHPID`, `BASH_ARGV0`, `BASH_SUBSHELL`, `BASH_COMMAND`, `FUNCNAME`, `BASH_LINENO`, `LINENO`, `RANDOM`).
+pub fn lookup_dyn_var(
+    mut st: osh.state.ShellState,
+    name: osh.core.ByteStr,
+) -> Option<osh.core.ByteStr> needs { osh.sys.ProcessOps } {
+    if name.eq_str("BASH_COMMAND") {
+        return .Some(st.core.cur_command.clone())
+    }
+    if name.eq_str("FUNCNAME") {
+        let n = st.core.func_stack.len()
+        return .Some(if n > 0u64 { st.core.func_stack[n - 1u64].clone() } else { osh.core.ByteStr.empty() })
+    }
+    if name.eq_str("BASH_LINENO") {
+        let n = st.core.call_lines.len()
+        if n == 0u64 { return .Some(osh.core.ByteStr.empty()) }
+        let b = osh.core.ByteStr.empty()
+        b.push_u64(st.core.call_lines[n - 1u64].to_u64())
+        return .Some(move b)
+    }
+    if name.eq_str("BASHPID") {
+        let b = osh.core.ByteStr.empty()
+        b.push_i64(osh.sys.ProcessOps.getpid().to_i64())
+        return .Some(move b)
+    }
+    if name.eq_str("BASH_ARGV0") {
+        return match st.core.bash_argv0_override {
+            .Some(ov) => .Some(ov.clone()),
+            .None => .Some(st.core.arg0.clone()),
+        }
+    }
+    if name.eq_str("BASH_SUBSHELL") || (st.core.options.dialect is .Zsh && name.eq_str("ZSH_SUBSHELL")) {
+        let b = osh.core.ByteStr.empty()
+        b.push_u64(st.core.subshell_depth.to_u64())
+        return .Some(move b)
+    }
+    if name.eq_str("LINENO") {
+        let b = osh.core.ByteStr.empty()
+        b.push_u64(st.core.cur_line.to_u64())
+        return .Some(move b)
+    }
+    if name.eq_str("RANDOM") {
+        let b = osh.core.ByteStr.empty()
+        b.push_u64(next_random(mut st))
+        return .Some(move b)
+    }
+    if name.eq_str("SECONDS") {
+        let now = osh.sys.ProcessOps.clock_realtime_us()
+        let sec_d = if now.sec >= st.core.start_epoch_sec { now.sec - st.core.start_epoch_sec } else { 0i64 }
+        if (st.core.options.dialect is .Zsh) && st.core.scopes.lookup_cell(name) is .Some(c) && c.attrs.float_fmt > 0u8 {
+            let f_el = sec_d.to_f64() + (if now.usec > 0i64 { (now.usec % 1000000i64).to_f64() * 0.000001 } else { 0.0 })
+            return .Some(format_zsh_float_with_attrs(f_el, c.attrs))
+        }
+        let b = osh.core.ByteStr.empty()
+        b.push_i64(sec_d)
+        return .Some(move b)
+    }
+    if name.eq_str("EPOCHSECONDS") && zsh_datetime_param_enabled(name, st) {
+        let now = osh.sys.ProcessOps.clock_realtime_us()
+        let b = osh.core.ByteStr.empty()
+        b.push_i64(now.sec)
+        return .Some(move b)
+    }
+    if name.eq_str("EPOCHREALTIME") && zsh_datetime_param_enabled(name, st) {
+        let now = osh.sys.ProcessOps.clock_realtime_us()
+        let b = osh.core.ByteStr.empty()
+        b.push_i64(now.sec)
+        b.push_byte('.')
+        let u = if now.usec < 0 { 0i64 } else { now.usec % 1000000i64 }
+        let pad: i64 = 100000i64
+        while pad > 1i64 && u < pad {
+            b.push_byte('0')
+            pad /= 10i64
+        }
+        b.push_i64(u)
+        return .Some(move b)
+    }
+    if name.eq_str("UID") {
+        let b = osh.core.ByteStr.empty()
+        b.push_u64(osh.sys.ProcessOps.getuid().to_u64())
+        return .Some(move b)
+    }
+    if name.eq_str("EUID") {
+        let b = osh.core.ByteStr.empty()
+        b.push_u64(osh.sys.ProcessOps.geteuid().to_u64())
+        return .Some(move b)
+    }
+    if name.eq_str("BASH_SOURCE") {
+        let bs_vals = dyn_bash_source_from_stack(st)
+        return .Some(if bs_vals.len() > 0u64 { bs_vals[0].clone() } else { osh.core.ByteStr.empty() })
+    }
+    if name.eq_str("SHELLOPTS") { return .Some(format_shellopts(st)) }
+    if name.eq_str("BASHOPTS") { return .Some(format_bashopts(st)) }
+    .None
+}
+
+/// Returns true if any word part contains a command or process substitution.
+pub fn parts_has_cmdsub(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>) -> bool {
+    for p in parts {
+        match p {
+            .CmdSubst(_) | .NoForkCmdSubst(_) | .ProcSubst { .. } => return true,
+            .DoubleQuoted(inner) => if parts_has_cmdsub(u, inner) { return true },
+            .Param(pe) => {
+                if pe.arg is .Some(aw) && word_has_cmdsub(u, aw) { return true }
+                if pe.extra_arg is .Some(ew) && word_has_cmdsub(u, ew) { return true }
+                if pe.subscript is .Some(sw) && word_has_cmdsub(u, sw) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Returns true if `wid` contains a command or process substitution.
+pub fn word_has_cmdsub(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> bool {
+    parts_has_cmdsub(u, u.words[wid.idx()].parts)
+}
+
+/// Applies prefix `VAR=VAL` pairs into `st`, returning saved values for non-persistent restores.
+pub fn apply_temp_env(
+    extra_env: Vec<osh.core.ByteStr>,
+    persist_env: bool,
+    mut st: osh.state.ShellState,
+) -> Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> needs { osh.sys.FdIo } {
+    let saved_env: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> = []
+    for kv in extra_env {
+        if kv.find_byte('=', 0) is .Some(eq) {
+            let k = kv.slice(0, eq)
+            let v = kv.slice(eq + 1, kv.len())
+            if !persist_env {
+                let prev = st.core.scopes.get_value(k)
+                saved_env.push((k.clone(), move prev))
+            }
+            let _ = try { st.core.scopes.set_var(k, move v, persist_env || st.core.options.allexport)? } catch {
+                osh.state.VarError { name, msg } => {
+                    osh.sys.write_stderr("${diag_line_prefix(st)}${name}: ${msg}\n")
+                },
+            }
+        }
+    }
+    saved_env
+}
+
+/// Restores variables saved by `apply_temp_env` in LIFO order.
+pub fn restore_temp_env(
+    saved_env: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)>,
+    mut st: osh.state.ShellState,
+) {
+    let si = saved_env.len()
+    while si > 0 {
+        si -= 1
+        let k = saved_env[si].0.clone()
+        let prev_opt = saved_env[si].1.clone()
+        match prev_opt {
+            .Some(pv) => {
+                let _ = try { st.core.scopes.set_var(k, move pv, st.core.options.allexport)? } catch { _ => () }
+            },
+            .None => {
+                let _ = try { st.core.scopes.unset_var(k)? } catch { _ => () }
+            },
+        }
+    }
+}

@@ -75,6 +75,9 @@ pub fn exec_simple_parts(
     let is_assoc_decl = false
     let decl_opts_done = false
     let decl_mask: u64 = 0u64
+    let cshng = (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("cshnullglob")
+    let cshng_matched = false
+    let cshng_unmatched: u64 = 0u64
     for wi in 0..words.len() {
         let wid = words[wi]
         let use_decl_nosplit = is_decl && (!(st.core.options.dialect is .Zsh) || st.session.zsh.get_opt("kshtypeset") || !st.session.zsh.get_opt("shwordsplit"))
@@ -112,8 +115,17 @@ pub fn exec_simple_parts(
                 }
             }
         }
-        match expand_word_to_fields(u, wid, mut st) {
-            .Some(fields) => {
+        let exp_gs: Option<(Vec<osh.core.ByteStr>, u8)> = if cshng {
+            expand_word_to_fields_glob_state(u, wid, mut st)
+        } else {
+            match expand_word_to_fields(u, wid, mut st) { .Some(fs) => .Some((move fs, 0u8)), .None => .None }
+        }
+        match exp_gs {
+            .Some((fields, gs)) => {
+                if cshng {
+                    if gs == 1u8 { cshng_matched = true }
+                    else if gs == 2u8 { cshng_unmatched += 1u64; continue }
+                }
                 for f in fields {
                     if is_decl && !decl_opts_done && f.len() >= 2u64 {
                         if f.eq_str("--") { decl_opts_done = true }
@@ -137,6 +149,11 @@ pub fn exec_simple_parts(
                 return (.None, false)
             },
         }
+    }
+    if cshng && !cshng_matched && cshng_unmatched > 0u64 {
+        osh.sys.write_stderr("${diag_line_prefix(st)}no match\n")
+        st.core.last_status = 1u8
+        return (.None, false)
     }
     if st.core.exit_requested is .Some(ec) && !(st.core.options.dialect is .Zsh && st.core.eval_depth > 0u32 && ec == 127u8) {
         return (.Some(.Exit(ec)), false)
@@ -211,7 +228,9 @@ pub fn exec_simple_parts(
         }
     }
     if st.core.functions.contains(argv[0]) {
-        return (run_function_with_redirs(u, argv, extra_env, redirs, mut st), false)
+        let cf = run_function_with_redirs(u, argv, extra_env, redirs, mut st)
+        update_zsh_last_arg(argv, mut st)
+        return (cf, false)
     }
     // 3. Check regular builtins
     if bk_opt is .Some(bk) {
@@ -234,6 +253,7 @@ pub fn exec_simple_parts(
         st.session.decl_quoted_assign_mask = 0u64
         st.session.decl_cmd_is_typeset = false
         st.session.unset_quoted_mask = 0u64
+        update_zsh_last_arg(argv, mut st)
         return (cf, false)
     }
     // 4. External command
@@ -288,8 +308,22 @@ pub fn exec_simple_parts(
         }
     }
     st.core.last_status = spawn_and_wait_fg_ext(u, argv, extra_env, redirs, false, mut st)
+    update_zsh_last_arg(argv, mut st)
     if st.core.options.dialect is .Zsh { st.session.zsh.last_signed_status = .None }
     (.None, false)
+}
+
+/// Updates Zsh `$_` to the last argument of the executed simple command
+/// (setting `""` for zero-argument anonymous functions, matching `D04parameter #156/#157`).
+pub fn update_zsh_last_arg(argv: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) {
+    if !(st.core.options.dialect is .Zsh) || argv.len() == 0u64 { return }
+    let is_anon = argv[0].len() >= 11u64 && osh.core.bytes_eq(argv[0].as_slice()[0u64..11u64], "__osh_anon_")
+    let val = if is_anon && argv.len() == 1u64 {
+        osh.core.ByteStr.empty()
+    } else {
+        argv[argv.len() - 1u64].clone()
+    }
+    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("_"), move val, false)? } catch { _ => () }
 }
 
 pub fn run_builtin_with_redirs(
@@ -335,7 +369,13 @@ pub fn run_builtin_with_redirs(
     let persist_env = (osh.builtins.is_special_builtin(bk) && ((!(bk is .Exec | .Eval | .Dot)) || st.core.options.posix || ((st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("posixbuiltins")) || ((st.core.options.dialect is .Bash) && st.core.scopes.get_str("POSIXLY_CORRECT").is_some())))
         || ((st.core.options.dialect is .Bash) && !st.core.options.posix && (bk is .Declare) && has_declare_export_flag(args))
     let has_extra = extra_env.len() > 0
+    let pre_ls = st.core.last_status
     let saved_env: Vec<TempEnvSaved> = if has_extra { apply_temp_env_ex(extra_env, persist_env, mut st) } else { [] }
+    if has_extra && (st.core.options.dialect is .Zsh) && pre_ls != 1u8 && st.core.last_status == 1u8 && env_pairs_has_uid(extra_env) {
+        if !persist_env { restore_temp_env_ex(saved_env, mut st) }
+        if f2 is .Some(fr) { fr.restore(mut st) }
+        return .None
+    }
     let is_zsh_cd = st.core.options.dialect is .Zsh && (bk is .Cd | .Pushd | .Popd)
     let is_cd_q = is_zsh_cd && args.len() > 0u64 && args[0].eq_str("-q")
     let is_zsh_posix_trap = (bk is .Trap) && (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("posixtraps")
@@ -514,6 +554,14 @@ pub fn run_builtin_with_redirs(
             }
             match resolved {
                 .Some(rp) => {
+                    if (st.core.options.dialect is .Bash) {
+                        if (try { osh.sys.FsOps.stat(rp.as_slice())? }).ok() is .Some(info) && info.is_dir() {
+                            osh.sys.write_stderr("${diag_line_prefix(st)}.: ${path.to_str_lossy()}: is a directory\n")
+                            st.core.last_status = 1u8
+                            if f2 is .Some(fr) { fr.restore(mut st) }
+                            return .None
+                        }
+                    }
                     let fd = try { osh.sys.FdIo.open(rp.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
                         osh.sys.SysError { kind, .. } => {
                             if (st.core.options.dialect is .Zsh) && (kind is .NotFound) {

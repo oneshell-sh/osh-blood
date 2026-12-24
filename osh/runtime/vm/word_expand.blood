@@ -392,3 +392,100 @@ pub fn strip_del_in_segs(mut segs: Vec<ExpSeg>, from: u64) {
         idx += 1u64
     }
 }
+
+/// Calls Zsh `zsh_directory_name d <cwd>` to abbreviate the current directory
+/// as `~[name]` (plus any trailing subpath) for `%~` prompt expansion (`D01prompt #9/#10`).
+pub fn try_expand_zsh_dynamic_dir_d(
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if st.core.functions.get_view(osh.core.ByteStr.from_str("zsh_directory_name")).is_none() {
+        return .None
+    }
+    let cwd = st.session.logical_cwd.clone()
+    let cb = cwd.as_slice()
+    if cb.len == 0u64 { return .None }
+    let reply_nm = osh.core.ByteStr.from_str("reply")
+    let saved_reply: Option<osh.state.VarCell> = match st.core.scopes.lookup_cell(reply_nm) {
+        .Some(c) => .Some(c.to_owned()),
+        .None => .None,
+    }
+    let saved_status = st.core.last_status
+    let cmd = osh.core.ByteStr.from_str("zsh_directory_name d '")
+    for k in 0..cb.len {
+        if cb[k] == '\'' { cmd.push_str("'\\''") } else { cmd.push_byte(cb[k]) }
+    }
+    cmd.push_byte('\'')
+    let rc = eval_script(mut st, cmd.as_slice())
+    let resolved: Option<osh.core.ByteStr> = if rc == 0u8 {
+        let rv = st.core.scopes.array_values(reply_nm)
+        if rv.len() >= 2u64 && !rv[0].is_empty() {
+            let plen_opt: Option<u64> = try { std.num.parse_u64(rv[1].to_str_lossy())? }
+            match plen_opt {
+                .Some(plen) if plen > 0u64 && plen <= cb.len => {
+                    let out = osh.core.ByteStr.from_str("~[")
+                    out.push_other(rv[0])
+                    out.push_byte(']')
+                    if plen < cb.len { out.push_slice(cb[plen..cb.len]) }
+                    .Some(move out)
+                },
+                _ => .None,
+            }
+        } else { .None }
+    } else { .None }
+    match saved_reply {
+        .Some(sc) => {
+            let fi = st.core.scopes.frames.len() - 1u64
+            st.core.scopes.frames[fi].vars.insert(reply_nm, sc.clone())
+        },
+        .None => {
+            let _ = try { st.core.scopes.unset_var(reply_nm)? } catch { _ => () }
+        },
+    }
+    st.core.last_status = saved_status
+    move resolved
+}
+
+/// Like `expand_word_to_fields`, also returning a glob state for Zsh `CSH_NULL_GLOB`
+/// (`0` = no unquoted glob meta, `1` = matched at least one entry, `2` = unmatched glob).
+pub fn expand_word_to_fields_glob_state(
+    u: osh.hir.HirUnit,
+    wid: osh.hir.WordId,
+    mut st: osh.state.ShellState,
+) -> Option<(Vec<osh.core.ByteStr>, u8)> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) || !st.session.zsh.get_opt("cshnullglob") || st.core.options.noglob {
+        let fs = expand_word_to_fields(u, wid, mut st)?
+        return .Some((move fs, 0u8))
+    }
+    let w = u.words[wid.idx()]
+    let segs: Vec<ExpSeg> = []
+    let had_quoted = parts_has_non_at_quote(u, w.parts)
+    if !expand_parts(u, w.parts, false, mut st, mut segs) { return .None }
+    if w.parts.len() > 0u64 && segs.len() > 0u64
+        && (w.parts[0] is .Tilde(_) || w.parts[0] is .Literal(_))
+        && segs[0].bytes.len() > 0u64 && segs[0].bytes.byte_at(0u64) == '~'
+    {
+        if !try_expand_zsh_dynamic_dir(mut segs, mut st) { return .None }
+    }
+    let fields = split_fields(segs, had_quoted, st)
+    let gi = st.core.scopes.get_str("GLOBIGNORE")
+    let gs = st.core.scopes.get_str("GLOBSORT")
+    let globbed: Vec<osh.core.ByteStr> = []
+    let gstate: u8 = 0u8
+    for f in fields {
+        let has_meta = has_glob_meta(f.bytes.as_slice(), f.quoted.view_of())
+        let (expanded, failed) = expand_field_or_zsh_eq(f.bytes.as_slice(), f.quoted.view_of(), st, gi.clone(), gs.clone())
+        if failed { report_glob_fail(f.bytes, f.quoted.view_of(), mut st); return .None }
+        if has_meta {
+            let is_unmatched = expanded.len() == 1u64 && osh.core.bytes_eq(expanded[0].as_slice(), f.bytes.as_slice())
+            if is_unmatched {
+                if gstate == 0u8 { gstate = 2u8 }
+            } else {
+                gstate = 1u8
+                for item in expanded { globbed.push(item.clone()) }
+            }
+        } else {
+            for item in expanded { globbed.push(item.clone()) }
+        }
+    }
+    .Some((move globbed, gstate))
+}
