@@ -197,7 +197,8 @@ pub fn builtin_functions(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellSta
             }
             return 0u8
         }
-        osh.sys.write_stderr("${zsh_err_pfx(st)}${src_name.to_str_lossy()}: function definition file not found\n")
+        let pfx = if st.core.arg0.eq_str("(eval)") && st.core.cur_line > 0u32 { "${st.core.arg0.to_str_lossy()}:${st.core.cur_line}: " } else { zsh_err_pfx(st) }
+        osh.sys.write_stderr("${pfx}${src_name.to_str_lossy()}: function definition file not found\n")
         return 1u8
     }
     if set_warn_nested || clr_warn_nested {
@@ -282,9 +283,142 @@ pub fn builtin_functions(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellSta
     builtin_declare(wrapped, mut st)
 }
 
-/// Zsh-mode `typeset` / `export` / `declare` fast-path for `-U`, `-T`, `-H`/`-h`, `-F`/`-E`, `-m`/`+m`, `-p`, and `-g`.
+priv fn zsh_typeset_hide_matching(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> Option<u8> {
+    let has_h = false; let has_plus_g = false; let has_m = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1u64; break }
+        if s.len < 2u64 || (s[0] != '-' && s[0] != '+') { break }
+        let is_plus = s[0] == '+'
+        let j: u64 = 1u64
+        while j < s.len {
+            if !is_plus && s[j] == 'h' { has_h = true }
+            else if is_plus && s[j] == 'g' { has_plus_g = true }
+            else if !is_plus && s[j] == 'm' { has_m = true }
+            else { return .None }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    if !(has_h && has_plus_g && has_m) { return .None }
+    let fidx = st.core.scopes.frames.len() - 1u64
+    if fidx == 0u64 { return .Some(0u8) }
+    let pats: Vec<osh.core.ByteStr> = []
+    if idx < args.len() {
+        while idx < args.len() { pats.push(args[idx].clone()); idx += 1u64 }
+    } else { pats.push(osh.core.ByteStr.from_str("*")) }
+    let outer_keys: Vec<osh.core.ByteStr> = []
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let fi: u64 = 0u64
+    while fi < fidx {
+        for k in st.core.scopes.frames[fi].vars.keys_view() {
+            if seen.insert(k.clone()) { outer_keys.push(k.clone()) }
+        }
+        fi += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < pats.len() {
+        let pat = pats[pi].as_slice()
+        for k in outer_keys {
+            if zp_glob_match(pat, k.as_slice(), false) {
+                if st.core.scopes.frames[fidx].vars.get_view(k).is_none() {
+                    st.core.scopes.frames[fidx].vars.insert(k.clone(), osh.state.VarCell {
+                        value: osh.core.ByteStr.empty(),
+                        attrs: osh.state.VarAttrs { is_set: false },
+                        indexed_elems: .None,
+                        assoc_elems: .None,
+                    })
+                }
+                st.session.zsh.mark_private_in_frame(fidx, k.clone())
+            }
+        }
+        pi += 1u64
+    }
+    .Some(0u8)
+}
+
+priv fn zsh_typeset_list_all(st: osh.state.ShellState, plus_only: bool) -> u8 needs { osh.sys.FdIo } {
+    let fidx = st.core.scopes.frames.len() - 1u64
+    let keys: Vec<osh.core.ByteStr> = []
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let fi = st.core.scopes.frames.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        for k in st.core.scopes.frames[fi].vars.keys_view() {
+            if seen.insert(k.clone()) { keys.push(k.clone()) }
+        }
+    }
+    keys.sort()
+    let out = osh.core.ByteStr.empty()
+    for k in keys {
+        if k.eq_str("_") && fidx > 0u64 && st.session.zsh.is_private_in_frame(fidx, k) { continue }
+        if st.core.scopes.lookup_cell_raw(k) is .Some(cell) {
+            if !cell.attrs.is_set && !cell.attrs.indexed && !cell.attrs.assoc
+                && !cell.attrs.integer && cell.attrs.float_fmt == 0u8
+                && !cell.attrs.tagged && !cell.attrs.exported && !cell.attrs.readonly
+            {
+                continue
+            }
+            if cell.attrs.integer {
+                out.push_str("integer ")
+                if cell.attrs.int_base != 0u8 {
+                    out.push_i64((cell.attrs.int_base & 0x7Fu8).to_i64())
+                    out.push_byte(' ')
+                }
+            }
+            if cell.attrs.float_fmt != 0u8 { out.push_str("float ") }
+            if cell.attrs.indexed { out.push_str("array ") }
+            else if cell.attrs.assoc { out.push_str("association ") }
+            if fidx > 0u64 && st.core.scopes.frames[fidx].vars.get_view(k).is_some() { out.push_str("local ") }
+            if cell.attrs.readonly { out.push_str("readonly ") }
+            if cell.attrs.exported { out.push_str("exported ") }
+            if cell.attrs.tagged { out.push_str("tagged ") }
+            out.push_other(k)
+            if !plus_only && !cell.attrs.hideval && cell.attrs.is_set && !cell.attrs.indexed && !cell.attrs.assoc {
+                out.push_byte('=')
+                out.push_other(osh.core.posix_quote_if_needed(cell.value.as_slice()))
+            }
+            out.push_byte('\n')
+        }
+    }
+    if !out.is_empty() {
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    }
+    0u8
+}
+
+priv fn zsh_mark_declared_meta(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState, set_hideval: bool, set_tagged: bool) {
+    if !set_hideval && !set_tagged { return }
+    let fidx = st.core.scopes.frames.len() - 1u64
+    let in_opts = true
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if in_opts && a.eq_str("--") { in_opts = false; i += 1u64; continue }
+        let s = a.as_slice()
+        if in_opts && s.len >= 2u64 && (s[0] == '-' || s[0] == '+') { i += 1u64; continue }
+        in_opts = false
+        let nm = if a.find_byte('=', 0) is .Some(eq) {
+            let nend = if eq > 0u64 && s[eq - 1u64] == '+' { eq - 1u64 } else { eq }
+            osh.core.ByteStr.from_bytes(s[0..nend])
+        } else { a.clone() }
+        let tf = if st.core.scopes.frames[fidx].vars.get_view(nm).is_some() { fidx } else { find_var_frame(st, nm) }
+        if st.core.scopes.frames[tf].vars.index_of_opt(nm) is .Some(slot) {
+            st.core.scopes.frames[tf].vars.with_value_mut(slot) { mut cell =>
+                if set_hideval { cell.attrs.hideval = true }
+                if set_tagged { cell.attrs.tagged = true }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Zsh-mode `typeset` / `export` / `declare` fast-path for `-U`, `-T`, `-H`/`-h`, `-t`, `-F`/`-E`, `-m`/`+m`, `-p`, and `-g`.
 pub fn zsh_try_typeset_compat(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> Option<u8> needs { osh.sys.FdIo } {
-    if args.len() == 1u64 && args[0].eq_str("+") { return .Some(0u8) }
+    if args.len() == 0u64 { return .Some(zsh_typeset_list_all(st, false)) }
+    if args.len() == 1u64 && args[0].eq_str("+") { return .Some(zsh_typeset_list_all(st, true)) }
+    if zsh_typeset_hide_matching(args, mut st) is .Some(rc) { return .Some(rc) }
     if zsh_try_typeset_unhide(args, mut st) is .Some(rc) { return .Some(rc) }
     if args.len() >= 2u64 && (args[0].eq_str("-ft") || args[0].eq_str("-fT") || args[0].eq_str("+ft") || args[0].eq_str("+fT") || args[0].eq_str("-fu") || args[0].eq_str("-fuz") || args[0].eq_str("-fuU") || args[0].eq_str("-fU") || args[0].eq_str("-fUz")) {
         let first_s = args[0].as_slice()
@@ -298,8 +432,10 @@ pub fn zsh_try_typeset_compat(args: Vec<osh.core.ByteStr>, mut st: osh.state.She
         return .Some(builtin_functions(fargs, mut st))
     }
     if zsh_try_typeset_pad(args, mut st, false, false) is .Some(rc) { return .Some(rc) }
-    if zsh_strip_hide_flags(args) is .Some(stripped) {
-        return .Some(builtin_declare(stripped, mut st))
+    if zsh_strip_hide_flags_meta(args) is .Some((stripped, has_hideval, has_tagged)) {
+        let rc = builtin_declare(stripped.clone(), mut st)
+        if rc == 0u8 { zsh_mark_declared_meta(stripped, mut st, has_hideval, has_tagged) }
+        return .Some(rc)
     }
     if zsh_try_typeset_u_combined(args, mut st, false) is .Some(rc) { return .Some(rc) }
     if zsh_try_typeset_ut(args, mut st) is .Some(rc) { return .Some(rc) }

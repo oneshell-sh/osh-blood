@@ -5,6 +5,8 @@ priv struct ZSeq {
     atoms: Vec<ZAtom>
     excl_seqs: Vec<u64>
     negated: bool = false
+    has_approx: bool = false
+    approx_max: u64 = 0u64
 }
 
 priv struct ZGroup {
@@ -33,7 +35,7 @@ priv enum ZAtomKind {
 priv struct ZAtom {
     kind: ZAtomKind
     quant: ZQuant
-    nocase: bool
+    case_mode: u8
 }
 
 priv struct ZPatProg {
@@ -44,7 +46,9 @@ priv struct ZPatProg {
     has_backrefs: bool
     has_full_match: bool
     capturing: bool
-    nocase: bool
+    case_mode: u8
+    has_approx: bool
+    approx_max: u64
 }
 
 /// Parses Zsh `<n-m>`, `<n->`, `<-m>`, or `<->` numeric range glob starting at `pat[i] == '<'`.
@@ -71,6 +75,38 @@ pub fn has_zsh_numglob(pat: [u8], q: [bool]) -> bool {
     while i < pat.len {
         if !z_is_q(q, i) && pat[i] == '\\' { i += 2u64; continue }
         if !z_is_q(q, i) && pat[i] == '<' && z_parse_numglob(pat, q, i, pat.len).is_some() { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` if `pat` contains an unquoted `(#c...)` quantifier with no preceding atom.
+pub fn has_misplaced_zsh_c_flag(pat: [u8], q: [bool]) -> bool {
+    let i: u64 = 0u64
+    let prev_atom = false
+    let in_br = false
+    while i < pat.len {
+        let iq = z_is_q(q, i)
+        let b = pat[i]
+        if !iq && b == '\\' { prev_atom = true; i += 2u64; continue }
+        if !iq && b == '[' && !in_br { in_br = true; i += 1u64; continue }
+        if !iq && b == ']' && in_br { in_br = false; prev_atom = true; i += 1u64; continue }
+        if !iq && !in_br {
+            if b == '(' && i + 2u64 < pat.len && pat[i + 1u64] == '#' && pat[i + 2u64] == 'c'
+                && !z_is_q(q, i + 1u64) && !z_is_q(q, i + 2u64) {
+                if !prev_atom { return true }
+                while i < pat.len && pat[i] != ')' { i += 1u64 }
+                prev_atom = false
+                i += 1u64
+                continue
+            }
+            if b == '(' || b == '|' || b == '~' || b == '^' {
+                prev_atom = false
+                i += 1u64
+                continue
+            }
+        }
+        if !in_br { prev_atom = true }
         i += 1u64
     }
     false
@@ -215,17 +251,52 @@ priv fn z_parse_quant(pat: [u8], q: [bool], pos: u64, end: u64) -> (ZQuant, u64)
 
 /// Compiles `pat[start..end]` into a `ZSeq` and returns its ID.
 priv fn z_compile_seq(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, end: u64) -> u64 {
+    let parts = z_split_pipes(pat, q, start, end)
+    if parts.len() > 1u64 {
+        let saved_cm = prog.case_mode
+        let saved_cap = prog.capturing
+        let saved_ha = prog.has_approx
+        let saved_am = prog.approx_max
+        let branch_ids: Vec<u64> = []
+        for (bs, be) in parts {
+            prog.case_mode = saved_cm
+            prog.capturing = saved_cap
+            prog.has_approx = saved_ha
+            prog.approx_max = saved_am
+            branch_ids.push(z_compile_seq(mut prog, pat, q, bs, be))
+        }
+        prog.case_mode = saved_cm
+        prog.capturing = saved_cap
+        prog.has_approx = saved_ha
+        prog.approx_max = saved_am
+        let gid = prog.groups.len()
+        prog.groups.push(ZGroup { capture_id: .None, branches: move branch_ids })
+        let sid = prog.seqs.len()
+        prog.seqs.push(ZSeq {
+            atoms: [ZAtom { kind: .Group(gid), quant: .Once, case_mode: saved_cm }],
+            excl_seqs: [],
+        })
+        return sid
+    }
     let tildes = z_find_tildes(pat, q, start, end)
     if tildes.len() > 0u64 {
+        let saved_ha = prog.has_approx
+        let saved_am = prog.approx_max
         let lhs_id = z_compile_seq(mut prog, pat, q, start, tildes[0])
+        let lhs_cm = prog.case_mode
         let excl_ids: Vec<u64> = []
         let k: u64 = 0u64
         while k < tildes.len() {
             let e_start = tildes[k] + 1u64
             let e_end = if k + 1u64 < tildes.len() { tildes[k + 1u64] } else { end }
+            prog.case_mode = lhs_cm
+            prog.has_approx = false
+            prog.approx_max = 0u64
             excl_ids.push(z_compile_seq(mut prog, pat, q, e_start, e_end))
             k += 1u64
         }
+        prog.has_approx = saved_ha
+        prog.approx_max = saved_am
         prog.seqs[lhs_id].excl_seqs = move excl_ids
         return lhs_id
     }
@@ -238,6 +309,8 @@ priv fn z_compile_seq(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, end:
 }
 
 priv fn z_compile_atoms(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, end: u64) -> u64 {
+    let seq_ha = false
+    let seq_am: u64 = 0u64
     let atoms: Vec<ZAtom> = []
     let i = start
     while i < end {
@@ -246,24 +319,24 @@ priv fn z_compile_atoms(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, en
         if !iq && b == '\\' && i + 1u64 < end {
             let lit = pat[i + 1u64]
             let (qt, ni) = z_parse_quant(pat, q, i + 2u64, end)
-            atoms.push(ZAtom { kind: .Literal(lit), quant: qt, nocase: prog.nocase })
+            atoms.push(ZAtom { kind: .Literal(lit), quant: qt, case_mode: prog.case_mode })
             i = ni
             continue
         }
         if !iq && b == '*' {
-            atoms.push(ZAtom { kind: .WildStar, quant: .Once, nocase: prog.nocase })
+            atoms.push(ZAtom { kind: .WildStar, quant: .Once, case_mode: prog.case_mode })
             i += 1u64
             continue
         }
         if !iq && b == '?' {
             let (qt, ni) = z_parse_quant(pat, q, i + 1u64, end)
-            atoms.push(ZAtom { kind: .Any, quant: qt, nocase: prog.nocase })
+            atoms.push(ZAtom { kind: .Any, quant: qt, case_mode: prog.case_mode })
             i = ni
             continue
         }
         if !iq && b == '<' {
             if z_parse_numglob(pat, q, i, end) is .Some((lo, hi, has_lo, has_hi, after)) {
-                atoms.push(ZAtom { kind: .NumRange(lo, hi, has_lo, has_hi), quant: .Once, nocase: false })
+                atoms.push(ZAtom { kind: .NumRange(lo, hi, has_lo, has_hi), quant: .Once, case_mode: 0u8 })
                 i = after
                 continue
             }
@@ -272,7 +345,7 @@ priv fn z_compile_atoms(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, en
             if z_parse_class(mut prog, pat, q, i + 1u64) is .Some((cid, after)) {
                 if after <= end {
                     let (qt, ni) = z_parse_quant(pat, q, after, end)
-                    atoms.push(ZAtom { kind: .Class(cid), quant: qt, nocase: prog.nocase })
+                    atoms.push(ZAtom { kind: .Class(cid), quant: qt, case_mode: prog.case_mode })
                     i = ni
                     continue
                 }
@@ -280,7 +353,7 @@ priv fn z_compile_atoms(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, en
         }
         if !iq && b == '(' {
             if z_find_close_paren(pat, q, i, end) is .Some(close_i) {
-                // Inline glob flags `(#b)`, `(#B)`, `(#i)`, `(#I)`, `(#s)`, `(#e)`.
+                // Inline glob flags `(#b)`, `(#B)`, `(#i)`, `(#I)`, `(#l)`, `(#aN)`, `(#s)`, `(#e)`.
                 if i + 1u64 < close_i && pat[i + 1u64] == '#' && !z_is_q(q, i + 1u64) {
                     let f = i + 2u64
                     while f < close_i {
@@ -289,10 +362,22 @@ priv fn z_compile_atoms(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, en
                         else if fb == 'B' { prog.capturing = false }
                         else if fb == 'm' { prog.has_full_match = true }
                         else if fb == 'M' { prog.has_full_match = false }
-                        else if fb == 'i' { prog.nocase = true }
-                        else if fb == 'I' { prog.nocase = false }
-                        else if fb == 's' { atoms.push(ZAtom { kind: .StartAnchor, quant: .Once, nocase: false }) }
-                        else if fb == 'e' { atoms.push(ZAtom { kind: .EndAnchor, quant: .Once, nocase: false }) }
+                        else if fb == 'i' { prog.case_mode = 1u8 }
+                        else if fb == 'I' { prog.case_mode = 0u8 }
+                        else if fb == 'l' { prog.case_mode = 2u8 }
+                        else if fb == 'a' {
+                            let am: u64 = 0u64
+                            while f + 1u64 < close_i && pat[f + 1u64] >= '0' && pat[f + 1u64] <= '9' {
+                                f += 1u64
+                                am = am * 10u64 + (pat[f] - '0').to_u64()
+                            }
+                            prog.has_approx = true
+                            prog.approx_max = am
+                            seq_ha = true
+                            seq_am = am
+                        }
+                        else if fb == 's' { atoms.push(ZAtom { kind: .StartAnchor, quant: .Once, case_mode: 0u8 }) }
+                        else if fb == 'e' { atoms.push(ZAtom { kind: .EndAnchor, quant: .Once, case_mode: 0u8 }) }
                         f += 1u64
                     }
                     i = close_i + 1u64
@@ -305,31 +390,37 @@ priv fn z_compile_atoms(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, en
                 } else {
                     .None
                 }
-                let saved_nc = prog.nocase
+                let saved_cm = prog.case_mode
                 let saved_cap = prog.capturing
+                let saved_ha = prog.has_approx
+                let saved_am = prog.approx_max
                 let parts = z_split_pipes(pat, q, i + 1u64, close_i)
                 let branch_ids: Vec<u64> = []
                 for (bs, be) in parts {
-                    prog.nocase = saved_nc
+                    prog.case_mode = saved_cm
                     prog.capturing = saved_cap
+                    prog.has_approx = saved_ha
+                    prog.approx_max = saved_am
                     branch_ids.push(z_compile_seq(mut prog, pat, q, bs, be))
                 }
-                prog.nocase = saved_nc
+                prog.case_mode = saved_cm
                 prog.capturing = saved_cap
+                prog.has_approx = saved_ha
+                prog.approx_max = saved_am
                 let gid = prog.groups.len()
                 prog.groups.push(ZGroup { capture_id: cap_id, branches: move branch_ids })
                 let (qt, ni) = z_parse_quant(pat, q, close_i + 1u64, end)
-                atoms.push(ZAtom { kind: .Group(gid), quant: qt, nocase: prog.nocase })
+                atoms.push(ZAtom { kind: .Group(gid), quant: qt, case_mode: prog.case_mode })
                 i = ni
                 continue
             }
         }
         let (qt, ni) = z_parse_quant(pat, q, i + 1u64, end)
-        atoms.push(ZAtom { kind: .Literal(b), quant: qt, nocase: prog.nocase })
+        atoms.push(ZAtom { kind: .Literal(b), quant: qt, case_mode: prog.case_mode })
         i = ni
     }
     let sid = prog.seqs.len()
-    prog.seqs.push(ZSeq { atoms: move atoms, excl_seqs: [] })
+    prog.seqs.push(ZSeq { atoms: move atoms, excl_seqs: [], has_approx: seq_ha, approx_max: seq_am })
     sid
 }
 
@@ -342,6 +433,7 @@ priv struct ZMatcher {
     cap_start: Vec<u64>
     cap_end: Vec<u64>
     fail_memo: Set<u64>
+    errs_left: u64
     steps: u64
     max_steps: u64
 }

@@ -77,7 +77,52 @@ priv fn bash_compat_le_51(st: osh.state.ShellState) -> bool {
     }
 }
 
-priv fn unset_zsh_tied_partner(target: osh.core.ByteStr, mut st: osh.state.ShellState) {
+priv fn zsh_tied_partner_name(target: osh.core.ByteStr, st: osh.state.ShellState) -> Option<(osh.core.ByteStr, osh.core.ByteStr)> {
+    if st.session.zsh.tied_vars.get_view(target) is .Some(av) {
+        return .Some((target.clone(), av.to_owned()))
+    }
+    for sc in st.session.zsh.tied_vars.keys_view() {
+        if st.session.zsh.tied_vars.get_view(sc) is .Some(av) && osh.core.bytes_eq(av.as_slice(), target.as_slice()) {
+            return .Some((sc.clone(), av.to_owned()))
+        }
+    }
+    .None
+}
+
+priv fn zsh_tombstone_or_unset_var(name: osh.core.ByteStr, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let fidx = st.core.scopes.frames.len() - 1u64
+    if fidx > 0u64 {
+        if st.core.scopes.frames[fidx].vars.index_of_opt(name) is .Some(slot) {
+            let is_ro = false
+            st.core.scopes.frames[fidx].vars.with_value_mut(slot) { mut cell =>
+                if cell.attrs.readonly {
+                    is_ro = true
+                } else {
+                    cell.value = osh.core.ByteStr.empty()
+                    cell.attrs.is_set = false
+                    cell.indexed_elems = .None
+                    cell.assoc_elems = .None
+                }
+            }
+            if is_ro {
+                osh.sys.write_stderr("${shopt_err_pfx(st)}unset: ${name.to_str_lossy()}: cannot unset: readonly variable\n")
+                return 1u8
+            }
+            return 0u8
+        }
+    }
+    try {
+        st.core.scopes.unset_var_raw(name)?
+        0u8
+    } catch {
+        osh.state.VarError { name: en, msg } => {
+            osh.sys.write_stderr("${shopt_err_pfx(st)}unset: ${en}: cannot unset: ${msg}\n")
+            1u8
+        },
+    }
+}
+
+priv fn unset_zsh_tied_partner(target: osh.core.ByteStr, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
     let partner: Option<osh.core.ByteStr> = if target.eq_str("path") { .Some(osh.core.ByteStr.from_str("PATH")) }
     else if target.eq_str("PATH") { .Some(osh.core.ByteStr.from_str("path")) }
     else if target.eq_str("fpath") { .Some(osh.core.ByteStr.from_str("FPATH")) }
@@ -89,25 +134,10 @@ priv fn unset_zsh_tied_partner(target: osh.core.ByteStr, mut st: osh.state.Shell
         let _ = try { st.core.scopes.unset_var_raw(p)? } catch { _ => () }
         return
     }
-    let arr_opt: Option<osh.core.ByteStr> = match st.session.zsh.tied_vars.get_view(target) {
-        .Some(av) => .Some(av.to_owned()),
-        .None => .None,
-    }
-    if arr_opt is .Some(arr) {
-        let _ = st.session.zsh.tied_vars.remove(target)
-        let _ = try { st.core.scopes.unset_var_raw(arr)? } catch { _ => () }
-        return
-    }
-    let rm_sc: Option<osh.core.ByteStr> = .None
-    for sc in st.session.zsh.tied_vars.keys_view() {
-        if st.session.zsh.tied_vars.get_view(sc) is .Some(av) && osh.core.bytes_eq(av.as_slice(), target.as_slice()) {
-            rm_sc = .Some(sc.clone())
-            break
-        }
-    }
-    if rm_sc is .Some(sc) {
+    if zsh_tied_partner_name(target, st) is .Some((sc, arr)) {
         let _ = st.session.zsh.tied_vars.remove(sc)
-        let _ = try { st.core.scopes.unset_var_raw(sc)? } catch { _ => () }
+        let other = if osh.core.bytes_eq(sc.as_slice(), target.as_slice()) { arr } else { sc }
+        let _ = zsh_tombstone_or_unset_var(other, mut st)
     }
 }
 
@@ -260,7 +290,8 @@ pub fn unset_var_or_elem(
     let localvar_unset = ((st.core.shopt.extra_bits >> 36u64) & 1u64) != 0u64
     let flen = st.core.scopes.frames.len()
     let is_bash_temp_top = flen == 1u64 && st.core.options.dialect == .Bash && !st.core.options.posix && st.core.scopes.is_temp_var(target)
-    if (flen > 1u64 && (st.core.options.dialect != .Zsh || st.session.zsh.private_vars.contains(target))) || is_bash_temp_top {
+    let is_zsh_tied_local = st.core.options.dialect == .Zsh && flen > 1u64 && zsh_tied_partner_name(target, st).is_some()
+    if (flen > 1u64 && (st.core.options.dialect != .Zsh || st.session.zsh.private_vars.contains(target) || is_zsh_tied_local)) || is_bash_temp_top {
         let stop_frame = if is_bash_temp_top { 0u64 } else if st.core.options.dialect != .Zsh && localvar_unset { 1u64 } else { flen - 1u64 }
         let i = flen
         while i > stop_frame {
@@ -280,6 +311,9 @@ pub fn unset_var_or_elem(
                 if is_ro {
                     osh.sys.write_stderr("${err_pfx}unset: ${target.to_str_lossy()}: cannot unset: readonly variable\n")
                     return 1u8
+                }
+                if is_zsh_tied_local {
+                    unset_zsh_tied_partner(target, mut st)
                 }
                 return 0u8
             }
@@ -353,7 +387,12 @@ pub fn unset_builtin_impl(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellSt
             }
             let ri: u64 = 0u64
             while ri < to_rm.len() {
-                let _ = st.core.scopes.frames[fidx].vars.remove(to_rm[ri])
+                if st.core.options.dialect == .Zsh && fidx > 0u64 && st.session.zsh.is_private_in_frame(fidx, to_rm[ri]) {
+                    let cell = osh.state.VarCell { value: osh.core.ByteStr.empty(), attrs: osh.state.VarAttrs { is_set: false }, indexed_elems: .None, assoc_elems: .None }
+                    st.core.scopes.frames[fidx].vars.insert(to_rm[ri].clone(), move cell)
+                } else {
+                    let _ = st.core.scopes.frames[fidx].vars.remove(to_rm[ri])
+                }
                 ri += 1u64
             }
             i += 1u64
