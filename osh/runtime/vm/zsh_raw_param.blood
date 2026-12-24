@@ -55,6 +55,97 @@ priv fn zsh_slice_list_sub(vals: Vec<osh.core.ByteStr>, sub: [u8], st: osh.state
     .Some(move out)
 }
 
+/// Expands `$~var`, `$arr[idx]`, `$var`, and `${...}` inside a raw Zsh subscript search flag.
+priv fn zsh_expand_dyn_sub_vars(s: [u8], mut st: osh.state.ShellState) -> osh.core.ByteStr needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    let out = osh.core.ByteStr.with_capacity(s.len)
+    let i: u64 = 0u64
+    while i < s.len {
+        if s[i] == '$' && i + 1u64 < s.len {
+            let j = i + 1u64
+            if s[j] == '~' || s[j] == '^' || s[j] == '=' { j += 1u64 }
+            if j < s.len && s[j] == '{' {
+                let d: u64 = 1u64
+                let k = j + 1u64
+                while k < s.len && d > 0u64 {
+                    if s[k] == '{' { d += 1u64 } else if s[k] == '}' { d -= 1u64 }
+                    k += 1u64
+                }
+                if d == 0u64 {
+                    if eval_zsh_raw_param(s[j + 1u64..k - 1u64], mut st) is .Some(vs) {
+                        for m in 0..vs.len() { if m > 0u64 { out.push_byte(' ') }; out.push_other(vs[m]) }
+                    }
+                    i = k
+                    continue
+                }
+            } else if j < s.len && osh.core.is_name_start(s[j]) {
+                let k = j + 1u64
+                while k < s.len && osh.core.is_name_cont(s[k]) { k += 1u64 }
+                if k < s.len && s[k] == '[' {
+                    let bk = k + 1u64
+                    while bk < s.len && s[bk] != ']' { bk += 1u64 }
+                    if bk < s.len { k = bk + 1u64 }
+                }
+                if eval_zsh_raw_param(s[j..k], mut st) is .Some(vs) {
+                    for m in 0..vs.len() { if m > 0u64 { out.push_byte(' ') }; out.push_other(vs[m]) }
+                }
+                i = k
+                continue
+            }
+        }
+        out.push_byte(s[i])
+        i += 1u64
+    }
+    move out
+}
+
+/// Evaluates Zsh subscript search flags `(i)/(I)/(r)/(R)/(k)/(K)` on dynamic associative params.
+priv fn eval_zsh_dyn_assoc_flag_raw(
+    flags: ZshParamFlags,
+    name: osh.core.ByteStr,
+    sub: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    if sub.len < 3u64 || sub[0] != '(' { return .None }
+    let eff_bs = if osh.parse.bytes_contains(sub, "$") { zsh_expand_dyn_sub_vars(sub, mut st) } else { osh.core.ByteStr.from_bytes(sub) }
+    let eff = eff_bs.as_slice()
+    let (flag, _, exact, pat_bytes) = parse_zsh_sub_flag_full(eff)?
+    let m = zsh_dyn_assoc_map_fs(st, name)?
+    let is_idx = flag == 'i' || flag == 'I'
+    let is_key_pat = flag == 'k' || flag == 'K'
+    let is_single = flag == 'i' || flag == 'r' || flag == 'k'
+    let pat = osh.pattern.compile_raw(pat_bytes)
+    let use_ext = !exact && !is_key_pat && has_zsh_extglob_syntax(pat_bytes, [])
+    let out: Vec<osh.core.ByteStr> = []
+    for k in m.keys_view() {
+        let ks = k.as_slice()
+        let v_opt: Option<osh.core.ByteStr> = match m.get_view(k) { .Some(v) => .Some(v.to_owned()), .None => .None }
+        let matched = if is_key_pat {
+            osh.pattern.glob_match(osh.pattern.compile_raw(ks), pat_bytes)
+        } else if is_idx {
+            if exact { osh.core.bytes_eq(ks, pat_bytes) }
+            else if use_ext { let (gm, _, _, _) = zsh_glob_match_ext_full(pat_bytes, [], ks, true); gm }
+            else { osh.pattern.glob_match(pat, ks) }
+        } else if v_opt is .Some(v) {
+            let vs = v.as_slice()
+            if exact { osh.core.bytes_eq(vs, pat_bytes) }
+            else if use_ext { let (gm, _, _, _) = zsh_glob_match_ext_full(pat_bytes, [], vs, true); gm }
+            else { osh.pattern.glob_match(pat, vs) }
+        } else { false }
+        if matched {
+            if flags.keys && flags.vals {
+                out.push(k.clone())
+                if v_opt is .Some(v) { out.push(move v) }
+            } else if flags.keys || is_idx {
+                out.push(k.clone())
+            } else if v_opt is .Some(v) {
+                out.push(move v)
+            }
+            if is_single { break }
+        }
+    }
+    .Some(apply_zsh_param_flags_to_list(move out, flags, st))
+}
+
 /// Evaluates raw Zsh parameter expansion bodies (`+name`, `+arr[sub]`, `(flags)name`,
 /// `(@)arr:#pat`, `arr:|excl`, `#${...}`, nested `${...}`) against `st`.
 pub fn eval_zsh_raw_param(
@@ -390,8 +481,26 @@ pub fn eval_zsh_raw_param(
     let flt_len = rest.len > 0u64 && rest[0] == '#'
     let flt_rest = if flt_len { rest[1..rest.len] } else { rest }
     if find_zsh_filter_op(flt_rest) is .Some((lhs, op_ch, rhs)) {
-        let (name, sub_opt) = split_zsh_name_sub(lhs)?
-        let raw_vals = zsh_bare_array_values(st, name) ?? st.core.scopes.array_values(name)
+        let is_pos_lhs = lhs.len > 0u64 && lhs[0] >= '1' && lhs[0] <= '9'
+        if is_pos_lhs {
+            for di in 1..lhs.len { if lhs[di] < '0' || lhs[di] > '9' { is_pos_lhs = false; break } }
+        }
+        let raw_vals: Vec<osh.core.ByteStr> = []
+        let sub_opt: Option<osh.core.ByteStr> = .None
+        if is_pos_lhs {
+            let pp_opt: Option<u64> = try { std.num.parse_u64(std.text.from_utf8_lossy(lhs))? }
+            let pp = st.core.scopes.current_pos_params()
+            if pp_opt is .Some(ix) && ix >= 1u64 && ix <= pp.len() {
+                raw_vals.push(pp[ix - 1u64].clone())
+            }
+        } else {
+            let (name, so) = split_zsh_name_sub(lhs)?
+            sub_opt = move so
+            raw_vals = zsh_bare_array_values(st, name) ?? st.core.scopes.array_values(name)
+            if raw_vals.len() == 0u64 {
+                if st.core.scopes.get_value(name) is .Some(sv) { raw_vals.push(move sv) }
+            }
+        }
         let base_vals = if sub_opt is .Some(sub) && !(sub.eq_str("@") || sub.eq_str("*")) {
             if zsh_slice_list_sub(raw_vals.clone(), sub.as_slice(), st) is .Some(svs) {
                 move svs
@@ -447,6 +556,9 @@ pub fn eval_zsh_raw_param(
             return .Some(apply_zsh_param_flags_to_list(move pair, flags, st))
         }
         let elem: Option<osh.core.ByteStr> = if zsh_dyn_assoc_active(st, name) && st.core.scopes.lookup_cell(name).is_none() {
+            if eval_zsh_dyn_assoc_flag_raw(flags, name, sub.as_slice(), mut st) is .Some(fvs) {
+                return .Some(move fvs)
+            }
             zsh_lookup_dyn_assoc(st, name, sub)
         } else if st.core.scopes.lookup_cell(name) is .Some(c) && c.attrs.assoc {
             let eff_sub = sub.clone()
