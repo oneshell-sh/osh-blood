@@ -95,6 +95,90 @@ pub fn builtin_exec_state(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState)
     .NeedExec { argv: move argv, clear_env, login_argv0, argv0_override }
 }
 
+/// Minimal Zsh `zcompile` builtin writing a valid 60-byte little-endian `.zwc` header
+/// (`0x04050607` magic, `npats = 0` at offset `56`) for each source file argument.
+pub fn builtin_zcompile(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        if args[idx].eq_str("--") { idx += 1u64; break }
+        let s = args[idx].as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        idx += 1u64
+    }
+    if idx >= args.len() {
+        osh.sys.write_stderr("${ms_err_pfx(st)}zcompile: not enough arguments\n")
+        return 1u8
+    }
+    let hdr = osh.core.ByteStr.empty()
+    hdr.push_byte(7u8); hdr.push_byte(6u8); hdr.push_byte(5u8); hdr.push_byte(4u8)
+    for _ in 4..60 { hdr.push_byte(0u8) }
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let src = args[idx]
+        let ok = try { osh.sys.FsOps.stat(src.as_slice())?.is_file() } catch { _ => false }
+        if !ok {
+            osh.sys.write_stderr("${ms_err_pfx(st)}zcompile: can't read file: ${src.to_str_lossy()}\n")
+            rc = 1u8
+        } else {
+            let out = src.clone()
+            out.push_str(".zwc")
+            try {
+                let fd = osh.sys.FdIo.open(out.as_slice(), osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC, 0o444u32)?
+                let _ = osh.sys.write_all(fd, hdr.as_slice())?
+                let _ = osh.sys.FdIo.close(fd)?
+            } catch {
+                _ => {
+                    osh.sys.write_stderr("${ms_err_pfx(st)}zcompile: can't write dump file: ${out.to_str_lossy()}\n")
+                    rc = 1u8
+                },
+            }
+        }
+        idx += 1u64
+    }
+    rc
+}
+
+/// Validates a Zsh `.zwc` wordcode header (`FD_PRELEN*4 + 8 = 56` holds `npats`).
+/// Returns `true` when magic matches (`0x04050607` LE or BE) and `npats` exceeds `file_size / 4`.
+pub fn is_malformed_zwc_header(buf: [u8], file_size: u64) -> bool {
+    if buf.len < 60u64 || file_size < 60u64 { return false }
+    let le = buf[0] == 7u8 && buf[1] == 6u8 && buf[2] == 5u8 && buf[3] == 4u8
+    let be = buf[0] == 4u8 && buf[1] == 5u8 && buf[2] == 6u8 && buf[3] == 7u8
+    if !le && !be { return false }
+    let npats: u64 = if le {
+        buf[56].to_u64() | (buf[57].to_u64() << 8u64) | (buf[58].to_u64() << 16u64) | (buf[59].to_u64() << 24u64)
+    } else {
+        (buf[56].to_u64() << 24u64) | (buf[57].to_u64() << 16u64) | (buf[58].to_u64() << 8u64) | buf[59].to_u64()
+    }
+    npats > (file_size - 60u64) / 4u64
+}
+
+/// Checks if `<path>.zwc` exists and carries an implausible `FDHead.npats` count.
+/// Returns `Some(basename)` on malformed `.zwc` so `source` can warn and fall back to source.
+pub fn zsh_validate_zwc_sidecar(path: [u8]) -> Option<str> needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let zwc = osh.core.ByteStr.from_bytes(path)
+    zwc.push_str(".zwc")
+    let st_info = try { osh.sys.FsOps.stat(zwc.as_slice())? } catch { _ => return .None }
+    if !st_info.is_file() || st_info.size < 60i64 { return .None }
+    let fd = try { osh.sys.FdIo.open(zwc.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch { _ => return .None }
+    let b60: std.bytes.Bytes = std.bytes.Bytes.zeroed(60u64)
+    let got: u64 = 0u64
+    while got < 60u64 {
+        let n = try { osh.sys.FdIo.read(fd, mut b60.slice_mut(got, 60u64))? } catch { _ => 0u64 }
+        if n == 0u64 { break }
+        got += n
+    }
+    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+    if !is_malformed_zwc_header(b60.view_of(), st_info.size.to_u64()) { return .None }
+    let bs: u64 = 0u64
+    let i: u64 = 0u64
+    while i < path.len {
+        if path[i] == '/' { bs = i + 1u64 }
+        i += 1u64
+    }
+    .Some(std.text.from_utf8_lossy(path[bs..path.len]))
+}
+
 /// State-aware `.` / `source` wrapper with line-prefixed diagnostics.
 pub fn builtin_dot_state_named(cmd_name: str, args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> BuiltinOutcome needs { osh.sys.FdIo } {
     let pfx = ms_err_pfx(st)
