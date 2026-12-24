@@ -166,6 +166,109 @@ priv fn bytes_contains_fc_word(s: [u8]) -> bool {
     false
 }
 
+priv fn push_zsh_fc_display(mut out: osh.core.ByteStr, entry: [u8]) {
+    let i: u64 = 0u64
+    while i < entry.len {
+        if entry[i] == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else {
+            out.push_byte(entry[i])
+        }
+        i += 1u64
+    }
+}
+
+priv fn parse_zsh_histfile_entries(raw: [u8]) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    let i: u64 = 0u64
+    while i < raw.len {
+        let cur = osh.core.ByteStr.empty()
+        while i < raw.len {
+            if raw[i] == '\\' && i + 1u64 < raw.len && raw[i + 1u64] == '\\' {
+                cur.push_byte('\\')
+                i += 2u64
+            } else if raw[i] == '\\' && i + 1u64 < raw.len && raw[i + 1u64] == '\n' {
+                cur.push_byte('\n')
+                i += 2u64
+            } else if raw[i] == '\n' {
+                i += 1u64
+                break
+            } else {
+                cur.push_byte(raw[i])
+                i += 1u64
+            }
+        }
+        if !cur.is_empty() {
+            out.push(move cur)
+        }
+    }
+    out
+}
+
+priv fn parse_zsh_savehist(st: osh.state.ShellState) -> Option<u64> {
+    let v = st.core.scopes.get_str("SAVEHIST")?
+    let n = parse_hist_i64(v.as_slice())?
+    if n < 0i64 { .None } else { .Some(n.to_u64()) }
+}
+
+priv fn zsh_fc_write_file(path: osh.core.ByteStr, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    if path.is_empty() { return 0u8 }
+    let flags = osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC
+    let fd = try { osh.sys.FdIo.open(path.as_slice(), flags, 0o600u32)? } catch { _ => return 1u8 }
+    let hlen = st.session.history.len()
+    let start: u64 = 0u64
+    if parse_zsh_savehist(st) is .Some(limit) && hlen > limit {
+        start = hlen - limit
+    }
+    let buf = osh.core.ByteStr.empty()
+    let i = start
+    while i < hlen {
+        let ent = st.session.history[i].as_slice()
+        let ei: u64 = 0u64
+        while ei < ent.len {
+            if ent[ei] == '\\' {
+                buf.push_byte('\\')
+                buf.push_byte('\\')
+            } else if ent[ei] == '\n' {
+                buf.push_byte('\\')
+                buf.push_byte('\n')
+            } else {
+                buf.push_byte(ent[ei])
+            }
+            ei += 1u64
+        }
+        buf.push_byte('\n')
+        i += 1u64
+    }
+    let ok = true
+    if !buf.is_empty() {
+        let _ = try { osh.sys.write_all(fd, buf.as_slice())? } catch { _ => ok = false }
+    }
+    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn zsh_fc_read_file(path: osh.core.ByteStr, clear_first: bool, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    if path.is_empty() { return 0u8 }
+    let fd = try { osh.sys.FdIo.open(path.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch { _ => return 1u8 }
+    let raw = try { osh.sys.read_all(fd)? } catch { _ => {
+        let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+        return 1u8
+    } }
+    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+    if clear_first {
+        st.session.history = []
+        st.session.history_file_count = 0u64
+        st.session.history_base = 1u64
+    }
+    for entry in parse_zsh_histfile_entries(raw.as_slice()) {
+        st.session.history.push(entry.clone())
+    }
+    st.session.history_file_count = st.session.history.len()
+    0u8
+}
+
 priv fn fc_list(
     args: Vec<osh.core.ByteStr>,
     idx: u64,
@@ -230,10 +333,21 @@ priv fn fc_list(
     while step < count {
         let i = if rev { hi - step } else { lo + step }
         if !no_nums {
-            out.push_u64(base + i)
+            if is_zsh {
+                append_padded_u64(mut out, base + i, 5u64)
+                out.push_str("  ")
+            } else {
+                out.push_u64(base + i)
+                out.push_str("\t ")
+            }
+        } else if !is_zsh {
+            out.push_str("\t ")
         }
-        out.push_str("\t ")
-        out.push_other(st.session.history[i])
+        if is_zsh {
+            push_zsh_fc_display(mut out, st.session.history[i].as_slice())
+        } else {
+            out.push_other(st.session.history[i])
+        }
         out.push_byte('\n')
         step += 1u64
     }
@@ -364,6 +478,9 @@ pub fn builtin_fc(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> 
     let no_nums = false
     let reverse = false
     let subst_mode = false
+    let zsh_push_hist = false
+    let zsh_write_file = false
+    let zsh_read_file = false
     let editor: Option<osh.core.ByteStr> = .None
     let idx: u64 = 0u64
     while idx < args.len() {
@@ -380,15 +497,10 @@ pub fn builtin_fc(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> 
                 'n' => no_nums = true,
                 'r' => reverse = true,
                 's' => subst_mode = true,
+                'W' if st.core.options.dialect == .Zsh => zsh_write_file = true,
+                'R' if st.core.options.dialect == .Zsh => zsh_read_file = true,
                 'p' if st.core.options.dialect == .Zsh => {
-                    let hi = idx + 1u64
-                    if hi + 1u64 < args.len() && parse_hist_i64(args[hi + 1u64].as_slice()).is_none() {
-                        osh.sys.write_stderr("fc: HISTSIZE must be an integer\n"); return .Done(1u8)
-                    }
-                    if hi + 2u64 < args.len() && parse_hist_i64(args[hi + 2u64].as_slice()).is_none() {
-                        osh.sys.write_stderr("fc: SAVEHIST must be an integer\n"); return .Done(1u8)
-                    }
-                    return .Done(0u8)
+                    zsh_push_hist = true
                 },
                 'e' => {
                     if j + 1u64 < s.len {
@@ -415,6 +527,36 @@ pub fn builtin_fc(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> 
             j += 1u64
         }
         idx += 1u64
+    }
+    if zsh_write_file {
+        let p_opt: Option<osh.core.ByteStr> = if idx < args.len() { .Some(args[idx].clone()) } else { st.core.scopes.get_str("HISTFILE") }
+        return match p_opt {
+            .Some(p) => .Done(zsh_fc_write_file(p, st)),
+            .None => .Done(0u8),
+        }
+    }
+    if zsh_push_hist {
+        if idx + 1u64 < args.len() && parse_hist_i64(args[idx + 1u64].as_slice()).is_none() {
+            osh.sys.write_stderr("fc: HISTSIZE must be an integer\n"); return .Done(1u8)
+        }
+        if idx + 2u64 < args.len() && parse_hist_i64(args[idx + 2u64].as_slice()).is_none() {
+            osh.sys.write_stderr("fc: SAVEHIST must be an integer\n"); return .Done(1u8)
+        }
+        if zsh_read_file {
+            let p_opt: Option<osh.core.ByteStr> = if idx < args.len() { .Some(args[idx].clone()) } else { st.core.scopes.get_str("HISTFILE") }
+            return match p_opt {
+                .Some(p) => .Done(zsh_fc_read_file(p, true, mut st)),
+                .None => .Done(0u8),
+            }
+        }
+        return .Done(0u8)
+    }
+    if zsh_read_file {
+        let p_opt: Option<osh.core.ByteStr> = if idx < args.len() { .Some(args[idx].clone()) } else { st.core.scopes.get_str("HISTFILE") }
+        return match p_opt {
+            .Some(p) => .Done(zsh_fc_read_file(p, false, mut st)),
+            .None => .Done(0u8),
+        }
     }
     if subst_mode {
         return fc_subst(args, idx, mut st)

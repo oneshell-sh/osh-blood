@@ -1,0 +1,279 @@
+namespace osh.vm
+
+priv fn find_arith_subst_end(raw: [u8], start: u64) -> Option<u64> {
+    let j = start
+    let pdepth: u32 = 0u32
+    while j < raw.len {
+        let b = raw[j]
+        if b == '\'' {
+            j += 1
+            while j < raw.len && raw[j] != '\'' { j += 1 }
+            if j < raw.len { j += 1 }
+        } else if b == '"' {
+            j += 1
+            while j < raw.len && raw[j] != '"' {
+                if raw[j] == '\\' && j + 1 < raw.len { j += 2 } else { j += 1 }
+            }
+            if j < raw.len { j += 1 }
+        } else if b == '\\' && j + 1 < raw.len {
+            j += 2
+        } else if b == '(' {
+            pdepth += 1u32
+            j += 1
+        } else if b == ')' {
+            if pdepth > 0u32 {
+                pdepth -= 1u32
+                j += 1
+            } else if j + 1 < raw.len && raw[j + 1] == ')' {
+                return .Some(j)
+            } else {
+                j += 1
+            }
+        } else {
+            j += 1
+        }
+    }
+    .None
+}
+
+/// Returns dynamic array entries for `FUNCNAME` or `BASH_LINENO` (innermost frame first).
+pub fn dyn_array_values(st: osh.state.ShellState, name: osh.core.ByteStr) -> Option<Vec<osh.core.ByteStr>> {
+    if name.eq_str("BASH_SOURCE") { return .Some(dyn_bash_source_values(st)) }
+    if name.eq_str("FUNCNAME") {
+        let out: Vec<osh.core.ByteStr> = []
+        let i = st.core.func_stack.len()
+        if i == 0u64 { return .Some(move out) }
+        while i > 0u64 { i -= 1u64; out.push(st.core.func_stack[i].clone()) }
+        out.push(osh.core.ByteStr.from_str("main"))
+        return .Some(move out)
+    }
+    if name.eq_str("BASH_LINENO") {
+        let out: Vec<osh.core.ByteStr> = []
+        let i = st.core.call_lines.len()
+        if i == 0u64 { return .Some(move out) }
+        while i > 0u64 {
+            i -= 1u64
+            let b = osh.core.ByteStr.empty()
+            b.push_u64(st.core.call_lines[i].to_u64())
+            out.push(move b)
+        }
+        out.push(osh.core.ByteStr.from_str("0"))
+        return .Some(move out)
+    }
+    .None
+}
+
+pub fn lookup_dyn_var_arith(mut st: osh.state.ShellState, name: osh.core.ByteStr) -> Option<i64> {
+    if name.eq_str("LINENO") { return .Some(st.core.cur_line.to_i64()) }
+    if name.eq_str("RANDOM") { return .Some(next_random(mut st).to_i64()) }
+    if name.eq_str("BASH_SUBSHELL") { return .Some(st.core.subshell_depth.to_i64()) }
+    .None
+}
+
+priv fn append_arith_named_var(
+    mut st: osh.state.ShellState,
+    name: osh.core.ByteStr,
+    mut out: osh.core.ByteStr,
+) fails { ArithErr } {
+    if name.len() == 1 {
+        let b = name.byte_at(0)
+        if b == '$' {
+            out.push_i64(st.core.shell_pid.to_i64())
+            return
+        }
+        if b == '?' {
+            out.push_i64(st.core.last_status.to_i64())
+            return
+        }
+        if b == '#' {
+            out.push_i64(st.core.scopes.current_pos_params().len().to_i64())
+            return
+        }
+        if b >= '1' && b <= '9' {
+            let idx = (b - '0').to_u64()
+            let params = st.core.scopes.current_pos_params()
+            if idx >= 1 && idx <= params.len() {
+                out.push_other(params[idx - 1])
+                return
+            }
+            if st.core.options.nounset {
+                let umsg = if st.core.options.dialect is .Zsh { "parameter not set" } else { "unbound variable" }
+                fail ArithErr { msg: "${name.to_str_lossy()}: ${umsg}" }
+            }
+            return
+        }
+    }
+    if name.eq_str("RANDOM") {
+        out.push_i64(next_random(mut st).to_i64())
+        return
+    }
+    match st.core.scopes.get_value(name) {
+        .Some(v) => out.push_other(v),
+        .None => {
+            if name.len() >= 3u64 && name.as_slice()[0] >= 'A' && name.as_slice()[0] <= 'Z' {
+                if lookup_dyn_var_arith(mut st, name) is .Some(dv) {
+                    out.push_i64(dv)
+                    return
+                }
+            }
+            if st.core.options.nounset {
+                let umsg = if st.core.options.dialect is .Zsh { "parameter not set" } else { "unbound variable" }
+                fail ArithErr { msg: "${name.to_str_lossy()}: ${umsg}" }
+            }
+        },
+    }
+}
+
+priv fn expand_arith_dollar(
+    raw: [u8],
+    mut i: u64,
+    mut st: osh.state.ShellState,
+    depth: u32,
+    mut out: osh.core.ByteStr,
+) fails { ArithErr } {
+    if i + 1 >= raw.len {
+        out.push_byte('$')
+        i += 1
+        return
+    }
+    let nxt = raw[i + 1]
+    if nxt == '(' && i + 2 < raw.len && raw[i + 2] == '(' {
+        if find_arith_subst_end(raw, i + 3) is .Some(end) {
+            if depth > 128u32 {
+                fail ArithErr { msg: "expression recursion level exceeded" }
+            }
+            let inner = expand_arith_raw(raw[i + 3..end], mut st, depth + 1u32)?
+            i = end + 2
+            let ins = inner.as_slice()
+            let s0: u64 = 0
+            let e0: u64 = ins.len
+            while s0 < e0 && is_ascii_ws(ins[s0]) { s0 += 1 }
+            while e0 > s0 && is_ascii_ws(ins[e0 - 1]) { e0 -= 1 }
+            let val: i64 = if s0 == e0 {
+                0
+            } else if parse_fast_decimal_i64(ins[s0..e0]) is .Some(n) {
+                n
+            } else {
+                let tmp = osh.hir.HirUnit.new()
+                let aid = try {
+                    osh.parse.parse_arith_expr(mut tmp, ins[s0..e0], osh.core.Span.zero())?
+                } catch {
+                    osh.parse.ParseError { diag, .. } => fail ArithErr { msg: diag.format() },
+                }
+                eval_arith_depth(tmp, aid, mut st, depth + 1u32)?
+            }
+            out.push_i64(val)
+            return
+        }
+        out.push_byte('$')
+        i += 1
+        return
+    }
+    if nxt == '{' {
+        if i + 2 < raw.len && raw[i + 2] == '+' && (st.core.options.dialect is .Zsh) && expand_zsh_arith_plus(raw, mut i, st, mut out) { return }
+        let k = i + 2
+        while k < raw.len && raw[k] != '}' { k += 1 }
+        if k < raw.len {
+            let name = osh.core.ByteStr.from_bytes(raw[i + 2..k])
+            i = k + 1
+            append_arith_named_var(mut st, name, mut out)?
+            return
+        }
+        out.push_byte('$')
+        i += 1
+        return
+    }
+    if nxt == '@' || nxt == '*' {
+        let sep: u8 = if nxt == '*' {
+            let ifs = st.get_ifs()
+            if ifs.len() > 0u64 { ifs.byte_at(0) } else { 0u8 }
+        } else { ' ' }
+        let params = st.core.scopes.current_pos_params()
+        for pi in 0..params.len() {
+            if pi > 0u64 && sep != 0u8 { out.push_byte(sep) }
+            out.push_other(params[pi])
+        }
+        i += 2
+        return
+    }
+    if nxt == '$' || nxt == '?' || nxt == '#' || (nxt >= '1' && nxt <= '9') {
+        let nb = osh.core.ByteStr.empty()
+        nb.push_byte(nxt)
+        i += 2
+        append_arith_named_var(mut st, nb, mut out)?
+        return
+    }
+    if nxt == '+' && (st.core.options.dialect is .Zsh) && expand_zsh_arith_plus(raw, mut i, st, mut out) { return }
+    if osh.core.is_name_start(nxt) {
+        let start = i + 1
+        let k = start + 1
+        while k < raw.len && osh.core.is_name_cont(raw[k]) { k += 1 }
+        let name = osh.core.ByteStr.from_bytes(raw[start..k])
+        i = k
+        append_arith_named_var(mut st, name, mut out)?
+        return
+    }
+    out.push_byte('$')
+    i += 1
+}
+
+/// Expands `$name`, `${name}`, `$?`, `$#`, `$1..$9`, `$((...))`, quotes, and escapes in raw arithmetic text.
+pub fn expand_arith_raw(
+    raw: [u8],
+    mut st: osh.state.ShellState,
+    depth: u32,
+) -> osh.core.ByteStr fails { ArithErr } {
+    if depth > 128u32 {
+        fail ArithErr { msg: "expression recursion level exceeded" }
+    }
+    let out = osh.core.ByteStr.with_capacity(raw.len)
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if b == '\'' {
+            i += 1
+            while i < raw.len && raw[i] != '\'' {
+                out.push_byte(raw[i])
+                i += 1
+            }
+            if i < raw.len { i += 1 }
+        } else if b == '"' {
+            i += 1
+            while i < raw.len && raw[i] != '"' {
+                let c = raw[i]
+                if c == '\\' && i + 1 < raw.len {
+                    let esc = raw[i + 1]
+                    if esc == '\n' {
+                        i += 2
+                    } else if esc == '"' || esc == '\\' || esc == '$' || esc == '`' {
+                        out.push_byte(esc)
+                        i += 2
+                    } else {
+                        out.push_byte(c)
+                        i += 1
+                    }
+                } else if c == '$' {
+                    expand_arith_dollar(raw, mut i, mut st, depth, mut out)?
+                } else {
+                    out.push_byte(c)
+                    i += 1
+                }
+            }
+            if i < raw.len { i += 1 }
+        } else if b == '\\' && i + 1 < raw.len {
+            let esc = raw[i + 1]
+            if esc == '\n' {
+                i += 2
+            } else {
+                out.push_byte(esc)
+                i += 2
+            }
+        } else if b == '$' {
+            expand_arith_dollar(raw, mut i, mut st, depth, mut out)?
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out
+}
