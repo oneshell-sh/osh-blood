@@ -141,6 +141,91 @@ priv fn try_rewrite_anon_func(
     .Some(args_end)
 }
 
+/// Rewrites top-level command-position `return [expr]` and `exit [expr]` inside a
+/// `try` block (ignoring quotes, comments, `(...)` subshells, and nested functions)
+/// so the `always` block runs before returning or exiting (`A01grammar #89/#92/#93`).
+priv fn rewrite_try_ctrl_body(
+    s: [u8],
+    rc_var: str,
+    ctrl_var: str,
+    is_always: bool,
+) -> (osh.core.ByteStr, bool) {
+    let out = osh.core.ByteStr.empty()
+    let changed = false
+    let i: u64 = 0u64
+    let at_cmd = true
+    let pdepth: u32 = 0u32
+    let fdepth: u32 = 0u32
+    while i < s.len {
+        let ch = s[i]
+        if ch == '\\' || ch == '\'' || ch == '"' || (ch == '$' && i + 1u64 < s.len && s[i + 1u64] == '\'') {
+            let end = zsh_scan_quoted_or_escape(s, i)
+            out.push_slice(s[i..end])
+            i = end; at_cmd = false; continue
+        }
+        if ch == '#' && (i == 0u64 || zsh_is_comment_prev(s[i - 1u64])) {
+            while i < s.len && s[i] != '\n' { out.push_byte(s[i]); i += 1u64 }
+            continue
+        }
+        if zsh_is_hws(ch) { out.push_byte(ch); i += 1u64; continue }
+        if ch == '\n' || ch == ';' || ch == '&' || ch == '|' {
+            out.push_byte(ch); i += 1u64; at_cmd = true; continue
+        }
+        if ch == '(' {
+            pdepth += 1u32; out.push_byte(ch); i += 1u64; at_cmd = false; continue
+        }
+        if ch == ')' {
+            if pdepth > 0u32 { pdepth -= 1u32 }
+            out.push_byte(ch); i += 1u64; at_cmd = false; continue
+        }
+        if ch == '{' {
+            let prev = out.as_slice()
+            let pk = prev.len
+            while pk > 0u64 && zsh_is_ws(prev[pk - 1u64]) { pk -= 1u64 }
+            if pk > 0u64 && prev[pk - 1u64] == ')' { fdepth += 1u32 }
+            out.push_byte(ch); i += 1u64; at_cmd = true; continue
+        }
+        if ch == '}' {
+            if fdepth > 0u32 { fdepth -= 1u32 }
+            out.push_byte(ch); i += 1u64; at_cmd = false; continue
+        }
+        if at_cmd && pdepth == 0u32 && fdepth == 0u32 {
+            let is_ret = zsh_match_kw(s, i, "return")
+            let is_exit = !is_ret && zsh_match_kw(s, i, "exit")
+            if is_ret || is_exit {
+                let kw_len: u64 = if is_ret { 6u64 } else { 4u64 }
+                let astart = zsh_skip_hws(s, i + kw_len)
+                let aend = astart
+                while aend < s.len && s[aend] != '\n' && s[aend] != ';' && s[aend] != '&' && s[aend] != '|' && s[aend] != '}' && s[aend] != '#' {
+                    if s[aend] == '\\' || s[aend] == '\'' || s[aend] == '"' {
+                        aend = zsh_scan_quoted_or_escape(s, aend)
+                    } else {
+                        aend += 1u64
+                    }
+                }
+                let arg = trim_ascii_ws(s[astart..aend])
+                if is_always {
+                    out.push_str("{ if (( ${ctrl_var} == 0 )); then ${rc_var}=")
+                    if arg.len > 0u64 { out.push_slice(arg) } else { out.push_str("$$?") }
+                    out.push_str("; ${ctrl_var}=")
+                    out.push_str(if is_ret { "1" } else { "2" })
+                    out.push_str("; fi; break; }")
+                } else {
+                    out.push_str("{ ${rc_var}=")
+                    if arg.len > 0u64 { out.push_slice(arg) } else { out.push_str("$$?") }
+                    out.push_str("; ${ctrl_var}=")
+                    out.push_str(if is_ret { "1" } else { "2" })
+                    out.push_str("; break; }")
+                }
+                changed = true
+                i = aend; at_cmd = false; continue
+            }
+        }
+        out.push_byte(ch); i += 1u64; at_cmd = false
+    }
+    (move out, changed)
+}
+
 /// Tries to rewrite `{ try_body } always { always_body }`.
 priv fn try_rewrite_always(
     s: [u8],
@@ -167,15 +252,28 @@ priv fn try_rewrite_always(
     }
     let id = next_id(mut st)
     let rc_var = "__osh_try_rc_${id}"
-    out.push_str("{ { ")
-    push_lowered_body(s[i + 1u64..try_close], mut st, mut out, depth)?
-    out.push_str("; }; ")
-    out.push_str(rc_var)
-    out.push_str("=$$?; { ")
-    push_lowered_body(s[m + 1u64..alw_close], mut st, mut out, depth)?
-    out.push_str("; }; (exit $$")
-    out.push_str(rc_var)
-    out.push_str("); }")
+    let ctrl_var = "__osh_try_ctrl_${id}"
+    let try_raw = s[i + 1u64..try_close]
+    let alw_raw = s[m + 1u64..alw_close]
+    let (try_rew, has_ctrl) = rewrite_try_ctrl_body(try_raw, rc_var, ctrl_var, false)
+    if !has_ctrl {
+        out.push_str("{ { ")
+        push_lowered_body(try_raw, mut st, mut out, depth)?
+        out.push_str("; }; ")
+        out.push_str(rc_var)
+        out.push_str("=$$?; { ")
+        push_lowered_body(alw_raw, mut st, mut out, depth)?
+        out.push_str("; }; (exit $$")
+        out.push_str(rc_var)
+        out.push_str("); }")
+        return .Some(alw_close + 1u64)
+    }
+    let (alw_rew, _) = rewrite_try_ctrl_body(alw_raw, rc_var, ctrl_var, true)
+    out.push_str("{ ${ctrl_var}=0; ${rc_var}=0; while :; do ")
+    push_lowered_body(try_rew.as_slice(), mut st, mut out, depth)?
+    out.push_str("; ${rc_var}=$$?; break; done; while :; do ")
+    push_lowered_body(alw_rew.as_slice(), mut st, mut out, depth)?
+    out.push_str("; break; done; if (( ${ctrl_var} == 1 )); then return $$${rc_var}; fi; if (( ${ctrl_var} == 2 )); then exit $$${rc_var}; fi; (exit $$${rc_var}); }")
     .Some(alw_close + 1u64)
 }
 
