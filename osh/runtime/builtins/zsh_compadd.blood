@@ -118,10 +118,7 @@ fn ca_match_one(
         ins.push_other(opts.hidden_prefix)
         ins.push_slice(cbs)
         ins.push_other(opts.hidden_suffix)
-        // Auto-removable `-qS " "` stays in `__osh_comp_item_suffix` so listings omit trailing space.
-        if !opts.suffix.eq_str(" ") {
-            ins.push_other(opts.suffix)
-        }
+        // Suffix (`-S`) stays in `__osh_comp_item_suffix` so listings omit it and `-V` dedups cleanly.
         ins.push_other(opts.ignored_suffix)
         return .Some(move ins)
     }
@@ -164,18 +161,46 @@ fn ca_match_one(
     ins.push_other(opts.hidden_prefix)
     ins.push_other(matched_body)
     ins.push_other(opts.hidden_suffix)
-    if !opts.suffix.eq_str(" ") {
-        ins.push_other(opts.suffix)
-    }
     ins.push_other(opts.ignored_suffix)
     .Some(move ins)
+}
+
+fn ca_collect_path_commands(st: osh.state.ShellState, mut out: Vec<osh.core.ByteStr>) needs { osh.sys.FsOps } {
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    for k in st.session.cmd_hash.keys_view() {
+        if seen.insert(k.clone()) { out.push(k.clone()) }
+    }
+    let path_bs = st.core.scopes.get_str("PATH") ?? return
+    let ps = path_bs.as_slice()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= ps.len {
+        if i == ps.len || ps[i] == ':' {
+            let dir_sl: [u8] = if i > start { ps[start..i] } else { "." }
+            if (try { osh.sys.FsOps.readdir(dir_sl)? }).ok() is .Some(entries) {
+                for ent in entries {
+                    if ent.eq_str(".") || ent.eq_str("..") || seen.contains(ent) { continue }
+                    let full = osh.core.ByteStr.from_bytes(dir_sl)
+                    if full.len() > 0u64 && full.byte_at(full.len() - 1u64) != '/' { full.push_byte('/') }
+                    full.push_other(ent)
+                    let is_dir = try { osh.sys.FsOps.stat(full.as_slice()).is_dir()? } catch { _ => continue }
+                    if is_dir { continue }
+                    if osh.sys.FsOps.access(full.as_slice(), 1i32) {
+                        if seen.insert(ent.clone()) { out.push(ent.clone()) }
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
 }
 
 /// Real Zsh `compadd` implementation wired from `dispatch.blood`.
 /// Parses Zsh completion flags, resolves `-a`/`-k` sources, applies affixes and `-F` ignores,
 /// populates `-O`/`-A`/`-D` arrays when requested, and records accumulated candidates into
 /// `__osh_comp_matches` / `__osh_comp_display` / `__osh_comp_nmatches` (and `compstate[nmatches]`).
-pub fn zsh_compadd_exec(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+pub fn zsh_compadd_exec(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
     let opts = ca_empty_opts()
     let pos_args: Vec<osh.core.ByteStr> = []
     let end_opts = false
@@ -234,8 +259,12 @@ pub fn zsh_compadd_exec(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellStat
         }
     } else if opts.from_keys {
         for aname in pos_args {
-            for k in st.core.scopes.array_keys(aname) {
-                raw_cands.push(k.clone())
+            if aname.eq_str("commands") && st.core.scopes.lookup_cell_raw(aname).is_none() {
+                ca_collect_path_commands(st, mut raw_cands)
+            } else {
+                for k in st.core.scopes.array_keys(aname) {
+                    raw_cands.push(k.clone())
+                }
             }
         }
     } else {
@@ -324,26 +353,63 @@ pub fn zsh_compadd_exec(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellStat
     let grp_f = st.core.scopes.array_values(gf_key)
     let is_f_bs = osh.core.ByteStr.from_str(if opts.has_file_flag { "1" } else { "0" })
     let start_off = acc_m.len()
-    if batch_m.len() > 0u64 {
-        let same_grp = grp_o.len() > 0u64
-            && grp_d.len() == grp_o.len()
-            && grp_f.len() == grp_o.len()
-            && osh.core.bytes_eq(grp_d[grp_d.len() - 1u64].as_slice(), opts.desc.as_slice())
-        if !same_grp {
-            grp_d.push(opts.desc.clone())
-            grp_o.push(int_to_bytestr(start_off.to_i64()))
-            grp_f.push(is_f_bs.clone())
-        }
+    let same_grp = grp_o.len() > 0u64
+        && grp_d.len() == grp_o.len()
+        && grp_f.len() == grp_o.len()
+        && osh.core.bytes_eq(grp_d[grp_d.len() - 1u64].as_slice(), opts.desc.as_slice())
+    if batch_m.len() > 0u64 && !same_grp {
+        grp_d.push(opts.desc.clone())
+        grp_o.push(int_to_bytestr(start_off.to_i64()))
+        grp_f.push(is_f_bs.clone())
+    }
+    let grp_start: u64 = if batch_m.len() > 0u64 && same_grp {
+        comp_parse_u64(grp_o[grp_o.len() - 1u64].as_slice()) ?? 0u64
+    } else {
+        start_off
     }
     let bi: u64 = 0u64
     while bi < batch_m.len() {
-        acc_m.push(batch_m[bi].clone())
+        let bm = batch_m[bi]
+        if opts.unsorted && !has_disp_arr {
+            let dup = false
+            let di = grp_start
+            while di < acc_m.len() {
+                if osh.core.bytes_eq(acc_m[di].as_slice(), bm.as_slice()) {
+                    dup = true
+                    break
+                }
+                di += 1u64
+            }
+            if dup { bi += 1u64; continue }
+        }
+        acc_m.push(bm.clone())
         acc_d.push(batch_d[bi].clone())
         acc_is.push(opts.suffix.clone())
         bi += 1u64
     }
     let total = acc_m.len()
-    let unambig = ca_unambig_prefix(acc_m)
+    let ws_off: u64 = match st.core.scopes.get_str("__osh_comp_word_start") {
+        .Some(ws_s) => comp_parse_u64(ws_s.as_slice()) ?? 0u64,
+        .None => {
+            let words = st.core.scopes.array_values(osh.core.ByteStr.from_str("words"))
+            let cur_1 = comp_parse_u64(comp_get_scalar(st, "CURRENT").as_slice()) ?? words.len()
+            let sum: u64 = 0u64
+            let wi: u64 = 0u64
+            while wi + 1u64 < cur_1 && wi < words.len() {
+                sum += words[wi].len() + 1u64
+                wi += 1u64
+            }
+            sum
+        },
+    }
+    let split_pfx: osh.core.ByteStr = if !opts.matcher.is_empty() && !word_sfx.is_empty() {
+        let fp = word_pfx.clone()
+        fp.push_other(word_sfx)
+        move fp
+    } else {
+        word_pfx.clone()
+    }
+    let split = ca_compute_unambig_split(split_pfx.as_slice(), acc_m, opts.matcher.as_slice(), ws_off)
     let _ = try { st.core.scopes.set_indexed_array(m_key, acc_m, false, false)? } catch { _ => () }
     let _ = try { st.core.scopes.set_indexed_array(d_key, acc_d, false, false)? } catch { _ => () }
     let _ = try { st.core.scopes.set_indexed_array(is_key, acc_is, false, false)? } catch { _ => () }
@@ -358,27 +424,13 @@ pub fn zsh_compadd_exec(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellStat
     }
     let _ = comp_set_scalar(mut st, "__osh_comp_nmatches", int_to_bytestr(total.to_i64()))
     let _ = comp_set_scalar(mut st, "__osh_comp_has_files", osh.core.ByteStr.from_str(if opts.has_file_flag { "1" } else { "0" }))
-    let _ = comp_set_scalar(mut st, "__osh_comp_unambig", unambig.clone())
+    let _ = comp_set_scalar(mut st, "__osh_comp_unambig", split.lhs.clone())
+    let _ = comp_set_scalar(mut st, "__osh_comp_unambig_rhs", split.rhs.clone())
     let cs_key = osh.core.ByteStr.from_str("compstate")
     if st.core.scopes.lookup_cell_raw(cs_key) is .Some(cs_cell) && cs_cell.attrs.assoc {
         let _ = try { st.core.scopes.set_assoc_elem(cs_key.clone(), osh.core.ByteStr.from_str("nmatches"), int_to_bytestr(total.to_i64()), false)? } catch { _ => () }
         if total > 0u64 {
-            let ws_off: u64 = match st.core.scopes.get_str("__osh_comp_word_start") {
-                .Some(ws_s) => comp_parse_u64(ws_s.as_slice()) ?? 0u64,
-                .None => {
-                    let words = st.core.scopes.array_values(osh.core.ByteStr.from_str("words"))
-                    let cur_1 = comp_parse_u64(comp_get_scalar(st, "CURRENT").as_slice()) ?? words.len()
-                    let sum: u64 = 0u64
-                    let wi: u64 = 0u64
-                    while wi + 1u64 < cur_1 && wi < words.len() {
-                        sum += words[wi].len() + 1u64
-                        wi += 1u64
-                    }
-                    sum
-                },
-            }
-            let ip_val = int_to_bytestr((ws_off + unambig.len()).to_i64())
-            let _ = try { st.core.scopes.set_assoc_elem(cs_key, osh.core.ByteStr.from_str("insert_positions"), move ip_val, false)? } catch { _ => () }
+            let _ = try { st.core.scopes.set_assoc_elem(cs_key, osh.core.ByteStr.from_str("insert_positions"), split.insert_positions.clone(), false)? } catch { _ => () }
         } else {
             let _ = try { st.core.scopes.set_assoc_elem(cs_key, osh.core.ByteStr.from_str("insert_positions"), osh.core.ByteStr.empty(), false)? } catch { _ => () }
         }
