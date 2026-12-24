@@ -1,0 +1,164 @@
+namespace osh.builtins
+
+/// Implements Bash `suspend [-f]` diagnostics and self-SIGSTOP when forced or under job control.
+pub fn builtin_suspend(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let pfx = printf_err_pfx(st)
+    let force = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            if s[j] == 'f' {
+                force = true
+            } else {
+                let ch = osh.core.ByteStr.empty()
+                ch.push_byte(s[j])
+                osh.sys.write_stderr("${pfx}suspend: -${ch.to_str_lossy()}: invalid option\nsuspend: usage: suspend [-f]\n")
+                return 2u8
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    if !force && !st.core.options.monitor {
+        osh.sys.write_stderr("${pfx}suspend: cannot suspend: no job control\n")
+        return 1u8
+    }
+    let _ = try { osh.sys.ProcessOps.kill(osh.sys.ProcessOps.getpid(), 19)? } catch { _ => return 1u8 }
+    0u8
+}
+
+priv fn zsh_join_dir_file(dir: osh.core.ByteStr, name: osh.core.ByteStr) -> osh.core.ByteStr {
+    let cand = if dir.is_empty() { osh.core.ByteStr.from_str(".") } else { dir.clone() }
+    if cand.byte_at(cand.len() - 1u64) != '/' { cand.push_byte('/') }
+    cand.push_other(name)
+    move cand
+}
+
+priv fn zsh_is_regular_file(path: [u8]) -> bool needs { osh.sys.FsOps } {
+    try { osh.sys.FsOps.stat(path)?.is_file() } catch { _ => false }
+}
+
+priv fn zsh_is_dir(path: [u8]) -> bool needs { osh.sys.FsOps } {
+    try { osh.sys.FsOps.stat(path)?.is_dir() } catch { _ => false }
+}
+
+/// Implements Zsh `autoload -X` (load and immediately execute the enclosing function).
+/// Explicit paths restrict the search unless `-d` enables `fpath` fallback.
+pub fn zsh_exec_autoload_x(
+    args: Vec<osh.core.ByteStr>,
+    ai: u64,
+    has_d: bool,
+    mut st: osh.state.ShellState,
+) -> BuiltinOutcome needs { osh.sys.FdIo, osh.sys.FsOps } {
+    if st.core.func_stack.len() == 0u64 {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: autoload: -X may only be used inside a function\n")
+        return .Done(1u8)
+    }
+    let cur_fn = st.core.func_stack[st.core.func_stack.len() - 1u64].clone()
+    let found_path: Option<osh.core.ByteStr> = .None
+    if ai < args.len() {
+        let ni = ai
+        while ni < args.len() {
+            let a = args[ni]
+            if zsh_is_dir(a.as_slice()) {
+                let cand = zsh_join_dir_file(a, cur_fn)
+                if zsh_is_regular_file(cand.as_slice()) {
+                    found_path = .Some(move cand)
+                    break
+                }
+            } else if zsh_is_regular_file(a.as_slice()) {
+                found_path = .Some(a.clone())
+                break
+            }
+            ni += 1u64
+        }
+    }
+    if found_path is .None && (ai >= args.len() || has_d) {
+        let fdirs = st.core.scopes.array_values(osh.core.ByteStr.from_str("fpath"))
+        let fi: u64 = 0u64
+        while fi < fdirs.len() {
+            let cand = zsh_join_dir_file(fdirs[fi], cur_fn)
+            if zsh_is_regular_file(cand.as_slice()) {
+                found_path = .Some(move cand)
+                break
+            }
+            fi += 1u64
+        }
+        if found_path is .None {
+            let zi: u64 = 0u64
+            while zi < st.session.zsh.fpath.len() {
+                let cand = zsh_join_dir_file(st.session.zsh.fpath[zi], cur_fn)
+                if zsh_is_regular_file(cand.as_slice()) {
+                    found_path = .Some(move cand)
+                    break
+                }
+                zi += 1u64
+            }
+        }
+    }
+    let src_path = match found_path {
+        .Some(p) => p,
+        .None => {
+            let is_ml = match st.core.functions.get_view(cur_fn) { .Some(fe) => fe.is_multiline_brace, .None => false }
+            let rln = if is_ml && st.core.func_start_line > 0u32 && st.core.cur_line >= st.core.func_start_line { st.core.cur_line - st.core.func_start_line + 1u32 } else { 1u32 }
+            let apfx = if st.core.arg0.eq_str("(eval)") { "${st.core.arg0.to_str_lossy()}:${rln}: " } else { "${st.core.arg0.to_str_lossy()}: " }
+            osh.sys.write_stderr("${apfx}${cur_fn.to_str_lossy()}: function definition file not found\n")
+            return .Done(1u8)
+        },
+    }
+    let content = osh.core.ByteStr.empty()
+    let fd_res = try { osh.sys.FdIo.open(src_path.as_slice(), osh.sys.O_RDONLY, 0u32)? }
+    match fd_res {
+        .Ok(fd) => {
+            content = try { osh.sys.read_all(fd)? } catch { _ => osh.core.ByteStr.empty() }
+            let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+        },
+        .Err(_) => {
+            let is_ml = match st.core.functions.get_view(cur_fn) { .Some(fe) => fe.is_multiline_brace, .None => false }
+            let rln = if is_ml && st.core.func_start_line > 0u32 && st.core.cur_line >= st.core.func_start_line { st.core.cur_line - st.core.func_start_line + 1u32 } else { 1u32 }
+            let apfx = if st.core.arg0.eq_str("(eval)") { "${st.core.arg0.to_str_lossy()}:${rln}: " } else { "${st.core.arg0.to_str_lossy()}: " }
+            osh.sys.write_stderr("${apfx}${cur_fn.to_str_lossy()}: function definition file not found\n")
+            return .Done(1u8)
+        },
+    }
+    let src = cur_fn.clone()
+    src.push_str(" () {\n")
+    src.push_other(content)
+    if content.is_empty() || content.byte_at(content.len() - 1u64) != '\n' {
+        src.push_byte('\n')
+    }
+    src.push_str("}\n")
+    let parsed_res = try { osh.parse.parse_script_for_dialect(src.as_slice(), .Zsh)? }
+    if parsed_res is .Ok(unit) {
+        let fn_meta: Option<(osh.core.ByteStr, osh.hir.StmtId, osh.core.ByteStr)> = .None
+        if unit.stmts[unit.root.idx()] is .FuncDef { name: fn_name, body, body_src } {
+            fn_meta = .Some((fn_name.clone(), body, body_src.clone()))
+        }
+        if fn_meta is .Some((fn_name, fn_body, fn_body_src)) {
+            let saved_exp = false
+            let saved_tr = false
+            let saved_tl = false
+            if st.core.functions.get_view(cur_fn) is .Some(prev) {
+                saved_exp = prev.exported
+                saved_tr = prev.traced
+                saved_tl = prev.trace_local
+            }
+            st.core.functions.insert(fn_name.clone(), osh.state.FuncEntry {
+                name: fn_name,
+                unit: move unit,
+                body: fn_body,
+                body_src: move fn_body_src,
+                exported: saved_exp,
+                traced: saved_tr,
+                trace_local: saved_tl,
+                source_file: move src_path,
+            })
+        }
+    }
+    .NeedEval(move content)
+}
