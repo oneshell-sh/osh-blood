@@ -1,5 +1,45 @@
 namespace osh.vm
 
+priv fn find_zgdbm_binding(st: osh.state.ShellState, name: osh.core.ByteStr) -> Option<(osh.core.ByteStr, bool)> {
+    if !(st.core.options.dialect is .Zsh) || st.session.zsh.zgdbm_bindings.len() == 0u64 { return .None }
+    let i = st.session.zsh.zgdbm_bindings.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = st.session.zsh.zgdbm_bindings[i]
+        if b.param_name.eq_str(name.to_str_lossy()) {
+            return .Some((b.path.clone(), b.read_only))
+        }
+    }
+    .None
+}
+
+/// Reloads a tied `zsh/db/gdbm` associative array from its `OSHDBM01` backing file.
+pub fn zgdbm_refresh_from_disk(name: osh.core.ByteStr, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    let (path, _ro) = find_zgdbm_binding(st, name) ?? return
+    let map = osh.builtins.load_zgdbm_file(path.as_slice()) ?? return
+    let _ = try { clear_assoc_array(name.clone(), mut st)? } catch { _ => () }
+    for k in map.keys_view() {
+        if map.get_view(k) is .Some(v) {
+            let _ = try { st.core.scopes.set_assoc_elem(name.clone(), k.clone(), v.to_owned(), false)? } catch { _ => () }
+        }
+    }
+}
+
+/// Persists a writable tied `zsh/db/gdbm` associative array to its `OSHDBM01` backing file.
+pub fn zgdbm_flush_to_disk(name: osh.core.ByteStr, st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    let (path, ro) = find_zgdbm_binding(st, name) ?? return
+    if ro { return }
+    let out: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+    if st.core.scopes.lookup_cell_raw(name) is .Some(cell) && cell.attrs.assoc {
+        if cell.assoc_elems is .Some(m) {
+            for k in m.keys_view() {
+                if m.get_view(k) is .Some(v) { out.insert(k.clone(), v.to_owned()) }
+            }
+        }
+    }
+    let _ = osh.builtins.save_zgdbm_file(path.as_slice(), out)
+}
+
 priv fn strip_zsh_assoc_exact_flag(sub: osh.core.ByteStr, st: osh.state.ShellState) -> osh.core.ByteStr {
     if !(st.core.options.dialect is .Zsh) { return sub.clone() }
     let s = sub.as_slice()
@@ -164,8 +204,11 @@ priv fn apply_compound_assign(
                 if parse_compound_elem(u.words[wid.idx()].parts) is .Some(_) { has_keyed = true; break }
             }
             if !has_keyed {
-                if !a.is_append { clear_assoc_array(a.name.clone(), mut st)? }
-                return apply_assoc_flat_pairs(u, a.name, item_wids, is_int, mut st)
+                if a.is_append { zgdbm_refresh_from_disk(a.name, mut st) }
+                else { clear_assoc_array(a.name.clone(), mut st)? }
+                let ok = apply_assoc_flat_pairs(u, a.name, item_wids, is_int, mut st)
+                if ok { zgdbm_flush_to_disk(a.name, st) }
+                return ok
             }
             let pending: Vec<(osh.core.ByteStr, osh.core.ByteStr, bool)> = []
             let bad_subs: Vec<osh.core.ByteStr> = []
@@ -188,13 +231,15 @@ priv fn apply_compound_assign(
                 st.core.last_status = 1u8
                 return false
             }
-            if !a.is_append { clear_assoc_array(a.name.clone(), mut st)? }
+            if a.is_append { zgdbm_refresh_from_disk(a.name, mut st) }
+            else { clear_assoc_array(a.name.clone(), mut st)? }
             for bs_err in bad_subs {
                 osh.sys.write_stderr("${diag_line_prefix(st)}${a.name.to_str_lossy()}: ${bs_err.to_str_lossy()}: must use subscript when assigning associative array\n")
             }
             for (sub, rhs, el_app) in pending {
                 let _ = store_elem(a.name, sub.clone(), 0i64, rhs.clone(), true, is_int, el_app, mut st)?
             }
+            zgdbm_flush_to_disk(a.name, st)
             return true
         }
         if !a.is_append {
@@ -402,8 +447,10 @@ pub fn apply_bash_assign(
         }
         let saved_za = save_zsh_extra_attrs(a.name, st)
         try {
+            if is_assoc { zgdbm_refresh_from_disk(a.name, mut st) }
             let _ = store_elem(a.name, sub, idx_v, move val, is_assoc, is_int, a.is_append, mut st)?
             if st.core.options.dialect is .Zsh { restore_and_dedup_zsh_attrs(a.name, saved_za, !is_assoc, mut st) }
+            if is_assoc { zgdbm_flush_to_disk(a.name, st) }
             sync_zsh_tied_var(a.name, mut st)
             return true
         } catch {

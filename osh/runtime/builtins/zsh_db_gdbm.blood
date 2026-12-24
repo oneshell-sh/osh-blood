@@ -1,0 +1,358 @@
+namespace osh.builtins
+
+// Pure-Blood lossless binary KV store (`OSHDBM01`) and builtins for `zsh/db/gdbm`
+// (`ztie`, `zuntie`, `zgdbmpath`, `cleanup_zgdbm_on_unload`).
+
+priv fn zgdbm_push_u32_le(mut out: osh.core.ByteStr, v: u64) {
+    out.push_byte((v & 255u64).to_u8())
+    out.push_byte(((v >> 8u64) & 255u64).to_u8())
+    out.push_byte(((v >> 16u64) & 255u64).to_u8())
+    out.push_byte(((v >> 24u64) & 255u64).to_u8())
+}
+
+priv fn zgdbm_read_u32_le(bytes: [u8], pos: u64) -> Option<u64> {
+    if pos + 4u64 > bytes.len { return .None }
+    let b0 = bytes[pos].to_u64()
+    let b1 = bytes[pos + 1u64].to_u64()
+    let b2 = bytes[pos + 2u64].to_u64()
+    let b3 = bytes[pos + 3u64].to_u64()
+    .Some(b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64))
+}
+
+priv fn zgdbm_has_magic(bytes: [u8]) -> bool {
+    bytes.len >= 12u64
+        && bytes[0] == 'O' && bytes[1] == 'S' && bytes[2] == 'H' && bytes[3] == 'D'
+        && bytes[4] == 'B' && bytes[5] == 'M' && bytes[6] == '0' && bytes[7] == '1'
+}
+
+/// Encodes arbitrary byte keys and values (including UTF-8 and embedded NULs) into `OSHDBM01`.
+pub fn zgdbm_encode_map(map: Map<osh.core.ByteStr, osh.core.ByteStr>) -> osh.core.ByteStr {
+    let keys: Vec<osh.core.ByteStr> = []
+    for k in map.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let out = osh.core.ByteStr.from_str("OSHDBM01")
+    zgdbm_push_u32_le(mut out, keys.len())
+    for k in keys {
+        if map.get_view(k) is .Some(v) {
+            zgdbm_push_u32_le(mut out, k.len())
+            out.push_other(k)
+            zgdbm_push_u32_le(mut out, v.len())
+            out.push_other(v)
+        }
+    }
+    move out
+}
+
+/// Decodes `OSHDBM01` bytes into a key-value map. Empty slices decode to an empty map.
+pub fn zgdbm_decode_map(bytes: [u8]) -> Option<Map<osh.core.ByteStr, osh.core.ByteStr>> {
+    let map: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+    if bytes.len == 0u64 { return .Some(move map) }
+    if !zgdbm_has_magic(bytes) { return .None }
+    let count = match zgdbm_read_u32_le(bytes, 8u64) { .Some(c) => c, .None => return .None }
+    let pos: u64 = 12u64
+    let i: u64 = 0u64
+    while i < count {
+        let klen = match zgdbm_read_u32_le(bytes, pos) { .Some(n) => n, .None => return .None }
+        pos += 4u64
+        if pos + klen > bytes.len { return .None }
+        let k = osh.core.ByteStr.from_bytes(bytes[pos..pos + klen])
+        pos += klen
+        let vlen = match zgdbm_read_u32_le(bytes, pos) { .Some(n) => n, .None => return .None }
+        pos += 4u64
+        if pos + vlen > bytes.len { return .None }
+        let v = osh.core.ByteStr.from_bytes(bytes[pos..pos + vlen])
+        pos += vlen
+        map.insert(move k, move v)
+        i += 1u64
+    }
+    .Some(move map)
+}
+
+/// Loads all entries from an `OSHDBM01` file at `path`.
+pub fn load_zgdbm_file(path: [u8]) -> Option<Map<osh.core.ByteStr, osh.core.ByteStr>> needs { osh.sys.FdIo } {
+    let fd = match try { osh.sys.FdIo.open(path, osh.sys.O_RDONLY, 0u32)? } {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let data = osh.core.ByteStr.empty()
+    let chunk: [u8; 4096] = [0u8; 4096]
+    let ok = true
+    loop {
+        match try { osh.sys.FdIo.read(fd, mut chunk[..])? } {
+            .Ok(0u64) => break,
+            .Ok(n) => data.push_slice(chunk[0u64..n]),
+            .Err(_) => { ok = false; break },
+        }
+    }
+    let _ = try { osh.sys.FdIo.close(fd)? }
+    if !ok { return .None }
+    zgdbm_decode_map(data.as_slice())
+}
+
+/// Truncates and writes all entries to an `OSHDBM01` file at `path`.
+pub fn save_zgdbm_file(path: [u8], map: Map<osh.core.ByteStr, osh.core.ByteStr>) -> bool needs { osh.sys.FdIo } {
+    let flags = osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC
+    let fd = match try { osh.sys.FdIo.open(path, flags, 438u32)? } {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    let encoded = zgdbm_encode_map(map)
+    let ok = (try { osh.sys.write_all(fd, encoded.as_slice())? }).ok().is_some()
+    let _ = try { osh.sys.FdIo.close(fd)? }
+    ok
+}
+
+priv fn zgdbm_absolutize(raw: [u8]) -> osh.core.ByteStr needs { osh.sys.FsOps } {
+    if raw.len > 0u64 && raw[0] == '/' { return osh.core.ByteStr.from_bytes(raw) }
+    let cwd = match try { osh.sys.FsOps.getcwd()? } {
+        .Ok(c) => c,
+        .Err(_) => osh.core.ByteStr.from_str("/"),
+    }
+    if cwd.len() == 0u64 || cwd.byte_at(cwd.len() - 1u64) != '/' { cwd.push_byte('/') }
+    cwd.push_slice(raw)
+    move cwd
+}
+
+priv fn zgdbm_find_active_idx(st: osh.state.ShellState, name: [u8], cur_depth: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.session.zsh.zgdbm_bindings.len() {
+        let b = st.session.zsh.zgdbm_bindings[i]
+        if osh.core.bytes_eq(b.param_name.as_slice(), name) && b.scope_depth <= cur_depth {
+            if best.is_none() || b.scope_depth >= best_depth {
+                best = .Some(i)
+                best_depth = b.scope_depth
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn zgdbm_upsert_binding(mut st: osh.state.ShellState, move binding: osh.state.ZgdbmBinding) {
+    let i: u64 = 0u64
+    while i < st.session.zsh.zgdbm_bindings.len() {
+        let cur = st.session.zsh.zgdbm_bindings[i]
+        if cur.scope_depth == binding.scope_depth && osh.core.bytes_eq(cur.param_name.as_slice(), binding.param_name.as_slice()) {
+            st.session.zsh.zgdbm_bindings[i] = move binding
+            return
+        }
+        i += 1u64
+    }
+    st.session.zsh.zgdbm_bindings.push(move binding)
+}
+
+/// Flushes the active writable `zsh/db/gdbm` binding for `name` (if any) to disk.
+pub fn zgdbm_flush_binding(name: osh.core.ByteStr, st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    if st.session.zsh.zgdbm_bindings.len() == 0u64 { return }
+    let cur_depth = st.core.scopes.frames.len() - 1u64
+    if zgdbm_find_active_idx(st, name.as_slice(), cur_depth) is .Some(bi) {
+        let b = st.session.zsh.zgdbm_bindings[bi]
+        if !b.read_only && b.scope_depth < st.core.scopes.frames.len() {
+            if st.core.scopes.frames[b.scope_depth].vars.get_view(b.param_name) is .Some(c) {
+                if c.assoc_elems is .Some(m) {
+                    let _ = save_zgdbm_file(b.path.as_slice(), m)
+                }
+            }
+        }
+    }
+}
+
+/// Removes all active `zsh/db/gdbm` bindings and their variable slots when unloading the module.
+pub fn cleanup_zgdbm_on_unload(mut st: osh.state.ShellState) {
+    let i: u64 = 0u64
+    while i < st.session.zsh.zgdbm_bindings.len() {
+        let b = st.session.zsh.zgdbm_bindings[i]
+        if b.scope_depth < st.core.scopes.frames.len() {
+            let _ = st.core.scopes.frames[b.scope_depth].vars.remove(b.param_name)
+        }
+        i += 1u64
+    }
+    st.session.zsh.zgdbm_bindings = []
+}
+
+/// Zsh `ztie -d db/gdbm -f <file> [-r] [-z] <param>` builtin.
+pub fn builtin_ztie(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let db_type: Option<osh.core.ByteStr> = .None
+    let db_file: Option<osh.core.ByteStr> = .None
+    let read_only = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            let ch = s[j]
+            if ch == 'r' { read_only = true; j += 1u64 }
+            else if ch == 'z' { j += 1u64 }
+            else if ch == 'd' || ch == 'f' {
+                let val_opt: Option<osh.core.ByteStr> = if j + 1u64 < s.len {
+                    .Some(osh.core.ByteStr.from_bytes(s[j + 1u64..s.len]))
+                } else if idx + 1u64 < args.len() {
+                    idx += 1u64
+                    .Some(args[idx].clone())
+                } else {
+                    .None
+                }
+                if val_opt is .Some(val) {
+                    if ch == 'd' { db_type = .Some(move val) } else { db_file = .Some(move val) }
+                } else {
+                    let flag = if ch == 'd' { "-d" } else { "-f" }
+                    osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "ztie")}expected argument after ${flag}\n")
+                    return 1u8
+                }
+                j = s.len
+            } else {
+                osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "ztie")}bad option: -${osh.core.ByteStr.from_bytes(s[j..j + 1u64]).to_str_lossy()}\n")
+                return 1u8
+            }
+        }
+        idx += 1u64
+    }
+    if !(db_type is .Some(dt) && dt.eq_str("db/gdbm")) {
+        osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "ztie")}unsupported database type\n")
+        return 1u8
+    }
+    let file_arg = match db_file {
+        .Some(f) => f,
+        .None => {
+            osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "ztie")}missing -f database path\n")
+            return 1u8
+        },
+    }
+    if idx >= args.len() {
+        osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "ztie")}missing parameter name\n")
+        return 1u8
+    }
+    let param = args[idx].clone()
+    if !osh.core.is_valid_name(param.as_slice()) {
+        osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "ztie")}invalid parameter name\n")
+        return 1u8
+    }
+    let abs_path = zgdbm_absolutize(file_arg.as_slice())
+    let exists = (try { osh.sys.FsOps.stat(abs_path.as_slice())? }).ok().is_some()
+    let map: Map<osh.core.ByteStr, osh.core.ByteStr> = if exists {
+        match load_zgdbm_file(abs_path.as_slice()) {
+            .Some(m) => move m,
+            .None => {
+                osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "ztie")}cannot open ${abs_path.to_str_lossy()}\n")
+                return 1u8
+            },
+        }
+    } else if read_only {
+        osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "ztie")}cannot open ${abs_path.to_str_lossy()} read-only: no such file\n")
+        return 1u8
+    } else {
+        let empty: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+        if !save_zgdbm_file(abs_path.as_slice(), empty) {
+            osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "ztie")}cannot create ${abs_path.to_str_lossy()}\n")
+            return 1u8
+        }
+        Map.new()
+    }
+    let cur_depth = st.core.scopes.frames.len() - 1u64
+    let has_local = cur_depth > 0u64 && st.core.scopes.frames[cur_depth].vars.get_view(param).is_some()
+    let target_depth = if has_local { cur_depth } else { 0u64 }
+    let cell = osh.state.VarCell {
+        value: osh.core.ByteStr.empty(),
+        attrs: osh.state.VarAttrs { is_set: true, assoc: true, readonly: read_only },
+        indexed_elems: .None,
+        assoc_elems: .Some(move map),
+    }
+    st.core.scopes.frames[target_depth].vars.insert(param.clone(), move cell)
+    zgdbm_upsert_binding(mut st, move osh.state.ZgdbmBinding {
+        param_name: param,
+        path: abs_path,
+        read_only,
+        scope_depth: target_depth,
+    })
+    0u8
+}
+
+/// Zsh `zuntie [-u] <param ...>` builtin.
+pub fn builtin_zuntie(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let allow_ro = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            if s[j] == 'u' { allow_ro = true }
+            else {
+                osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "zuntie")}bad option: -${osh.core.ByteStr.from_bytes(s[j..j + 1u64]).to_str_lossy()}\n")
+                return 1u8
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    if idx >= args.len() {
+        osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "zuntie")}not enough arguments\n")
+        return 1u8
+    }
+    let cur_depth = st.core.scopes.frames.len() - 1u64
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let param = args[idx]
+        match zgdbm_find_active_idx(st, param.as_slice(), cur_depth) {
+            .None => {
+                osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "zuntie")}no such tied parameter: ${param.to_str_lossy()}\n")
+                rc = 1u8
+            },
+            .Some(bi) => {
+                let b = st.session.zsh.zgdbm_bindings[bi].clone()
+                if b.read_only && !allow_ro {
+                    osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "zuntie")}parameter is read-only: ${param.to_str_lossy()}\n")
+                    rc = 1u8
+                } else {
+                    if !b.read_only && b.scope_depth < st.core.scopes.frames.len() {
+                        if st.core.scopes.frames[b.scope_depth].vars.get_view(b.param_name) is .Some(c) {
+                            if c.assoc_elems is .Some(m) {
+                                let _ = save_zgdbm_file(b.path.as_slice(), m)
+                            }
+                        }
+                    }
+                    let next: Vec<osh.state.ZgdbmBinding> = []
+                    let k: u64 = 0u64
+                    while k < st.session.zsh.zgdbm_bindings.len() {
+                        if k != bi { next.push(st.session.zsh.zgdbm_bindings[k].clone()) }
+                        k += 1u64
+                    }
+                    st.session.zsh.zgdbm_bindings = move next
+                    if b.scope_depth < st.core.scopes.frames.len() {
+                        let _ = st.core.scopes.frames[b.scope_depth].vars.remove(b.param_name)
+                    }
+                }
+            },
+        }
+        idx += 1u64
+    }
+    rc
+}
+
+/// Zsh `zgdbmpath <param>` builtin writing the tied file path to `REPLY`.
+pub fn builtin_zgdbmpath(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    if args.len() == 0u64 {
+        osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "zgdbmpath")}not enough arguments\n")
+        return 1u8
+    }
+    let param = args[0]
+    let cur_depth = st.core.scopes.frames.len() - 1u64
+    match zgdbm_find_active_idx(st, param.as_slice(), cur_depth) {
+        .None => {
+            osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "zgdbmpath")}no such tied parameter: ${param.to_str_lossy()}\n")
+            1u8
+        },
+        .Some(bi) => {
+            let p = st.session.zsh.zgdbm_bindings[bi].path.clone()
+            let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("REPLY"), move p, st.core.options.allexport)? }
+            0u8
+        },
+    }
+}
