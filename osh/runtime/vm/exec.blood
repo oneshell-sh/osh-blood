@@ -58,8 +58,16 @@ pub fn exec_simple_parts(
         if u.uses_bash_command || st.core.traps.len() > 0u64 {
             st.core.cur_command = format_hir_command(u, assigns, words)
         }
-        if (st.core.traps.len() > 0u64 || ((st.core.options.dialect is .Zsh) && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPDEBUG")))) && run_debug_trap(mut st) {
-            return (.None, false)
+        if (st.core.traps.len() > 0u64 || ((st.core.options.dialect is .Zsh) && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPDEBUG")))) {
+            if (st.core.options.dialect is .Zsh) && !st.core.functions.contains(osh.core.ByteStr.from_str("TRAPDEBUG")) && st.core.traps.get_view(1001) is .Some(h) && !h.is_empty() {
+                match run_zsh_debug_trap(mut st) {
+                    .Cf(dcf) => return (.Some(dcf), false),
+                    .Skip => return (.None, false),
+                    .Run => (),
+                }
+            } else if run_debug_trap(mut st) {
+                return (.None, false)
+            }
         }
     }
     // Assignment-only fast path (avoids allocating `argv`, `extra_env`, `SavedFdFrame`).
@@ -107,6 +115,7 @@ pub fn exec_simple_parts(
                         argv.push(move word); continue
                     },
                     .None => {
+                        if st.core.zsh_err_abort { return (.None, false) }
                         if st.core.exit_requested is .Some(ec) { return (.Some(.Exit(ec)), false) }
                         return (.None, false)
                     },
@@ -120,6 +129,7 @@ pub fn exec_simple_parts(
                         continue
                     },
                     .None => {
+                        if st.core.zsh_err_abort { return (.None, false) }
                         if st.core.exit_requested is .Some(ec) { return (.Some(.Exit(ec)), false) }
                         return (.None, false)
                     },
@@ -155,6 +165,7 @@ pub fn exec_simple_parts(
             },
             .None => {
                 if noglob_saved is .Some(prev_ng) { st.core.options.noglob = prev_ng }
+                if st.core.zsh_err_abort { return (.None, false) }
                 if st.core.exit_requested is .Some(ec) {
                     return (.Some(.Exit(ec)), false)
                 }
@@ -186,6 +197,7 @@ pub fn exec_simple_parts(
     let extra_env: Vec<osh.core.ByteStr> = match expand_prefix_assigns(u, assigns, mut st) {
         .Some(ev) => ev,
         .None => {
+            if st.core.zsh_err_abort { return (.None, false) }
             if st.core.exit_requested is .Some(ec) { return (.Some(.Exit(ec)), false) }
             return (.None, false)
         },
@@ -342,4 +354,174 @@ pub fn update_zsh_last_arg(argv: Vec<osh.core.ByteStr>, mut st: osh.state.ShellS
         argv[argv.len() - 1u64].clone()
     }
     let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("_"), move val, false)? } catch { _ => () }
+}
+
+priv enum DebugTrapAct {
+    Run
+    Skip
+    Cf(osh.builtins.ControlFlow)
+}
+
+/// Evaluates a Zsh `trap '...' DEBUG` handler with `ZSH_DEBUG_CMD` populated,
+/// propagating forced `return` / `exit` control flow (`C05debug #8`) and clearing
+/// `errexit` when the trap sets it to skip the current command (`C05debug #3/#4`).
+priv fn run_zsh_debug_trap(
+    mut st: osh.state.ShellState,
+) -> DebugTrapAct needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if st.core.in_debug_trap { return .Run }
+    let handler: osh.core.ByteStr = match st.core.traps.get_view(1001) {
+        .Some(h) if !h.is_empty() => osh.core.ByteStr.from_bytes(h.as_slice()),
+        _ => return .Run,
+    }
+    let saved_status = st.core.last_status
+    let saved_line = st.core.cur_line
+    let saved_fsl = st.core.func_start_line
+    let saved_cmd = st.core.cur_command.clone()
+    let saved_errexit = st.core.options.errexit
+    let dbg_key = osh.core.ByteStr.from_str("ZSH_DEBUG_CMD")
+    let prev_dbg_cmd: Option<osh.core.ByteStr> = match st.core.scopes.lookup_cell(dbg_key) {
+        .Some(c) => .Some(c.value.clone()),
+        .None => .None,
+    }
+    let _ = try { st.core.scopes.set_var(dbg_key.clone(), st.core.cur_command.clone(), false)? } catch { _ => () }
+    let trap_line = if st.core.func_depth > 0u32 && st.core.func_start_line > 0u32 && saved_line > st.core.func_start_line {
+        let rel = saved_line - st.core.func_start_line
+        if !st.session.zsh.get_opt("debugbeforecmd") && rel > 1u32 { rel - 1u32 } else { rel }
+    } else {
+        saved_line
+    }
+    st.core.in_debug_trap = true
+    st.core.cur_line = trap_line
+    let expanded = expand_aliases_in_source(handler.as_slice(), st)
+    let ret_cf: Option<osh.builtins.ControlFlow> = match try { parse_script_for_state(expanded.as_slice(), st)? } {
+        .Ok(unit) => {
+            if is_noexec_active(st) { .None } else {
+                if trap_line > 1u32 { osh.parse.shift_unit_lines(mut unit, trap_line - 1u32, 0u32) }
+                let chunk = compile_hir(unit, unit.root)
+                exec_bytecode(unit, chunk, mut st)
+            }
+        },
+        .Err(_) => .None,
+    }
+    st.core.in_debug_trap = false
+    st.core.cur_line = saved_line
+    st.core.func_start_line = saved_fsl
+    st.core.cur_command = move saved_cmd
+    match prev_dbg_cmd {
+        .Some(pv) => { let _ = try { st.core.scopes.set_var(dbg_key, move pv, false)? } catch { _ => () } },
+        .None => { let _ = try { st.core.scopes.unset_var(dbg_key)? } catch { _ => () } },
+    }
+    match ret_cf {
+        .Some(.Return(rc)) => {
+            st.core.last_status = rc
+            .Cf(.Return(rc))
+        },
+        .Some(.Exit(ec)) => {
+            st.core.exit_requested = .Some(ec)
+            st.core.last_status = ec
+            .Cf(.Exit(ec))
+        },
+        _ => {
+            if !saved_errexit && st.core.options.errexit {
+                st.core.options.errexit = false
+                st.session.zsh.zsh_opts.insert(osh.core.ByteStr.from_str("errexit"), false)
+                st.core.last_status = 1u8
+                return .Skip
+            }
+            st.core.last_status = saved_status
+            .Run
+        },
+    }
+}
+
+/// Active Zsh `{ try } always { alw }` frame for `TRY_BLOCK_ERROR` unwinding.
+pub struct TryFrame {
+    pub always_pc: u32
+    pub saved_rc: u8
+    pub in_always: bool
+    pub prev_tbe: Option<osh.core.ByteStr>
+    pub redir_depth: u64
+}
+
+pub fn try_set_tbe(val: str, mut st: osh.state.ShellState) {
+    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("TRY_BLOCK_ERROR"), osh.core.ByteStr.from_str(val), false)? } catch { _ => () }
+}
+
+pub fn try_restore_tbe(prev: Option<osh.core.ByteStr>, mut st: osh.state.ShellState) {
+    let k = osh.core.ByteStr.from_str("TRY_BLOCK_ERROR")
+    match prev {
+        .Some(v) => { let _ = try { st.core.scopes.set_var(k, v.clone(), false)? } catch { _ => () } },
+        .None => { let _ = try { st.core.scopes.unset_var(k)? } catch { _ => () } },
+    }
+}
+
+pub fn try_read_tbe_nonzero(st: osh.state.ShellState) -> bool {
+    match st.core.scopes.lookup_cell(osh.core.ByteStr.from_str("TRY_BLOCK_ERROR")) {
+        .Some(c) => (try { std.num.parse_i64(c.value.to_str_lossy())? }).ok().unwrap_or(0i64) != 0i64,
+        .None => false,
+    }
+}
+
+/// Captures `TRY_BLOCK_ERROR` and enters `always` on normal completion.
+pub fn try_enter_always(mut try_frames: Vec<TryFrame>, mut st: osh.state.ShellState) {
+    if try_frames.len() > 0u64 {
+        let ti = try_frames.len() - 1u64
+        try_frames[ti].saved_rc = st.core.last_status
+        try_frames[ti].in_always = true
+        try_set_tbe("0", mut st)
+    }
+}
+
+/// Unwinds `st.core.zsh_err_abort` into the innermost non-`always` `TryFrame`,
+/// or returns `Some(cf)` to abort the current bytecode chunk.
+pub fn try_handle_zsh_err(
+    mut try_frames: Vec<TryFrame>,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> CfAction needs { osh.sys.FdIo } {
+    let ti = try_frames.len()
+    while ti > 0u64 {
+        ti -= 1u64
+        if !try_frames[ti].in_always {
+            while try_frames.len() > ti + 1u64 {
+                if (try { try_frames.pop()? }).ok() is .Some(pf) {
+                    try_restore_tbe(pf.prev_tbe, mut st)
+                }
+            }
+            let rdep = try_frames[ti].redir_depth
+            while redir_frames.len() > rdep {
+                if (try { redir_frames.pop()? }).ok() is .Some(fr) { fr.restore(mut st) }
+            }
+            try_frames[ti].saved_rc = 1u8
+            try_frames[ti].in_always = true
+            st.core.zsh_err_abort = false
+            st.core.last_status = 1u8
+            try_set_tbe("1", mut st)
+            return .JumpTo(try_frames[ti].always_pc.to_u64())
+        }
+    }
+    restore_all_frames(mut redir_frames, mut st)
+    st.core.last_status = 1u8
+    .ReturnUp(if st.core.func_depth > 0u32 { .Return(1u8) } else { .Exit(1u8) })
+}
+
+/// Finishes a Zsh `always` block: propagates error if `TRY_BLOCK_ERROR != 0`,
+/// otherwise restores the saved try status.
+pub fn try_exit_always(
+    mut try_frames: Vec<TryFrame>,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<CfAction> needs { osh.sys.FdIo } {
+    if try_frames.len() == 0u64 { return .None }
+    let tf = try { try_frames.pop()? } catch { _ => return .None }
+    let still_err = try_read_tbe_nonzero(st)
+    try_restore_tbe(tf.prev_tbe, mut st)
+    if still_err {
+        st.core.last_status = 1u8
+        st.core.zsh_err_abort = true
+        return .Some(try_handle_zsh_err(mut try_frames, mut redir_frames, mut st))
+    }
+    st.core.zsh_err_abort = false
+    st.core.last_status = tf.saved_rc
+    .None
 }

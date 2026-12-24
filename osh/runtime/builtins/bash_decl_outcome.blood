@@ -1,0 +1,130 @@
+namespace osh.builtins
+
+priv fn has_bash_eval_meta(s: [u8]) -> bool {
+    for i in 0..s.len {
+        let b = s[i]
+        if b == '$' || b == '`' { return true }
+    }
+    false
+}
+
+priv fn push_single_quoted_bs(mut out: osh.core.ByteStr, s: [u8]) {
+    out.push_byte('\'')
+    for i in 0..s.len {
+        if s[i] == '\'' { out.push_str("'\\''") } else { out.push_byte(s[i]) }
+    }
+    out.push_byte('\'')
+}
+
+/// Dispatches Bash `declare`/`typeset`/`local`, rewriting quoted compound array literals
+/// containing `$` or `` ` `` into `.NeedEval` so `osh.vm` performs full compound expansion.
+pub fn builtin_declare_outcome(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> BuiltinOutcome needs { osh.sys.FdIo } {
+    if st.core.options.dialect != .Bash || st.session.decl_quoted_assign_mask == 0u64 || args.len() == 0u64 {
+        return .Done(builtin_declare(args, mut st))
+    }
+    let delta = AttrDelta {}
+    let global_scope = false
+    let flags = osh.core.ByteStr.empty()
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1u64; break }
+        if s.len < 2u64 || (s[0] != '-' && s[0] != '+') { break }
+        let enable = s[0] == '-'
+        for j in 1..s.len {
+            let ch = s[j]
+            match ch {
+                'a' => { if enable { delta.set_indexed = true; delta.clr_indexed = false } else { delta.clr_indexed = true; delta.set_indexed = false } },
+                'A' => { if enable { delta.set_assoc = true; delta.clr_assoc = false } else { delta.clr_assoc = true; delta.set_assoc = false } },
+                'i' => { if enable { delta.set_integer = true; delta.clr_integer = false } else { delta.clr_integer = true; delta.set_integer = false } },
+                'r' => { if enable { delta.set_readonly = true; delta.clr_readonly = false } else { delta.clr_readonly = true; delta.set_readonly = false } },
+                'x' => { if enable { delta.set_exported = true; delta.clr_exported = false } else { delta.clr_exported = true; delta.set_exported = false } },
+                'l' => { if enable { delta.set_lower = true } else { delta.clr_lower = true } },
+                'u' => { if enable { delta.set_upper = true } else { delta.clr_upper = true } },
+                'c' => { if enable { delta.set_capcase = true } else { delta.clr_capcase = true } },
+                'g' => { global_scope = enable },
+                'n' | 'p' | 'f' | 'F' | 't' => return .Done(builtin_declare(args, mut st)),
+                'I' => (),
+                _ => return .Done(builtin_declare(args, mut st)),
+            }
+            if ch != 'r' && ch != 'g' { flags.push_byte(ch) }
+        }
+        idx += 1u64
+    }
+    if idx >= args.len() { return .Done(builtin_declare(args, mut st)) }
+    let target_idx: u64 = if global_scope || st.core.scopes.frames.len() <= 1u64 { 0u64 } else { st.core.scopes.frames.len() - 1u64 }
+    let needs_eval = false
+    for k in idx..args.len() {
+        if k >= 64u64 || ((st.session.decl_quoted_assign_mask >> k) & 1u64) == 0u64 { continue }
+        let a = args[k].as_slice()
+        if args[k].find_byte('=', 0u64) is .Some(eq) {
+            let nend = if eq > 0u64 && a[eq - 1u64] == '+' { eq - 1u64 } else { eq }
+            let nm_s = a[0..nend]
+            let rhs_s = a[eq + 1u64..a.len]
+            if !osh.core.is_valid_name(nm_s) || !is_compound_array_literal(rhs_s) || !has_bash_eval_meta(rhs_s) { continue }
+            let nm = osh.core.ByteStr.from_bytes(nm_s)
+            let old_ro = false; let old_nr = false; let old_idx = false; let old_asc = false
+            if st.core.scopes.frames[target_idx].vars.get_view(nm) is .Some(c) {
+                old_ro = c.attrs.readonly; old_nr = c.attrs.nameref; old_idx = c.attrs.indexed; old_asc = c.attrs.assoc
+            }
+            if old_ro || old_nr || (old_idx && delta.set_assoc) || (old_asc && delta.set_indexed) { continue }
+            if delta.set_indexed || delta.set_assoc || old_idx || old_asc { needs_eval = true; break }
+        }
+    }
+    if !needs_eval { return .Done(builtin_declare(args, mut st)) }
+    let src = osh.core.ByteStr.empty()
+    let decl_cmd = decl_cmd_name(st)
+    for k in idx..args.len() {
+        if k > idx { src.push_str("; ") }
+        let arg = args[k]
+        let a = arg.as_slice()
+        let do_rewrite = false
+        if k < 64u64 && ((st.session.decl_quoted_assign_mask >> k) & 1u64) != 0u64 {
+            if arg.find_byte('=', 0u64) is .Some(eq) {
+                let is_app = eq > 0u64 && a[eq - 1u64] == '+'
+                let nm_s = a[0..(if is_app { eq - 1u64 } else { eq })]
+                let rhs_s = a[eq + 1u64..a.len]
+                if osh.core.is_valid_name(nm_s) && is_compound_array_literal(rhs_s) && has_bash_eval_meta(rhs_s) {
+                    let nm = osh.core.ByteStr.from_bytes(nm_s)
+                    let old_ro = false; let old_nr = false; let old_idx = false; let old_asc = false
+                    if st.core.scopes.frames[target_idx].vars.get_view(nm) is .Some(c) {
+                        old_ro = c.attrs.readonly; old_nr = c.attrs.nameref; old_idx = c.attrs.indexed; old_asc = c.attrs.assoc
+                    }
+                    if !old_ro && !old_nr && !(old_idx && delta.set_assoc) && !(old_asc && delta.set_indexed) && (delta.set_indexed || delta.set_assoc || old_idx || old_asc) {
+                        do_rewrite = true
+                        src.push_str(decl_cmd)
+                        if global_scope || !flags.is_empty() {
+                            src.push_str(" -")
+                            if global_scope { src.push_byte('g') }
+                            src.push_other(flags)
+                        }
+                        src.push_byte(' ')
+                        src.push_slice(nm_s)
+                        src.push_str("; ")
+                        src.push_slice(nm_s)
+                        src.push_str(if is_app { "+=" } else { "=" })
+                        src.push_slice(rhs_s)
+                        if delta.set_readonly {
+                            src.push_str("; ")
+                            src.push_str(decl_cmd)
+                            src.push_str(if global_scope { " -gr " } else { " -r " })
+                            src.push_slice(nm_s)
+                        }
+                    }
+                }
+            }
+        }
+        if !do_rewrite {
+            src.push_str(decl_cmd)
+            if global_scope || !flags.is_empty() || delta.set_readonly {
+                src.push_str(" -")
+                if global_scope { src.push_byte('g') }
+                if delta.set_readonly { src.push_byte('r') }
+                src.push_other(flags)
+            }
+            src.push_byte(' ')
+            push_single_quoted_bs(mut src, a)
+        }
+    }
+    .NeedEval(move src)
+}

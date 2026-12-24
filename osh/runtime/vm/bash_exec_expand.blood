@@ -1,0 +1,343 @@
+namespace osh.vm
+
+/// Computes the effective value for an assignment (handling `is_append` and `-i` integer eval).
+pub fn resolve_assign_rhs(
+    name: osh.core.ByteStr,
+    move rhs: osh.core.ByteStr,
+    is_append: bool,
+    mut st: osh.state.ShellState,
+) -> osh.core.ByteStr {
+    let is_int = match st.core.scopes.lookup_cell(name) {
+        .Some(cell) => cell.attrs.integer,
+        .None => false,
+    }
+    let old_opt: Option<osh.core.ByteStr> = st.core.scopes.get_value(name)
+    if is_int {
+        let rv = eval_cond_int(rhs.as_slice(), mut st)
+        let nv = if is_append { eval_int_opt(old_opt, mut st) + rv } else { rv }
+        return int_to_bytestr(nv)
+    }
+    if is_append {
+        match old_opt {
+            .Some(ov) => { ov.push_other(rhs); return move ov },
+            .None => return rhs,
+        }
+    }
+    rhs
+}
+
+fn is_decl_builtin(name: [u8]) -> bool {
+    let s = std.text.from_utf8_lossy(name)
+    s == "export" || s == "readonly" || s == "local" || s == "declare" || s == "typeset" || s == "integer" || s == "float"
+}
+
+pub fn split_decl_assign_parts(parts: Vec<osh.hir.WordPart>) -> Option<(osh.core.ByteStr, Vec<osh.hir.WordPart>)> {
+    if parts.len() == 0 { return .None }
+    let first = match parts[0] { .Literal(b) => b, _ => return .None }
+    let bs = first.as_slice()
+    let eq_pos: Option<u64> = .None
+    for i in 0..bs.len {
+        if bs[i] == '=' { eq_pos = .Some(i); break }
+    }
+    let eq = match eq_pos { .Some(p) => p, .None => return .None }
+    let name_end = if eq > 0 && bs[eq - 1] == '+' { eq - 1 } else { eq }
+    if !osh.core.is_valid_name(bs[0..name_end]) { return .None }
+    let prefix = osh.core.ByteStr.from_bytes(bs[0..eq + 1])
+    let rhs: Vec<osh.hir.WordPart> = []
+    if eq + 1 < bs.len { rhs.push(.Literal(osh.core.ByteStr.from_bytes(bs[eq + 1..bs.len]))) }
+    for pi in 1..parts.len() { rhs.push(osh.hir.clone_word_part(parts[pi])) }
+    .Some((move prefix, move rhs))
+}
+
+struct CompoundElem {
+    sub_parts: Vec<osh.hir.WordPart>
+    val_parts: Vec<osh.hir.WordPart>
+    is_append: bool
+}
+
+fn parse_compound_elem(parts: Vec<osh.hir.WordPart>) -> Option<CompoundElem> {
+    if parts.len() == 0 { return .None }
+    let p0 = match parts[0] { .Literal(b) if b.len() > 0 && b.byte_at(0) == '[' => b, _ => return .None }
+    let depth: i32 = 1
+    let close_pi: u64 = 0
+    let close_pos: u64 = 0
+    let found = false
+    for pi in 0..parts.len() {
+        if parts[pi] is .Literal(lb) {
+            let bs = lb.as_slice()
+            let start: u64 = if pi == 0 { 1 } else { 0 }
+            for i in start..bs.len {
+                if bs[i] == '[' { depth += 1 }
+                else if bs[i] == ']' {
+                    depth -= 1
+                    if depth == 0 { close_pi = pi; close_pos = i; found = true; break }
+                }
+            }
+            if found { break }
+        }
+    }
+    if !found { return .None }
+    let tail_lit = match parts[close_pi] { .Literal(lb) => lb, _ => return .None }
+    let tbs = tail_lit.as_slice()
+    let is_append = false
+    let val_off: u64 = 0
+    if close_pos + 1 < tbs.len && tbs[close_pos + 1] == '=' {
+        val_off = close_pos + 2
+    } else if close_pos + 2 < tbs.len && tbs[close_pos + 1] == '+' && tbs[close_pos + 2] == '=' {
+        is_append = true; val_off = close_pos + 3
+    } else {
+        return .None
+    }
+    let sub_parts: Vec<osh.hir.WordPart> = []
+    if close_pi == 0 {
+        if close_pos > 1 { sub_parts.push(.Literal(osh.core.ByteStr.from_bytes(tbs[1..close_pos]))) }
+    } else {
+        let b0 = p0.as_slice()
+        if b0.len > 1 { sub_parts.push(.Literal(osh.core.ByteStr.from_bytes(b0[1..b0.len]))) }
+        for pi in 1..close_pi { sub_parts.push(osh.hir.clone_word_part(parts[pi])) }
+        if close_pos > 0 { sub_parts.push(.Literal(osh.core.ByteStr.from_bytes(tbs[0..close_pos]))) }
+    }
+    if sub_parts.len() == 0 { return .None }
+    let val_parts: Vec<osh.hir.WordPart> = []
+    if val_off < tbs.len { val_parts.push(.Literal(osh.core.ByteStr.from_bytes(tbs[val_off..tbs.len]))) }
+    for pi in (close_pi + 1)..parts.len() { val_parts.push(osh.hir.clone_word_part(parts[pi])) }
+    .Some(CompoundElem { sub_parts: move sub_parts, val_parts: move val_parts, is_append })
+}
+
+fn expand_parts_scalar(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let segs: Vec<ExpSeg> = []
+    if !expand_parts(u, parts, false, mut st, mut segs) { return .None }
+    let out = osh.core.ByteStr.empty()
+    let ifs = st.get_ifs(); for sg in segs { if sg.star_break { if !ifs.is_empty() { out.push_byte(ifs.byte_at(0)) } } else if sg.field_break { out.push_byte(' ') } else { out.push_other(sg.bytes) } }
+    .Some(move out)
+}
+
+fn clear_assoc_array(name: osh.core.ByteStr, mut st: osh.state.ShellState) fails { osh.state.VarError } {
+    let target = st.core.scopes.resolve_nameref(name)
+    if st.core.scopes.is_readonly_raw(target) {
+        fail osh.state.VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+    }
+    let frame_idx: u64 = 0
+    let fi = st.core.scopes.frames.len()
+    while fi > 0 {
+        fi -= 1
+        if st.core.scopes.frames[fi].vars.contains(target) { frame_idx = fi; break }
+    }
+    let b = match st.core.scopes.frames[frame_idx].vars.get_view(target) {
+        .Some(old) => old.attrs,
+        .None => osh.state.VarAttrs {},
+    }
+    let attrs = osh.state.VarAttrs {
+        exported: b.exported, readonly: b.readonly, is_set: true,
+        integer: b.integer, lower: b.lower, upper: b.upper,
+        nameref: false, indexed: false, assoc: true,
+    }
+    st.core.scopes.frames[frame_idx].vars.insert(target.clone(), osh.state.VarCell.empty(attrs))
+}
+
+/// Evaluates Wave 2 Bash parameter operations (`Substr`, `Replace`, `CaseMod`, `CaseToggle`, `ArrayKeys`, `Indirect`).
+pub fn expand_bash_param(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    val_opt: Option<osh.core.ByteStr>,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let val = val_opt ?? osh.core.ByteStr.empty()
+    match pe.op {
+        .Substr => {
+            let off_raw = match pe.arg {
+                .Some(aw) => match expand_word_scalar(u, aw, mut st) { .Some(x) => x, .None => return false },
+                .None => osh.core.ByteStr.from_str("0"),
+            }
+            let off = eval_cond_int(off_raw.as_slice(), mut st)
+            let vlen = val.len().to_i64()
+            let start = if off < 0 { let s = vlen + off; if s < 0 { 0i64 } else { s } } else { if off > vlen { vlen } else { off } }
+            let end_i = match pe.extra_arg {
+                .Some(ew) => {
+                    let lraw = match expand_word_scalar(u, ew, mut st) { .Some(x) => x, .None => return false }
+                    let lval = eval_cond_int(lraw.as_slice(), mut st)
+                    if lval < 0 {
+                        let e = vlen + lval
+                        if e < start { start } else { e }
+                    } else {
+                        let e = start + lval
+                        if e > vlen { vlen } else { e }
+                    }
+                },
+                .None => vlen,
+            }
+            push_seg_exp(mut segs, val.slice(start.to_u64(), end_i.to_u64()), in_dquote)
+            true
+        },
+        .Replace { all, anchor } => {
+            let pat = match pe.arg {
+                .Some(aw) => match compile_pattern_word(u, aw, mut st) { .Some(x) => x, .None => return false },
+                .None => osh.pattern.compile_masked([], []),
+            }
+            let repl = match pe.extra_arg {
+                .Some(ew) => match expand_word_scalar(u, ew, mut st) { .Some(x) => x, .None => return false },
+                .None => osh.core.ByteStr.empty(),
+            }
+            let res = osh.pattern.pattern_replace(pat, val.as_slice(), repl.as_slice(), all, anchor)
+            push_seg_exp(mut segs, move res, in_dquote)
+            true
+        },
+        .CaseMod { upper, all } => {
+            let pat: Option<osh.pattern.GlobPattern> = match pe.arg {
+                .Some(aw) => match compile_pattern_word(u, aw, mut st) { .Some(x) => .Some(x), .None => return false },
+                .None => .None,
+            }
+            push_seg_exp(mut segs, apply_case_mod(val.as_slice(), upper, all, pat), in_dquote)
+            true
+        },
+        .CaseToggle { all } => {
+            let pat: Option<osh.pattern.GlobPattern> = match pe.arg {
+                .Some(aw) => match compile_pattern_word(u, aw, mut st) { .Some(x) => .Some(x), .None => return false },
+                .None => .None,
+            }
+            push_seg_exp(mut segs, apply_case_toggle(val.as_slice(), all, pat), in_dquote)
+            true
+        },
+        .ArrayKeys => {
+            let keys = st.core.scopes.array_keys(pe.name)
+            for i in 0..keys.len() {
+                if i > 0 {
+                    segs.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true })
+                }
+                push_seg_exp(mut segs, keys[i].clone(), in_dquote)
+            }
+            true
+        },
+        .Indirect => {
+            match st.core.scopes.get_value(pe.name) {
+                .Some(target_name) => {
+                    if lookup_param(mut st, target_name) is .Some(tv) {
+                        push_seg_exp(mut segs, move tv, in_dquote)
+                    }
+                },
+                .None => (),
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+/// Expands a declaration builtin assignment word (`local b=("${!2}")`, `declare a=([k]="v 1")`),
+/// preserving POSIX quoting around quoted compound array elements so `builtin_local`/`builtin_declare`
+/// do not word-split them.
+pub fn expand_decl_assign_word(
+    u: osh.hir.HirUnit,
+    move prefix: osh.core.ByteStr,
+    rhs_parts: Vec<osh.hir.WordPart>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let n = rhs_parts.len()
+    let is_compound = is_compound_decl_rhs(rhs_parts)
+    if !is_compound {
+        let rhs = expand_assign_parts(u, rhs_parts, mut st)?
+        prefix.push_other(rhs)
+        return .Some(move prefix)
+    }
+    let inner: Vec<osh.hir.WordPart> = []
+    if n == 1u64 {
+        if rhs_parts[0] is .Literal(b0) && b0.len() > 2u64 {
+            inner.push(.Literal(b0.slice(1u64, b0.len() - 1u64)))
+        }
+    } else {
+        if rhs_parts[0] is .Literal(b0) && b0.len() > 1u64 {
+            inner.push(.Literal(b0.slice(1u64, b0.len())))
+        }
+        for i in 1..(n - 1u64) {
+            inner.push(osh.hir.clone_word_part(rhs_parts[i]))
+        }
+        if rhs_parts[n - 1u64] is .Literal(bn) && bn.len() > 1u64 {
+            inner.push(.Literal(bn.slice(0u64, bn.len() - 1u64)))
+        }
+    }
+    let segs: Vec<ExpSeg> = []
+    if !expand_parts(u, inner, false, mut st, mut segs) { return .None }
+    prefix.push_byte('(')
+    let ifs = st.get_ifs()
+    if (st.core.options.dialect is .Zsh) && !st.core.options.noglob {
+        let fbytes = osh.core.ByteStr.empty()
+        let fqs: Vec<bool> = []
+        let fsegs: Vec<ExpSeg> = []
+        let need_sep = false
+        for sg in segs {
+            if sg.field_break {
+                if !fbytes.is_empty() || fsegs.len() > 0u64 {
+                    if need_sep { prefix.push_byte(' ') }
+                    emit_decl_array_field(fbytes, fqs, fsegs, st, mut prefix)
+                    fbytes = osh.core.ByteStr.empty(); fqs = []; fsegs = []
+                    need_sep = true
+                }
+                if sg.star_break {
+                    if !ifs.is_empty() { prefix.push_byte(ifs.byte_at(0)) }
+                    need_sep = false
+                }
+            } else {
+                let sbs = sg.bytes.as_slice()
+                for bi in 0u64..sbs.len {
+                    fbytes.push_byte(sbs[bi])
+                    fqs.push(sg.quoted)
+                }
+                fsegs.push(sg.clone())
+            }
+        }
+        if !fbytes.is_empty() || fsegs.len() > 0u64 {
+            if need_sep { prefix.push_byte(' ') }
+            emit_decl_array_field(fbytes, fqs, fsegs, st, mut prefix)
+        }
+        prefix.push_byte(')')
+        return .Some(move prefix)
+    }
+    for sg in segs {
+        if sg.field_break {
+            if sg.star_break {
+                if !ifs.is_empty() { prefix.push_byte(ifs.byte_at(0)) }
+            } else {
+                prefix.push_byte(' ')
+            }
+        } else if sg.quoted {
+            prefix.push_other(osh.core.posix_quote(sg.bytes.as_slice()))
+        } else {
+            prefix.push_other(sg.bytes)
+        }
+    }
+    prefix.push_byte(')')
+    .Some(move prefix)
+}
+
+priv fn emit_decl_array_field(
+    fbytes: osh.core.ByteStr,
+    fqs: Vec<bool>,
+    fsegs: Vec<ExpSeg>,
+    st: osh.state.ShellState,
+    mut prefix: osh.core.ByteStr,
+) needs { osh.sys.FsOps } {
+    let fv = fqs.view_of()
+    if has_glob_meta(fbytes.as_slice(), fv) {
+        let (matches, failed) = expand_glob_field_sorted(fbytes.as_slice(), fv, st.core.shopt, .None, .None)
+        if !failed && matches.len() > 0u64 {
+            for mi in 0u64..matches.len() {
+                if mi > 0u64 { prefix.push_byte(' ') }
+                prefix.push_other(matches[mi].clone())
+            }
+            return
+        }
+    }
+    for sg in fsegs {
+        if sg.quoted {
+            prefix.push_other(osh.core.posix_quote(sg.bytes.as_slice()))
+        } else {
+            prefix.push_other(sg.bytes)
+        }
+    }
+}
