@@ -103,16 +103,24 @@ priv fn restore_extdebug_bash_argv(
 priv fn restore_in_flight_func(
     mut st: osh.state.ShellState,
     name: osh.core.ByteStr,
+    fslot: u64,
     eff_fid: u64,
     move entry_unit: osh.hir.HirUnit,
     move entry_chunk: osh.state.BytecodeChunk,
 ) {
+    let fvals = st.core.functions.values_view_mut()
+    if fslot < fvals.len() && fvals[fslot].func_id == eff_fid && fvals[fslot].in_flight {
+        fvals[fslot].unit = move entry_unit
+        fvals[fslot].cached_bc = .Some(move entry_chunk)
+        fvals[fslot].in_flight = false
+        return
+    }
     if st.core.functions.index_of_opt(name) is .Some(slot) {
-        let fvals = st.core.functions.values_view_mut()
-        if fvals[slot].func_id == eff_fid && fvals[slot].in_flight {
-            fvals[slot].unit = move entry_unit
-            fvals[slot].cached_bc = .Some(move entry_chunk)
-            fvals[slot].in_flight = false
+        let fv = st.core.functions.values_view_mut()
+        if fv[slot].func_id == eff_fid && fv[slot].in_flight {
+            fv[slot].unit = move entry_unit
+            fv[slot].cached_bc = .Some(move entry_chunk)
+            fv[slot].in_flight = false
         }
     }
 }
@@ -148,7 +156,7 @@ priv fn exec_func_body(
     st.core.call_lines.push(caller_line)
     st.core.func_depth += 1
     if st.core.options.dialect is .Zsh { st.session.zsh.push_eval_context("shfunc") }
-    let fn_hdr_line = calc_fn_return_line(entry_unit, entry_body, .None, caller_line)
+    let fn_hdr_line = if first_ln > 1u32 { first_ln - 1u32 } else { caller_line }
     let is_braced = entry_unit.stmts[entry_body.idx()] is .BraceGroup
     let is_braceless_inline = (st.core.options.dialect is .Zsh) && !is_braced && !entry_is_file
     st.core.func_start_line = if is_braceless_inline {
@@ -167,7 +175,8 @@ priv fn exec_func_body(
     let saved_bav0: Option<Option<osh.core.ByteStr>> = if st.core.options.dialect is .Zsh {
         .Some(st.core.bash_argv0_override.clone())
     } else { .None }
-    let saved_optind: Option<osh.core.ByteStr> = if st.core.options.dialect is .Zsh {
+    let optind_checked = (st.core.options.dialect is .Zsh) && st.core.scopes.optind_dirty
+    let saved_optind: Option<osh.core.ByteStr> = if optind_checked {
         let prev = st.core.scopes.get_str("OPTIND")
         let need_reset = match prev { .Some(pv) => !pv.eq_str("1"), .None => true }
         if need_reset {
@@ -194,7 +203,7 @@ priv fn exec_func_body(
     if (st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(osh.state.ZOPT_ERRRETURN) {
         st.core.suppress_errexit = false
     }
-    let caller_trace_local: bool = if (st.core.options.dialect is .Zsh) && st.core.func_stack.len() >= 2u64 {
+    let caller_trace_local: bool = if st.core.has_trace_local_fn && (st.core.options.dialect is .Zsh) && st.core.func_stack.len() >= 2u64 {
         let cname = st.core.func_stack[st.core.func_stack.len() - 2u64]
         match st.core.functions.get_view(cname) {
             .Some(cfe) => cfe.trace_local,
@@ -242,10 +251,7 @@ priv fn exec_func_body(
     }
     restore_sticky_func_opts(saved_sticky_opts, mut st)
     if st.core.options.dialect is .Zsh && st.core.scopes.frames.len() > 1u64 {
-        let top_fi = st.core.scopes.frames.len() - 1u64
-        let had_loc = st.core.scopes.frames[top_fi].has_locale_var
-        let _ = std.mem.replace(mut st.core.scopes.frames[top_fi], osh.state.ScopeFrame.new())
-        if had_loc { st.core.scopes.frames[top_fi].has_locale_var = true }
+        st.core.scopes.clear_top_frame()
     }
     let local_opts_on = (st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(osh.state.ZOPT_LOCALOPTIONS)
     let forced_exit_ret = zsh_pop_func_exit_trap_cf(mut st, move saved_zsh_exit, match cf { .Some(.Exit(c)) => c, .Some(.Return(c)) => c, _ => st.core.last_status })
@@ -321,7 +327,7 @@ priv fn exec_func_body(
     }
     st.core.scopes.pop_frame()
     if saved_ext_argv is .Some(sa) { restore_extdebug_bash_argv(sa, mut st) }
-    if st.core.options.dialect is .Zsh {
+    if (st.core.options.dialect is .Zsh) && (optind_checked || st.core.scopes.optind_dirty) {
         let restore_oi = saved_optind ?? osh.core.ByteStr.from_str("1")
         let need_restore = match st.core.scopes.get_str("OPTIND") {
             .Some(cv) => !osh.core.bytes_eq(cv.as_slice(), restore_oi.as_slice()),
@@ -368,7 +374,7 @@ pub fn run_function_with_redirs(
         .Some(s) => s,
         .None => return .None,
     }
-    if st.core.options.dialect is .Zsh {
+    if st.core.scopes.has_funcnest && (st.core.options.dialect is .Zsh) {
         if st.core.scopes.get_str("FUNCNEST") is .Some(fns) {
             if (try { std.num.parse_i64(fns.to_str_lossy().trim())? }).ok() is .Some(lim) && lim >= 0i64 && st.core.func_depth.to_i64() >= lim {
                 let pfx = if st.core.cur_line > 0u32 && !st.core.options.interactive {
@@ -381,7 +387,7 @@ pub fn run_function_with_redirs(
                 return .None
             }
         }
-    } else if st.core.options.dialect is .Bash {
+    } else if st.core.scopes.has_funcnest && (st.core.options.dialect is .Bash) {
         if st.core.scopes.get_str("FUNCNEST") is .Some(fns) {
             if (try { std.num.parse_i64(fns.to_str_lossy().trim())? }).ok() is .Some(lim) && lim > 0i64 && st.core.func_depth.to_i64() >= lim {
                 osh.sys.write_stderr("${diag_line_prefix(st)}${argv[0].to_str_lossy()}: maximum function nesting level exceeded (${lim})\n")
@@ -449,12 +455,13 @@ pub fn run_function_with_redirs(
             .Some(bc) => bc,
             .None => compile_hir(entry_unit, entry_body),
         }
+        let fn_name = argv[0].clone()
         let res = exec_func_body(
             entry_unit, entry_chunk, entry_body, eff_fid,
             entry_is_file, entry_is_multiline, entry_is_single_brace, entry_open_line, entry_traced, first_ln,
-            argv.clone(), extra_env, move f2, mut st,
+            argv, extra_env, move f2, mut st,
         )
-        restore_in_flight_func(mut st, argv[0], eff_fid, move entry_unit, move entry_chunk)
+        restore_in_flight_func(mut st, fn_name, fslot, eff_fid, move entry_unit, move entry_chunk)
         return res
     }
     let is_direct_self = eff_fid == st.core.active_func_id && entry_body.idx() < u.stmts.len()
