@@ -49,6 +49,10 @@ priv fn handle_vi_normal_key(mut e: ZleEditor, key: Key) -> Option<EditOutcome> 
         .Char('a') => e.buf.vi_append(),
         .Char('I') => { e.buf.move_home(); e.buf.vi_enter_insert() },
         .Char('A') => { e.buf.move_end(); e.buf.vi_append() },
+        .Char('R') => {
+            e.runtime.overwrite_mode = true
+            e.buf.vi_enter_insert()
+        },
         .Char('o') => {
             let bs = e.buf.text_str()
             let le = line_end_at(bs.as_slice(), e.buf.cursor)
@@ -81,13 +85,15 @@ priv fn handle_vi_normal_key(mut e: ZleEditor, key: Key) -> Option<EditOutcome> 
         .Char('p') => { let _ = e.buf.yank() },
         .Char('u') => { let _ = e.undo() },
         .Char('k') => {
-            if e.history.prev(e.buf.text_str()) is .Some(prev) {
-                e.buf.set_text_and_cursor(prev.as_slice(), prev.len())
+            let _ = up_line_or_history(mut e.buf, mut e.history)
+            if e.buf.cursor > 0u64 && e.buf.cursor < e.buf.bytes.len() && e.buf.bytes[e.buf.cursor] == '\n' && e.buf.bytes[e.buf.cursor - 1u64] != '\n' {
+                e.buf.move_left()
             }
         },
         .Char('j') => {
-            if e.history.next() is .Some(nxt) {
-                e.buf.set_text_and_cursor(nxt.as_slice(), nxt.len())
+            let _ = down_line_or_history(mut e.buf, mut e.history)
+            if e.buf.cursor > 0u64 && e.buf.cursor < e.buf.bytes.len() && e.buf.bytes[e.buf.cursor] == '\n' && e.buf.bytes[e.buf.cursor - 1u64] != '\n' {
+                e.buf.move_left()
             }
         },
         .Enter => {
@@ -234,10 +240,12 @@ pub fn ZleEditor.handle_key_effect(mut e: ZleEditor, key: Key, term_cols: u64) -
             return .Redisplay
         }
         if w == .ViReplaceChars {
-            if e.undo_ring.auto_undo && e.undo_ring.len() == 0u64 {
-                e.undo_ring.record(e.buf)
+            if e.buf.cursor < e.buf.bytes.len() && e.buf.bytes[e.buf.cursor] != '\n' {
+                if e.undo_ring.auto_undo && e.undo_ring.len() == 0u64 {
+                    e.undo_ring.record(e.buf)
+                }
+                e.vi_op.change_state.waiting_replace = true
             }
-            e.vi_op.change_state.waiting_replace = true
             return .Redisplay
         }
         if w == .ViSwapCase {
@@ -387,6 +395,21 @@ pub fn ZleEditor.handle_key(mut e: ZleEditor, key: Key, term_cols: u64) -> Optio
         e.apply_bracketed_paste(payload.as_slice())
         return .None
     }
+    if e.runtime.quoted_insert && e.buf.mode != .ViNormal {
+        e.runtime.quoted_insert = false
+        match key {
+            .Tab => e.buf.insert_bytes(osh.core.ByteStr.from_str("\t").as_slice()),
+            .Enter => e.buf.insert_bytes(osh.core.ByteStr.from_str("\n").as_slice()),
+            .Char(cp) => e.buf.insert_codepoint(cp),
+            .Ctrl(ch) => {
+                let bs = osh.core.ByteStr.empty()
+                bs.push_byte(if ch == ' ' { 0u8 } else { ch - 96u8 })
+                e.buf.insert_bytes(bs.as_slice())
+            },
+            _ => (),
+        }
+        return .None
+    }
     if e.search.active {
         return handle_search_mode_key(key, mut e.buf, mut e.history, mut e.search)
     }
@@ -472,9 +495,46 @@ pub fn ZleEditor.handle_key(mut e: ZleEditor, key: Key, term_cols: u64) -> Optio
     if e.buf.mode == .ViNormal && e.vi_op.is_pending() {
         if key == .Ctrl('c') {
             e.vi_op.reset()
+            e.prefix_arg.reset()
             return .Some(e.send_break())
         }
         return handle_vi_normal_key(mut e, key)
+    }
+    if !e.menu.is_active() && e.buf.mode == .ViNormal && e.region_active == 0 && e.pending_chord.is_empty() {
+        if key is .Char(cp) && ((cp >= '1' && cp <= '9') || (cp == '0' && e.prefix_arg.is_active())) {
+            e.prefix_arg.push_digit(cp - 0x30u32)
+            return .None
+        }
+        if e.prefix_arg.is_active() {
+            if key == .Esc || key == .Ctrl('g') {
+                e.prefix_arg.reset()
+                return .None
+            }
+            if key == .Char('J') {
+                let raw_n = e.prefix_arg.take_count()
+                let joins = if raw_n > 2 { raw_n.to_u64() - 1u64 } else { 1u64 }
+                if e.undo_ring.auto_undo && e.undo_ring.len() == 0u64 { e.undo_ring.record(e.buf) }
+                let changed = false
+                let ji = 0u64
+                while ji < joins {
+                    if vi_join_lines(mut e.buf) { changed = true } else { break }
+                    ji += 1u64
+                }
+                if changed && e.undo_ring.auto_undo { e.undo_ring.record(e.buf) }
+                return .None
+            }
+            if key == .Char('h') || key == .Char('l') || key == .Char('j') || key == .Char('k') || key == .Char('x') {
+                let n = e.prefix_arg.take_count()
+                let reps = if n > 0 { n.to_u64() } else { 1u64 }
+                let ri = 0u64
+                while ri < reps {
+                    let _ = handle_vi_normal_key(mut e, key)
+                    ri += 1u64
+                }
+                return .None
+            }
+            e.prefix_arg.reset()
+        }
     }
     // Active vi visual mode intercepts operator keys (`d`/`x`/`c`/`s`/`y`) and cancel (`Esc`/`Ctrl-G`).
     if e.buf.mode == .ViNormal && e.region_active != 0 {
@@ -499,10 +559,12 @@ pub fn ZleEditor.handle_key(mut e: ZleEditor, key: Key, term_cols: u64) -> Optio
     // to vicmd and immediately executes the command key (e.g. `goox\x1bcld`).
     if e.buf.mode == .ViInsert && e.pending_chord.is_empty() {
         if key == .Esc {
+            e.runtime.overwrite_mode = false
             e.buf.vi_enter_normal()
             return .None
         }
         if key is .Alt(cp) && cp >= 32u32 && cp <= 126u32 {
+            e.runtime.overwrite_mode = false
             e.buf.vi_enter_normal()
             return e.handle_key(.Char(cp), cols)
         }
@@ -590,6 +652,7 @@ pub fn ZleEditor.handle_key(mut e: ZleEditor, key: Key, term_cols: u64) -> Optio
         .Ctrl('w') => { let _ = e.buf.delete_word_back(); .None },
         .Ctrl('y') => { let _ = e.yank(); .None },
         .Ctrl('t') => { let _ = e.buf.transpose_chars(); .None },
+        .Ctrl('v') => { e.runtime.quoted_insert = true; .None },
         .Ctrl('r') => { e.search.start_dir(e.buf, .Backward); .None },
         .Ctrl('s') => { e.search.start_dir(e.buf, .Forward); .None },
         .Ctrl('l') => .None, // Inline redisplay without clearing screen.
