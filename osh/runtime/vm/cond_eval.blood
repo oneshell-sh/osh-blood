@@ -1,5 +1,80 @@
 namespace osh.vm
 
+priv fn zsh_cond_word_bytes(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> Option<osh.core.ByteStr> {
+    let out = osh.core.ByteStr.empty()
+    for p in u.words[wid.idx()].parts {
+        match p {
+            .Literal(b) => out.push_other(b),
+            .Quoted(b) => out.push_other(b),
+            .DoubleQuoted(inner) => {
+                for ip in inner {
+                    match ip {
+                        .Literal(b) | .Quoted(b) => out.push_other(b),
+                        _ => return .None,
+                    }
+                }
+            },
+            _ => return .None,
+        }
+    }
+    .Some(move out)
+}
+
+priv fn zsh_xtrace_quote_pat_bytes(bs: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(bs.len + 4u64)
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == ' ' || b == '\t' || b == '\n' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    move out
+}
+
+priv fn fmt_zsh_cond_xtrace(u: osh.hir.HirUnit, cid: osh.hir.CondId, mut out: osh.core.ByteStr) -> bool {
+    match u.conds[cid.idx()] {
+        .Word(wid) => {
+            let bs = zsh_cond_word_bytes(u, wid) ?? return false
+            out.push_other(xtrace_quote_word(bs.as_slice()))
+            true
+        },
+        .Not(inner) => {
+            out.push_str("! ")
+            fmt_zsh_cond_xtrace(u, inner, mut out)
+        },
+        .And { lhs, rhs } => {
+            if !fmt_zsh_cond_xtrace(u, lhs, mut out) { return false }
+            out.push_str(" && ")
+            fmt_zsh_cond_xtrace(u, rhs, mut out)
+        },
+        .Or { lhs, rhs } => {
+            if !fmt_zsh_cond_xtrace(u, lhs, mut out) { return false }
+            out.push_str(" || ")
+            fmt_zsh_cond_xtrace(u, rhs, mut out)
+        },
+        .Unary { op, arg } => {
+            let bs = zsh_cond_word_bytes(u, arg) ?? return false
+            out.push_other(op)
+            out.push_byte(' ')
+            out.push_other(xtrace_quote_word(bs.as_slice()))
+            true
+        },
+        .Binary { op, lhs, rhs } => {
+            let lb = zsh_cond_word_bytes(u, lhs) ?? return false
+            let rb = zsh_cond_word_bytes(u, rhs) ?? return false
+            out.push_other(xtrace_quote_word(lb.as_slice()))
+            out.push_byte(' ')
+            out.push_other(op)
+            out.push_byte(' ')
+            if op.eq_str("=") || op.eq_str("==") || op.eq_str("!=") {
+                out.push_other(zsh_xtrace_quote_pat_bytes(rb.as_slice()))
+            } else {
+                out.push_other(xtrace_quote_word(rb.as_slice()))
+            }
+            true
+        },
+    }
+}
+
 /// Evaluates `[[ expr ]]` conditional command.
 pub fn exec_cond_cmd(
     u: osh.hir.HirUnit,
@@ -7,7 +82,16 @@ pub fn exec_cond_cmd(
     mut st: osh.state.ShellState,
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     let .CondCmd { expr, .. } = u.stmts[sid.idx()] else { return .None }
-    match eval_cond_expr_rc(u, expr, mut st) {
+    let emit_leaf_xt = true
+    if (st.core.options.dialect is .Zsh) && st.core.options.xtrace {
+        let xt = osh.core.ByteStr.from_str("[[ ")
+        if fmt_zsh_cond_xtrace(u, expr, mut xt) {
+            xt.push_str(" ]]")
+            emit_xtrace_line(xt.as_slice(), st)
+            emit_leaf_xt = false
+        }
+    }
+    match eval_cond_expr_rc(u, expr, emit_leaf_xt, mut st) {
         .Some(rc) => st.core.last_status = rc,
         .None => st.core.last_status = 2u8,
     }
@@ -17,22 +101,23 @@ pub fn exec_cond_cmd(
 priv fn eval_cond_expr_rc(
     u: osh.hir.HirUnit,
     cid: osh.hir.CondId,
+    emit_leaf_xt: bool,
     mut st: osh.state.ShellState,
 ) -> Option<u8> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     match u.conds[cid.idx()] {
         .Not(inner) => {
-            let r = eval_cond_expr_rc(u, inner, mut st)?
+            let r = eval_cond_expr_rc(u, inner, emit_leaf_xt, mut st)?
             if r == 3u8 { .Some(3u8) } else if r == 0u8 { .Some(1u8) } else { .Some(0u8) }
         },
         .And { lhs, rhs } => {
-            let l = eval_cond_expr_rc(u, lhs, mut st)?
+            let l = eval_cond_expr_rc(u, lhs, emit_leaf_xt, mut st)?
             if l != 0u8 { return .Some(l) }
-            eval_cond_expr_rc(u, rhs, mut st)
+            eval_cond_expr_rc(u, rhs, emit_leaf_xt, mut st)
         },
         .Or { lhs, rhs } => {
-            let l = eval_cond_expr_rc(u, lhs, mut st)?
+            let l = eval_cond_expr_rc(u, lhs, emit_leaf_xt, mut st)?
             if l == 0u8 { return .Some(0u8) }
-            eval_cond_expr_rc(u, rhs, mut st)
+            eval_cond_expr_rc(u, rhs, emit_leaf_xt, mut st)
         },
         .Unary { op, arg } if (st.core.options.dialect is .Zsh) && op.eq_str("-o") => {
             let val = expand_word_scalar(u, arg, mut st)?
@@ -46,7 +131,7 @@ priv fn eval_cond_expr_rc(
             }
             .Some(if eval_cond_unary(op.as_slice(), val.as_slice(), mut st)? { 0u8 } else { 1u8 })
         },
-        _ => .Some(if eval_cond_expr(u, cid, mut st)? { 0u8 } else { 1u8 }),
+        _ => .Some(if eval_cond_expr(u, cid, emit_leaf_xt, mut st)? { 0u8 } else { 1u8 }),
     }
 }
 
@@ -92,12 +177,13 @@ priv fn expand_cond_zsh_word(
 priv fn eval_cond_expr(
     u: osh.hir.HirUnit,
     cid: osh.hir.CondId,
+    emit_leaf_xt: bool,
     mut st: osh.state.ShellState,
 ) -> Option<bool> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     match u.conds[cid.idx()] {
         .Word(wid) => {
             let v = expand_word_scalar(u, wid, mut st)?
-            if st.core.options.xtrace {
+            if emit_leaf_xt && st.core.options.xtrace {
                 let b = osh.core.ByteStr.from_str("[[ ")
                 b.push_other(xtrace_quote_word(v.as_slice()))
                 b.push_str(" ]]")
@@ -106,22 +192,22 @@ priv fn eval_cond_expr(
             .Some(!v.is_empty())
         },
         .Not(inner) => {
-            let b = eval_cond_expr(u, inner, mut st)?
+            let b = eval_cond_expr(u, inner, emit_leaf_xt, mut st)?
             .Some(!b)
         },
         .And { lhs, rhs } => {
-            let l = eval_cond_expr(u, lhs, mut st)?
+            let l = eval_cond_expr(u, lhs, emit_leaf_xt, mut st)?
             if !l { return .Some(false) }
-            eval_cond_expr(u, rhs, mut st)
+            eval_cond_expr(u, rhs, emit_leaf_xt, mut st)
         },
         .Or { lhs, rhs } => {
-            let l = eval_cond_expr(u, lhs, mut st)?
+            let l = eval_cond_expr(u, lhs, emit_leaf_xt, mut st)?
             if l { return .Some(true) }
-            eval_cond_expr(u, rhs, mut st)
+            eval_cond_expr(u, rhs, emit_leaf_xt, mut st)
         },
         .Unary { op, arg } => {
             let val = expand_cond_zsh_word(u, arg, mut st)?
-            if st.core.options.xtrace {
+            if emit_leaf_xt && st.core.options.xtrace {
                 let b = osh.core.ByteStr.from_str("[[ ")
                 b.push_other(op)
                 b.push_byte(' ')
@@ -136,7 +222,7 @@ priv fn eval_cond_expr(
             let os = op.to_str_lossy()
             if os == "=" || os == "==" || os == "!=" {
                 let (pv, pq) = expand_cond_glob_masked(u, rhs, mut st)?
-                if st.core.options.xtrace {
+                if emit_leaf_xt && st.core.options.xtrace {
                     let b = osh.core.ByteStr.from_str("[[ ")
                     b.push_other(xtrace_quote_word(lv.as_slice()))
                     b.push_byte(' ')
@@ -233,7 +319,7 @@ priv fn eval_cond_expr(
             }
             if os == "=~" {
                 let (rv, rq) = expand_word_masked(u, rhs, mut st)?
-                if st.core.options.xtrace {
+                if emit_leaf_xt && st.core.options.xtrace {
                     let b = osh.core.ByteStr.from_str("[[ ")
                     b.push_other(xtrace_quote_word(lv.as_slice()))
                     b.push_str(" =~ ")
@@ -283,7 +369,7 @@ priv fn eval_cond_expr(
                 }
             }
             let rv = expand_word_scalar(u, rhs, mut st)?
-            if st.core.options.xtrace {
+            if emit_leaf_xt && st.core.options.xtrace {
                 let b = osh.core.ByteStr.from_str("[[ ")
                 b.push_other(xtrace_quote_word(lv.as_slice()))
                 b.push_byte(' ')
