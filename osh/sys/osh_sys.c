@@ -3018,6 +3018,7 @@ int32_t osh_sys_posix_spawn_simple(
     const uint8_t *path, uint64_t path_len,
     const uint8_t *argv_nul, uint64_t argv_len,
     const uint8_t *envp_nul, uint64_t envp_len,
+    int32_t dup_stdin_fd,
     int32_t dup_stdout_fd,
     int32_t close_extra_fd,
     int32_t stdout_devnull,
@@ -3062,6 +3063,10 @@ int32_t osh_sys_posix_spawn_simple(
 
     if (close_extra_fd >= 0) {
         (void)posix_spawn_file_actions_addclose(&fa, close_extra_fd);
+    }
+    if (dup_stdin_fd >= 0 && dup_stdin_fd != 0) {
+        (void)posix_spawn_file_actions_adddup2(&fa, dup_stdin_fd, 0);
+        (void)posix_spawn_file_actions_addclose(&fa, dup_stdin_fd);
     }
     if (dup_stdout_fd >= 0) {
         if (dup_stdout_fd != 1) {

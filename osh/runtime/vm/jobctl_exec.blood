@@ -141,6 +141,80 @@ priv fn classify_simple_devnull_redirs(
     .Some((out_null, err_null))
 }
 
+priv fn pipe_parts_are_pure(parts: Vec<osh.hir.WordPart>) -> bool {
+    for p in parts {
+        match p {
+            .Literal(_) | .Quoted(_) => (),
+            .Param(pe) if pe.op is .Plain => (),
+            .DoubleQuoted(inner) => {
+                for ip in inner {
+                    match ip {
+                        .Literal(_) | .Quoted(_) => (),
+                        .Param(pe) if pe.op is .Plain => (),
+                        _ => return false,
+                    }
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn pipe_words_are_pure(u: osh.hir.HirUnit, words: Vec<osh.hir.WordId>) -> bool {
+    for wid in words {
+        if !pipe_parts_are_pure(u.words[wid.idx()].parts) { return false }
+    }
+    true
+}
+
+/// Zero-fork `posix_spawn` fast path for simple external pipeline stages.
+pub fn try_spawn_external_pipe_stage(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    prev_read: Option<i32>,
+    next_pipe: Option<osh.sys.PipeFds>,
+    mut st: osh.state.ShellState,
+) -> Option<i32> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if st.core.options.monitor || st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.options.restricted {
+        return .None
+    }
+    if st.core.traps.len() > 0u64 { return .None }
+    if (st.core.options.dialect is .Zsh) && st.session.zsh.hidden_private_env.len() > 0u64 { return .None }
+    let .Simple { words, assigns, redirs, .. } = u.stmts[sid.idx()] else { return .None }
+    if assigns.len() > 0u64 || words.len() == 0u64 || !pipe_words_are_pure(u, words) { return .None }
+    let (out_null, err_null) = classify_simple_devnull_redirs(u, redirs)?
+    let in_fd = match prev_read { .Some(pr) => pr, .None => -1 }
+    let out_fd = match next_pipe { .Some(np) => np.write_fd, .None => -1 }
+    let close_fd = match next_pipe { .Some(np) => np.read_fd, .None => -1 }
+    if out_fd >= 0 && out_null { return .None }
+    if in_fd >= 0 && in_fd < 3 { return .None }
+    if out_fd >= 0 && out_fd < 3 { return .None }
+    let argv: Vec<osh.core.ByteStr> = []
+    for wid in words {
+        if expand_word_to_fields(u, wid, mut st) is .Some(fs) {
+            for f in fs { argv.push(f.clone()) }
+        } else {
+            return .None
+        }
+    }
+    if argv.len() == 0u64 { return .None }
+    if lookup_enabled_builtin(argv[0].to_str_lossy(), st) is .Some(_) { return .None }
+    if st.core.functions.contains(argv[0]) { return .None }
+    if (st.core.options.dialect is .Zsh) && st.session.zsh.autoloads.contains(argv[0]) { return .None }
+    let path = resolve_exec_path(argv[0], st, false)?
+    let envp = st.core.scopes.exported_env_pairs()
+    append_exported_funcs_env(mut envp, st)
+    append_lazy_exported_funcs_env(mut envp, st)
+    let mask = compute_reset_sig_mask(st)
+    match try {
+        osh.sys.ShellExtOps.posix_spawn_simple(path.as_slice(), argv, envp, in_fd, out_fd, close_fd, out_null, err_null, mask)?
+    } {
+        .Ok(pid) => .Some(pid),
+        .Err(_) => .None,
+    }
+}
+
 priv fn try_posix_spawn_fg_ext(
     u: osh.hir.HirUnit,
     argv: Vec<osh.core.ByteStr>,
@@ -165,7 +239,7 @@ priv fn try_posix_spawn_fg_ext(
     append_lazy_exported_funcs_env(mut envp, st)
     let mask = compute_reset_sig_mask(st)
     let pid = match try {
-        osh.sys.ShellExtOps.posix_spawn_simple(path.as_slice(), argv, envp, -1, -1, out_null, err_null, mask)?
+        osh.sys.ShellExtOps.posix_spawn_simple(path.as_slice(), argv, envp, -1, -1, -1, out_null, err_null, mask)?
     } {
         .Ok(p) => p,
         .Err(_) => return .None,

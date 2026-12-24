@@ -7,11 +7,17 @@ priv struct ZSeq {
     negated: bool = false
     has_approx: bool = false
     approx_max: u64 = 0u64
+    min_bytes: u64 = 0u64
+    max_ascii: i64 = -1i64
+    max_utf8: i64 = -1i64
 }
 
 priv struct ZGroup {
     capture_id: Option<u64>
     branches: Vec<u64>
+    min_bytes: u64 = 0u64
+    max_ascii: i64 = -1i64
+    max_utf8: i64 = -1i64
 }
 
 priv enum ZQuant {
@@ -249,60 +255,135 @@ priv fn z_parse_quant(pat: [u8], q: [bool], pos: u64, end: u64) -> (ZQuant, u64)
     (.Once, pos)
 }
 
+priv fn z_slice_has_byte(s: [u8], start: u64, end: u64, target: u8) -> bool {
+    for i in start..end {
+        if s[i] == target { return true }
+    }
+    false
+}
+
+priv fn z_compute_group_bounds(prog: ZPatProg, branches: Vec<u64>) -> (u64, i64, i64) {
+    if branches.len() == 0u64 { return (0u64, 0i64, 0i64) }
+    let g_min = prog.seqs[branches[0]].min_bytes
+    let g_max_a = prog.seqs[branches[0]].max_ascii
+    let g_max_u = prog.seqs[branches[0]].max_utf8
+    for bi in 1u64..branches.len() {
+        let sq = prog.seqs[branches[bi]]
+        if sq.min_bytes < g_min { g_min = sq.min_bytes }
+        if g_max_a < 0i64 || sq.max_ascii < 0i64 { g_max_a = -1i64 }
+        else if sq.max_ascii > g_max_a { g_max_a = sq.max_ascii }
+        if g_max_u < 0i64 || sq.max_utf8 < 0i64 { g_max_u = -1i64 }
+        else if sq.max_utf8 > g_max_u { g_max_u = sq.max_utf8 }
+    }
+    (g_min, g_max_a, g_max_u)
+}
+
+priv fn z_compute_seq_bounds(prog: ZPatProg, atoms: Vec<ZAtom>, has_approx: bool) -> (u64, i64, i64) {
+    if has_approx { return (0u64, -1i64, -1i64) }
+    let tot_min: u64 = 0u64
+    let tot_max_a: i64 = 0i64
+    let tot_max_u: i64 = 0i64
+    for a in atoms {
+        let (amin, amaxa, amaxu): (u64, i64, i64) = match a.kind {
+            .Literal(_) => (1u64, 1i64, 1i64),
+            .Any | .Class(_) => (1u64, 1i64, 4i64),
+            .StartAnchor | .EndAnchor => (0u64, 0i64, 0i64),
+            .WildStar => (0u64, -1i64, -1i64),
+            .NumRange(_, _, _, _) => (1u64, -1i64, -1i64),
+            .Group(gid) => {
+                let g = prog.groups[gid]
+                (g.min_bytes, g.max_ascii, g.max_utf8)
+            },
+        }
+        let (qmin, qmaxa, qmaxu): (u64, i64, i64) = match a.quant {
+            .Once => (amin, amaxa, amaxu),
+            .Star => (0u64, -1i64, -1i64),
+            .Plus => (amin, -1i64, -1i64),
+            .Range(lo, hi) => {
+                let mn = amin * lo
+                if hi < 0i64 {
+                    (mn, -1i64, -1i64)
+                } else {
+                    let xa = if amaxa >= 0i64 { amaxa * hi } else { -1i64 }
+                    let xu = if amaxu >= 0i64 { amaxu * hi } else { -1i64 }
+                    (mn, xa, xu)
+                }
+            },
+        }
+        tot_min += qmin
+        if tot_max_a >= 0i64 && qmaxa >= 0i64 { tot_max_a += qmaxa } else { tot_max_a = -1i64 }
+        if tot_max_u >= 0i64 && qmaxu >= 0i64 { tot_max_u += qmaxu } else { tot_max_u = -1i64 }
+    }
+    (tot_min, tot_max_a, tot_max_u)
+}
+
 /// Compiles `pat[start..end]` into a `ZSeq` and returns its ID.
 priv fn z_compile_seq(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, end: u64) -> u64 {
-    let parts = z_split_pipes(pat, q, start, end)
-    if parts.len() > 1u64 {
-        let saved_cm = prog.case_mode
-        let saved_cap = prog.capturing
-        let saved_ha = prog.has_approx
-        let saved_am = prog.approx_max
-        let branch_ids: Vec<u64> = []
-        for (bs, be) in parts {
+    if z_slice_has_byte(pat, start, end, '|') {
+        let parts = z_split_pipes(pat, q, start, end)
+        if parts.len() > 1u64 {
+            let saved_cm = prog.case_mode
+            let saved_cap = prog.capturing
+            let saved_ha = prog.has_approx
+            let saved_am = prog.approx_max
+            let branch_ids: Vec<u64> = []
+            for (bs, be) in parts {
+                prog.case_mode = saved_cm
+                prog.capturing = saved_cap
+                prog.has_approx = saved_ha
+                prog.approx_max = saved_am
+                branch_ids.push(z_compile_seq(mut prog, pat, q, bs, be))
+            }
             prog.case_mode = saved_cm
             prog.capturing = saved_cap
             prog.has_approx = saved_ha
             prog.approx_max = saved_am
-            branch_ids.push(z_compile_seq(mut prog, pat, q, bs, be))
+            let (g_min, g_max_a, g_max_u) = z_compute_group_bounds(prog, branch_ids)
+            let gid = prog.groups.len()
+            prog.groups.push(ZGroup { capture_id: .None, branches: move branch_ids, min_bytes: g_min, max_ascii: g_max_a, max_utf8: g_max_u })
+            let sid = prog.seqs.len()
+            prog.seqs.push(ZSeq {
+                atoms: [ZAtom { kind: .Group(gid), quant: .Once, case_mode: saved_cm }],
+                excl_seqs: [],
+                min_bytes: g_min,
+                max_ascii: g_max_a,
+                max_utf8: g_max_u,
+            })
+            return sid
         }
-        prog.case_mode = saved_cm
-        prog.capturing = saved_cap
-        prog.has_approx = saved_ha
-        prog.approx_max = saved_am
-        let gid = prog.groups.len()
-        prog.groups.push(ZGroup { capture_id: .None, branches: move branch_ids })
-        let sid = prog.seqs.len()
-        prog.seqs.push(ZSeq {
-            atoms: [ZAtom { kind: .Group(gid), quant: .Once, case_mode: saved_cm }],
-            excl_seqs: [],
-        })
-        return sid
     }
-    let tildes = z_find_tildes(pat, q, start, end)
-    if tildes.len() > 0u64 {
-        let saved_ha = prog.has_approx
-        let saved_am = prog.approx_max
-        let lhs_id = z_compile_seq(mut prog, pat, q, start, tildes[0])
-        let lhs_cm = prog.case_mode
-        let excl_ids: Vec<u64> = []
-        let k: u64 = 0u64
-        while k < tildes.len() {
-            let e_start = tildes[k] + 1u64
-            let e_end = if k + 1u64 < tildes.len() { tildes[k + 1u64] } else { end }
-            prog.case_mode = lhs_cm
-            prog.has_approx = false
-            prog.approx_max = 0u64
-            excl_ids.push(z_compile_seq(mut prog, pat, q, e_start, e_end))
-            k += 1u64
+    if z_slice_has_byte(pat, start, end, '~') {
+        let tildes = z_find_tildes(pat, q, start, end)
+        if tildes.len() > 0u64 {
+            let saved_ha = prog.has_approx
+            let saved_am = prog.approx_max
+            let lhs_id = z_compile_seq(mut prog, pat, q, start, tildes[0])
+            let lhs_cm = prog.case_mode
+            let excl_ids: Vec<u64> = []
+            let k: u64 = 0u64
+            while k < tildes.len() {
+                let e_start = tildes[k] + 1u64
+                let e_end = if k + 1u64 < tildes.len() { tildes[k + 1u64] } else { end }
+                prog.case_mode = lhs_cm
+                prog.has_approx = false
+                prog.approx_max = 0u64
+                excl_ids.push(z_compile_seq(mut prog, pat, q, e_start, e_end))
+                k += 1u64
+            }
+            prog.has_approx = saved_ha
+            prog.approx_max = saved_am
+            prog.seqs[lhs_id].excl_seqs = move excl_ids
+            return lhs_id
         }
-        prog.has_approx = saved_ha
-        prog.approx_max = saved_am
-        prog.seqs[lhs_id].excl_seqs = move excl_ids
-        return lhs_id
     }
     if start < end && !z_is_q(q, start) && pat[start] == '^' {
         let sid = z_compile_seq(mut prog, pat, q, start + 1u64, end)
         prog.seqs[sid].negated = !prog.seqs[sid].negated
+        if prog.seqs[sid].negated {
+            prog.seqs[sid].min_bytes = 0u64
+            prog.seqs[sid].max_ascii = -1i64
+            prog.seqs[sid].max_utf8 = -1i64
+        }
         return sid
     }
     z_compile_atoms(mut prog, pat, q, start, end)
@@ -407,8 +488,9 @@ priv fn z_compile_atoms(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, en
                 prog.capturing = saved_cap
                 prog.has_approx = saved_ha
                 prog.approx_max = saved_am
+                let (g_min, g_max_a, g_max_u) = z_compute_group_bounds(prog, branch_ids)
                 let gid = prog.groups.len()
-                prog.groups.push(ZGroup { capture_id: cap_id, branches: move branch_ids })
+                prog.groups.push(ZGroup { capture_id: cap_id, branches: move branch_ids, min_bytes: g_min, max_ascii: g_max_a, max_utf8: g_max_u })
                 let (qt, ni) = z_parse_quant(pat, q, close_i + 1u64, end)
                 atoms.push(ZAtom { kind: .Group(gid), quant: qt, case_mode: prog.case_mode })
                 i = ni
@@ -419,8 +501,17 @@ priv fn z_compile_atoms(mut prog: ZPatProg, pat: [u8], q: [bool], start: u64, en
         atoms.push(ZAtom { kind: .Literal(b), quant: qt, case_mode: prog.case_mode })
         i = ni
     }
+    let (s_min, s_max_a, s_max_u) = z_compute_seq_bounds(prog, atoms, seq_ha)
     let sid = prog.seqs.len()
-    prog.seqs.push(ZSeq { atoms: move atoms, excl_seqs: [], has_approx: seq_ha, approx_max: seq_am })
+    prog.seqs.push(ZSeq {
+        atoms: move atoms,
+        excl_seqs: [],
+        has_approx: seq_ha,
+        approx_max: seq_am,
+        min_bytes: s_min,
+        max_ascii: s_max_a,
+        max_utf8: s_max_u,
+    })
     sid
 }
 
@@ -436,5 +527,6 @@ priv struct ZMatcher {
     errs_left: u64
     steps: u64
     max_steps: u64
+    is_ascii: bool = true
 }
 
