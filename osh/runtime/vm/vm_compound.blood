@@ -11,7 +11,26 @@ pub fn exec_def_func_op(
     let .FuncDef { name, body, body_src } = u.stmts[stmt.idx()] else {
         return (.None, false)
     }
-    let (fn_unit, fn_body) = compact_func_unit(u, body)
+    let lazy_opt: Option<osh.state.PendingLazyDef> =
+        if u.stmts[body.idx()] is .Empty
+            && parse_lazy_func_tag(body_src.as_slice()) is .Some((bid, didx))
+        {
+            let bu = bid.to_u64()
+            let du = didx.to_u64()
+            if bu < st.session.bc_cache.lazy_dirs.len() && du < st.session.bc_cache.lazy_dirs[bu].len() {
+                .Some(st.session.bc_cache.lazy_dirs[bu][du])
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    let is_lazy = lazy_opt is .Some(_)
+    let (fn_unit, fn_body) = if is_lazy {
+        (osh.hir.HirUnit.new(), osh.hir.StmtId.new(0u32))
+    } else {
+        compact_func_unit(u, body)
+    }
     let eff_names = expand_zsh_func_names(name, mut st)
     let cur_src: Option<osh.core.ByteStr> = if st.core.options.dialect is .Zsh {
         let enc_src: Option<osh.core.ByteStr> = if st.core.func_stack.len() > 0u64 {
@@ -31,10 +50,24 @@ pub fn exec_def_func_op(
     } else {
         .None
     }
-    let is_ml = u.is_func_multiline(stmt)
-    let open_line = u.func_body_open_line(stmt)
+    let is_ml = match lazy_opt {
+        .Some(ld) => ld.is_multiline_brace,
+        .None => u.is_func_multiline(stmt),
+    }
+    let open_line = match lazy_opt {
+        .Some(ld) => ld.open_line,
+        .None => u.func_body_open_line(stmt),
+    }
     let zsh_pre_def_dbg = (st.core.options.dialect is .Zsh) && debug_sublist_depth == 0u32 && !st.core.in_debug_trap && st.session.zsh.get_opt("debugbeforecmd")
     let zsh_post_def_dbg = (st.core.options.dialect is .Zsh) && debug_sublist_depth == 0u32 && !st.core.in_debug_trap && !st.session.zsh.get_opt("debugbeforecmd")
+    let eff_body_src = if is_lazy && (zsh_pre_def_dbg || zsh_post_def_dbg) {
+        match lazy_opt {
+            .Some(ld) => read_pending_lazy_src(st, ld) ?? osh.core.ByteStr.empty(),
+            .None => body_src.clone(),
+        }
+    } else {
+        body_src.clone()
+    }
     let defined_any = false
     for eff_name in eff_names {
         if zsh_pre_def_dbg
@@ -42,10 +75,10 @@ pub fn exec_def_func_op(
             && st.core.traps.get_view(1001) is .Some(h) && !h.is_empty()
         {
             let fl = first_stmt_line_pub(u, body)
-            if fl > 0u32 { st.core.cur_line = if u.is_func_multiline(stmt) && fl > 1u32 { fl - 1u32 } else { fl } }
+            if fl > 0u32 { st.core.cur_line = if is_ml && fl > 1u32 { fl - 1u32 } else { fl } }
             let cmd = eff_name.clone()
             cmd.push_str(" () ")
-            cmd.push_other(body_src)
+            cmd.push_other(eff_body_src)
             st.core.cur_command = move cmd
             match run_zsh_debug_trap(mut st) {
                 .Cf(dcf) => {
@@ -90,18 +123,46 @@ pub fn exec_def_func_op(
             prev_traced = pfe.traced
             prev_trace_local = pfe.trace_local
         }
-        st.define_func(eff_name.clone(), fn_unit.clone(), fn_body, body_src.clone())
-        if prev_traced || (cur_src is .Some(_)) || is_ml || open_line > 0u32 {
-            if st.core.functions.remove(eff_name.clone()) is .Some(nfe) {
-                let nfe_loc = nfe
-                if prev_traced {
-                    nfe_loc.traced = true
-                    nfe_loc.trace_local = prev_trace_local
+        if lazy_opt is .Some(ld) {
+            let fid = st.alloc_func_id()
+            st.bump_func_epoch()
+            st.session.bc_cache.has_lazy_funcs = true
+            st.core.functions.insert(eff_name.clone(), osh.state.FuncEntry {
+                name: eff_name.clone(),
+                unit: osh.hir.HirUnit.new(),
+                body: osh.hir.StmtId.new(0u32),
+                body_src: osh.core.ByteStr.empty(),
+                exported: false,
+                traced: prev_traced,
+                trace_local: prev_trace_local,
+                source_file: match cur_src { .Some(sf) => sf.clone(), .None => osh.core.ByteStr.empty() },
+                is_multiline_brace: ld.is_multiline_brace,
+                body_open_line: ld.open_line,
+                func_id: fid,
+                cached_bc: .None,
+                lazy_ref: .Some(osh.state.LazyFuncRef {
+                    blob_id: ld.blob_id,
+                    src_off: ld.src_off,
+                    src_len: ld.src_len,
+                    blob_off: ld.blob_off,
+                    blob_len: ld.blob_len,
+                    slab_checksum: ld.slab_checksum,
+                }),
+            })
+        } else {
+            st.define_func(eff_name.clone(), fn_unit.clone(), fn_body, body_src.clone())
+            if prev_traced || (cur_src is .Some(_)) || is_ml || open_line > 0u32 {
+                if st.core.functions.remove(eff_name.clone()) is .Some(nfe) {
+                    let nfe_loc = nfe
+                    if prev_traced {
+                        nfe_loc.traced = true
+                        nfe_loc.trace_local = prev_trace_local
+                    }
+                    if cur_src is .Some(sf) { nfe_loc.source_file = sf.clone() }
+                    if is_ml { nfe_loc.is_multiline_brace = true }
+                    if open_line > 0u32 { nfe_loc.body_open_line = open_line }
+                    st.core.functions.insert(eff_name.clone(), move nfe_loc)
                 }
-                if cur_src is .Some(sf) { nfe_loc.source_file = sf.clone() }
-                if is_ml { nfe_loc.is_multiline_brace = true }
-                if open_line > 0u32 { nfe_loc.body_open_line = open_line }
-                st.core.functions.insert(eff_name.clone(), move nfe_loc)
             }
         }
         if !is_anon_def {
@@ -109,10 +170,10 @@ pub fn exec_def_func_op(
         }
         if zsh_post_def_dbg {
             let fl = first_stmt_line_pub(u, body)
-            if fl > 0u32 { st.core.cur_line = if u.is_func_multiline(stmt) && fl > 1u32 { fl - 1u32 } else { fl } }
+            if fl > 0u32 { st.core.cur_line = if is_ml && fl > 1u32 { fl - 1u32 } else { fl } }
             let cmd = eff_name.clone()
             cmd.push_str(" () ")
-            cmd.push_other(body_src)
+            cmd.push_other(eff_body_src)
             st.core.cur_command = move cmd
             if run_zsh_post_debug(mut st) is .Some(dcf) {
                 restore_all_frames(mut redir_frames, mut st)

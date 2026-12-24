@@ -1,0 +1,193 @@
+namespace osh.jit
+
+priv fn ac_bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv fn ac_slot_idx(plan: OsrPlan, name: str) -> u64 {
+    for i in 0..plan.var_names.len() {
+        if plan.var_names[i].eq_str(name) { return i }
+    }
+    assert false
+    0u64
+}
+
+priv fn ac_arith_cmd(mut u: osh.hir.HirUnit, expr: osh.hir.ArithId) -> osh.hir.StmtId {
+    u.push_stmt(.ArithCmd { expr, redirs: [], line: 1u32 })
+}
+
+priv fn ac_lit_word(mut u: osh.hir.HirUnit, s: str) -> osh.hir.WordId {
+    u.push_word(osh.hir.WordExpr.literal(ac_bs(s)))
+}
+
+priv fn ac_param_word(mut u: osh.hir.HirUnit, name: str) -> osh.hir.WordId {
+    let parts: Vec<osh.hir.WordPart> = [
+        .Param(osh.hir.ParamExpand { name: ac_bs(name), op: .Plain, arg: .None }),
+    ]
+    u.push_word(osh.hir.WordExpr { parts })
+}
+
+test "OSR lowers ArithCmd loop with PostInc and bitwise xor shift" {
+    // while (( i < 200000 )); do (( s += (i * 3) ^ (i >> 1) )); (( i++ )); done
+    let u = osh.hir.HirUnit.new()
+    let vi = u.push_arith(.Var(ac_bs("i")))
+    let lim = u.push_arith(.Num(200_000i64))
+    let cond_a = u.push_arith(.Binary { op: .Lt, lhs: vi, rhs: lim })
+    let cond = ac_arith_cmd(mut u, cond_a)
+
+    let vi2 = u.push_arith(.Var(ac_bs("i")))
+    let three = u.push_arith(.Num(3i64))
+    let mul = u.push_arith(.Binary { op: .Mul, lhs: vi2, rhs: three })
+    let vi3 = u.push_arith(.Var(ac_bs("i")))
+    let one = u.push_arith(.Num(1i64))
+    let shr = u.push_arith(.Binary { op: .Shr, lhs: vi3, rhs: one })
+    let xored = u.push_arith(.Binary { op: .BitXor, lhs: mul, rhs: shr })
+    let add_s = u.push_arith(.Assign { name: ac_bs("s"), op: .Some(.Add), rhs: xored })
+    let s1 = ac_arith_cmd(mut u, add_s)
+
+    let inc_i = u.push_arith(.PostInc { name: ac_bs("i"), inc: true })
+    let s2 = ac_arith_cmd(mut u, inc_i)
+    let body = u.push_stmt(.List { items: [
+        osh.hir.ListItem { stmt: s1, background: false },
+        osh.hir.ListItem { stmt: s2, background: false },
+    ] })
+    let wsid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    u.root = wsid
+
+    let .Some(plan) = analyze_while_loop(u, wsid) else { assert false; return }
+    let init: Vec<i64> = []
+    for _ in 0..plan.var_names.len() { init.push(0i64) }
+    let mir_res = run_mir_ref(plan.mir, init, 10_000_000u64)
+    assert mir_res.exit is .Ok
+    assert mir_res.slots[ac_slot_idx(plan, "i")] == 200_000i64
+    assert mir_res.slots[ac_slot_idx(plan, "s")] == 61_320_287_008i64
+
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        let code = compile_x64(plan.mir)
+        let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+        defer arena.release_all()
+        let addr = arena.publish(code.view_of())?
+        let slots: Vec<i64> = []
+        for _ in 0..plan.var_names.len() { slots.push(0i64) }
+        let dirty: u64 = 0u64
+        let rc = JitRuntime.invoke_i64(addr, mut slots.slice_mut(0, slots.len()), mut dirty, 0u64)
+        assert rc is .Ok
+        assert slots[ac_slot_idx(plan, "i")] == 200_000i64
+        assert slots[ac_slot_idx(plan, "s")] == 61_320_287_008i64
+    }
+}
+
+test "OSR inlines add3 ArithCmd function inside ArithCmd loop" {
+    // add3() { (( r = $1 + $2 + $3 )); }
+    // while (( i < 50000 )); do add3 $i 7 13; (( s += r )); (( i++ )); done
+    let fu = osh.hir.HirUnit.new()
+    let a1 = fu.push_arith(.Var(ac_bs("1")))
+    let a2 = fu.push_arith(.Var(ac_bs("2")))
+    let a3 = fu.push_arith(.Var(ac_bs("3")))
+    let p12 = fu.push_arith(.Binary { op: .Add, lhs: a1, rhs: a2 })
+    let p123 = fu.push_arith(.Binary { op: .Add, lhs: p12, rhs: a3 })
+    let r_ass = fu.push_arith(.Assign { name: ac_bs("r"), op: .None, rhs: p123 })
+    let fbody = ac_arith_cmd(mut fu, r_ass)
+    fu.root = fbody
+    let funcs: Vec<InlineFuncDef> = [InlineFuncDef { name: ac_bs("add3"), unit: move fu, body: fbody }]
+
+    let u = osh.hir.HirUnit.new()
+    let vi = u.push_arith(.Var(ac_bs("i")))
+    let lim = u.push_arith(.Num(50_000i64))
+    let cond = ac_arith_cmd(mut u, u.push_arith(.Binary { op: .Lt, lhs: vi, rhs: lim }))
+    let call_s = u.push_stmt(.Simple {
+        assigns: [],
+        words: [ac_lit_word(mut u, "add3"), ac_param_word(mut u, "i"), ac_lit_word(mut u, "7"), ac_lit_word(mut u, "13")],
+        redirs: [],
+        line: 1u32,
+    })
+    let add_s = ac_arith_cmd(mut u, u.push_arith(.Assign { name: ac_bs("s"), op: .Some(.Add), rhs: u.push_arith(.Var(ac_bs("r"))) }))
+    let inc_i = ac_arith_cmd(mut u, u.push_arith(.PostInc { name: ac_bs("i"), inc: true }))
+    let body = u.push_stmt(.List { items: [
+        osh.hir.ListItem { stmt: call_s, background: false },
+        osh.hir.ListItem { stmt: add_s, background: false },
+        osh.hir.ListItem { stmt: inc_i, background: false },
+    ] })
+    let wsid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    u.root = wsid
+
+    let .Some(names) = collect_while_callee_names(u, wsid) else { assert false; return }
+    assert names.len() == 1u64 && names[0].eq_str("add3")
+
+    let .Some(plan) = analyze_while_loop_with_funcs(u, wsid, funcs) else { assert false; return }
+    assert plan.inlined_funcs.len() == 1u64
+    let init: Vec<i64> = []
+    for _ in 0..plan.var_names.len() { init.push(0i64) }
+    let mir_res = run_mir_ref(plan.mir, init, 5_000_000u64)
+    assert mir_res.exit is .Ok
+    assert mir_res.slots[ac_slot_idx(plan, "i")] == 50_000i64
+    assert mir_res.slots[ac_slot_idx(plan, "s")] == 1_250_975_000i64
+
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        let code = compile_x64(plan.mir)
+        let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+        defer arena.release_all()
+        let addr = arena.publish(code.view_of())?
+        let slots: Vec<i64> = []
+        for _ in 0..plan.var_names.len() { slots.push(0i64) }
+        let dirty: u64 = 0u64
+        let rc = JitRuntime.invoke_i64(addr, mut slots.slice_mut(0, slots.len()), mut dirty, 0u64)
+        assert rc is .Ok
+        assert slots[ac_slot_idx(plan, "i")] == 50_000i64
+        assert slots[ac_slot_idx(plan, "s")] == 1_250_975_000i64
+    }
+}
+
+test "OSR PreInc and PostInc preserve exact return values and writebacks" {
+    // while (( i < 5 )); do (( a += ++j )); (( b += k++ )); (( c += --m )); (( d += n-- )); (( i++ )); done
+    let u = osh.hir.HirUnit.new()
+    let cond = ac_arith_cmd(mut u, u.push_arith(.Binary { op: .Lt, lhs: u.push_arith(.Var(ac_bs("i"))), rhs: u.push_arith(.Num(5i64)) }))
+    let s1 = ac_arith_cmd(mut u, u.push_arith(.Assign { name: ac_bs("a"), op: .Some(.Add), rhs: u.push_arith(.PreInc { name: ac_bs("j"), inc: true }) }))
+    let s2 = ac_arith_cmd(mut u, u.push_arith(.Assign { name: ac_bs("b"), op: .Some(.Add), rhs: u.push_arith(.PostInc { name: ac_bs("k"), inc: true }) }))
+    let s3 = ac_arith_cmd(mut u, u.push_arith(.Assign { name: ac_bs("c"), op: .Some(.Add), rhs: u.push_arith(.PreInc { name: ac_bs("m"), inc: false }) }))
+    let s4 = ac_arith_cmd(mut u, u.push_arith(.Assign { name: ac_bs("d"), op: .Some(.Add), rhs: u.push_arith(.PostInc { name: ac_bs("n"), inc: false }) }))
+    let s5 = ac_arith_cmd(mut u, u.push_arith(.PostInc { name: ac_bs("i"), inc: true }))
+    let body = u.push_stmt(.List { items: [
+        osh.hir.ListItem { stmt: s1, background: false },
+        osh.hir.ListItem { stmt: s2, background: false },
+        osh.hir.ListItem { stmt: s3, background: false },
+        osh.hir.ListItem { stmt: s4, background: false },
+        osh.hir.ListItem { stmt: s5, background: false },
+    ] })
+    let wsid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    u.root = wsid
+
+    let .Some(plan) = analyze_while_loop(u, wsid) else { assert false; return }
+    let init: Vec<i64> = []
+    for _ in 0..plan.var_names.len() { init.push(0i64) }
+    let res = run_mir_ref(plan.mir, init, 10_000u64)
+    assert res.exit is .Ok
+    assert res.slots[ac_slot_idx(plan, "j")] == 5i64
+    assert res.slots[ac_slot_idx(plan, "a")] == 15i64
+    assert res.slots[ac_slot_idx(plan, "k")] == 5i64
+    assert res.slots[ac_slot_idx(plan, "b")] == 10i64
+    assert res.slots[ac_slot_idx(plan, "m")] == -5i64
+    assert res.slots[ac_slot_idx(plan, "c")] == -15i64
+    assert res.slots[ac_slot_idx(plan, "n")] == -5i64
+    assert res.slots[ac_slot_idx(plan, "d")] == -10i64
+}
+
+test "OSR ArithCmd deopts on division by zero" {
+    let u = osh.hir.HirUnit.new()
+    let cond = ac_arith_cmd(mut u, u.push_arith(.Binary { op: .Lt, lhs: u.push_arith(.Var(ac_bs("i"))), rhs: u.push_arith(.Num(5i64)) }))
+    let div_a = u.push_arith(.Binary { op: .Div, lhs: u.push_arith(.Num(10i64)), rhs: u.push_arith(.Var(ac_bs("z"))) })
+    let body = u.push_stmt(.List { items: [
+        osh.hir.ListItem { stmt: ac_arith_cmd(mut u, div_a), background: false },
+        osh.hir.ListItem { stmt: ac_arith_cmd(mut u, u.push_arith(.PostInc { name: ac_bs("i"), inc: true })), background: false },
+    ] })
+    let wsid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    u.root = wsid
+
+    let .Some(plan) = analyze_while_loop(u, wsid) else { assert false; return }
+    let init: Vec<i64> = []
+    for _ in 0..plan.var_names.len() { init.push(0i64) }
+    let mir_res = run_mir_ref(plan.mir, init, 100u64)
+    assert mir_res.exit is .DeoptDivZero
+}

@@ -1,0 +1,635 @@
+namespace osh.vm
+
+pub const OBC1_MAGIC: u32 = 0x3143424Fu32
+pub const OBC1_VERSION: u32 = 1u32
+pub const OBC1_HEADER_LEN: u64 = 88u64
+pub const OBC1_FUNC_ENTRY_LEN: u64 = 32u64
+pub const OBC1_OPT_NONE_U32: u32 = 0xFFFF_FFFFu32
+
+/// Overflow-free 64-bit mixing step over `bs` seeded with `seed`.
+pub fn obc_fnv1a64_update(seed: u64, bs: [u8]) -> u64 {
+    let h = std.hash.fnv1a(bs)
+    let x = seed ^ h
+    x ^ (x >> 33u64) ^ (h << 13u64)
+}
+
+pub fn obc_fnv1a64(bs: [u8]) -> u64 {
+    std.hash.fnv1a(bs)
+}
+
+/// Overflow-free 32-bit digest over `a` followed by `b` for lazy per-function slab checks.
+pub fn obc_fnv1a32_pair(a: [u8], b: [u8]) -> u32 {
+    let ha = std.hash.fnv1a(a)
+    let hb = std.hash.fnv1a(b)
+    ((ha ^ (hb >> 17u64) ^ (hb << 11u64)) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Flat little-endian binary writer for `OBC1` slabs.
+pub struct BcWriter {
+    pub buf: std.bytes.Bytes
+}
+
+pub fn BcWriter.new(cap: u64) -> BcWriter {
+    BcWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn BcWriter.u8(mut w: BcWriter, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn BcWriter.bool(mut w: BcWriter, v: bool) {
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn BcWriter.u16_le(mut w: BcWriter, v: u16) {
+    w.buf.push_byte((v & 0xFFu16).to_u8())
+    w.buf.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+pub fn BcWriter.u32_le(mut w: BcWriter, v: u32) {
+    w.buf.push_byte((v & 0xFFu32).to_u8())
+    w.buf.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    w.buf.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    w.buf.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn BcWriter.u64_le(mut w: BcWriter, v: u64) {
+    w.u32_le((v & 0xFFFF_FFFFu64).to_u32())
+    w.u32_le(((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+pub fn BcWriter.i64_le(mut w: BcWriter, v: i64) {
+    w.u64_le(v.to_u64())
+}
+
+pub fn BcWriter.i32_le(mut w: BcWriter, v: i32) {
+    w.u32_le(v.to_u32())
+}
+
+pub fn BcWriter.raw(mut w: BcWriter, xs: [u8]) {
+    w.buf.push_bytes(xs)
+}
+
+pub fn BcWriter.bytes(mut w: BcWriter, bs: osh.core.ByteStr) {
+    let s = bs.as_slice()
+    w.u32_le(s.len.to_u32())
+    w.buf.push_bytes(s)
+}
+
+pub fn BcWriter.opt_bytes(mut w: BcWriter, opt: Option<osh.core.ByteStr>) {
+    match opt {
+        .None => w.u32_le(OBC1_OPT_NONE_U32),
+        .Some(bs) => w.bytes(bs),
+    }
+}
+
+pub fn BcWriter.opt_u32(mut w: BcWriter, opt: Option<u32>) {
+    match opt {
+        .None => w.u32_le(OBC1_OPT_NONE_U32),
+        .Some(v) => w.u32_le(v),
+    }
+}
+
+pub fn BcWriter.u32_vec(mut w: BcWriter, xs: Vec<u32>) {
+    w.u32_le(xs.len().to_u32())
+    for x in xs { w.u32_le(x) }
+}
+
+priv fn write_op_record(mut w: BcWriter, op: osh.state.Op) {
+    let tag: u8 = 0u8
+    let flags: u8 = 0u8
+    let a: u32 = 0u32
+    let b: u32 = 0u32
+    match op {
+        .Nop => { tag = 0u8 },
+        .ExecStmt { stmt } => { tag = 1u8; a = stmt.idx().to_u32() },
+        .Jump { target } => { tag = 2u8; a = target },
+        .JumpIfZero { target } => { tag = 3u8; a = target },
+        .JumpIfNonZero { target } => { tag = 4u8; a = target },
+        .SetStatus { code } => { tag = 5u8; flags = code },
+        .NegateStatus => { tag = 6u8 },
+        .PushErrexitSuppress => { tag = 7u8 },
+        .PopErrexitSuppress => { tag = 8u8 },
+        .CheckErrexit => { tag = 9u8 },
+        .PushRedirFrame { stmt } => { tag = 10u8; a = stmt.idx().to_u32() },
+        .PopRedirFrame => { tag = 11u8 },
+        .SpawnBg { stmt } => { tag = 12u8; a = stmt.idx().to_u32() },
+        .DefFunc { stmt } => { tag = 13u8; a = stmt.idx().to_u32() },
+        .ExecPipeline { stmt } => { tag = 14u8; a = stmt.idx().to_u32() },
+        .ExecSubshell { stmt } => { tag = 15u8; a = stmt.idx().to_u32() },
+        .ExecCoproc { stmt } => { tag = 16u8; a = stmt.idx().to_u32() },
+        .PushLoop { break_pc, cont_pc, is_for } => {
+            tag = 17u8; flags = if is_for { 1u8 } else { 0u8 }; a = break_pc; b = cont_pc
+        },
+        .PopLoop => { tag = 18u8 },
+        .SaveLoopBodyStatus => { tag = 19u8 },
+        .RestoreLoopBodyStatus => { tag = 20u8 },
+        .OsrWhileHeader { stmt, after_pc } => { tag = 21u8; a = stmt.idx().to_u32(); b = after_pc },
+        .ForInit { stmt } => { tag = 22u8; a = stmt.idx().to_u32() },
+        .ForNext { stmt, done_pc } => { tag = 23u8; a = stmt.idx().to_u32(); b = done_pc },
+        .CaseMatch { stmt } => { tag = 24u8; a = stmt.idx().to_u32() },
+        .ExecArithCmd { stmt } => { tag = 25u8; a = stmt.idx().to_u32() },
+        .ExecCondCmd { stmt } => { tag = 26u8; a = stmt.idx().to_u32() },
+        .ArithForInit { stmt } => { tag = 27u8; a = stmt.idx().to_u32() },
+        .ArithForCond { stmt, done_pc } => { tag = 28u8; a = stmt.idx().to_u32(); b = done_pc },
+        .ArithForStep { stmt } => { tag = 29u8; a = stmt.idx().to_u32() },
+        .SelectInit { stmt } => { tag = 30u8; a = stmt.idx().to_u32() },
+        .SelectNext { stmt, done_pc } => { tag = 31u8; a = stmt.idx().to_u32(); b = done_pc },
+        .PushTryAlways { always_pc } => { tag = 32u8; a = always_pc },
+        .EnterAlways => { tag = 33u8 },
+        .ExitAlways => { tag = 34u8 },
+        .PushDebugSublist { stmt } => { tag = 35u8; a = stmt.idx().to_u32() },
+        .PopDebugSublist => { tag = 36u8 },
+        .PushParseState { kind } => { tag = 37u8; flags = kind },
+        .PopParseState => { tag = 38u8 },
+        .Halt => { tag = 39u8 },
+    }
+    w.u8(tag)
+    w.u8(flags)
+    w.u16_le(0u16)
+    w.u32_le(a)
+    w.u32_le(b)
+}
+
+priv fn write_arith_bin_op(mut w: BcWriter, op: osh.hir.ArithBinOp) {
+    let t: u8 = match op {
+        .Add => 0u8, .Sub => 1u8, .Mul => 2u8, .Div => 3u8, .Mod => 4u8,
+        .Shl => 5u8, .Shr => 6u8, .Lt => 7u8, .Le => 8u8, .Gt => 9u8,
+        .Ge => 10u8, .Eq => 11u8, .Ne => 12u8, .BitAnd => 13u8, .BitXor => 14u8,
+        .BitOr => 15u8, .LogAnd => 16u8, .LogOr => 17u8, .Comma => 18u8, .Pow => 19u8,
+    }
+    w.u8(t)
+}
+
+priv fn write_param_op(mut w: BcWriter, op: osh.hir.ParamOp) {
+    match op {
+        .Plain => { w.u8(0u8); w.u8(0u8) },
+        .Length => { w.u8(1u8); w.u8(0u8) },
+        .UseDefault { colon } => { w.u8(2u8); w.bool(colon) },
+        .AssignDefault { colon } => { w.u8(3u8); w.bool(colon) },
+        .ErrorIfUnset { colon } => { w.u8(4u8); w.bool(colon) },
+        .UseAlt { colon } => { w.u8(5u8); w.bool(colon) },
+        .TrimPrefix { longest } => { w.u8(6u8); w.bool(longest) },
+        .TrimSuffix { longest } => { w.u8(7u8); w.bool(longest) },
+        .Substr => { w.u8(8u8); w.u8(0u8) },
+        .Replace { all, anchor } => { w.u8(9u8); w.u8((if all { 1u8 } else { 0u8 }) | (anchor << 1u8)) },
+        .CaseMod { upper, all } => { w.u8(10u8); w.u8((if upper { 1u8 } else { 0u8 }) | (if all { 2u8 } else { 0u8 })) },
+        .CaseToggle { all } => { w.u8(11u8); w.bool(all) },
+        .ArrayKeys => { w.u8(12u8); w.u8(0u8) },
+        .Indirect => { w.u8(13u8); w.u8(0u8) },
+        .BadSubst => { w.u8(14u8); w.u8(0u8) },
+        .Transform { op: top } => { w.u8(15u8); w.u8(top) },
+        .PrefixNames { star } => { w.u8(16u8); w.bool(star) },
+    }
+}
+
+priv fn write_word_part(mut w: BcWriter, p: osh.hir.WordPart) {
+    match p {
+        .Literal(b) => { w.u8(0u8); w.bytes(b) },
+        .Quoted(b) => { w.u8(1u8); w.bytes(b) },
+        .DoubleQuoted(parts) => {
+            w.u8(2u8)
+            w.u32_le(parts.len().to_u32())
+            for ip in parts { write_word_part(mut w, ip) }
+        },
+        .Tilde(b) => { w.u8(3u8); w.bytes(b) },
+        .Param(pe) => {
+            w.u8(4u8)
+            w.bytes(pe.name)
+            write_param_op(mut w, pe.op)
+            w.opt_u32(match pe.arg { .Some(id) => .Some(id.idx().to_u32()), .None => .None })
+            w.opt_u32(match pe.subscript { .Some(id) => .Some(id.idx().to_u32()), .None => .None })
+            w.opt_u32(match pe.extra_arg { .Some(id) => .Some(id.idx().to_u32()), .None => .None })
+            let fl: u8 = (if pe.braced { 1u8 } else { 0u8 }) | (if pe.indirect { 2u8 } else { 0u8 })
+            w.u8(fl)
+        },
+        .CmdSubst(b) => { w.u8(5u8); w.bytes(b) },
+        .NoForkCmdSubst(b) => { w.u8(6u8); w.bytes(b) },
+        .Arith(aid) => { w.u8(7u8); w.u32_le(aid.idx().to_u32()) },
+        .ProcSubst { is_write, cmd } => { w.u8(8u8); w.bool(is_write); w.bytes(cmd) },
+        .UnclosedCmdSubst { cmd, line } => { w.u8(9u8); w.bytes(cmd); w.u32_le(line) },
+    }
+}
+
+priv fn write_redir_ids(mut w: BcWriter, rs: Vec<osh.hir.RedirId>) {
+    w.u32_le(rs.len().to_u32())
+    for r in rs { w.u32_le(r.idx().to_u32()) }
+}
+
+priv fn write_word_ids(mut w: BcWriter, ws: Vec<osh.hir.WordId>) {
+    w.u32_le(ws.len().to_u32())
+    for x in ws { w.u32_le(x.idx().to_u32()) }
+}
+
+priv fn write_opt_word_ids(mut w: BcWriter, opt: Option<Vec<osh.hir.WordId>>) {
+    match opt {
+        .None => w.u32_le(OBC1_OPT_NONE_U32),
+        .Some(ws) => write_word_ids(mut w, ws),
+    }
+}
+
+priv fn write_stmt(mut w: BcWriter, s: osh.hir.Stmt) {
+    match s {
+        .Empty => w.u8(0u8),
+        .Simple { assigns, words, redirs, line } => {
+            w.u8(1u8)
+            w.u32_le(assigns.len().to_u32())
+            for a in assigns {
+                w.bytes(a.name)
+                w.u32_le(a.value.idx().to_u32())
+                w.bool(a.is_append)
+                w.opt_u32(match a.subscript { .Some(id) => .Some(id.idx().to_u32()), .None => .None })
+                write_opt_word_ids(mut w, a.array_items)
+            }
+            write_word_ids(mut w, words)
+            write_redir_ids(mut w, redirs)
+            w.u32_le(line)
+        },
+        .Pipeline { stages, negated } => {
+            w.u8(2u8)
+            w.u32_le(stages.len().to_u32())
+            for st in stages { w.u32_le(st.idx().to_u32()) }
+            w.bool(negated)
+        },
+        .AndOr { lhs, rhs, is_and } => {
+            w.u8(3u8); w.u32_le(lhs.idx().to_u32()); w.u32_le(rhs.idx().to_u32()); w.bool(is_and)
+        },
+        .List { items } => {
+            w.u8(4u8)
+            w.u32_le(items.len().to_u32())
+            for it in items { w.u32_le(it.stmt.idx().to_u32()); w.bool(it.background) }
+        },
+        .Subshell { body, redirs, end_line } => {
+            w.u8(5u8); w.u32_le(body.idx().to_u32()); write_redir_ids(mut w, redirs); w.u32_le(end_line)
+        },
+        .BraceGroup { body, redirs } => {
+            w.u8(6u8); w.u32_le(body.idx().to_u32()); write_redir_ids(mut w, redirs)
+        },
+        .If { branches, else_body, redirs } => {
+            w.u8(7u8)
+            w.u32_le(branches.len().to_u32())
+            for br in branches { w.u32_le(br.cond.idx().to_u32()); w.u32_le(br.body.idx().to_u32()) }
+            w.opt_u32(match else_body { .Some(id) => .Some(id.idx().to_u32()), .None => .None })
+            write_redir_ids(mut w, redirs)
+        },
+        .While { cond, body, is_until, redirs } => {
+            w.u8(8u8); w.u32_le(cond.idx().to_u32()); w.u32_le(body.idx().to_u32())
+            w.bool(is_until); write_redir_ids(mut w, redirs)
+        },
+        .For { var, words, body, redirs } => {
+            w.u8(9u8); w.bytes(var); write_opt_word_ids(mut w, words)
+            w.u32_le(body.idx().to_u32()); write_redir_ids(mut w, redirs)
+        },
+        .Case { subject, arms, redirs, line } => {
+            w.u8(10u8); w.u32_le(subject.idx().to_u32())
+            w.u32_le(arms.len().to_u32())
+            for a in arms { w.u32_le(a.idx().to_u32()) }
+            write_redir_ids(mut w, redirs); w.u32_le(line)
+        },
+        .FuncDef { name, body, body_src } => {
+            w.u8(11u8); w.bytes(name); w.u32_le(body.idx().to_u32()); w.bytes(body_src)
+        },
+        .ArithCmd { expr, redirs, line } => {
+            w.u8(12u8); w.u32_le(expr.idx().to_u32()); write_redir_ids(mut w, redirs); w.u32_le(line)
+        },
+        .CondCmd { expr, redirs, line } => {
+            w.u8(13u8); w.u32_le(expr.idx().to_u32()); write_redir_ids(mut w, redirs); w.u32_le(line)
+        },
+        .ArithFor { init, cond, step, body, redirs, raw_step, raw_init, raw_cond, line } => {
+            w.u8(14u8)
+            w.opt_u32(match init { .Some(id) => .Some(id.idx().to_u32()), .None => .None })
+            w.opt_u32(match cond { .Some(id) => .Some(id.idx().to_u32()), .None => .None })
+            w.opt_u32(match step { .Some(id) => .Some(id.idx().to_u32()), .None => .None })
+            w.u32_le(body.idx().to_u32())
+            write_redir_ids(mut w, redirs)
+            w.bytes(raw_step); w.bytes(raw_init); w.bytes(raw_cond); w.u32_le(line)
+        },
+        .Select { var, words, body, redirs } => {
+            w.u8(15u8); w.bytes(var); write_opt_word_ids(mut w, words)
+            w.u32_le(body.idx().to_u32()); write_redir_ids(mut w, redirs)
+        },
+        .Coproc { name, body, redirs } => {
+            w.u8(16u8); w.bytes(name); w.u32_le(body.idx().to_u32()); write_redir_ids(mut w, redirs)
+        },
+    }
+}
+
+/// Encodes `(unit, chunk)` into a self-contained flat little-endian `OBC1` slab.
+pub fn encode_unit_and_chunk(u: osh.hir.HirUnit, chunk: osh.state.BytecodeChunk) -> std.bytes.Bytes {
+    let w = BcWriter.new(256u64 + chunk.ops.len() * 12u64)
+    w.u32_le(chunk.ops.len().to_u32())
+    for op in chunk.ops { write_op_record(mut w, op) }
+
+    w.u32_le(u.root.idx().to_u32())
+    let ufl: u8 = (if u.uses_bash_command { 1u8 } else { 0u8 })
+        | (if u.is_zsh { 2u8 } else { 0u8 })
+        | (if u.rc_quotes { 4u8 } else { 0u8 })
+        | (if u.zsh_posix_ident { 8u8 } else { 0u8 })
+    w.u8(ufl)
+    w.u32_vec(u.multiline_funcs)
+    w.u32_vec(u.func_body_line_ids)
+    w.u32_vec(u.func_body_open_lines)
+    w.u32_le(u.warnings.len().to_u32())
+    for wn in u.warnings { w.bytes(wn) }
+
+    w.u32_le(u.stmts.len().to_u32())
+    for s in u.stmts { write_stmt(mut w, s) }
+
+    w.u32_le(u.words.len().to_u32())
+    for we in u.words {
+        w.u32_le(we.parts.len().to_u32())
+        for wp in we.parts { write_word_part(mut w, wp) }
+    }
+
+    w.u32_le(u.redirs.len().to_u32())
+    for r in u.redirs {
+        match r.fd {
+            .None => w.u32_le(OBC1_OPT_NONE_U32),
+            .Some(f) => w.i32_le(f),
+        }
+        let op_tag: u8 = match r.op {
+            .Read => 0u8, .Write => 1u8, .Clobber => 2u8, .Append => 3u8,
+            .ReadWrite => 4u8, .DupIn => 5u8, .DupOut => 6u8,
+            .HereDoc { expand } => if expand { 8u8 } else { 7u8 },
+            .HereString => 9u8, .WriteBoth => 10u8, .AppendBoth => 11u8,
+        }
+        w.u8(op_tag)
+        w.u32_le(r.target.idx().to_u32())
+        w.opt_bytes(r.var_name)
+    }
+
+    w.u32_le(u.ariths.len().to_u32())
+    for a in u.ariths {
+        match a {
+            .Num(v) => { w.u8(0u8); w.i64_le(v) },
+            .Var(n) => { w.u8(1u8); w.bytes(n) },
+            .Unary { op, operand } => {
+                w.u8(2u8)
+                let ut: u8 = match op { .Plus => 0u8, .Minus => 1u8, .BitNot => 2u8, .LogNot => 3u8 }
+                w.u8(ut); w.u32_le(operand.idx().to_u32())
+            },
+            .Binary { op, lhs, rhs } => {
+                w.u8(3u8); write_arith_bin_op(mut w, op)
+                w.u32_le(lhs.idx().to_u32()); w.u32_le(rhs.idx().to_u32())
+            },
+            .Ternary { cond, then_val, else_val } => {
+                w.u8(4u8); w.u32_le(cond.idx().to_u32())
+                w.u32_le(then_val.idx().to_u32()); w.u32_le(else_val.idx().to_u32())
+            },
+            .Assign { name, op, rhs } => {
+                w.u8(5u8); w.bytes(name)
+                match op {
+                    .None => w.u8(0xFFu8),
+                    .Some(bop) => write_arith_bin_op(mut w, bop),
+                }
+                w.u32_le(rhs.idx().to_u32())
+            },
+            .PreInc { name, inc } => { w.u8(6u8); w.bytes(name); w.bool(inc) },
+            .PostInc { name, inc } => { w.u8(7u8); w.bytes(name); w.bool(inc) },
+            .Raw(s) => { w.u8(8u8); w.bytes(s) },
+        }
+    }
+
+    w.u32_le(u.case_arms.len().to_u32())
+    for ca in u.case_arms {
+        write_word_ids(mut w, ca.patterns)
+        w.u32_le(ca.body.idx().to_u32())
+        let tt: u8 = match ca.term { .Break => 0u8, .Fallthrough => 1u8, .Continue => 2u8 }
+        w.u8(tt)
+    }
+
+    w.u32_le(u.conds.len().to_u32())
+    for c in u.conds {
+        match c {
+            .Word(wid) => { w.u8(0u8); w.u32_le(wid.idx().to_u32()) },
+            .Unary { op, arg } => { w.u8(1u8); w.bytes(op); w.u32_le(arg.idx().to_u32()) },
+            .Binary { op, lhs, rhs } => {
+                w.u8(2u8); w.bytes(op); w.u32_le(lhs.idx().to_u32()); w.u32_le(rhs.idx().to_u32())
+            },
+            .Not(id) => { w.u8(3u8); w.u32_le(id.idx().to_u32()) },
+            .And { lhs, rhs } => { w.u8(4u8); w.u32_le(lhs.idx().to_u32()); w.u32_le(rhs.idx().to_u32()) },
+            .Or { lhs, rhs } => { w.u8(5u8); w.u32_le(lhs.idx().to_u32()); w.u32_le(rhs.idx().to_u32()) },
+        }
+    }
+    move w.buf
+}
+
+priv fn collect_top_func_defs(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut seen: Set<u32>,
+    mut out: Vec<osh.hir.StmtId>,
+) {
+    let k = sid.idx().to_u32()
+    if seen.contains(k) { return }
+    seen.insert(k)
+    match u.stmts[sid.idx()] {
+        .FuncDef { .. } => { out.push(sid) },
+        .List { items } => {
+            for it in items { collect_top_func_defs(u, it.stmt, mut seen, mut out) }
+        },
+        .AndOr { lhs, rhs, .. } => {
+            collect_top_func_defs(u, lhs, mut seen, mut out)
+            collect_top_func_defs(u, rhs, mut seen, mut out)
+        },
+        .Pipeline { stages, .. } => {
+            for st in stages { collect_top_func_defs(u, st, mut seen, mut out) }
+        },
+        .BraceGroup { body, .. } => collect_top_func_defs(u, body, mut seen, mut out),
+        .If { branches, else_body, .. } => {
+            for br in branches {
+                collect_top_func_defs(u, br.cond, mut seen, mut out)
+                collect_top_func_defs(u, br.body, mut seen, mut out)
+            }
+            if else_body is .Some(eb) { collect_top_func_defs(u, eb, mut seen, mut out) }
+        },
+        .While { cond, body, .. } => {
+            collect_top_func_defs(u, cond, mut seen, mut out)
+            collect_top_func_defs(u, body, mut seen, mut out)
+        },
+        .For { body, .. } | .Select { body, .. } | .ArithFor { body, .. } => {
+            collect_top_func_defs(u, body, mut seen, mut out)
+        },
+        .Case { arms, .. } => {
+            for aid in arms {
+                collect_top_func_defs(u, u.case_arms[aid.idx()].body, mut seen, mut out)
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn make_func_sentinel(idx: u32) -> osh.core.ByteStr {
+    let b = osh.core.ByteStr.with_capacity(6u64)
+    b.push_byte(0u8)
+    b.push_byte(1u8)
+    b.push_byte((idx & 0xFFu32).to_u8())
+    b.push_byte(((idx >> 8u32) & 0xFFu32).to_u8())
+    b.push_byte(((idx >> 16u32) & 0xFFu32).to_u8())
+    b.push_byte(((idx >> 24u32) & 0xFFu32).to_u8())
+    move b
+}
+
+priv fn parse_func_sentinel(bs: [u8]) -> Option<u32> {
+    if bs.len != 6u64 || bs[0] != 0u8 || bs[1] != 1u8 { return .None }
+    let v = bs[2].to_u32()
+        | (bs[3].to_u32() << 8u32)
+        | (bs[4].to_u32() << 16u32)
+        | (bs[5].to_u32() << 24u32)
+    .Some(v)
+}
+
+priv struct EncodedFuncEntry {
+    stmt_idx: u32
+    is_multiline: u32
+    open_line: u32
+    src_off: u32
+    src_len: u32
+    blob_off: u32
+    blob_len: u32
+    slab_checksum: u32
+}
+
+priv fn clone_hir_unit_shallow_for_skel(src: osh.hir.HirUnit) -> osh.hir.HirUnit {
+    let dst = osh.hir.HirUnit.new()
+    dst.root = src.root
+    dst.uses_bash_command = src.uses_bash_command
+    dst.is_zsh = src.is_zsh
+    dst.rc_quotes = src.rc_quotes
+    dst.zsh_posix_ident = src.zsh_posix_ident
+    for s in src.stmts { dst.stmts.push(osh.hir.clone_stmt(s)) }
+    for we in src.words { dst.words.push(osh.hir.clone_word_expr(we)) }
+    for r in src.redirs { dst.redirs.push(osh.hir.clone_redir(r)) }
+    for a in src.ariths { dst.ariths.push(osh.hir.clone_arith(a)) }
+    for ca in src.case_arms { dst.case_arms.push(osh.hir.clone_case_arm(ca)) }
+    for c in src.conds { dst.conds.push(osh.hir.clone_cond(c)) }
+    for x in src.multiline_funcs { dst.multiline_funcs.push(x) }
+    for x in src.func_body_line_ids { dst.func_body_line_ids.push(x) }
+    for x in src.func_body_open_lines { dst.func_body_open_lines.push(x) }
+    for wn in src.warnings { dst.warnings.push(wn.clone()) }
+    move dst
+}
+
+/// Encodes a parsed script `HirUnit` into a complete `OBC1` image with a lazy
+/// function directory and compacted skeleton `top_blob`.
+pub fn encode_obc1_image(
+    unit: osh.hir.HirUnit,
+    dialect_flags: u64,
+    alias_fp: u64,
+    src_dev: u64,
+    src_ino: u64,
+    src_size: u64,
+    src_mtime_sec: i64,
+    src_mtime_nsec: i64,
+) -> std.bytes.Bytes {
+    let seen: Set<u32> = Set.new()
+    let func_sids: Vec<osh.hir.StmtId> = []
+    collect_top_func_defs(unit, unit.root, mut seen, mut func_sids)
+
+    let skel_copy = clone_hir_unit_shallow_for_skel(unit)
+    let empty_sid = skel_copy.push_stmt(.Empty)
+    let lazy_payload = BcWriter.new(512u64)
+    let metas: Vec<EncodedFuncEntry> = []
+
+    for fi in 0u64..func_sids.len() {
+        let fsid = func_sids[fi]
+        if unit.stmts[fsid.idx()] is .FuncDef { name, body, body_src } {
+            let (fn_unit, fn_body) = compact_func_unit(unit, body)
+            let fn_bc = compile_hir(fn_unit, fn_body)
+            let fn_slab = encode_unit_and_chunk(fn_unit, fn_bc)
+            let src_bytes = body_src.as_slice()
+            let slab_bytes = fn_slab.view_of()
+            let s_off = lazy_payload.buf.len().to_u32()
+            lazy_payload.raw(src_bytes)
+            let b_off = lazy_payload.buf.len().to_u32()
+            lazy_payload.raw(slab_bytes)
+            let csum = obc_fnv1a32_pair(src_bytes, slab_bytes)
+            metas.push(EncodedFuncEntry {
+                stmt_idx: 0u32,
+                is_multiline: if unit.is_func_multiline(fsid) { 1u32 } else { 0u32 },
+                open_line: unit.func_body_open_line(fsid),
+                src_off: s_off,
+                src_len: src_bytes.len.to_u32(),
+                blob_off: b_off,
+                blob_len: slab_bytes.len.to_u32(),
+                slab_checksum: csum,
+            })
+            skel_copy.stmts[fsid.idx()] = .FuncDef {
+                name: name.clone(),
+                body: empty_sid,
+                body_src: make_func_sentinel(fi.to_u32()),
+            }
+        }
+    }
+
+    let (skel_unit, skel_root) = compact_func_unit(skel_copy, skel_copy.root)
+    skel_unit.root = skel_root
+    skel_unit.is_zsh = unit.is_zsh
+    skel_unit.rc_quotes = unit.rc_quotes
+    skel_unit.zsh_posix_ident = unit.zsh_posix_ident
+    for wn in unit.warnings { skel_unit.warnings.push(wn.clone()) }
+    for si in 0u64..skel_unit.stmts.len() {
+        if skel_unit.stmts[si] is .FuncDef { name, body, body_src } {
+            if parse_func_sentinel(body_src.as_slice()) is .Some(mi) {
+                let mu = mi.to_u64()
+                if mu < metas.len() {
+                    metas[mu].stmt_idx = si.to_u32()
+                }
+                skel_unit.stmts[si] = .FuncDef {
+                    name: name.clone(),
+                    body,
+                    body_src: osh.core.ByteStr.empty(),
+                }
+            }
+        }
+    }
+
+    let skel_chunk = compile_hir(skel_unit, skel_unit.root)
+    let top_blob = encode_unit_and_chunk(skel_unit, skel_chunk)
+    let top_off = OBC1_HEADER_LEN.to_u32()
+    let top_len = top_blob.view_of().len.to_u32()
+    let dir_off = top_off + top_len
+    let dir_count = metas.len().to_u32()
+    let dir_len = (metas.len() * OBC1_FUNC_ENTRY_LEN).to_u32()
+    let payload_base = dir_off + dir_len
+
+    let dir_w = BcWriter.new(dir_len.to_u64())
+    for m in metas {
+        dir_w.u32_le(m.stmt_idx)
+        dir_w.u32_le(m.is_multiline)
+        dir_w.u32_le(m.open_line)
+        dir_w.u32_le(payload_base + m.src_off)
+        dir_w.u32_le(m.src_len)
+        dir_w.u32_le(payload_base + m.blob_off)
+        dir_w.u32_le(m.blob_len)
+        dir_w.u32_le(m.slab_checksum)
+    }
+
+    let hdr_w = BcWriter.new(OBC1_HEADER_LEN)
+    hdr_w.u32_le(OBC1_MAGIC)
+    hdr_w.u32_le(OBC1_VERSION)
+    hdr_w.u64_le(dialect_flags)
+    hdr_w.u64_le(alias_fp)
+    hdr_w.u64_le(src_dev)
+    hdr_w.u64_le(src_ino)
+    hdr_w.u64_le(src_size)
+    hdr_w.i64_le(src_mtime_sec)
+    hdr_w.i64_le(src_mtime_nsec)
+    hdr_w.u32_le(top_off)
+    hdr_w.u32_le(top_len)
+    hdr_w.u32_le(dir_off)
+    hdr_w.u32_le(dir_count)
+
+    let csum = obc_fnv1a64_update(0xCBF2_9CE4_8422_2325u64, hdr_w.buf.view_of())
+    csum = obc_fnv1a64_update(csum, top_blob.view_of())
+    csum = obc_fnv1a64_update(csum, dir_w.buf.view_of())
+    hdr_w.u64_le(csum)
+
+    let total_cap = payload_base.to_u64() + lazy_payload.buf.len()
+    let out = BcWriter.new(total_cap)
+    out.raw(hdr_w.buf.view_of())
+    out.raw(top_blob.view_of())
+    out.raw(dir_w.buf.view_of())
+    out.raw(lazy_payload.buf.view_of())
+    move out.buf
+}

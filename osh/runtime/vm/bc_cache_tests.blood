@@ -1,0 +1,362 @@
+namespace osh.vm
+
+priv fn bc_test_bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv struct MemCacheStore {
+    files: Map<osh.core.ByteStr, osh.core.ByteStr>
+    meta_size: i64
+    meta_mtime_sec: i64
+    unmaps: u64
+    next_addr: u64
+    mapped: Map<u64, osh.core.ByteStr>
+    cur_write_path: osh.core.ByteStr
+    cur_write_buf: osh.core.ByteStr
+}
+
+priv fn mem_store_write(inner: std.sync.Mutex<MemCacheStore>, buf: [u8]) -> u64 {
+    inner.with { mut s => s.cur_write_buf.push_slice(buf) }
+    buf.len
+}
+
+priv fn mem_store_commit(inner: std.sync.Mutex<MemCacheStore>) {
+    inner.with { mut s =>
+        if !s.cur_write_path.is_empty() {
+            let p = s.cur_write_path.clone()
+            let d = s.cur_write_buf.clone()
+            s.files.insert(move p, move d)
+            s.cur_write_path = osh.core.ByteStr.empty()
+            s.cur_write_buf = osh.core.ByteStr.empty()
+        }
+    }
+}
+
+priv fn mem_store_open(inner: std.sync.Mutex<MemCacheStore>, path: [u8]) -> i32 {
+    inner.with { mut s =>
+        s.cur_write_path = osh.core.ByteStr.from_bytes(path)
+        s.cur_write_buf = osh.core.ByteStr.empty()
+    }
+    42
+}
+
+priv fn mem_store_rename(inner: std.sync.Mutex<MemCacheStore>, old_p: [u8], new_p: [u8]) {
+    let op = osh.core.ByteStr.from_bytes(old_p)
+    let np = osh.core.ByteStr.from_bytes(new_p)
+    inner.with { mut s =>
+        if s.files.remove(op) is .Some(data) {
+            s.files.insert(move np, move data)
+        }
+    }
+}
+
+priv fn mem_store_mmap(inner: std.sync.Mutex<MemCacheStore>, path: [u8]) -> Option<osh.sys.MmapRoRegion> {
+    let pk = osh.core.ByteStr.from_bytes(path)
+    let res: Option<osh.sys.MmapRoRegion> = .None
+    inner.with { mut s =>
+        if s.files.get_view(pk) is .Some(v) {
+            let data = v.to_owned()
+            let addr = s.next_addr
+            let len = data.len()
+            s.next_addr += 0x100_0000u64
+            s.mapped.insert(addr, move data)
+            res = .Some(osh.sys.MmapRoRegion { addr, len })
+        }
+    }
+    res
+}
+
+priv fn mem_store_munmap(inner: std.sync.Mutex<MemCacheStore>, addr: u64) {
+    inner.with { mut s =>
+        let _ = s.mapped.remove(addr)
+        s.unmaps += 1u64
+    }
+}
+
+priv fn mem_store_read_slice(inner: std.sync.Mutex<MemCacheStore>, addr: u64, off: u64, mut dst: [u8]) -> bool {
+    let ok = false
+    inner.with { s =>
+        if s.mapped.get_view(addr) is .Some(data) {
+            let src = data.as_slice()
+            if off <= src.len && dst.len <= src.len - off {
+                for i in 0u64..dst.len { dst[i] = src[off + i] }
+                ok = true
+            }
+        }
+    }
+    ok
+}
+
+priv fn mem_store_set_mtime(inner: std.sync.Mutex<MemCacheStore>, mt: i64) {
+    inner.with { mut s => s.meta_mtime_sec = mt }
+}
+
+priv fn mem_store_meta(inner: std.sync.Mutex<MemCacheStore>) -> osh.sys.FileMeta {
+    let sz: i64 = 0i64
+    let mt: i64 = 0i64
+    inner.with { s => sz = s.meta_size; mt = s.meta_mtime_sec }
+    osh.sys.FileMeta {
+        mode: 0o100644u32, uid: 0u32, gid: 0u32, nlink: 1u64,
+        size: sz, dev: 11u64, ino: 22u64,
+        atime_sec: mt, mtime_sec: mt, ctime_sec: mt,
+        atime_nsec: 0i64, mtime_nsec: 0i64, ctime_nsec: 0i64,
+    }
+}
+
+priv layer BcMockFdIo(st: Shared<std.sync.Mutex<MemCacheStore>>): osh.sys.FdIo {
+    fn open(p: [u8], _f: i32, _m: u32) -> i32 fails { osh.sys.SysError } {
+        st.with { inner => mem_store_open(inner, p) }
+    }
+    fn close(fd: i32) fails { osh.sys.SysError } {
+        if fd == 42 { st.with { inner => mem_store_commit(inner) } }
+    }
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0u64 }
+    fn write(fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        if fd == 42 { st.with { inner => mem_store_write(inner, buf) } } else { buf.len }
+    }
+    fn dup_above(_fd: i32, min_fd: i32, _c: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_a: i32, _b: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _c: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 2 }
+    fn pipe(_c: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 8, write_fd: 9 } }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _t: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+priv layer BcMockShellExt(st: Shared<std.sync.Mutex<MemCacheStore>>): osh.sys.ShellExtOps {
+    fn zpty_spawn(_a: Vec<osh.core.ByteStr>) -> osh.sys.ZptySpawned fails { osh.sys.SysError } { osh.sys.ZptySpawned { master_fd: 3, pid: 1 } }
+    fn zpty_spawn_env(_a: Vec<osh.core.ByteStr>, _e: Vec<osh.core.ByteStr>) -> osh.sys.ZptySpawned fails { osh.sys.SysError } { osh.sys.ZptySpawned { master_fd: 3, pid: 1 } }
+    fn zpty_read_timeout(_fd: i32, _m: u64, _t: i32) -> osh.sys.ZptyReadResult fails { osh.sys.SysError } { .Eof }
+    fn zpty_write_all(_fd: i32, _d: [u8]) fails { osh.sys.SysError } {}
+    fn zpty_poll_status(_p: i32) -> osh.sys.JobWaitStatus fails { osh.sys.SysError } { .Exited(0) }
+    fn zpty_set_blocking(_fd: i32, _b: bool) -> bool fails { osh.sys.SysError } { true }
+    fn zpty_set_echo(_fd: i32, _e: bool) -> bool fails { osh.sys.SysError } { true }
+    fn zpty_cleanup(_fd: i32, _p: i32, _s: i32) -> osh.sys.JobWaitStatus fails { osh.sys.SysError } { .Exited(0) }
+    fn sig_disposition(_s: i32) -> osh.sys.SigDisposition fails { osh.sys.SysError } { .Default }
+    fn realpath(p: [u8]) -> osh.core.ByteStr fails { osh.sys.SysError } { osh.core.ByteStr.from_bytes(p) }
+    fn readlink(p: [u8]) -> osh.core.ByteStr fails { osh.sys.SysError } { osh.core.ByteStr.from_bytes(p) }
+    fn encode_codepoint(_l: [u8], _lp: [u8], _cp: u32) -> Option<osh.core.ByteStr> { .None }
+    fn decode_mb_char(_l: [u8], _i: [u8]) -> Option<osh.sys.DecodedMbChar> { .None }
+    fn gethostname() -> osh.core.ByteStr fails { osh.sys.SysError } { bc_test_bs("localhost") }
+    fn lookup_user(_n: [u8]) -> Option<osh.sys.PasswdEntry> { .None }
+    fn user_name_by_uid(_u: u32) -> Option<osh.core.ByteStr> { .None }
+    fn group_name_by_gid(_g: u32) -> Option<osh.core.ByteStr> { .None }
+    fn stat_meta(_p: [u8], _f: bool) -> osh.sys.FileMeta fails { osh.sys.SysError } {
+        st.with { inner => mem_store_meta(inner) }
+    }
+    fn get_tty_size(_fd: i32) -> osh.sys.TermSize fails { osh.sys.SysError } { osh.sys.TermSize { cols: 80u32, rows: 24u32 } }
+    fn monotonic_ns() -> i64 { 0i64 }
+    fn take_sigchld_count() -> u64 { 0u64 }
+    fn clear_sigchld_count() {}
+    fn unlink(_p: [u8]) fails { osh.sys.SysError } {}
+    fn rename(old_p: [u8], new_p: [u8]) fails { osh.sys.SysError } {
+        st.with { inner => mem_store_rename(inner, old_p, new_p) }
+    }
+    fn mmap_file_ro(p: [u8]) -> osh.sys.MmapRoRegion fails { osh.sys.SysError } {
+        let res = st.with { inner => mem_store_mmap(inner, p) }
+        match res {
+            .Some(r) => r,
+            .None => fail osh.sys.SysError { kind: .NotFound, code: 2, detail: "mock miss" },
+        }
+    }
+    fn munmap_ro(addr: u64, _len: u64) {
+        st.with { inner => mem_store_munmap(inner, addr) }
+    }
+    fn mmap_read_slice(addr: u64, _tot: u64, off: u64, mut dst: [u8]) fails { osh.sys.SysError } {
+        let ok = st.with { inner => mem_store_read_slice(inner, addr, off, mut dst) }
+        if !ok {
+            fail osh.sys.SysError { kind: .Invalid, code: 22, detail: "mock oob" }
+        }
+    }
+    fn mkdir_p(_p: [u8], _m: u32) fails { osh.sys.SysError } {}
+}
+
+test "OBC1 unit and bytecode roundtrip preserves execution semantics" {
+    let src = """
+acc=0
+for x in 1 2 3 4; do
+    if [[ $$x != 2 ]]; then
+        (( acc += x * 10 ))
+    fi
+done
+case "$$acc" in
+    80) tag=hit ;;
+    *) tag=miss ;;
+esac
+helper() {
+    local v=$$1
+    out="val=$${v:-none}:$${#v}"
+}
+helper "$$tag"
+"""
+    let unit = try { osh.parse.parse_script_for_dialect(src, .Bash)? } catch { _ => { assert false; return } }
+    let chunk = compile_hir(unit, unit.root)
+    let slab = encode_unit_and_chunk(unit, chunk)
+    let .Some((du, dchunk)) = decode_unit_and_chunk(slab.view_of()) else {
+        assert false
+        return
+    }
+    assert dchunk.ops.len() == chunk.ops.len()
+    assert du.stmts.len() == unit.stmts.len()
+    assert du.words.len() == unit.words.len()
+    assert du.ariths.len() == unit.ariths.len()
+    assert du.case_arms.len() == unit.case_arms.len()
+    assert du.conds.len() == unit.conds.len()
+
+    provide {
+        osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null,
+        osh.sys.SignalOps.Null, osh.sys.JobCtlOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, osh.sys.ShellExtOps.Null,
+        osh.jit.JitRuntime.Disabled,
+    } {
+        let st1 = osh.state.ShellState.new(.Bash, bc_test_bs("bash"), 10, bc_test_bs("/tmp"))
+        let _ = exec_bytecode(unit, chunk, mut st1)
+        let st2 = osh.state.ShellState.new(.Bash, bc_test_bs("bash"), 10, bc_test_bs("/tmp"))
+        let _ = exec_bytecode(du, dchunk, mut st2)
+        assert st1.core.scopes.get_str("acc") == .Some(bc_test_bs("80"))
+        assert st2.core.scopes.get_str("acc") == st1.core.scopes.get_str("acc")
+        assert st2.core.scopes.get_str("out") == .Some(bc_test_bs("val=hit:3"))
+        assert st2.core.scopes.get_str("out") == st1.core.scopes.get_str("out")
+    }
+}
+
+test "OBC1 decoder rejects bad magic, truncation, and corrupted bytes" {
+    assert decode_obc1_header("").is_none()
+    assert decode_obc1_header("BAD!").is_none()
+    let unit = try { osh.parse.parse_script_for_dialect("x=1\nfn_a() { y=2; }\n", .Bash)? } catch { _ => { assert false; return } }
+    let img = encode_obc1_image(unit, 1u64, 0u64, 1u64, 2u64, 20u64, 3i64, 4i64)
+    let raw = img.view_of()
+    let .Some(hdr) = decode_obc1_header(raw) else {
+        assert false
+        return
+    }
+    assert hdr.magic == OBC1_MAGIC
+    assert hdr.func_dir_count == 1u32
+    assert decode_unit_and_chunk(raw[0u64..10u64]).is_none()
+    let top_end = hdr.top_blob_off.to_u64() + hdr.top_blob_len.to_u64()
+    let bad = std.bytes.Bytes.with_capacity(top_end)
+    bad.push_byte(0xFFu8)
+    bad.push_byte(0xFFu8)
+    let start_off = hdr.top_blob_off.to_u64()
+    if start_off + 2u64 < top_end {
+        bad.push_bytes(raw[start_off + 2u64..top_end])
+    }
+    assert decode_unit_and_chunk(bad.view_of()).is_none()
+}
+
+test "OBC1 cache misses once, hits lazily, hydrates on demand, and invalidates" {
+    let body = osh.core.ByteStr.from_str("f_called() { out=from_lazy_ok; }\nf_src() { z=src_only; }\nf_idle() { w=never; }\n")
+    for _ in 0..80 {
+        body.push_str("# padding line for minimum disk cache threshold check\n")
+    }
+    let ms = Shared.new(std.sync.Mutex.new(MemCacheStore {
+        files: Map.new(),
+        meta_size: body.len().to_i64(),
+        meta_mtime_sec: 1000i64,
+        unmaps: 0u64,
+        next_addr: 0x5000_0000u64,
+        mapped: Map.new(),
+        cur_write_path: osh.core.ByteStr.empty(),
+        cur_write_buf: osh.core.ByteStr.empty(),
+    }))
+    let base_dir = bc_test_bs("/mock/cache")
+    let script_path = bc_test_bs("/mock/plugin.sh")
+    provide {
+        BcMockFdIo(ms), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null,
+        osh.sys.SignalOps.Null, osh.sys.JobCtlOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, BcMockShellExt(ms),
+        osh.jit.JitRuntime.Disabled,
+    } {
+        let st_off = osh.state.ShellState.new(.Bash, bc_test_bs("bash"), 99, bc_test_bs("/tmp"))
+        let _ = try { st_off.core.scopes.set_var(bc_test_bs("XDG_CACHE_HOME"), base_dir.clone(), false)? }
+        let _ = try { st_off.core.scopes.set_var(bc_test_bs("OSH_NO_CACHE"), bc_test_bs("1"), false)? }
+        assert try_exec_cached_file(mut st_off, script_path.clone(), body.as_slice()).is_none()
+
+        let st1 = osh.state.ShellState.new(.Bash, bc_test_bs("bash"), 99, bc_test_bs("/tmp"))
+        let _ = try { st1.core.scopes.set_var(bc_test_bs("XDG_CACHE_HOME"), base_dir.clone(), false)? }
+        assert try_exec_cached_file(mut st1, script_path.clone(), body.as_slice()) == .Some(0u8)
+        assert st1.session.bc_cache.misses == 1u64
+        assert st1.session.bc_cache.writes == 1u64
+        assert st1.session.bc_cache.hits == 0u64
+
+        let st2 = osh.state.ShellState.new(.Bash, bc_test_bs("bash"), 99, bc_test_bs("/tmp"))
+        let _ = try { st2.core.scopes.set_var(bc_test_bs("XDG_CACHE_HOME"), base_dir.clone(), false)? }
+        assert try_exec_cached_file(mut st2, script_path.clone(), body.as_slice()) == .Some(0u8)
+        assert st2.session.bc_cache.hits == 1u64
+        assert st2.session.bc_cache.lazy_hydrations == 0u64
+        assert st2.session.bc_cache.mmaps.len() == 1u64
+        assert match st2.core.functions.get_view(bc_test_bs("f_idle")) { .Some(fe) => fe.lazy_ref.is_some() && fe.body_src.is_empty(), .None => false }
+
+        hydrate_lazy_func_src(mut st2, bc_test_bs("f_src"))
+        assert st2.session.bc_cache.lazy_hydrations == 0u64
+        assert match st2.core.functions.get_view(bc_test_bs("f_src")) { .Some(fe) => fe.lazy_ref.is_some() && !fe.body_src.is_empty(), .None => false }
+
+        let _ = eval_script(mut st2, "f_called")
+        assert st2.core.scopes.get_str("out") == .Some(bc_test_bs("from_lazy_ok"))
+        assert st2.session.bc_cache.lazy_hydrations == 1u64
+        assert match st2.core.functions.get_view(bc_test_bs("f_idle")) { .Some(fe) => fe.lazy_ref.is_some(), .None => false }
+
+        release_bc_cache_mmaps(mut st2)
+        assert st2.session.bc_cache.mmaps.len() == 0u64
+
+        // Bump source mtime -> cache miss & rewrite.
+        ms.with { inner => mem_store_set_mtime(inner, 2000i64) }
+        let st3 = osh.state.ShellState.new(.Bash, bc_test_bs("bash"), 99, bc_test_bs("/tmp"))
+        let _ = try { st3.core.scopes.set_var(bc_test_bs("XDG_CACHE_HOME"), base_dir.clone(), false)? }
+        assert try_exec_cached_file(mut st3, script_path.clone(), body.as_slice()) == .Some(0u8)
+        assert st3.session.bc_cache.misses == 1u64
+        assert st3.session.bc_cache.hits == 0u64
+    }
+    std.sync.Shared.release_mutex(move ms)
+}
+
+test "OBC1 lazy func tags prevent StmtId collisions with nested eval defs" {
+    let body = osh.core.ByteStr.from_str("outer_a() { outer_res=OUTER_A; }\n")
+    body.push_str("outer_b() { outer_res=OUTER_B; }\n")
+    body.push_str("outer_c() { outer_res=OUTER_C; }\n")
+    body.push_str("outer_d() { outer_res=OUTER_D; }\n")
+    body.push_str("eval 'inner_fn() { inner_res=INNER_OK; }; inner_fn'\n")
+    for _ in 0..80 {
+        body.push_str("# padding line for minimum disk cache threshold check\n")
+    }
+    let ms = Shared.new(std.sync.Mutex.new(MemCacheStore {
+        files: Map.new(),
+        meta_size: body.len().to_i64(),
+        meta_mtime_sec: 1234i64,
+        unmaps: 0u64,
+        next_addr: 0x6000_0000u64,
+        mapped: Map.new(),
+        cur_write_path: osh.core.ByteStr.empty(),
+        cur_write_buf: osh.core.ByteStr.empty(),
+    }))
+    let base_dir = bc_test_bs("/mock/cache")
+    let script_path = bc_test_bs("/mock/collide.sh")
+    provide {
+        BcMockFdIo(ms), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null,
+        osh.sys.SignalOps.Null, osh.sys.JobCtlOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, BcMockShellExt(ms),
+        osh.jit.JitRuntime.Disabled,
+    } {
+        let st1 = osh.state.ShellState.new(.Bash, bc_test_bs("bash"), 99, bc_test_bs("/tmp"))
+        let _ = try { st1.core.scopes.set_var(bc_test_bs("XDG_CACHE_HOME"), base_dir.clone(), false)? }
+        assert try_exec_cached_file(mut st1, script_path.clone(), body.as_slice()) == .Some(0u8)
+        assert st1.session.bc_cache.misses == 1u64
+        assert st1.core.scopes.get_str("inner_res") == .Some(bc_test_bs("INNER_OK"))
+
+        let st2 = osh.state.ShellState.new(.Bash, bc_test_bs("bash"), 99, bc_test_bs("/tmp"))
+        let _ = try { st2.core.scopes.set_var(bc_test_bs("XDG_CACHE_HOME"), base_dir.clone(), false)? }
+        assert try_exec_cached_file(mut st2, script_path.clone(), body.as_slice()) == .Some(0u8)
+        assert st2.session.bc_cache.hits == 1u64
+        assert st2.core.scopes.get_str("inner_res") == .Some(bc_test_bs("INNER_OK"))
+        assert st2.core.scopes.get_str("outer_res").is_none()
+        assert match st2.core.functions.get_view(bc_test_bs("inner_fn")) { .Some(fe) => fe.lazy_ref.is_none(), .None => false }
+        assert match st2.core.functions.get_view(bc_test_bs("outer_c")) { .Some(fe) => fe.lazy_ref.is_some(), .None => false }
+
+        let _ = eval_script(mut st2, "outer_c")
+        assert st2.core.scopes.get_str("outer_res") == .Some(bc_test_bs("OUTER_C"))
+        assert st2.session.bc_cache.lazy_hydrations == 1u64
+        release_bc_cache_mmaps(mut st2)
+    }
+    std.sync.Shared.release_mutex(move ms)
+}

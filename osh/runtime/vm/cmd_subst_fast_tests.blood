@@ -1,0 +1,105 @@
+namespace osh.vm
+
+priv struct CsfMockPipe {
+    data: osh.core.ByteStr
+    pos: u64
+}
+
+priv fn csf_mock_write(inner: std.sync.Mutex<CsfMockPipe>, fd: i32, buf: [u8]) -> u64 {
+    if fd != 1 { return buf.len }
+    inner.with { mut st =>
+        st.data.push_slice(buf)
+    }
+    buf.len
+}
+
+priv fn csf_mock_read(inner: std.sync.Mutex<CsfMockPipe>, mut buf: [u8]) -> u64 {
+    let n: u64 = 0u64
+    inner.with { mut st =>
+        let src = st.data.as_slice()
+        let avail = if st.pos < src.len { src.len - st.pos } else { 0u64 }
+        n = if avail < buf.len { avail } else { buf.len }
+        for i in 0..n { buf[i] = src[st.pos + i] }
+        st.pos += n
+    }
+    n
+}
+
+priv fn csf_mock_reset(inner: std.sync.Mutex<CsfMockPipe>) {
+    inner.with { mut st =>
+        st.data = osh.core.ByteStr.empty()
+        st.pos = 0u64
+    }
+}
+
+priv layer CsfMockFdIo(pipe: Shared<std.sync.Mutex<CsfMockPipe>>): osh.sys.FdIo {
+    fn open(_p: [u8], _f: i32, _m: u32) -> i32 fails { osh.sys.SysError } { 5 }
+    fn close(_fd: i32) fails { osh.sys.SysError } { () }
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        if fd == 8 { pipe.with { inner => csf_mock_read(inner, mut buf) } } else { 0u64 }
+    }
+    fn write(fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        pipe.with { inner => csf_mock_write(inner, fd, buf) }
+    }
+    fn dup2(_old_fd: i32, _new_fd: i32) fails { osh.sys.SysError } { () }
+    fn dup_above(_old_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 8, write_fd: 9 } }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } { () }
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 2 }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+test "try_exec_pure_builtin_cmd_subst runs echo true false and falls back on shadowing" {
+    let mp = Shared.new(std.sync.Mutex.new(CsfMockPipe { data: osh.core.ByteStr.empty(), pos: 0u64 }))
+    provide { CsfMockFdIo(mp), osh.sys.FsOps.Null } {
+        let st = osh.state.ShellState.new(.Posix, osh.core.ByteStr.from_str("osh"), 100, osh.core.ByteStr.from_str("/tmp"))
+        let .Some(out1) = try_exec_pure_builtin_cmd_subst("echo ok", mut st) else {
+            assert false
+            return
+        }
+        assert out1.eq_str("ok") && st.core.last_status == 0u8
+
+        mp.with { inner => csf_mock_reset(inner) }
+        let .Some(out2) = try_exec_pure_builtin_cmd_subst("echo -n hi", mut st) else {
+            assert false
+            return
+        }
+        assert out2.eq_str("hi") && st.core.last_status == 0u8
+
+        let .Some(out3) = try_exec_pure_builtin_cmd_subst("true", mut st) else {
+            assert false
+            return
+        }
+        assert out3.is_empty() && st.core.last_status == 0u8
+
+        let .Some(out4) = try_exec_pure_builtin_cmd_subst("false", mut st) else {
+            assert false
+            return
+        }
+        assert out4.is_empty() && st.core.last_status == 1u8
+
+        // Pipeline must fall back to fork path.
+        assert try_exec_pure_builtin_cmd_subst("echo a | cat", mut st).is_none()
+
+        // Disabled builtin must fall back.
+        st.session.disabled_builtins.insert(osh.core.ByteStr.from_str("echo"))
+        assert try_exec_pure_builtin_cmd_subst("echo ok", mut st).is_none()
+        let _ = st.session.disabled_builtins.remove(osh.core.ByteStr.from_str("echo"))
+
+        // User function shadowing `echo` must fall back.
+        let fu = osh.hir.HirUnit.new()
+        let empty = fu.push_stmt(.Empty)
+        fu.root = empty
+        let ename = osh.core.ByteStr.from_str("echo")
+        st.core.functions.insert(ename.clone(), osh.state.FuncEntry {
+            name: move ename,
+            unit: move fu,
+            body: empty,
+            body_src: osh.core.ByteStr.empty(),
+        })
+        assert try_exec_pure_builtin_cmd_subst("echo ok", mut st).is_none()
+    }
+    std.sync.Shared.release_mutex(move mp)
+}

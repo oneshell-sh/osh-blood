@@ -1,0 +1,115 @@
+namespace osh.jit
+
+priv fn collect_word_eq(u: osh.hir.HirUnit, wid: osh.hir.WordId, target: str) -> bool {
+    let w = u.words[wid.idx()]
+    if w.parts.len() != 1 { return false }
+    match w.parts[0] {
+        .Literal(b) | .Quoted(b) => b.eq_str(target),
+        _ => false,
+    }
+}
+
+priv fn collect_word_bytes(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> Option<osh.core.ByteStr> {
+    let w = u.words[wid.idx()]
+    if w.parts.len() != 1 { return .None }
+    match w.parts[0] {
+        .Literal(b) | .Quoted(b) => .Some(b.clone()),
+        _ => .None,
+    }
+}
+
+priv fn collect_is_declined(name: osh.core.ByteStr) -> bool {
+    let s = name.to_str_lossy()
+    match s {
+        "local" | "shift" | "set" | "export" | "readonly" | "unset"
+        | "eval" | "exec" | "source" | "." | "exit" | "trap"
+        | ":" | "true" | "break" | "continue" | "return" => true,
+        _ => false,
+    }
+}
+
+priv fn push_unique_name(mut out: Vec<osh.core.ByteStr>, move name: osh.core.ByteStr) {
+    for i in 0..out.len() {
+        if out[i] == name { return }
+    }
+    out.push(move name)
+}
+
+priv fn cond_may_be_osr_eligible(u: osh.hir.HirUnit, sid: osh.hir.StmtId) -> bool {
+    match u.stmts[sid.idx()] {
+        .Pipeline { stages, .. } if stages.len() == 1 => cond_may_be_osr_eligible(u, stages[0]),
+        .ArithCmd { redirs, .. } => redirs.len() == 0,
+        .Simple { assigns, words, redirs, .. } if assigns.len() == 0 && redirs.len() == 0 => {
+            if words.len() == 1 && (collect_word_eq(u, words[0], "true") || collect_word_eq(u, words[0], ":")) {
+                return true
+            }
+            if words.len() == 5 && collect_word_eq(u, words[0], "[") && collect_word_eq(u, words[4], "]") {
+                return true
+            }
+            if words.len() == 4 && collect_word_eq(u, words[0], "test") {
+                return true
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Walks a statement tree and appends unique literal simple-command names that may be inlined.
+pub fn collect_stmt_callee_names(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut out: Vec<osh.core.ByteStr>,
+) {
+    match u.stmts[sid.idx()] {
+        .Empty | .ArithCmd { .. } => (),
+        .BraceGroup { body, redirs } if redirs.len() == 0 => {
+            collect_stmt_callee_names(u, body, mut out)
+        },
+        .List { items } => {
+            for it in items {
+                if !it.background {
+                    collect_stmt_callee_names(u, it.stmt, mut out)
+                }
+            }
+        },
+        .Simple { assigns, words, redirs, .. } if assigns.len() == 0 && redirs.len() == 0 && words.len() > 0 => {
+            if collect_word_bytes(u, words[0]) is .Some(name) {
+                if !collect_is_declined(name) {
+                    push_unique_name(mut out, move name)
+                }
+            }
+        },
+        .AndOr { rhs, .. } => {
+            collect_stmt_callee_names(u, rhs, mut out)
+        },
+        .If { branches, else_body, redirs } if redirs.len() == 0 => {
+            for br in branches {
+                collect_stmt_callee_names(u, br.body, mut out)
+            }
+            if else_body is .Some(eb) {
+                collect_stmt_callee_names(u, eb, mut out)
+            }
+        },
+        .Case { arms, redirs, .. } if redirs.len() == 0 => {
+            for arm in arms {
+                collect_stmt_callee_names(u, u.case_arms[arm.idx()].body, mut out)
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Returns candidate callee names referenced by a potentially OSR-eligible `Stmt.While`,
+/// or `.None` immediately when the loop header is ineligible (avoiding full function-table clones).
+pub fn collect_while_callee_names(
+    u: osh.hir.HirUnit,
+    while_sid: osh.hir.StmtId,
+) -> Option<Vec<osh.core.ByteStr>> {
+    let .While { cond, body, redirs, .. } = u.stmts[while_sid.idx()] else { return .None }
+    if redirs.len() > 0 { return .None }
+    if !cond_may_be_osr_eligible(u, cond) { return .None }
+    let out: Vec<osh.core.ByteStr> = []
+    collect_stmt_callee_names(u, body, mut out)
+    .Some(move out)
+}

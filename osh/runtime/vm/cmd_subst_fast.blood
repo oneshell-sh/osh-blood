@@ -1,0 +1,189 @@
+namespace osh.vm
+
+priv fn csf_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn csf_is_meta(b: u8) -> bool {
+    match b {
+        '\n' | '\r' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`' | '{' | '}' | '#' | '*' | '?' | '[' | ']' | '~' | '=' | '\\' => true,
+        _ => false,
+    }
+}
+
+priv fn csf_is_allowed_builtin(cmd: osh.core.ByteStr, is_zsh: bool) -> bool {
+    let s = cmd.to_str_lossy()
+    match s {
+        "echo" | "true" | "false" | ":" | "pwd" => true,
+        "print" => is_zsh,
+        _ => false,
+    }
+}
+
+priv fn csf_has_unsafe_print_flag(args: Vec<osh.core.ByteStr>) -> bool {
+    for a in args {
+        let s = a.as_slice()
+        if s.len == 0u64 || s[0] != '-' { break }
+        if s.len == 1u64 || (s.len == 2u64 && s[1] == '-') { break }
+        for j in 1..s.len {
+            let c = s[j]
+            if c == 'v' || c == 'z' || c == 's' || c == 'p' || c == 'u' || c == 'P' || c == 'D' || c == 'S' || c == 'f' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn csf_has_unsafe_printf_flag(args: Vec<osh.core.ByteStr>) -> bool {
+    if args.len() > 0u64 && args[0].eq_str("-v") { return true }
+    if args.len() > 0u64 && args[0].starts_with_bytes("-v") { return true }
+    false
+}
+
+/// Parses a simple single-command literal/plain-`$var` invocation with no redirections,
+/// globs, command substitutions, or assignments. Returns `.None` on any complex syntax.
+priv fn csf_split_simple_args(src: [u8], st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> {
+    if src.len == 0u64 || src.len > 4096u64 { return .None }
+    let words: Vec<osh.core.ByteStr> = []
+    let total_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < src.len {
+        while i < src.len && csf_is_ws(src[i]) { i += 1u64 }
+        if i >= src.len { break }
+        let w = osh.core.ByteStr.empty()
+        while i < src.len && !csf_is_ws(src[i]) {
+            let c = src[i]
+            if c == '\'' {
+                i += 1u64
+                while i < src.len && src[i] != '\'' {
+                    w.push_byte(src[i])
+                    i += 1u64
+                }
+                if i >= src.len { return .None }
+                i += 1u64
+            } else if c == '"' {
+                i += 1u64
+                while i < src.len && src[i] != '"' {
+                    let dc = src[i]
+                    if dc == '\\' || dc == '`' || dc == '$' { return .None }
+                    w.push_byte(dc)
+                    i += 1u64
+                }
+                if i >= src.len { return .None }
+                i += 1u64
+            } else if c == '$' {
+                // Only unquoted `$name` with no splitting needed is handled safely when non-empty simple value.
+                if i + 1u64 >= src.len || !osh.core.is_name_start(src[i + 1u64]) { return .None }
+                let ns = i + 1u64
+                let ne = ns + 1u64
+                while ne < src.len && osh.core.is_name_cont(src[ne]) { ne += 1u64 }
+                let vname = osh.core.ByteStr.from_bytes(src[ns..ne])
+                if st.core.scopes.lookup_cell(vname) is .Some(cell) {
+                    if cell.attrs.indexed || cell.attrs.assoc || cell.attrs.nameref { return .None }
+                    // Avoid IFS field-splitting differences by requiring whitespace-free values.
+                    for vb in cell.value.as_slice() {
+                        if vb == ' ' || vb == '\t' || vb == '\n' { return .None }
+                    }
+                    w.push_other(cell.value)
+                } else {
+                    // Fall back for unset or dynamic special parameters (e.g. $ZSH_SUBSHELL, $RANDOM, $LINENO).
+                    return .None
+                }
+                i = ne
+            } else if csf_is_meta(c) {
+                return .None
+            } else {
+                w.push_byte(c)
+                i += 1u64
+            }
+        }
+        total_bytes += w.len()
+        if total_bytes > 16384u64 { return .None }
+        words.push(move w)
+        if words.len() > 64u64 { return .None }
+    }
+    if words.len() == 0u64 { return .None }
+    .Some(move words)
+}
+
+/// Zero-fork in-process fast path for pure read-only builtin command substitutions
+/// (`$(echo ...)`, `$(true)`, `$(false)`, `$(:)`, `$(pwd)`, `$(print ...)`, `$(printf ...)`).
+/// Returns `.None` to fall back to the full forked subshell path.
+pub fn try_exec_pure_builtin_cmd_subst(
+    src: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps } {
+    if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec {
+        return .None
+    }
+    if st.core.traps.len() > 0u64 { return .None }
+    let is_zsh = st.core.options.dialect is .Zsh
+    if is_zsh && st.session.zsh.global_aliases.len() > 0u64 { return .None }
+
+    let words = csf_split_simple_args(src, st)?
+    let cmd = words[0]
+    if !csf_is_allowed_builtin(cmd, is_zsh) { return .None }
+    if st.core.aliases.contains(cmd) { return .None }
+    if st.core.functions.contains(cmd) { return .None }
+    if st.session.disabled_builtins.contains(cmd) { return .None }
+
+    let args: Vec<osh.core.ByteStr> = []
+    for ai in 1..words.len() { args.push(words[ai].clone()) }
+
+    if cmd.eq_str(":") || cmd.eq_str("true") {
+        st.core.last_status = 0u8
+        return .Some(osh.core.ByteStr.empty())
+    }
+    if cmd.eq_str("false") {
+        st.core.last_status = 1u8
+        return .Some(osh.core.ByteStr.empty())
+    }
+    if cmd.eq_str("print") && csf_has_unsafe_print_flag(args) { return .None }
+    if cmd.eq_str("printf") && csf_has_unsafe_printf_flag(args) { return .None }
+
+    let p = try { osh.sys.FdIo.pipe(true)? } catch { _ => return .None }
+    let had_fd1 = osh.sys.FdIo.fd_valid(1)
+    let saved_fd1: i32 = -1
+    if had_fd1 {
+        saved_fd1 = try { osh.sys.FdIo.dup_above(1, 100, true)? } catch {
+            _ => {
+                let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+                return .None
+            },
+        }
+    }
+    let dup_ok = true
+    try { osh.sys.FdIo.dup2(p.write_fd, 1)? } catch { _ => dup_ok = false }
+    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+    if !dup_ok {
+        if had_fd1 && saved_fd1 >= 0 {
+            let _ = try { osh.sys.FdIo.close(saved_fd1)? } catch { _ => () }
+        }
+        let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+        return .None
+    }
+
+    let rc: u8 = if cmd.eq_str("echo") {
+        osh.builtins.builtin_echo(args, st)
+    } else if cmd.eq_str("pwd") {
+        osh.builtins.builtin_pwd(args, st)
+    } else if cmd.eq_str("print") {
+        osh.builtins.builtin_print(args, mut st)
+    } else {
+        osh.builtins.builtin_printf_state(args, mut st)
+    }
+
+    if had_fd1 && saved_fd1 >= 0 {
+        let _ = try { osh.sys.FdIo.dup2(saved_fd1, 1)? } catch { _ => () }
+        let _ = try { osh.sys.FdIo.close(saved_fd1)? } catch { _ => () }
+    } else {
+        let _ = try { osh.sys.FdIo.close(1)? } catch { _ => () }
+    }
+
+    let out = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
+    let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+    st.core.last_status = rc
+    .Some(out.strip_trailing_newlines())
+}

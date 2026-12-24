@@ -9,27 +9,99 @@ pub enum OsrOutcome {
     Deopt
 }
 
-/// Cached OSR loop compilation entry (`None` = permanently ineligible).
-pub struct CompiledLoop {
-    pub plan: osh.jit.OsrPlan
-    pub entry_addr: u64
+/// Unmaps all executable JIT chunks in `st.session.osr_cache` and resets cached entries and hotness.
+pub fn release_osr_session_cache(mut st: osh.state.ShellState) needs { osh.jit.JitRuntime } {
+    for ch in st.session.osr_cache.chunks {
+        osh.jit.JitRuntime.unmap_chunk(ch.base, ch.size)
+    }
+    st.session.osr_cache.chunks.clear()
+    st.session.osr_cache.entries = Map.new()
+    st.session.osr_cache.hotness = Map.new()
+    st.session.osr_cache.mapped_bytes = 0u64
 }
 
-pub struct OsrCache {
-    pub arena: osh.jit.CodeArena
-    pub entries: Map<u32, Option<CompiledLoop>>
-}
-
-pub fn OsrCache.new() -> OsrCache needs { osh.jit.JitRuntime } {
-    OsrCache {
-        arena: osh.jit.CodeArena.new(osh.jit.DEFAULT_BUDGET_BYTES),
-        entries: Map.new(),
+/// Drops cached permanent-ineligibility (`.None`) entries so newly defined callees can be retried.
+pub fn clear_ineligible_osr_entries(mut st: osh.state.ShellState) {
+    let keys = st.session.osr_cache.entries.keys()
+    for k in keys {
+        let is_none = match st.session.osr_cache.entries.get_view(k) {
+            .Some(.None) => true,
+            _ => false,
+        }
+        if is_none {
+            let _ = st.session.osr_cache.entries.remove(k)
+        }
     }
 }
 
-pub fn OsrCache.release(mut cache: OsrCache) needs { osh.jit.JitRuntime } {
-    cache.arena.release_all()
-    cache.entries = Map.new()
+priv fn align_up_jit(val: u64, align: u64) -> u64 {
+    if align <= 1u64 { return val }
+    let rem = val % align
+    if rem == 0u64 { val } else { val + (align - rem) }
+}
+
+priv fn try_publish_once(
+    mut cache: osh.state.OsrSessionCache,
+    code: [u8],
+    span: u64,
+) -> Option<u64> needs { osh.jit.JitRuntime } {
+    let target_idx: Option<u64> = .None
+    for i in 0..cache.chunks.len() {
+        if cache.chunks[i].cursor + span <= cache.chunks[i].size {
+            target_idx = .Some(i)
+            break
+        }
+    }
+    let idx = match target_idx {
+        .Some(i) => i,
+        .None => {
+            let chunk_size = if span > osh.jit.CHUNK_SIZE { span } else { osh.jit.CHUNK_SIZE }
+            if cache.mapped_bytes + chunk_size > cache.budget_bytes {
+                return .None
+            }
+            let base = (try { osh.jit.JitRuntime.alloc_chunk(chunk_size)? }).ok()?
+            cache.mapped_bytes += chunk_size
+            let ni = cache.chunks.len()
+            cache.chunks.push(osh.state.JitCodeChunk { base, size: chunk_size, cursor: 0u64 })
+            ni
+        },
+    }
+    let off = cache.chunks[idx].cursor
+    let base = cache.chunks[idx].base
+    if (try { osh.jit.JitRuntime.publish_page(base, off, span, code)? }).ok() is .None {
+        return .None
+    }
+    cache.chunks[idx].cursor = off + span
+    .Some(base + off)
+}
+
+priv fn publish_session_code(
+    mut cache: osh.state.OsrSessionCache,
+    code: [u8],
+) -> Option<u64> needs { osh.jit.JitRuntime } {
+    if code.len == 0u64 || code.len > osh.jit.MAX_FUNC_BYTES {
+        return .None
+    }
+    if cache.page_size == 0u64 {
+        let ps = osh.jit.JitRuntime.page_size()
+        cache.page_size = if ps == 0u64 { 4096u64 } else { ps }
+    }
+    let span = align_up_jit(code.len, cache.page_size)
+    if try_publish_once(mut cache, code, span) is .Some(addr) {
+        return .Some(addr)
+    }
+    // Budget exhausted: safe to flush all chunks because no JIT frame is active while compiling.
+    let chunk_size = if span > osh.jit.CHUNK_SIZE { span } else { osh.jit.CHUNK_SIZE }
+    if cache.mapped_bytes + chunk_size > cache.budget_bytes {
+        for ch in cache.chunks {
+            osh.jit.JitRuntime.unmap_chunk(ch.base, ch.size)
+        }
+        cache.chunks.clear()
+        cache.entries = Map.new()
+        cache.mapped_bytes = 0u64
+        return try_publish_once(mut cache, code, span)
+    }
+    .None
 }
 
 priv fn jit_env_disabled(st: osh.state.ShellState) -> bool {
@@ -46,19 +118,67 @@ priv fn parse_strict_i64(bs: [u8]) -> Option<i64> {
     let i: u64 = 0
     if sb[0] == '-' || sb[0] == '+' { i = 1 }
     if i >= sb.len { return .None }
+    if sb[i] == '0' && i + 1u64 < sb.len { return .None }
     for j in i..sb.len {
         if sb[j] < '0' || sb[j] > '9' { return .None }
     }
     try { std.num.parse_i64(s)? }
 }
 
-/// Attempts to compile (once) and execute a hot `Stmt.While` via the Tier-2 x86-64 JIT.
+priv fn collect_lazy_inline_funcs(
+    u: osh.hir.HirUnit,
+    while_sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.jit.InlineFuncDef>> needs { osh.sys.ShellExtOps } {
+    let initial = osh.jit.collect_while_callee_names(u, while_sid)?
+    let funcs: Vec<osh.jit.InlineFuncDef> = []
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let queue: Vec<osh.core.ByteStr> = initial
+    let depth_end = queue.len()
+    let depth: u32 = 0u32
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        if qi >= depth_end {
+            depth += 1u32
+            if depth >= 4u32 { break }
+            depth_end = queue.len()
+        }
+        let name = queue[qi].clone()
+        qi += 1u64
+        if seen.contains(name) { continue }
+        seen.insert(name.clone())
+        hydrate_lazy_func(mut st, name)
+        if st.core.functions.get_view(name) is .Some(fe) {
+            let fdef = osh.jit.InlineFuncDef {
+                name: fe.name.clone(),
+                unit: fe.unit.clone(),
+                body: fe.body,
+            }
+            if depth + 1u32 < 4u32 {
+                let sub: Vec<osh.core.ByteStr> = []
+                osh.jit.collect_stmt_callee_names(fdef.unit, fdef.body, mut sub)
+                for sn in sub {
+                    if !seen.contains(sn) { queue.push(sn.clone()) }
+                }
+            }
+            funcs.push(move fdef)
+        }
+    }
+    .Some(move funcs)
+}
+
+priv fn cell_ineligible_for_osr(cell: osh.state.VarCell) -> bool {
+    let a = cell.attrs
+    a.nameref || a.indexed || a.assoc || a.float_fmt != 0u8
+}
+
+/// Attempts to compile (once per session/epoch) and execute a hot `Stmt.While` via the Tier-2 x86-64 JIT.
 /// Guarantees zero side effects on `ShellState` when declining or hitting an entry deopt.
 pub fn try_osr_while(
     u: osh.hir.HirUnit,
     while_sid: osh.hir.StmtId,
+    owner_id: u64,
     mut st: osh.state.ShellState,
-    mut cache: OsrCache,
 ) -> OsrOutcome needs { osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     if !osh.jit.JitRuntime.arch_supported() { return .NotRun }
     if st.core.options.no_jit || jit_env_disabled(st) { return .NotRun }
@@ -66,50 +186,83 @@ pub fn try_osr_while(
         return .NotRun
     }
     if st.core.traps.len() > 0 { return .NotRun }
+    if (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("forcefloat") { return .NotRun }
 
-    let key = while_sid.idx().to_u32()
-    if !cache.entries.contains(key) {
-        let funcs: Vec<osh.jit.InlineFuncDef> = []
-        let fkeys = st.core.functions.keys_view()
-        for fk in fkeys {
-            if st.core.functions.get_view(fk) is .Some(fe) {
-                funcs.push(osh.jit.InlineFuncDef {
-                    name: fe.name.clone(),
-                    unit: fe.unit.clone(),
-                    body: fe.body,
-                })
+    let key = osh.state.OsrSessionCache.make_key(owner_id, while_sid.idx())
+    let need_compile = false
+    let cache_hit = false
+    match st.session.osr_cache.entries.get_view(key) {
+        .None => { need_compile = true },
+        .Some(.None) => return .NotRun,
+        .Some(.Some(cl)) => {
+            if cl.has_inlined_calls && cl.func_epoch != st.core.func_epoch {
+                need_compile = true
+            } else {
+                cache_hit = true
             }
-        }
-        let compiled_opt: Option<CompiledLoop> = match osh.jit.analyze_while_loop_with_funcs(u, while_sid, funcs) {
+        },
+    }
+    if need_compile {
+        let cur_epoch = st.core.func_epoch
+        let compiled_opt: Option<osh.state.CachedOsrLoop> = match collect_lazy_inline_funcs(u, while_sid, mut st) {
             .None => .None,
-            .Some(plan) => {
-                let code = osh.jit.compile_x64(plan.mir)
-                match try { cache.arena.publish(code.view_of())? } {
-                    .Ok(addr) => .Some(CompiledLoop { plan: move plan, entry_addr: addr }),
-                    .Err(_) => .None,
+            .Some(funcs) => {
+                let has_inlined = funcs.len() > 0u64
+                match osh.jit.analyze_while_loop_with_funcs(u, while_sid, funcs) {
+                    .None => .None,
+                    .Some(plan) => {
+                        let code = osh.jit.compile_x64(plan.mir)
+                        match publish_session_code(mut st.session.osr_cache, code.view_of()) {
+                            .Some(addr) => {
+                                let vnames: Vec<osh.core.ByteStr> = []
+                                for vn in plan.var_names { vnames.push(vn.clone()) }
+                                let svars: Vec<osh.state.CachedOsrStrVar> = []
+                                for sv in plan.str_vars {
+                                    svars.push(osh.state.CachedOsrStrVar {
+                                        name: sv.name.clone(),
+                                        ptr_slot: sv.ptr_slot,
+                                        len_slot: sv.len_slot,
+                                    })
+                                }
+                                st.session.osr_cache.compile_count += 1u64
+                                .Some(osh.state.CachedOsrLoop {
+                                    entry_addr: addr,
+                                    var_names: move vnames,
+                                    str_vars: move svars,
+                                    read_mask: plan.read_mask,
+                                    write_mask: plan.write_mask,
+                                    func_epoch: cur_epoch,
+                                    has_inlined_calls: has_inlined,
+                                })
+                            },
+                            .None => .None,
+                        }
+                    },
                 }
             },
         }
-        cache.entries.insert(key, move compiled_opt)
+        st.session.osr_cache.entries.insert(key, move compiled_opt)
+    } else if cache_hit {
+        st.session.osr_cache.hit_count += 1u64
     }
 
-    // Read plan metadata without holding a long view into `cache.entries`.
+    // Read plan metadata without holding a long view into `st.session.osr_cache.entries`.
     let var_names: Vec<osh.core.ByteStr> = []
-    let str_vars: Vec<osh.jit.OsrStrVar> = []
+    let str_vars: Vec<osh.state.CachedOsrStrVar> = []
     let entry_addr: u64 = 0u64
     let read_mask: u64 = 0u64
     let write_mask: u64 = 0u64
-    match cache.entries.get_view(key) {
+    match st.session.osr_cache.entries.get_view(key) {
         .Some(.Some(cl)) => {
             entry_addr = cl.entry_addr
-            read_mask = cl.plan.read_mask
-            write_mask = cl.plan.write_mask
-            for i in 0..cl.plan.var_names.len() {
-                var_names.push(cl.plan.var_names[i].clone())
+            read_mask = cl.read_mask
+            write_mask = cl.write_mask
+            for i in 0..cl.var_names.len() {
+                var_names.push(cl.var_names[i].clone())
             }
-            for i in 0..cl.plan.str_vars.len() {
-                let sv = cl.plan.str_vars[i]
-                str_vars.push(osh.jit.OsrStrVar {
+            for i in 0..cl.str_vars.len() {
+                let sv = cl.str_vars[i]
+                str_vars.push(osh.state.CachedOsrStrVar {
                     name: sv.name.clone(),
                     ptr_slot: sv.ptr_slot,
                     len_slot: sv.len_slot,
@@ -135,6 +288,15 @@ pub fn try_osr_while(
             continue
         }
         if (write_mask & bit) != 0u64 && st.core.scopes.is_readonly(var_names[k]) {
+            return .NotRun
+        }
+        if st.core.scopes.lookup_cell(var_names[k]) is .Some(cell) {
+            if cell_ineligible_for_osr(cell) { return .NotRun }
+        }
+        if (st.core.options.dialect is .Zsh) && (
+            var_names[k].eq_str("path") || var_names[k].eq_str("fpath") || var_names[k].eq_str("cdpath")
+            || var_names[k].eq_str("RANDOM") || var_names[k].eq_str("SECONDS") || var_names[k].eq_str("EPOCHSECONDS")
+        ) {
             return .NotRun
         }
         match st.core.scopes.get_value(var_names[k]) {
@@ -219,6 +381,14 @@ pub fn try_osr_while(
         }
     }
     let _ = pinned.len()
+
+    if exit_rc is .Ok && (st.core.options.dialect is .Zsh) {
+        if u.stmts[while_sid.idx()] is .While { cond, .. } {
+            if u.stmts[cond.idx()] is .ArithCmd { .. } {
+                st.session.zsh.last_math_val = .Some(0.0)
+            }
+        }
+    }
 
     match exit_rc {
         .Ok => .Completed,

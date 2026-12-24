@@ -20,26 +20,31 @@ priv struct ForState {
 /// Executes a compiled Tier-1 bytecode chunk iteratively.
 pub fn exec_bytecode(
     u: osh.hir.HirUnit,
-    chunk: BytecodeChunk,
+    chunk: osh.state.BytecodeChunk,
     mut st: osh.state.ShellState,
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    exec_bytecode_inner(u, chunk, mut st, true)
+    exec_bytecode_with_owner(u, chunk, mut st, 0u64, true)
 }
 
 pub fn exec_bytecode_inner(
     u: osh.hir.HirUnit,
-    chunk: BytecodeChunk,
+    chunk: osh.state.BytecodeChunk,
     mut st: osh.state.ShellState,
     allow_tail_exec: bool,
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    let osr_cache: Option<OsrCache> = .None
+    exec_bytecode_with_owner(u, chunk, mut st, 0u64, allow_tail_exec)
+}
+
+pub fn exec_bytecode_with_owner(
+    u: osh.hir.HirUnit,
+    chunk: osh.state.BytecodeChunk,
+    mut st: osh.state.ShellState,
+    owner_id: u64,
+    allow_tail_exec: bool,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let ephem_owner: u64 = 0u64
     let pps_base_len: u64 = st.session.zsh.prompt_parse_stack.len()
     defer {
-        let taken_cache = std.mem.replace(mut osr_cache, .None)
-        if taken_cache is .Some(c) {
-            let c_loc = c
-            c_loc.release()
-        }
         while st.session.zsh.prompt_parse_stack.len() > pps_base_len {
             let _ = try { st.session.zsh.prompt_parse_stack.pop()? }
         }
@@ -288,10 +293,8 @@ pub fn exec_bytecode_inner(
             .SpawnBg { stmt } => exec_background_ex(u, stmt, mut st, frames_redirect_stdin(redir_frames)),
             .DefFunc { stmt } => {
                 let (cf_opt, clear_osr) = exec_def_func_op(u, stmt, debug_sublist_depth, mut redir_frames, mut st)
-                if clear_osr && std.mem.replace(mut osr_cache, .None) is .Some(oc) {
-                    let oc_loc = oc
-                    oc_loc.entries.clear()
-                    osr_cache = .Some(move oc_loc)
+                if clear_osr {
+                    clear_ineligible_osr_entries(mut st)
                 }
                 if cf_opt is .Some(cf) { return .Some(cf) }
             },
@@ -304,19 +307,42 @@ pub fn exec_bytecode_inner(
                     let top_i = loops.len() - 1
                     let cnt = loops[top_i].iters + 1u32
                     loops[top_i].iters = cnt
-                    if cnt >= OSR_THRESHOLD && !st.core.options.no_jit && osh.jit.JitRuntime.arch_supported() {
-                        let cache = match std.mem.replace(mut osr_cache, .None) {
-                            .Some(c) => c,
-                            .None => OsrCache.new(),
+                    if !st.core.options.no_jit && osh.jit.JitRuntime.arch_supported() {
+                        let eff_owner = if owner_id != 0u64 { owner_id } else { ephem_owner }
+                        let run_now = false
+                        if eff_owner != 0u64 {
+                            let ckey = osh.state.OsrSessionCache.make_key(eff_owner, stmt.idx())
+                            match st.session.osr_cache.entries.get_view(ckey) {
+                                .Some(.None) => (),
+                                .Some(.Some(_)) => { run_now = true },
+                                .None => {
+                                    if owner_id != 0u64 {
+                                        let prev_hot = match st.session.osr_cache.hotness.get_view(ckey) {
+                                            .Some(h) => h.to_owned(),
+                                            .None => 0u32,
+                                        }
+                                        let next_hot = prev_hot + 1u32
+                                        st.session.osr_cache.hotness.insert(ckey, next_hot)
+                                        if next_hot >= OSR_THRESHOLD { run_now = true }
+                                    } else if cnt >= OSR_THRESHOLD {
+                                        run_now = true
+                                    }
+                                },
+                            }
+                        } else if cnt >= OSR_THRESHOLD {
+                            ephem_owner = st.session.osr_cache.alloc_owner_id()
+                            eff_owner = ephem_owner
+                            run_now = true
                         }
-                        let outcome = try_osr_while(u, stmt, mut st, mut cache)
-                        osr_cache = .Some(move cache)
-                        match outcome {
-                            .Completed => {
-                                loops[top_i].last_body_status = 0u8
-                                pc = after_pc.to_u64()
-                            },
-                            .Deopt | .NotRun => (),
+                        if run_now {
+                            let outcome = try_osr_while(u, stmt, eff_owner, mut st)
+                            match outcome {
+                                .Completed => {
+                                    loops[top_i].last_body_status = 0u8
+                                    pc = after_pc.to_u64()
+                                },
+                                .Deopt | .NotRun => (),
+                            }
                         }
                     }
                 }
