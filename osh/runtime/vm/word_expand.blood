@@ -116,6 +116,12 @@ pub fn expand_word_to_fields(
         expand_parts(u, w.parts, false, mut st, mut segs)
     }
     if !ok { return .None }
+    if (st.core.options.dialect is .Zsh) && w.parts.len() > 0u64 && segs.len() > 0u64
+        && (w.parts[0] is .Tilde(_) || w.parts[0] is .Literal(_))
+        && segs[0].bytes.len() > 0u64 && segs[0].bytes.byte_at(0u64) == '~'
+    {
+        if !try_expand_zsh_dynamic_dir(mut segs, mut st) { return .None }
+    }
     if (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("magicequalsubst") {
         expand_zsh_magic_eq_tilde(mut segs, st)
     }
@@ -240,6 +246,80 @@ pub fn is_bash_star_slice_param(u: osh.hir.HirUnit, p: osh.hir.WordPart, st: osh
         },
         _ => false,
     }
+}
+
+/// Expands leading unquoted Zsh `~[name]` dynamic named directories via
+/// `zsh_directory_name n <name>` (`D01prompt #9`). Returns `false` on `nomatch` error.
+pub fn try_expand_zsh_dynamic_dir(
+    mut segs: Vec<ExpSeg>,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if st.core.functions.get_view(osh.core.ByteStr.from_str("zsh_directory_name")).is_none() {
+        return true
+    }
+    let joined = osh.core.ByteStr.empty()
+    let end_sg: u64 = 0u64
+    while end_sg < segs.len() && !segs[end_sg].field_break {
+        if end_sg > 0u64 && segs[end_sg].quoted { break }
+        joined.push_other(segs[end_sg].bytes)
+        end_sg += 1u64
+    }
+    let bs = joined.as_slice()
+    if bs.len < 4u64 || bs[0] != '~' || bs[1] != '[' { return true }
+    let close_i: Option<u64> = .None
+    for i in 2u64..bs.len {
+        if bs[i] == ']' { close_i = .Some(i); break }
+    }
+    let ci = close_i ?? return true
+    if ci <= 2u64 { return true }
+    if ci + 1u64 < bs.len && bs[ci + 1u64] != '/' { return true }
+    let dname = bs[2u64..ci]
+    let reply_nm = osh.core.ByteStr.from_str("reply")
+    let saved_reply: Option<osh.state.VarCell> = match st.core.scopes.lookup_cell(reply_nm) {
+        .Some(c) => .Some(c.to_owned()),
+        .None => .None,
+    }
+    let saved_status = st.core.last_status
+    let cmd = osh.core.ByteStr.from_str("zsh_directory_name n '")
+    for k in 0..dname.len {
+        if dname[k] == '\'' { cmd.push_str("'\\''") } else { cmd.push_byte(dname[k]) }
+    }
+    cmd.push_byte('\'')
+    let rc = eval_script(mut st, cmd.as_slice())
+    let resolved: Option<osh.core.ByteStr> = if rc == 0u8 {
+        let rv = st.core.scopes.array_values(reply_nm)
+        if rv.len() > 0u64 && !rv[0].is_empty() {
+            .Some(rv[0].clone())
+        } else {
+            st.core.scopes.get_value(reply_nm)
+        }
+    } else {
+        .None
+    }
+    match saved_reply {
+        .Some(sc) => {
+            let fi = st.core.scopes.frames.len() - 1u64
+            st.core.scopes.frames[fi].vars.insert(reply_nm, sc.clone())
+        },
+        .None => {
+            let _ = try { st.core.scopes.unset_var(reply_nm)? } catch { _ => () }
+        },
+    }
+    st.core.last_status = saved_status
+    if resolved is .Some(dir) && !dir.is_empty() {
+        let repl = dir.clone()
+        repl.push_slice(bs[ci + 1u64..bs.len])
+        let out: Vec<ExpSeg> = [ExpSeg { bytes: move repl, quoted: true, split: false, field_break: false, star_break: false }]
+        for si in end_sg..segs.len() { out.push(segs[si].clone()) }
+        segs = move out
+        return true
+    }
+    if st.session.zsh.get_opt("nomatch") {
+        osh.sys.write_stderr("${diag_line_prefix(st)}no directory expansion: ~[${std.text.from_utf8_lossy(dname)}]\n")
+        st.core.last_status = 1u8
+        return false
+    }
+    true
 }
 
 /// Expands unquoted `~` prefixes after unquoted `=` (and subsequent `:`) in Zsh words

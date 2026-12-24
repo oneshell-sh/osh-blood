@@ -145,19 +145,11 @@ pub fn ScopeStack.restore_var_cell(
     if st.frames[frame_idx].vars.index_of_opt(target) is .Some(slot) {
         let old_attrs = st.frames[frame_idx].vars.values_view()[slot].attrs
         if old_attrs.readonly { return }
-        let new_attrs = VarAttrs {
-            exported: prev_exported,
-            readonly: false,
-            is_set: prev_val.is_some(),
-            integer: old_attrs.integer,
-            lower: old_attrs.lower,
-            upper: old_attrs.upper,
-            capcase: old_attrs.capcase,
-            nameref: old_attrs.nameref,
-            indexed: old_attrs.indexed,
-            assoc: old_attrs.assoc,
-            is_temp: false,
-        }
+        let new_attrs = old_attrs
+        new_attrs.exported = prev_exported
+        new_attrs.readonly = false
+        new_attrs.is_set = prev_val.is_some()
+        new_attrs.is_temp = false
         let val = prev_val ?? osh.core.ByteStr.empty()
         let vals = st.frames[frame_idx].vars.values_view_mut()
         vals[slot].attrs = new_attrs
@@ -235,11 +227,18 @@ pub fn is_noassign_var(name: osh.core.ByteStr) -> bool {
     name.eq_str("GROUPS")
 }
 
-priv fn set_var_raw(
+priv fn is_valid_nameref_target(bs: [u8]) -> bool {
+    if bs.len == 0u64 { return false }
+    if osh.core.is_valid_name(bs) { return true }
+    split_array_ref(osh.core.ByteStr.from_bytes(bs)).is_some()
+}
+
+priv fn set_var_raw_below(
     mut st: ScopeStack,
     target: osh.core.ByteStr,
     move value: osh.core.ByteStr,
     allexport: bool,
+    max_frame: u64,
 ) fails { VarError } {
     if is_noassign_var(target) {
         return
@@ -247,7 +246,7 @@ priv fn set_var_raw(
     if target.eq_str("SHELLOPTS") || target.eq_str("BASHOPTS") {
         fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
     }
-    let i = st.frames.len()
+    let i = if max_frame <= st.frames.len() { max_frame } else { st.frames.len() }
     while i > 0 {
         i -= 1
         if st.frames[i].vars.index_of_opt(target) is .Some(slot) {
@@ -255,27 +254,17 @@ priv fn set_var_raw(
             if old_attrs.readonly {
                 fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
             }
+            if old_attrs.nameref && !is_valid_nameref_target(value.as_slice()) {
+                fail VarError { name: value.to_str_lossy(), msg: "not a valid identifier" }
+            }
             if target.eq_str("OPTIND") {
                 st.frames[i].getopts_char_idx = 0u64
             }
-            let new_attrs = VarAttrs {
-                exported: old_attrs.exported || allexport,
-                readonly: false,
-                is_set: true,
-                integer: old_attrs.integer,
-                lower: old_attrs.lower,
-                upper: old_attrs.upper,
-                capcase: old_attrs.capcase,
-                nameref: old_attrs.nameref,
-                indexed: old_attrs.indexed,
-                assoc: old_attrs.assoc,
-                float_fmt: old_attrs.float_fmt,
-                float_prec: old_attrs.float_prec,
-                unique: old_attrs.unique,
-                pad_mode: old_attrs.pad_mode,
-                pad_width: old_attrs.pad_width,
-                int_base: old_attrs.int_base,
-            }
+            let new_attrs = old_attrs
+            new_attrs.exported = old_attrs.exported || allexport
+            new_attrs.readonly = false
+            new_attrs.is_set = true
+            new_attrs.is_temp = false
             let xformed = if new_attrs.lower || new_attrs.upper || new_attrs.capcase {
                 apply_case_transform(move value, new_attrs)
             } else {
@@ -360,12 +349,54 @@ pub fn ScopeStack.set_var(
     move value: osh.core.ByteStr,
     allexport: bool,
 ) fails { VarError } {
-    if st.has_nameref {
-        let target = st.resolve_nameref(name)
-        set_var_raw(mut st, target, move value, allexport)?
+    if !st.has_nameref {
+        set_var_raw_below(mut st, name, move value, allexport, st.frames.len())?
         return
     }
-    set_var_raw(mut st, name, move value, allexport)?
+    let cur = name.clone()
+    let max_frame = st.frames.len()
+    let seen: Vec<(u64, osh.core.ByteStr)> = []
+    let hops: u64 = 0u64
+    while hops < 16u64 {
+        let found: Option<(u64, bool, bool, osh.core.ByteStr)> = .None
+        let fi = max_frame
+        while fi > 0u64 {
+            fi -= 1u64
+            if st.frames[fi].vars.get_view(cur) is .Some(c) {
+                found = .Some((fi, c.attrs.nameref, c.attrs.is_set, c.value.clone()))
+                break
+            }
+        }
+        match found {
+            .Some((f_at, true, true, cval)) if !cval.is_empty() => {
+                for (sf, sn) in seen {
+                    if sf == f_at && sn.eq_str(cur.to_str_lossy()) {
+                        fail VarError { name: name.to_str_lossy(), msg: "circular name reference" }
+                    }
+                }
+                seen.push((f_at, cur.clone()))
+                if !osh.core.is_valid_name(cval.as_slice()) {
+                    set_var_raw_below(mut st, cur, move value, allexport, max_frame)?
+                    return
+                }
+                if cval.eq_str(cur.to_str_lossy()) {
+                    if f_at == 0u64 {
+                        fail VarError { name: cur.to_str_lossy(), msg: "circular name reference" }
+                    }
+                    max_frame = f_at
+                } else {
+                    max_frame = st.frames.len()
+                }
+                cur = move cval
+                hops += 1u64
+            },
+            _ => {
+                set_var_raw_below(mut st, cur, move value, allexport, max_frame)?
+                return
+            },
+        }
+    }
+    fail VarError { name: name.to_str_lossy(), msg: "circular name reference" }
 }
 
 /// Declares/updates a variable in the current (innermost) frame for `local`.
@@ -388,18 +419,9 @@ pub fn ScopeStack.set_local(
                 if name.eq_str("OPTIND") {
                     st.frames[idx].getopts_char_idx = 0u64
                 }
-                let new_attrs = VarAttrs {
-                    exported: old_attrs.exported,
-                    readonly: false,
-                    is_set: true,
-                    integer: old_attrs.integer,
-                    lower: old_attrs.lower,
-                    upper: old_attrs.upper,
-                    capcase: old_attrs.capcase,
-                    nameref: old_attrs.nameref,
-                    indexed: old_attrs.indexed,
-                    assoc: old_attrs.assoc,
-                }
+                let new_attrs = old_attrs
+                new_attrs.readonly = false
+                new_attrs.is_set = true
                 let xformed = if new_attrs.lower || new_attrs.upper || new_attrs.capcase {
                     apply_case_transform(move v, new_attrs)
                 } else {
@@ -475,18 +497,8 @@ pub fn ScopeStack.set_attr(
         i -= 1
         if st.frames[i].vars.index_of_opt(name) is .Some(slot) {
             st.frames[i].vars.with_value_mut(slot) { mut cell =>
-                cell.attrs = VarAttrs {
-                    exported: cell.attrs.exported || export_flag,
-                    readonly: cell.attrs.readonly || readonly_flag,
-                    is_set: cell.attrs.is_set,
-                    integer: cell.attrs.integer,
-                    lower: cell.attrs.lower,
-                    upper: cell.attrs.upper,
-                    capcase: cell.attrs.capcase,
-                    nameref: cell.attrs.nameref,
-                    indexed: cell.attrs.indexed,
-                    assoc: cell.attrs.assoc,
-                }
+                cell.attrs.exported = cell.attrs.exported || export_flag
+                cell.attrs.readonly = cell.attrs.readonly || readonly_flag
             }
             return
         }

@@ -1,0 +1,297 @@
+namespace osh.vm
+
+struct HeredocSpec {
+    delim: osh.core.ByteStr
+    strip_tabs: bool
+}
+
+@derive(Copy)
+enum CaseState {
+    ExpectWord
+    ExpectIn
+    Pattern
+    Body
+}
+
+struct CmdSubCtx {
+    stop_on_zero: bool
+    pdepth: u32
+    hit_close: bool
+    defer_cmdsub: bool
+    after_lparen: bool
+    expect_func_brace: bool
+    func_brace_depth: u32
+}
+
+fn new_top_ctx() -> CmdSubCtx {
+    CmdSubCtx {
+        stop_on_zero: false,
+        pdepth: 0u32,
+        hit_close: false,
+        defer_cmdsub: false,
+        after_lparen: false,
+        expect_func_brace: false,
+        func_brace_depth: 0u32,
+    }
+}
+
+fn top_case_state(cs: Vec<CaseState>) -> Option<CaseState> {
+    if cs.len() == 0 { .None } else { .Some(cs[cs.len() - 1]) }
+}
+
+fn set_top_case_state(mut cs: Vec<CaseState>, s: CaseState) {
+    if cs.len() > 0 { cs[cs.len() - 1] = s }
+}
+
+fn note_case_non_bare_word(mut cs: Vec<CaseState>) {
+    if top_case_state(cs) is .Some(.ExpectWord) {
+        set_top_case_state(mut cs, .ExpectIn)
+    }
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn ends_with_digit(s: [u8]) -> bool {
+    s.len > 0 && is_ascii_digit(s[s.len - 1])
+}
+
+fn is_word_break(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        || b == ';' || b == '&' || b == '|'
+        || b == '(' || b == ')' || b == '<' || b == '>'
+}
+
+fn is_alias_word_break(b: u8, icb: bool) -> bool {
+    is_word_break(b) || (icb && b == '}')
+}
+
+fn is_reserved_cmd_prefix(w: [u8]) -> bool {
+    osh.core.bytes_eq(w, "{")
+        || osh.core.bytes_eq(w, "!")
+        || osh.core.bytes_eq(w, "then")
+        || osh.core.bytes_eq(w, "do")
+        || osh.core.bytes_eq(w, "else")
+        || osh.core.bytes_eq(w, "elif")
+        || osh.core.bytes_eq(w, "if")
+        || osh.core.bytes_eq(w, "while")
+        || osh.core.bytes_eq(w, "until")
+}
+
+fn is_assignment_word(w: [u8]) -> bool {
+    if w.len == 0 || !osh.core.is_name_start(w[0]) { return false }
+    let i: u64 = 1
+    while i < w.len && osh.core.is_name_cont(w[i]) { i += 1 }
+    if i < w.len && w[i] == '=' { return true }
+    if i + 1 < w.len && w[i] == '+' && w[i + 1] == '=' { return true }
+    if i < w.len && w[i] == '[' {
+        while i < w.len && w[i] != ']' { i += 1 }
+        if i + 1 < w.len && w[i] == ']' {
+            if w[i + 1] == '=' { return true }
+            if i + 2 < w.len && w[i + 1] == '+' && w[i + 2] == '=' { return true }
+        }
+    }
+    false
+}
+
+fn is_all_digits(w: [u8]) -> bool {
+    if w.len == 0 { return false }
+    for b in w {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+fn ends_with_blank(s: [u8]) -> bool {
+    if s.len == 0 { return false }
+    let last = s[s.len - 1]
+    last == ' ' || last == '\t'
+}
+
+fn parse_heredoc_delim(
+    src: [u8],
+    start: u64,
+    strip_tabs: bool,
+    mut out: osh.core.ByteStr,
+    mut pending: Vec<HeredocSpec>,
+) -> u64 {
+    let n = src.len
+    let i = start
+    while i < n && (src[i] == ' ' || src[i] == '\t') {
+        out.push_byte(src[i])
+        i += 1
+    }
+    let delim = osh.core.ByteStr.empty()
+    while i < n && !is_word_break(src[i]) {
+        let b = src[i]
+        if b == '\'' {
+            out.push_byte(b)
+            i += 1
+            while i < n {
+                let c = src[i]
+                out.push_byte(c)
+                i += 1
+                if c == '\'' { break }
+                delim.push_byte(c)
+            }
+        } else if b == '$' && i + 1 < n && src[i + 1] == '\'' {
+            out.push_byte('$')
+            out.push_byte('\'')
+            i += 2
+            while i < n {
+                let c = src[i]
+                out.push_byte(c)
+                i += 1
+                if c == '\\' && i < n {
+                    let esc = src[i]
+                    out.push_byte(esc)
+                    delim.push_byte(esc)
+                    i += 1
+                } else if c == '\'' {
+                    break
+                } else {
+                    delim.push_byte(c)
+                }
+            }
+        } else if b == '"' {
+            out.push_byte(b)
+            i += 1
+            while i < n {
+                let c = src[i]
+                out.push_byte(c)
+                i += 1
+                if c == '\\' && i < n {
+                    let esc = src[i]
+                    out.push_byte(esc)
+                    i += 1
+                    if esc != '\n' {
+                        if esc == '"' || esc == '\\' || esc == '$' || esc == '`' {
+                            delim.push_byte(esc)
+                        } else {
+                            delim.push_byte('\\')
+                            delim.push_byte(esc)
+                        }
+                    }
+                } else if c == '"' {
+                    break
+                } else {
+                    delim.push_byte(c)
+                }
+            }
+        } else if b == '\\' && i + 1 < n {
+            let esc = src[i + 1]
+            out.push_byte(b)
+            out.push_byte(esc)
+            if esc != '\n' { delim.push_byte(esc) }
+            i += 2
+        } else {
+            out.push_byte(b)
+            delim.push_byte(b)
+            i += 1
+        }
+    }
+    if delim.len() > 0 {
+        pending.push(HeredocSpec { delim: move delim, strip_tabs })
+    }
+    i
+}
+
+fn consume_heredocs(
+    src: [u8],
+    start: u64,
+    mut pending: Vec<HeredocSpec>,
+    mut out: osh.core.ByteStr,
+) -> u64 {
+    let n = src.len
+    let i = start
+    let cur: u64 = 0
+    while cur < pending.len() && i < n {
+        let line_start = i
+        while i < n && src[i] != '\n' { i += 1 }
+        let line_end = i
+        if i < n && src[i] == '\n' { i += 1 }
+        out.push_slice(src[line_start..i])
+        let check_start = line_start
+        if pending[cur].strip_tabs {
+            while check_start < line_end && src[check_start] == '\t' {
+                check_start += 1
+            }
+        }
+        if osh.core.bytes_eq(src[check_start..line_end], pending[cur].delim.as_slice()) {
+            cur += 1
+        }
+    }
+    if cur == pending.len() {
+        pending.clear()
+    } else if cur > 0 {
+        let rem: Vec<HeredocSpec> = []
+        for idx in cur..pending.len() {
+            rem.push(HeredocSpec {
+                delim: pending[idx].delim.clone(),
+                strip_tabs: pending[idx].strip_tabs,
+            })
+        }
+        pending.clear()
+        for spec in rem {
+            pending.push(HeredocSpec {
+                delim: spec.delim.clone(),
+                strip_tabs: spec.strip_tabs,
+            })
+        }
+    }
+    i
+}
+
+/// Returns true if `src` ends with an unclosed heredoc body.
+pub fn alias_has_open_heredoc(src: [u8]) -> bool {
+    let pending: Vec<HeredocSpec> = []
+    let in_sq = false
+    let in_dq = false
+    let in_bt = false
+    let pos: u64 = 0
+    while pos < src.len {
+        let c = src[pos]
+        if c == '\n' {
+            pos += 1
+            if pending.len() > 0 && !in_sq && !in_dq && !in_bt {
+                let consumed = std.mem.take(mut pending)
+                for hd in consumed {
+                    let matched = false
+                    while pos < src.len {
+                        let ls = pos
+                        while pos < src.len && src[pos] != '\n' { pos += 1 }
+                        let le = pos
+                        if pos < src.len && src[pos] == '\n' { pos += 1 }
+                        let cs = ls
+                        if hd.strip_tabs { while cs < le && src[cs] == '\t' { cs += 1 } }
+                        if osh.core.bytes_eq(src[cs..le], hd.delim.as_slice()) { matched = true; break }
+                    }
+                    if !matched { return true }
+                }
+            }
+            continue
+        }
+        if in_sq { if c == '\'' { in_sq = false }; pos += 1; continue }
+        if c == '\\' && pos + 1 < src.len { pos += 2; continue }
+        if in_dq { if c == '"' { in_dq = false }; pos += 1; continue }
+        if in_bt { if c == '`' { in_bt = false }; pos += 1; continue }
+        if c == '#' && (pos == 0 || is_word_break(src[pos - 1])) {
+            while pos < src.len && src[pos] != '\n' { pos += 1 }
+            continue
+        }
+        if c == '\'' { in_sq = true; pos += 1; continue }
+        if c == '"' { in_dq = true; pos += 1; continue }
+        if c == '`' { in_bt = true; pos += 1; continue }
+        if c == '<' && pos + 1 < src.len && src[pos + 1] == '<' {
+            if pos + 2 < src.len && src[pos + 2] == '<' { pos += 3; continue }
+            let dummy = osh.core.ByteStr.empty()
+            pos += 2
+            let strip = if pos < src.len && src[pos] == '-' { pos += 1; true } else { false }
+            pos = parse_heredoc_delim(src, pos, strip, mut dummy, mut pending)
+            continue
+        }
+        pos += 1
+    }
+    pending.len() > 0
+}

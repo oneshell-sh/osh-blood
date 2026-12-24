@@ -1,0 +1,447 @@
+namespace osh.builtins
+
+// --- zsh/pcre builtins (`pcre_compile`, `pcre_study`, `pcre_match`) ---
+
+priv struct PcreAtom {
+    kind: u8
+    cp: u32
+    gid: u64
+    neg: bool
+    ranges: Vec<(u32, u32)>
+    min_c: u64
+    max_c: u64
+    lazy: bool
+}
+
+// Atom kinds: 0=Any, 1=Lit, 2=Digit, 3=NonDigit, 4=Word, 5=NonWord, 6=Space, 7=NonSpace,
+// 8=Class, 9=Bol, 10=Eol, 11=EndStr, 12=CapOpen, 13=CapClose.
+priv fn pcre_decode_utf8(bytes: [u8]) -> (Vec<u32>, Vec<u64>) {
+    let cps: Vec<u32> = []
+    let offs: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < bytes.len {
+        offs.push(i)
+        let b0 = bytes[i].to_u32()
+        if b0 < 0x80u32 {
+            cps.push(b0); i += 1u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < bytes.len && (bytes[i + 1u64] & 0xC0u8) == 0x80u8 {
+            cps.push(((b0 & 0x1Fu32) << 6u32) | (bytes[i + 1u64] & 0x3Fu8).to_u32()); i += 2u64
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < bytes.len && (bytes[i + 1u64] & 0xC0u8) == 0x80u8 && (bytes[i + 2u64] & 0xC0u8) == 0x80u8 {
+            cps.push(((b0 & 0x0Fu32) << 12u32) | ((bytes[i + 1u64] & 0x3Fu8).to_u32() << 6u32) | (bytes[i + 2u64] & 0x3Fu8).to_u32()); i += 3u64
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < bytes.len && (bytes[i + 1u64] & 0xC0u8) == 0x80u8 && (bytes[i + 2u64] & 0xC0u8) == 0x80u8 && (bytes[i + 3u64] & 0xC0u8) == 0x80u8 {
+            cps.push(((b0 & 0x07u32) << 18u32) | ((bytes[i + 1u64] & 0x3Fu8).to_u32() << 12u32) | ((bytes[i + 2u64] & 0x3Fu8).to_u32() << 6u32) | (bytes[i + 3u64] & 0x3Fu8).to_u32()); i += 4u64
+        } else {
+            cps.push(b0); i += 1u64
+        }
+    }
+    offs.push(bytes.len)
+    (move cps, move offs)
+}
+
+priv fn pcre_fold_cp(cp: u32, icase: bool) -> u32 {
+    if !icase { return cp }
+    if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+}
+
+priv fn pcre_is_word(cp: u32) -> bool {
+    (cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) || cp == 95u32
+}
+
+priv fn pcre_is_space(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 11u32 || cp == 12u32
+}
+
+priv fn pcre_atom_matches(a: PcreAtom, cp: u32, icase: bool, dotall: bool) -> bool {
+    let fcp = pcre_fold_cp(cp, icase)
+    match a.kind {
+        0u8 => dotall || cp != 10u32,
+        1u8 => fcp == pcre_fold_cp(a.cp, icase),
+        2u8 => cp >= 48u32 && cp <= 57u32,
+        3u8 => cp < 48u32 || cp > 57u32,
+        4u8 => pcre_is_word(cp),
+        5u8 => !pcre_is_word(cp),
+        6u8 => pcre_is_space(cp),
+        7u8 => !pcre_is_space(cp),
+        8u8 => {
+            let hit = false
+            let ri: u64 = 0u64
+            while ri < a.ranges.len() {
+                let (lo, hi) = a.ranges[ri]
+                if fcp >= lo && fcp <= hi { hit = true; break }
+                if icase && lo <= 127u32 && hi <= 127u32 {
+                    if cp >= lo && cp <= hi { hit = true; break }
+                }
+                ri += 1u64
+            }
+            if a.neg { !hit } else { hit }
+        },
+        _ => false,
+    }
+}
+
+priv fn pcre_parse_uint_at(cps: Vec<u32>, mut i: u64) -> Option<u64> {
+    let start = i
+    let v: u64 = 0u64
+    while i < cps.len() && cps[i] >= 48u32 && cps[i] <= 57u32 {
+        if v < 1000000u64 { v = v * 10u64 + (cps[i] - 48u32).to_u64() }
+        i += 1u64
+    }
+    if i == start { .None } else { .Some(v) }
+}
+
+priv fn pcre_parse_posix_class(cps: Vec<u32>, start: u64, mut ranges: Vec<(u32, u32)>) -> Option<u64> {
+    if start + 2u64 >= cps.len() || cps[start] != 91u32 || cps[start + 1u64] != 58u32 { return .None }
+    let end = start + 2u64
+    let nm = osh.core.ByteStr.empty()
+    while end + 1u64 < cps.len() && !(cps[end] == 58u32 && cps[end + 1u64] == 93u32) {
+        if cps[end] < 128u32 { nm.push_byte(cps[end].to_u8()) } else { return .None }
+        end += 1u64
+    }
+    if end + 1u64 >= cps.len() { return .None }
+    let s = nm.to_str_lossy()
+    match s {
+        "ascii" => ranges.push((0u32, 127u32)),
+        "digit" => ranges.push((48u32, 57u32)),
+        "alpha" => { ranges.push((65u32, 90u32)); ranges.push((97u32, 122u32)) },
+        "upper" => ranges.push((65u32, 90u32)),
+        "lower" => ranges.push((97u32, 122u32)),
+        "alnum" => { ranges.push((48u32, 57u32)); ranges.push((65u32, 90u32)); ranges.push((97u32, 122u32)) },
+        "blank" => { ranges.push((9u32, 9u32)); ranges.push((32u32, 32u32)) },
+        "space" => { ranges.push((9u32, 13u32)); ranges.push((32u32, 32u32)) },
+        _ => return .None,
+    }
+    .Some(end + 2u64)
+}
+
+priv fn pcre_compile_branch(pat_cps: Vec<u32>, start: u64, end: u64, icase: bool) -> Option<(Vec<PcreAtom>, u64)> {
+    let toks: Vec<PcreAtom> = []
+    let stack: Vec<u64> = []
+    let ng: u64 = 0u64
+    let i = start
+    while i < end {
+        let c = pat_cps[i]
+        if c == 40u32 {
+            // '(' or '(?:' non-capturing
+            if i + 2u64 < end && pat_cps[i + 1u64] == 63u32 && pat_cps[i + 2u64] == 58u32 {
+                stack.push(0xFFFFFFFFu64)
+                i += 3u64
+            } else {
+                ng += 1u64
+                stack.push(ng)
+                toks.push(PcreAtom { kind: 12u8, cp: 0u32, gid: ng, neg: false, ranges: [], min_c: 1u64, max_c: 1u64, lazy: false })
+                i += 1u64
+            }
+            continue
+        }
+        if c == 41u32 {
+            if stack.len() == 0u64 { return .None }
+            let gid = stack[stack.len() - 1u64]
+            let _ = try { let _ = stack.pop()?; true } catch { _ => false }
+            if gid != 0xFFFFFFFFu64 {
+                toks.push(PcreAtom { kind: 13u8, cp: 0u32, gid: gid, neg: false, ranges: [], min_c: 1u64, max_c: 1u64, lazy: false })
+            }
+            i += 1u64
+            if i < end && (pat_cps[i] == 42u32 || pat_cps[i] == 43u32 || pat_cps[i] == 63u32) {
+                let q = pat_cps[i]; i += 1u64
+                let lzy = false
+                if i < end && pat_cps[i] == 63u32 { lzy = true; i += 1u64 }
+                if toks.len() > 0u64 && toks[toks.len() - 1u64].kind == 13u8 {
+                    let t = toks[toks.len() - 1u64]
+                    toks[toks.len() - 1u64] = PcreAtom { kind: 13u8, cp: 0u32, gid: t.gid, neg: false, ranges: [], min_c: if q == 43u32 { 1u64 } else { 0u64 }, max_c: if q == 63u32 { 1u64 } else { 0xFFFFFFFFu64 }, lazy: lzy }
+                }
+            }
+            continue
+        }
+        let atom = PcreAtom { kind: 1u8, cp: c, gid: 0u64, neg: false, ranges: [], min_c: 1u64, max_c: 1u64, lazy: false }
+        let can_quant = true
+        if c == 46u32 { atom.kind = 0u8; i += 1u64 }
+        else if c == 94u32 { atom.kind = 9u8; can_quant = false; i += 1u64 }
+        else if c == 36u32 { atom.kind = 10u8; can_quant = false; i += 1u64 }
+        else if c == 92u32 && i + 1u64 < end {
+            let e = pat_cps[i + 1u64]
+            i += 2u64
+            match e {
+                100u32 => atom.kind = 2u8,
+                68u32 => atom.kind = 3u8,
+                119u32 => atom.kind = 4u8,
+                87u32 => atom.kind = 5u8,
+                115u32 => atom.kind = 6u8,
+                83u32 => atom.kind = 7u8,
+                122u32 => { atom.kind = 11u8; can_quant = false },
+                110u32 => atom.cp = 10u32,
+                116u32 => atom.cp = 9u32,
+                114u32 => atom.cp = 13u32,
+                48u32 => atom.cp = 0u32,
+                _ => atom.cp = e,
+            }
+        } else if c == 91u32 {
+            i += 1u64
+            let neg = false
+            if i < end && pat_cps[i] == 94u32 { neg = true; i += 1u64 }
+            let ranges: Vec<(u32, u32)> = []
+            let first = true
+            let closed = false
+            while i < end {
+                if !first && pat_cps[i] == 93u32 { closed = true; i += 1u64; break }
+                first = false
+                if pat_cps[i] == 91u32 && i + 1u64 < end && pat_cps[i + 1u64] == 58u32 {
+                    if pcre_parse_posix_class(pat_cps, i, mut ranges) is .Some(ni) { i = ni; continue }
+                }
+                let lo = pat_cps[i]
+                if lo == 92u32 && i + 1u64 < end {
+                    let e = pat_cps[i + 1u64]; i += 2u64
+                    if e == 100u32 { ranges.push((48u32, 57u32)); continue }
+                    if e == 115u32 { ranges.push((9u32, 13u32)); ranges.push((32u32, 32u32)); continue }
+                    lo = if e == 110u32 { 10u32 } else if e == 116u32 { 9u32 } else { e }
+                } else { i += 1u64 }
+                if i + 1u64 < end && pat_cps[i] == 45u32 && pat_cps[i + 1u64] != 93u32 {
+                    let hi = pat_cps[i + 1u64]; i += 2u64
+                    ranges.push((pcre_fold_cp(lo, icase), pcre_fold_cp(hi, icase)))
+                } else {
+                    let fc = pcre_fold_cp(lo, icase)
+                    ranges.push((fc, fc))
+                }
+            }
+            if !closed { return .None }
+            atom.kind = 8u8; atom.neg = neg; atom.ranges = move ranges
+        } else {
+            i += 1u64
+        }
+        if can_quant && i < end {
+            let qc = pat_cps[i]
+            if qc == 42u32 { atom.min_c = 0u64; atom.max_c = 0xFFFFFFFFu64; i += 1u64 }
+            else if qc == 43u32 { atom.min_c = 1u64; atom.max_c = 0xFFFFFFFFu64; i += 1u64 }
+            else if qc == 63u32 { atom.min_c = 0u64; atom.max_c = 1u64; i += 1u64 }
+            else if qc == 123u32 {
+                let save_i = i; i += 1u64
+                if pcre_parse_uint_at(pat_cps, mut i) is .Some(m0) {
+                    let m1 = m0
+                    let ok_b = false
+                    if i < end && pat_cps[i] == 125u32 { i += 1u64; ok_b = true }
+                    else if i < end && pat_cps[i] == 44u32 {
+                        i += 1u64
+                        if i < end && pat_cps[i] == 125u32 { m1 = 0xFFFFFFFFu64; i += 1u64; ok_b = true }
+                        else if pcre_parse_uint_at(pat_cps, mut i) is .Some(mx) && i < end && pat_cps[i] == 125u32 {
+                            m1 = mx; i += 1u64; ok_b = true
+                        }
+                    }
+                    if ok_b { atom.min_c = m0; atom.max_c = m1 } else { i = save_i }
+                } else { i = save_i }
+            }
+            if i < end && pat_cps[i] == 63u32 && (atom.max_c != 1u64 || atom.min_c != 1u64) {
+                atom.lazy = true; i += 1u64
+            }
+        }
+        toks.push(move atom)
+    }
+    if stack.len() != 0u64 { return .None }
+    .Some((move toks, ng))
+}
+
+priv fn pcre_find_cap_close(toks: Vec<PcreAtom>, gid: u64, from: u64) -> Option<u64> {
+    let i = from
+    while i < toks.len() {
+        if toks[i].kind == 13u8 && toks[i].gid == gid { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pcre_match_rec(
+    toks: Vec<PcreAtom>,
+    ti: u64,
+    cps: Vec<u32>,
+    ci: u64,
+    icase: bool,
+    mline: bool,
+    dotall: bool,
+    mut gs: Vec<i64>,
+    mut ge: Vec<i64>,
+) -> Option<u64> {
+    if ti >= toks.len() { return .Some(ci) }
+    let t = toks[ti]
+    if t.kind == 9u8 {
+        let ok = ci == 0u64 || (mline && cps[ci - 1u64] == 10u32)
+        return if ok { pcre_match_rec(toks, ti + 1u64, cps, ci, icase, mline, dotall, mut gs, mut ge) } else { .None }
+    }
+    if t.kind == 10u8 {
+        let ok = ci == cps.len() || (mline && cps[ci] == 10u32)
+        return if ok { pcre_match_rec(toks, ti + 1u64, cps, ci, icase, mline, dotall, mut gs, mut ge) } else { .None }
+    }
+    if t.kind == 11u8 {
+        return if ci == cps.len() { pcre_match_rec(toks, ti + 1u64, cps, ci, icase, mline, dotall, mut gs, mut ge) } else { .None }
+    }
+    if t.kind == 12u8 {
+        let gid = t.gid
+        let old_s = gs[gid - 1u64]
+        let old_e = ge[gid - 1u64]
+        gs[gid - 1u64] = ci.to_i64()
+        if pcre_find_cap_close(toks, gid, ti + 1u64) is .Some(ck) && toks[ck].min_c == 0u64 {
+            if pcre_match_rec(toks, ti + 1u64, cps, ci, icase, mline, dotall, mut gs, mut ge) is .Some(ec) { return .Some(ec) }
+            gs[gid - 1u64] = old_s; ge[gid - 1u64] = old_e
+            return pcre_match_rec(toks, ck + 1u64, cps, ci, icase, mline, dotall, mut gs, mut ge)
+        }
+        let r = pcre_match_rec(toks, ti + 1u64, cps, ci, icase, mline, dotall, mut gs, mut ge)
+        if r.is_none() { gs[gid - 1u64] = old_s; ge[gid - 1u64] = old_e }
+        return r
+    }
+    if t.kind == 13u8 {
+        let gid = t.gid
+        let old_e = ge[gid - 1u64]
+        ge[gid - 1u64] = ci.to_i64()
+        let r = pcre_match_rec(toks, ti + 1u64, cps, ci, icase, mline, dotall, mut gs, mut ge)
+        if r.is_none() { ge[gid - 1u64] = old_e }
+        return r
+    }
+    let avail: u64 = 0u64
+    let lim = if t.max_c > cps.len() - ci { cps.len() - ci } else { t.max_c }
+    while avail < lim && pcre_atom_matches(t, cps[ci + avail], icase, dotall) { avail += 1u64 }
+    if avail < t.min_c { return .None }
+    if t.lazy {
+        let k = t.min_c
+        while k <= avail {
+            if pcre_match_rec(toks, ti + 1u64, cps, ci + k, icase, mline, dotall, mut gs, mut ge) is .Some(ec) { return .Some(ec) }
+            k += 1u64
+        }
+        return .None
+    }
+    let k = avail
+    while true {
+        if pcre_match_rec(toks, ti + 1u64, cps, ci + k, icase, mline, dotall, mut gs, mut ge) is .Some(ec) { return .Some(ec) }
+        if k == t.min_c { break }
+        k -= 1u64
+    }
+    .None
+}
+
+/// Zsh `zsh/pcre` `pcre_compile [-a] [-i] [-m] [-s] [-x] pattern`.
+pub fn builtin_pcre_compile(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let flags: u32 = 0u32
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            match s[j] {
+                'a' => flags = flags | 1u32,
+                'i' => flags = flags | 2u32,
+                'm' => flags = flags | 4u32,
+                's' => flags = flags | 8u32,
+                'x' => flags = flags | 16u32,
+                _ => {
+                    osh.sys.write_stderr("${zm_err_pfx(st)}pcre_compile: bad option: -${zm_byte_str(s[j])}\n")
+                    return 1u8
+                },
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    if idx >= args.len() {
+        osh.sys.write_stderr("${zm_err_pfx(st)}pcre_compile: not enough arguments\n")
+        return 1u8
+    }
+    let pat = args[idx].clone()
+    let (pat_cps, _) = pcre_decode_utf8(pat.as_slice())
+    if pcre_compile_branch(pat_cps, 0u64, pat_cps.len(), (flags & 2u32) != 0u32).is_none() {
+        osh.sys.write_stderr("${zm_err_pfx(st)}pcre_compile: invalid pattern: ${pat.to_str_lossy()}\n")
+        st.session.zsh.pcre_compiled = false
+        return 1u8
+    }
+    st.session.zsh.pcre_pattern = move pat
+    st.session.zsh.pcre_flags = flags
+    st.session.zsh.pcre_compiled = true
+    0u8
+}
+
+/// Zsh `zsh/pcre` `pcre_study`.
+pub fn builtin_pcre_study(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let _ = args
+    if !st.session.zsh.pcre_compiled {
+        osh.sys.write_stderr("${zm_err_pfx(st)}pcre_study: no pattern compiled\n")
+        return 1u8
+    }
+    0u8
+}
+
+/// Zsh `zsh/pcre` `pcre_match [-a arr] [-b] [-n offset] [-v var] [--] string`.
+pub fn builtin_pcre_match(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    if !st.session.zsh.pcre_compiled {
+        osh.sys.write_stderr("${zm_err_pfx(st)}pcre_match: no pattern compiled\n")
+        return 1u8
+    }
+    let match_var = osh.core.ByteStr.from_str("MATCH")
+    let arr_var = osh.core.ByteStr.from_str("match")
+    let set_op = false
+    let start_byte: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        if a.eq_str("-b") { set_op = true; idx += 1u64; continue }
+        if a.eq_str("-a") && idx + 1u64 < args.len() { arr_var = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a.eq_str("-v") && idx + 1u64 < args.len() { match_var = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a.eq_str("-n") && idx + 1u64 < args.len() {
+            let parsed: Option<i64> = try { std.num.parse_i64(args[idx + 1u64].to_str_lossy().trim())? }
+            match parsed {
+                .Some(v) if v >= 0i64 => start_byte = v.to_u64(),
+                _ => return 1u8,
+            }
+            idx += 2u64; continue
+        }
+        osh.sys.write_stderr("${zm_err_pfx(st)}pcre_match: bad option: ${a.to_str_lossy()}\n")
+        return 1u8
+    }
+    if idx >= args.len() { return 1u8 }
+    let hay = args[idx].as_slice()
+    if start_byte > hay.len { return 1u8 }
+    let flags = st.session.zsh.pcre_flags
+    let anchored = (flags & 1u32) != 0u32
+    let icase = (flags & 2u32) != 0u32
+    let mline = (flags & 4u32) != 0u32
+    let dotall = (flags & 8u32) != 0u32
+    let (pat_cps, _) = pcre_decode_utf8(st.session.zsh.pcre_pattern.as_slice())
+    let .Some((toks, ng)) = pcre_compile_branch(pat_cps, 0u64, pat_cps.len(), icase) else { return 1u8 }
+    let (cps, offs) = pcre_decode_utf8(hay)
+    let start_ci: u64 = 0u64
+    while start_ci < cps.len() && offs[start_ci] < start_byte { start_ci += 1u64 }
+    let max_ci = if anchored { start_ci } else { cps.len() }
+    let ci = start_ci
+    while ci <= max_ci {
+        let gs: Vec<i64> = []
+        let ge: Vec<i64> = []
+        let gi: u64 = 0u64
+        while gi < ng { gs.push(-1i64); ge.push(-1i64); gi += 1u64 }
+        if pcre_match_rec(toks, 0u64, cps, ci, icase, mline, dotall, mut gs, mut ge) is .Some(end_ci) {
+            let b0 = offs[ci]
+            let b1 = offs[end_ci]
+            let _ = zm_set_var(mut st, match_var, osh.core.ByteStr.from_bytes(hay[b0..b1]))
+            let cap_vals: Vec<osh.core.ByteStr> = []
+            let k: u64 = 0u64
+            while k < ng {
+                if gs[k] >= 0i64 && ge[k] >= gs[k] {
+                    cap_vals.push(osh.core.ByteStr.from_bytes(hay[offs[gs[k].to_u64()]..offs[ge[k].to_u64()]]))
+                } else {
+                    cap_vals.push(osh.core.ByteStr.empty())
+                }
+                k += 1u64
+            }
+            let _ = try { st.core.scopes.set_indexed_array(arr_var, cap_vals, false, false)? } catch { _ => return 1u8 }
+            if set_op {
+                let op_bs = zm_u64_bs(b0)
+                op_bs.push_byte(' ')
+                op_bs.push_u64(b1)
+                let _ = zm_set_var(mut st, osh.core.ByteStr.from_str("ZPCRE_OP"), move op_bs)
+            }
+            return 0u8
+        }
+        ci += 1u64
+    }
+    1u8
+}
+

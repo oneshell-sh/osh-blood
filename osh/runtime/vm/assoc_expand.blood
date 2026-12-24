@@ -127,7 +127,10 @@ pub fn expand_array_length_sub(
             if !check_assoc_empty_length_sub(u, pe.name, sub_wid, sub, mut st) { return false }
             st.core.scopes.get_assoc_elem(pe.name, sub)
         } else {
-            let idx = eval_cond_int(sub.as_slice(), mut st)
+            let idx = match eval_bash_indexed_sub(sub.as_slice(), mut st) {
+                .Some(n) => n,
+                .None => return false,
+            }
             if !check_indexed_neg_length_sub(pe.name, idx, mut st) { return false }
             zsh_or_bash_indexed_elem(st, pe.name, idx)
         }
@@ -213,6 +216,43 @@ pub fn try_expand_array_all_op(
                 return .Some(false)
             }
             push_array_values(vals, is_star, in_dquote, st, mut segs)
+            .Some(true)
+        },
+        .AssignDefault { colon } => {
+            if !array_all_is_empty(vals, is_star, colon, st) {
+                push_array_values(vals, is_star, in_dquote, st, mut segs)
+                return .Some(true)
+            }
+            let is_assoc = match st.core.scopes.lookup_cell(pe.name) {
+                .Some(c) => c.attrs.assoc,
+                .None => false,
+            }
+            let sub = osh.core.ByteStr.from_str(if is_star { "*" } else { "@" })
+            if !is_assoc {
+                osh.sys.write_stderr("${diag_line_prefix(st)}${pe.name.to_str_lossy()}[${sub.to_str_lossy()}]: bad array subscript\n")
+                st.core.last_status = 1u8
+                return .Some(false)
+            }
+            let val = match pe.arg {
+                .Some(aid) => match expand_word_scalar(u, aid, mut st) { .Some(x) => x, .None => return .Some(false) },
+                .None => osh.core.ByteStr.empty(),
+            }
+            let is_int = match st.core.scopes.lookup_cell(pe.name) {
+                .Some(c) => c.attrs.integer,
+                .None => false,
+            }
+            let to_set = if is_int {
+                let n = eval_cond_int(val.as_slice(), mut st)
+                let b = osh.core.ByteStr.empty()
+                b.push_i64(n)
+                move b
+            } else {
+                move val
+            }
+            let fallback = to_set.clone()
+            let _ = try { st.core.scopes.set_assoc_elem(pe.name.clone(), sub.clone(), move to_set, false)? } catch { _ => () }
+            let stored = st.core.scopes.get_assoc_elem(pe.name, sub) ?? fallback
+            push_seg_exp(mut segs, move stored, in_dquote)
             .Some(true)
         },
         _ => .None,
@@ -316,6 +356,94 @@ pub fn zsh_lookup_sub_flag_elem(
         return .Some(vals[0].clone())
     }
     .None
+}
+
+/// Rejects single-quoted whitespace-only subscripts on non-associative Bash arrays (`array25.sub:24`).
+pub fn check_bash_quoted_ws_sub(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    sub_wid: osh.hir.WordId,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo } {
+    if !(st.core.options.dialect is .Bash) { return true }
+    let is_assoc = match st.core.scopes.lookup_cell(pe.name) {
+        .Some(c) => c.attrs.assoc,
+        .None => false,
+    }
+    if is_assoc { return true }
+    let parts = u.words[sub_wid.idx()].parts
+    if parts.len() != 1u64 { return true }
+    if parts[0] is .Quoted(qb) && !qb.is_empty() {
+        let bs = qb.as_slice()
+        for i in 0..bs.len {
+            let b = bs[i]
+            if b != ' ' && b != '\t' && b != '\n' && b != '\r' { return true }
+        }
+        let q = qb.to_str_lossy()
+        osh.sys.write_stderr("${diag_line_prefix(st)}'${q}': arithmetic syntax error: operand expected (error token is \"'${q}'\")\n")
+        st.core.last_status = 1u8
+        return false
+    }
+    true
+}
+
+/// Evaluates an indexed array subscript as Bash arithmetic, emitting syntax errors on invalid input.
+pub fn eval_bash_indexed_sub(
+    sub: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<i64> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Bash) {
+        return .Some(eval_cond_int(sub, mut st))
+    }
+    let lo: u64 = 0u64
+    let hi = sub.len
+    while lo < hi && (sub[lo] == ' ' || sub[lo] == '\t' || sub[lo] == '\n' || sub[lo] == '\r') { lo += 1u64 }
+    while hi > lo && (sub[hi - 1u64] == ' ' || sub[hi - 1u64] == '\t' || sub[hi - 1u64] == '\n' || sub[hi - 1u64] == '\r') { hi -= 1u64 }
+    if lo == hi { return .Some(0i64) }
+    let trimmed = sub[lo..hi]
+    let tmp = osh.hir.HirUnit.new()
+    let sp = osh.core.Span.new(0u32, trimmed.len.to_u32(), 1u32, 1u32)
+    let aid = try {
+        osh.parse.parse_arith_expr(mut tmp, trimmed, sp)?
+    } catch {
+        osh.parse.ParseError { diag, .. } => {
+            let es = std.text.from_utf8_lossy(sub[lo..sub.len])
+            let dmsg = diag.msg
+            if dmsg.starts_with("arithmetic syntax error") {
+                let reason = if dmsg.contains("operand expected") { "operand expected" } else if dmsg.contains("invalid arithmetic operator") { "invalid arithmetic operator" } else { "syntax error in expression" }
+                osh.sys.write_stderr("${diag_line_prefix(st)}${es}: arithmetic syntax error: ${reason} (error token is \"${es}\")\n")
+            } else {
+                let msg = if dmsg == "unexpected token" || dmsg == "expected expression" || dmsg.is_empty() { "operand expected" } else { dmsg }
+                osh.sys.write_stderr("${diag_line_prefix(st)}${es}: arithmetic syntax error: ${msg} (error token is \"${es}\")\n")
+            }
+            st.core.last_status = 1u8
+            return .None
+        },
+    }
+    try {
+        .Some(eval_arith_io(tmp, aid, mut st)?)
+    } catch {
+        ArithErr { msg } => {
+            let es = std.text.from_utf8_lossy(sub)
+            osh.sys.write_stderr("${diag_line_prefix(st)}${es}: ${msg} (error token is \"${es}\")\n")
+            st.core.last_status = 1u8
+            .None
+        },
+    }
+}
+
+/// Checked lookup returning `.None` on Bash arithmetic subscript syntax error.
+pub fn lookup_array_elem_sub_checked(
+    name: osh.core.ByteStr,
+    sub: osh.core.ByteStr,
+    is_assoc: bool,
+    mut st: osh.state.ShellState,
+) -> Option<Option<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if is_assoc || ((st.core.options.dialect is .Zsh) && zsh_parse_sub_flag(sub.as_slice()).is_some()) {
+        return .Some(lookup_array_elem_sub(name, sub, is_assoc, mut st))
+    }
+    let idx = eval_bash_indexed_sub(sub.as_slice(), mut st)?
+    .Some(zsh_or_bash_indexed_elem(st, name, idx))
 }
 
 /// Looks up one indexed or associative array element (supporting Zsh `(r)/(R)/(i)/(I)` search flags).

@@ -1214,8 +1214,9 @@ int32_t osh_sys_pty_setup_ctty(int32_t slave_fd) {
     return EINTR;
 }
 
-int32_t osh_sys_zpty_spawn(
+int32_t osh_sys_zpty_spawn_env(
     const uint8_t *argv_nul, uint64_t argv_len,
+    const uint8_t *envp_nul, uint64_t envp_len,
     int32_t *out_master, int32_t *out_pid
 ) {
     if (out_master == NULL || out_pid == NULL) return EINVAL;
@@ -1228,11 +1229,20 @@ int32_t osh_sys_zpty_spawn(
         free(argv);
         return EINVAL;
     }
+    char **envp = NULL;
+    if (envp_len > 0) {
+        err = parse_nul_list(envp_nul, envp_len, &envp);
+        if (err != 0) {
+            free(argv);
+            return err;
+        }
+    }
 
     int32_t master = -1;
     int32_t slave = -1;
     err = osh_sys_pty_open(&master, &slave);
     if (err != 0) {
+        free(envp);
         free(argv);
         return err;
     }
@@ -1243,6 +1253,7 @@ int32_t osh_sys_zpty_spawn(
     if (err != 0) {
         close(slave);
         close(master);
+        free(envp);
         free(argv);
         return err;
     }
@@ -1254,6 +1265,7 @@ int32_t osh_sys_zpty_spawn(
         close(erp_w);
         close(slave);
         close(master);
+        free(envp);
         free(argv);
         return err;
     }
@@ -1274,6 +1286,7 @@ int32_t osh_sys_zpty_spawn(
             (void)fcntl(slave, F_SETFD, 0);
         }
         if (c_err == 0) {
+            char **use_env = (envp != NULL) ? envp : osh_environ();
             (void)osh_sys_sig_reset_child();
             if (argv[1] == NULL && strpbrk(argv[0], " \t\n;|&<>()$`\"'\\") != NULL && access(argv[0], X_OK) != 0) {
                 char *sh_argv[4];
@@ -1281,7 +1294,9 @@ int32_t osh_sys_zpty_spawn(
                 sh_argv[1] = (char *)"-c";
                 sh_argv[2] = argv[0];
                 sh_argv[3] = NULL;
-                execv("/bin/sh", sh_argv);
+                execve("/bin/sh", sh_argv, use_env);
+            } else if (envp != NULL && strchr(argv[0], '/') != NULL) {
+                execve(argv[0], argv, envp);
             } else {
                 execvp(argv[0], argv);
             }
@@ -1292,6 +1307,7 @@ int32_t osh_sys_zpty_spawn(
         _exit(127);
     }
 
+    free(envp);
     free(argv);
     close(slave);
     close(erp_w);
@@ -1320,6 +1336,13 @@ int32_t osh_sys_zpty_spawn(
     *out_master = master;
     *out_pid = (int32_t)pid;
     return 0;
+}
+
+int32_t osh_sys_zpty_spawn(
+    const uint8_t *argv_nul, uint64_t argv_len,
+    int32_t *out_master, int32_t *out_pid
+) {
+    return osh_sys_zpty_spawn_env(argv_nul, argv_len, NULL, 0, out_master, out_pid);
 }
 
 /* Polls multiple descriptors encoded as packed 32-bit little-endian integers in

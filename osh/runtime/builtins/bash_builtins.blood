@@ -282,14 +282,15 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
                 if seen.insert(k.clone()) { names.push(k.clone()) }
             }
         }
-        if st.core.options.dialect != .Zsh && (delta.set_assoc || delta.set_indexed) { bash_seed_implicit_arrays(delta.set_indexed, delta.set_assoc, mut seen, mut names) }
+        let only_array_filter = !delta.set_readonly && !delta.set_exported && !delta.set_integer && !delta.set_lower && !delta.set_upper && !delta.set_capcase && !delta.set_nameref
+        if st.core.options.dialect != .Zsh && only_array_filter && (delta.set_assoc || delta.set_indexed) { bash_seed_implicit_arrays(delta.set_indexed, delta.set_assoc, mut seen, mut names) }
         names.sort()
         let filter_attrs = attr_delta_has_set_flag(delta)
         let out = osh.core.ByteStr.empty()
         for name in names {
             if st.core.scopes.lookup_cell_raw(name) is .Some(cell) {
                 if !filter_attrs || attr_matches_delta(cell.attrs, delta) { osh.state.append_declare_line(mut out, name, cell) }
-            } else if st.core.options.dialect != .Zsh {
+            } else if st.core.options.dialect != .Zsh && only_array_filter {
                 if bash_format_implicit_array(name, delta.set_indexed, delta.set_assoc, st) is .Some(line) { out.push_other(line) }
             }
         }
@@ -391,10 +392,33 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
         let q_assign = idx < 64u64 && ((st.session.decl_quoted_assign_mask >> idx) & 1u64) != 0u64
         if !delta.set_nameref && !delta.clr_nameref && st.core.scopes.has_nameref {
             if st.core.scopes.frames[target_idx].vars.get_view(name) is .Some(nrc) && nrc.attrs.nameref {
-                let res = st.core.scopes.resolve_nameref_raw(name, 8u64)
-                if !res.base.is_empty() && !res.circular && !res.max_depth_exceeded {
-                    name = res.base
-                    if sub_opt.is_none() && res.sub.is_some() { sub_opt = res.sub }
+                if global_scope && target_idx == 0u64 && st.core.scopes.frames.len() > 1u64 {
+                    let cur = name.clone()
+                    let seen: Set<osh.core.ByteStr> = Set.new()
+                    let hops: u64 = 0u64
+                    while hops < 8u64 {
+                        if !seen.insert(cur.clone()) { break }
+                        match st.core.scopes.frames[0].vars.get_view(cur) {
+                            .Some(c) if c.attrs.nameref && c.attrs.is_set && !c.value.is_empty() => {
+                                let tgt = c.value.clone()
+                                if osh.core.is_valid_name(tgt.as_slice()) { cur = move tgt; hops += 1u64 }
+                                else if osh.state.split_array_ref(tgt) is .Some((b, sb)) {
+                                    name = b
+                                    if sub_opt.is_none() { sub_opt = .Some(sb) }
+                                    cur = osh.core.ByteStr.empty()
+                                    break
+                                } else { break }
+                            },
+                            _ => break,
+                        }
+                    }
+                    if !cur.is_empty() { name = move cur }
+                } else {
+                    let res = st.core.scopes.resolve_nameref_raw(name, 8u64)
+                    if !res.base.is_empty() && !res.circular && !res.max_depth_exceeded {
+                        name = res.base
+                        if sub_opt.is_none() && res.sub.is_some() { sub_opt = res.sub }
+                    }
                 }
             }
         }
@@ -464,15 +488,46 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
             }
         }
         if old_attrs.nameref && delta.clr_nameref && has_assign {
-            let cleared_attrs = apply_attr_delta(old_attrs, delta, old_attrs.is_set)
-            if old_attrs.is_set && osh.core.is_valid_name(old_val.as_slice()) {
+            let has_tgt = old_attrs.is_set && osh.core.is_valid_name(old_val.as_slice())
+            let cleared_attrs = if has_tgt {
+                osh.state.VarAttrs {
+                    exported: old_attrs.exported,
+                    readonly: old_attrs.readonly,
+                    is_set: old_attrs.is_set,
+                    integer: old_attrs.integer,
+                    lower: old_attrs.lower,
+                    upper: old_attrs.upper,
+                    capcase: old_attrs.capcase,
+                    nameref: false,
+                    indexed: old_attrs.indexed,
+                    assoc: old_attrs.assoc,
+                }
+            } else {
+                apply_attr_delta(old_attrs, delta, old_attrs.is_set)
+            }
+            if has_tgt {
+                let tgt_delta = delta
+                tgt_delta.set_nameref = false
+                tgt_delta.clr_nameref = false
+                let tgt_old = match st.core.scopes.lookup_cell_raw(old_val) { .Some(c) => c.attrs, .None => osh.state.VarAttrs { is_set: false } }
+                let tgt_attrs = apply_attr_delta(tgt_old, tgt_delta, true)
+                let tgt_val = if tgt_attrs.integer {
+                    int_to_bytestr(eval_int_str(rhs.as_slice(), st))
+                } else {
+                    osh.state.apply_case_transform(rhs.clone(), tgt_attrs)
+                }
+                let set_ok = true
                 try {
-                    st.core.scopes.set_var(old_val.clone(), rhs.clone(), st.core.options.allexport)?
+                    st.core.scopes.set_var(old_val.clone(), move tgt_val, st.core.options.allexport)?
                 } catch {
                     osh.state.VarError { name: ename, msg } => {
                         osh.sys.write_stderr("${decl_err_pfx(st)}${decl_cmd}: ${ename}: ${msg}\n")
                         rc = 1u8
+                        set_ok = false
                     },
+                }
+                if set_ok {
+                    st.core.scopes.declare_var(old_val.clone(), tgt_attrs, false, false)
                 }
             }
             st.core.scopes.frames[target_idx].vars.insert(
@@ -498,6 +553,16 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
         }
         if sub_opt is .Some(sub) {
             if has_assign {
+                if st.core.options.dialect != .Zsh && delta.set_indexed && is_compound_array_literal(rhs.as_slice()) {
+                    if !assign_compound_array_in_frame(mut st, target_idx, name, rhs.as_slice(), is_append, new_attrs) {
+                        rc = 1u8
+                    }
+                    idx += 1
+                    continue
+                }
+                if st.core.options.dialect != .Zsh && !delta.set_indexed && !delta.set_assoc && !old_attrs.is_set && !old_attrs.indexed && !old_attrs.assoc && is_compound_array_literal(rhs.as_slice()) && q_assign {
+                    osh.sys.write_stderr("${decl_err_pfx(st)}warning: ${name.to_str_lossy()}[${sub.to_str_lossy()}]=${rhs.to_str_lossy()}: quoted compound array assignment deprecated\n")
+                }
                 if !declare_subscript_assign(mut st, target_idx, name, sub, rhs, is_append, new_attrs, old_attrs, old_val, move old_idx, move old_assoc) {
                     rc = 1u8
                 }
@@ -532,12 +597,19 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
 
         let new_val = if has_assign {
             if is_append {
+                let base_v = if st.core.options.dialect != .Zsh && new_attrs.indexed {
+                    match old_idx { .Some(m) => match m.get_view(0u64) { .Some(p) => p.to_owned(), .None => osh.core.ByteStr.empty() }, .None => if old_attrs.is_set && !old_attrs.assoc { old_val.clone() } else { osh.core.ByteStr.empty() } }
+                } else if st.core.options.dialect != .Zsh && new_attrs.assoc {
+                    match old_assoc { .Some(m) => match m.get_view(osh.core.ByteStr.from_str("0")) { .Some(p) => p.to_owned(), .None => osh.core.ByteStr.empty() }, .None => if old_attrs.is_set && !old_attrs.indexed { old_val.clone() } else { osh.core.ByteStr.empty() } }
+                } else {
+                    old_val.clone()
+                }
                 if new_attrs.integer && !new_attrs.nameref {
-                    let sum = eval_int_str(old_val.as_slice(), st) + eval_int_str(rhs.as_slice(), st)
+                    let sum = eval_int_str(base_v.as_slice(), st) + eval_int_str(rhs.as_slice(), st)
                     int_to_bytestr(sum)
                 } else {
-                    old_val.push_other(rhs)
-                    osh.state.apply_case_transform(move old_val, new_attrs)
+                    base_v.push_other(rhs)
+                    osh.state.apply_case_transform(move base_v, new_attrs)
                 }
             } else {
                 if new_attrs.integer && !new_attrs.nameref {
@@ -550,6 +622,32 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
             osh.state.apply_case_transform(move old_val, new_attrs)
         } else {
             osh.core.ByteStr.empty()
+        }
+
+        if has_assign && st.core.options.dialect != .Zsh {
+            if new_attrs.indexed {
+                let im: Map<u64, osh.core.ByteStr> = match old_idx { .Some(m) => m, .None => Map.new() }
+                if new_attrs.lower || new_attrs.upper || new_attrs.capcase {
+                    let xformed: Map<u64, osh.core.ByteStr> = Map.new()
+                    for k in im.keys_view() {
+                        if im.get_view(k) is .Some(v) { xformed.insert(k, osh.state.apply_case_transform(v.to_owned(), new_attrs)) }
+                    }
+                    im = move xformed
+                }
+                im.insert(0u64, new_val.clone())
+                old_idx = .Some(move im)
+            } else if new_attrs.assoc {
+                let am: Map<osh.core.ByteStr, osh.core.ByteStr> = match old_assoc { .Some(m) => m, .None => Map.new() }
+                if new_attrs.lower || new_attrs.upper || new_attrs.capcase {
+                    let xformed: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+                    for k in am.keys_view() {
+                        if am.get_view(k) is .Some(v) { xformed.insert(k.clone(), osh.state.apply_case_transform(v.to_owned(), new_attrs)) }
+                    }
+                    am = move xformed
+                }
+                am.insert(osh.core.ByteStr.from_str("0"), new_val.clone())
+                old_assoc = .Some(move am)
+            }
         }
 
         if has_assign && name.eq_str("OPTIND") {
