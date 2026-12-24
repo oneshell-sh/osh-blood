@@ -225,6 +225,19 @@ pub fn exec_bytecode(
                         .ReturnUp(out_cf) => return .Some(out_cf),
                     }
                 }
+                if !(st.core.options.dialect is .Zsh) && !st.core.options.interactive && st.core.arith_abort_line > 0u32 {
+                    if loops.len() > 0 {
+                        st.core.arith_abort_line = 0u32
+                        match handle_control_flow(.Break(loops.len().to_u32()), mut loops, mut fors, mut redir_frames, mut st) {
+                            .JumpTo(next_pc) => { debug_sublist_depth = 0u32; pc = next_pc },
+                            .ReturnUp(out_cf) => return .Some(out_cf),
+                        }
+                    } else if st.core.subshell_depth > 0u32 {
+                        let ec = if st.core.last_status != 0u8 { st.core.last_status } else { 1u8 }
+                        st.core.exit_requested = .Some(ec)
+                        return .Some(.Exit(ec))
+                    }
+                }
                 if st.core.zsh_err_abort {
                     match try_handle_zsh_err(mut try_frames, mut redir_frames, mut st) {
                         .JumpTo(next_pc) => pc = next_pc,
@@ -280,6 +293,10 @@ pub fn exec_bytecode(
                         }
                     }
                     if st.core.readonly_funcs.contains(eff_name) {
+                        if !(st.core.options.dialect is .Zsh) {
+                            let fl = first_stmt_line_pub(u, body)
+                            if fl > 0u32 { st.core.cur_line = fl + 1u32 }
+                        }
                         osh.sys.write_stderr("${diag_line_prefix(st)}${eff_name.to_str_lossy()}: readonly function\n")
                         st.core.last_status = 1u8
                         continue
@@ -298,8 +315,21 @@ pub fn exec_bytecode(
                         prev_traced = pfe.traced
                         prev_trace_local = pfe.trace_local
                     }
-                    let cur_src: Option<osh.core.ByteStr> = if (st.core.options.dialect is .Zsh) && st.core.source_stack.len() > 0u64 {
-                        .Some(st.core.source_stack[st.core.source_stack.len() - 1u64].clone())
+                    let cur_src: Option<osh.core.ByteStr> = if st.core.options.dialect is .Zsh {
+                        let enc_src: Option<osh.core.ByteStr> = if st.core.func_stack.len() > 0u64 {
+                            let enc_fn = st.core.func_stack[st.core.func_stack.len() - 1u64]
+                            match st.core.functions.get_view(enc_fn) {
+                                .Some(efe) if !efe.source_file.is_empty() => .Some(efe.source_file.clone()),
+                                _ => .None,
+                            }
+                        } else { .None }
+                        if enc_src is .Some(_) {
+                            move enc_src
+                        } else if st.core.source_stack.len() > 0u64 {
+                            .Some(st.core.source_stack[st.core.source_stack.len() - 1u64].clone())
+                        } else {
+                            .None
+                        }
                     } else {
                         .None
                     }
@@ -374,6 +404,8 @@ pub fn exec_bytecode(
             .ForInit { stmt } => {
                 if u.stmts[stmt.idx()] is .For { var, words, body, .. } {
                     if !(st.core.options.dialect is .Zsh) && !osh.core.is_valid_name(var.as_slice()) {
+                        let fl = first_stmt_line_pub(u, body)
+                        if fl > 0u32 && st.core.cur_line + 1u32 == fl { st.core.cur_line = fl }
                         let pfx = if st.core.cur_line > 0u32 { "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}" } else { st.core.arg0.to_str_lossy() }
                         osh.sys.write_stderr("${pfx}: `${var.to_str_lossy()}': not a valid identifier\n")
                         st.core.last_status = 1u8
@@ -420,6 +452,10 @@ pub fn exec_bytecode(
                         let val = fors[top_i].items[idx].clone()
                         fors[top_i].idx = idx + 1
                         if st.core.options.xtrace { emit_xtrace_for(name, fors[top_i].items, st) }
+                        if !(st.core.options.dialect is .Zsh) && u.stmts[stmt.idx()] is .For { body, .. } {
+                            let fl = first_stmt_line_pub(u, body)
+                            if fl > 0u32 && st.core.cur_line < fl { st.core.cur_line = fl }
+                        }
                         if !set_for_var(name, move val, mut st) {
                             let _ = try { fors.pop()? }
                             if st.core.options.posix && !st.core.options.interactive {
@@ -540,13 +576,14 @@ pub fn exec_bytecode(
                 }
             },
             .ArithForInit { stmt } => {
-                if u.stmts[stmt.idx()] is .ArithFor { init: .Some(ai), body, raw_init, .. } {
+                if u.stmts[stmt.idx()] is .ArithFor { init: .Some(ai), body, raw_init, line, .. } {
                     let fl = first_stmt_line_pub(u, body)
+                    let eff_l = if !(st.core.options.dialect is .Zsh) && line > 0u32 { line } else if fl > 1u32 { fl - 1u32 } else { 0u32 }
                     if st.core.traps.len() > 0u64 && !st.core.in_debug_trap {
-                        if fl > 1u32 { st.core.cur_line = fl - 1u32 }
+                        if eff_l > 0u32 { st.core.cur_line = eff_l }
                         let _ = run_debug_trap(mut st)
-                    } else if fl > 0u32 {
-                        st.core.cur_line = fl
+                    } else if eff_l > 0u32 {
+                        st.core.cur_line = eff_l
                     }
                     if st.core.options.xtrace { emit_xtrace_arith_for(u, ai, st) }
                     match try { eval_arith_io(u, ai, mut st)? } {
@@ -563,13 +600,14 @@ pub fn exec_bytecode(
                 }
             },
             .ArithForCond { stmt, done_pc } => {
-                if u.stmts[stmt.idx()] is .ArithFor { cond: .Some(ac), body, raw_cond, .. } {
+                if u.stmts[stmt.idx()] is .ArithFor { cond: .Some(ac), body, raw_cond, line, .. } {
                     let fl = first_stmt_line_pub(u, body)
+                    let eff_l = if !(st.core.options.dialect is .Zsh) && line > 0u32 { line } else if fl > 1u32 { fl - 1u32 } else { 0u32 }
                     if st.core.traps.len() > 0u64 && !st.core.in_debug_trap {
-                        if fl > 1u32 { st.core.cur_line = fl - 1u32 }
+                        if eff_l > 0u32 { st.core.cur_line = eff_l }
                         let _ = run_debug_trap(mut st)
-                    } else if fl > 0u32 {
-                        st.core.cur_line = fl
+                    } else if eff_l > 0u32 {
+                        st.core.cur_line = eff_l
                     }
                     if st.core.options.xtrace { emit_xtrace_arith_for(u, ac, st) }
                     match try { eval_arith_io(u, ac, mut st)? } {
@@ -583,13 +621,14 @@ pub fn exec_bytecode(
                 }
             },
             .ArithForStep { stmt } => {
-                if u.stmts[stmt.idx()] is .ArithFor { step: .Some(ast), body, raw_step, .. } {
+                if u.stmts[stmt.idx()] is .ArithFor { step: .Some(ast), body, raw_step, line, .. } {
                     let fl = first_stmt_line_pub(u, body)
+                    let eff_l = if !(st.core.options.dialect is .Zsh) && line > 0u32 { line } else if fl > 1u32 { fl - 1u32 } else { 0u32 }
                     if st.core.traps.len() > 0u64 && !st.core.in_debug_trap {
-                        if fl > 1u32 { st.core.cur_line = fl - 1u32 }
+                        if eff_l > 0u32 { st.core.cur_line = eff_l }
                         let _ = run_debug_trap(mut st)
-                    } else if fl > 0u32 {
-                        st.core.cur_line = fl
+                    } else if eff_l > 0u32 {
+                        st.core.cur_line = eff_l
                     }
                     if st.core.options.xtrace { emit_xtrace_arith_for_raw(u, ast, raw_step, st) }
                     match try { eval_arith_io(u, ast, mut st)? } {
@@ -606,7 +645,15 @@ pub fn exec_bytecode(
                 }
             },
             .SelectInit { stmt } => {
-                if u.stmts[stmt.idx()] is .Select { var, words, .. } {
+                if u.stmts[stmt.idx()] is .Select { var, words, body, .. } {
+                    if !(st.core.options.dialect is .Zsh) {
+                        if st.core.func_depth > 0u32 && st.core.func_start_line > 0u32 {
+                            st.core.cur_line = st.core.func_start_line
+                        } else {
+                            let fl = first_stmt_line_pub(u, body)
+                            if fl > 0u32 && st.core.cur_line < fl { st.core.cur_line = fl }
+                        }
+                    }
                     if !(st.core.options.dialect is .Zsh) && !osh.core.is_valid_name(var.as_slice()) {
                         let pfx = if st.core.cur_line > 0u32 { "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}" } else { st.core.arg0.to_str_lossy() }
                         osh.sys.write_stderr("${pfx}: `${var.to_str_lossy()}': not a valid identifier\n")
