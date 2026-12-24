@@ -1,5 +1,60 @@
 namespace osh.vm
 
+/// Resolves a single Zsh array slice bound (numeric expression or `(i)/(I)/(r)/(R)` search flag)
+/// against `vals`, returning a 1-based index (or `n + 1` / `0` when a flag search misses).
+priv fn zsh_resolve_list_sub_bound(vals: Vec<osh.core.ByteStr>, bound: [u8], st: osh.state.ShellState) -> Option<i64> {
+    if parse_zsh_sub_flag_full(bound) is .Some((flag, start_1, exact, pat_bytes)) {
+        if !(flag == 'i' || flag == 'I' || flag == 'r' || flag == 'R') { return .None }
+        let n = vals.len()
+        let rev = flag == 'I' || flag == 'R'
+        let pat = osh.pattern.compile_raw(pat_bytes)
+        let use_ext = !exact && has_zsh_extglob_syntax(pat_bytes, [])
+        let start_0: u64 = if start_1 <= 1u64 { 0u64 } else { start_1 - 1u64 }
+        if !rev {
+            let k = start_0
+            while k < n {
+                let vs = vals[k].as_slice()
+                let m = if exact { osh.core.bytes_eq(vs, pat_bytes) }
+                    else if use_ext { let (gm, _, _, _) = zsh_glob_match_ext_full(pat_bytes, [], vs, true); gm }
+                    else { osh.pattern.glob_match(pat, vs) }
+                if m { return .Some((k + 1u64).to_i64()) }
+                k += 1u64
+            }
+            return .Some((n + 1u64).to_i64())
+        }
+        let k = if start_0 > 0u64 && start_0 < n { n - start_0 } else { n }
+        while k > 0u64 {
+            k -= 1u64
+            let vs = vals[k].as_slice()
+            let m = if exact { osh.core.bytes_eq(vs, pat_bytes) }
+                else if use_ext { let (gm, _, _, _) = zsh_glob_match_ext_full(pat_bytes, [], vs, true); gm }
+                else { osh.pattern.glob_match(pat, vs) }
+            if m { return .Some((k + 1u64).to_i64()) }
+        }
+        return .Some(0i64)
+    }
+    zsh_parse_sub_idx(bound, st)
+}
+
+/// Slices a Zsh element list by a comma subscript (e.g. `1,(i)--` or `2,-1`),
+/// respecting `ksharrays` and supporting search-flag bounds.
+priv fn zsh_slice_list_sub(vals: Vec<osh.core.ByteStr>, sub: [u8], st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> {
+    let comma: Option<u64> = .None
+    for ci in 0..sub.len { if sub[ci] == ',' { comma = .Some(ci); break } }
+    let ci = comma?
+    let i1 = zsh_resolve_list_sub_bound(vals, sub[0..ci], st)?
+    let i2 = zsh_resolve_list_sub_bound(vals, sub[ci + 1u64..sub.len], st)?
+    let n = vals.len().to_i64()
+    let ksh = st.session.zsh.get_opt("ksharrays")
+    let s1 = if i1 < 0i64 { n + 1i64 + i1 } else if ksh { i1 + 1i64 } else { i1 }
+    let e1 = if i2 < 0i64 { n + 1i64 + i2 } else if ksh { i2 + 1i64 } else { i2 }
+    let s0 = if s1 <= 1i64 { 0u64 } else if s1 - 1i64 > n { vals.len() } else { (s1 - 1i64).to_u64() }
+    let e0 = if e1 <= 0i64 { 0u64 } else if e1 > n { vals.len() } else { e1.to_u64() }
+    let out: Vec<osh.core.ByteStr> = []
+    if e0 > s0 { for sk in s0..e0 { out.push(vals[sk].clone()) } }
+    .Some(move out)
+}
+
 /// Evaluates raw Zsh parameter expansion bodies (`+name`, `+arr[sub]`, `(flags)name`,
 /// `(@)arr:#pat`, `arr:|excl`, `#${...}`, nested `${...}`) against `st`.
 pub fn eval_zsh_raw_param(
@@ -333,8 +388,24 @@ pub fn eval_zsh_raw_param(
     if eval_zsh_pos_param_raw(flags, rest, mut st) is .Some(pv) { return .Some(move pv) }
     // Array pattern filter `${arr:#pat}` / `${(@)arr:#pat}` / `${arr:|excl}`:
     if find_zsh_filter_op(rest) is .Some((lhs, op_ch, rhs)) {
-        let (name, _) = split_zsh_name_sub(lhs)?
-        let base_vals = zsh_bare_array_values(st, name) ?? st.core.scopes.array_values(name)
+        let (name, sub_opt) = split_zsh_name_sub(lhs)?
+        let raw_vals = zsh_bare_array_values(st, name) ?? st.core.scopes.array_values(name)
+        let base_vals = if sub_opt is .Some(sub) && !(sub.eq_str("@") || sub.eq_str("*")) {
+            if zsh_slice_list_sub(raw_vals.clone(), sub.as_slice(), st) is .Some(svs) {
+                move svs
+            } else if zsh_resolve_list_sub_bound(raw_vals.clone(), sub.as_slice(), st) is .Some(idx) {
+                let n = raw_vals.len().to_i64()
+                let ksh = st.session.zsh.get_opt("ksharrays")
+                let p1 = if idx < 0i64 { n + 1i64 + idx } else if ksh { idx + 1i64 } else { idx }
+                let single: Vec<osh.core.ByteStr> = []
+                if p1 >= 1i64 && p1 <= n { single.push(raw_vals[(p1 - 1i64).to_u64()].clone()) }
+                move single
+            } else {
+                move raw_vals
+            }
+        } else {
+            move raw_vals
+        }
         let filtered = if op_ch == '#' {
             zsh_filter_array_pat(base_vals, rhs, [], flags.keep_matched)
         } else {
@@ -393,7 +464,7 @@ pub fn eval_zsh_raw_param(
             } else { st.core.scopes.get_assoc_elem(name, eff_sub) }
         } else if st.core.scopes.lookup_cell(name) is .Some(c) && c.attrs.indexed {
             if zsh_parse_sub_flag(sub.as_slice()).is_some() { zsh_lookup_sub_flag_elem(st, name, sub.as_slice()) }
-            else if zsh_slice_indexed_vals(st, name, sub.as_slice()) is .Some(svs) {
+            else if zsh_slice_list_sub(st.core.scopes.array_values(name), sub.as_slice(), st) is .Some(svs) {
                 return .Some(apply_zsh_param_flags_to_list(move svs, flags, st))
             } else {
                 let n = zsh_parse_sub_idx(sub.as_slice(), st) ?? return .None
@@ -403,19 +474,8 @@ pub fn eval_zsh_raw_param(
             if zsh_parse_sub_flag(sub.as_slice()).is_some() { zsh_lookup_sub_flag_elem(st, name, sub.as_slice()) }
             else {
                 let sb = sub.as_slice()
-                let comma: Option<u64> = .None
-                for ci in 0..sb.len { if sb[ci] == ',' { comma = .Some(ci); break } }
-                if comma is .Some(ci) {
-                    let i1 = zsh_parse_sub_idx(sb[0..ci], st) ?? return .None
-                    let i2 = zsh_parse_sub_idx(sb[ci + 1u64..sb.len], st) ?? return .None
-                    let pp = st.core.scopes.current_pos_params()
-                    let n = pp.len().to_i64()
-                    let s1 = if i1 < 0i64 { n + 1i64 + i1 } else { i1 }
-                    let e1 = if i2 < 0i64 { n + 1i64 + i2 } else { i2 }
-                    let s0 = if s1 <= 1i64 { 0u64 } else if s1 - 1i64 > n { pp.len() } else { (s1 - 1i64).to_u64() }
-                    let e0 = if e1 <= 0i64 { 0u64 } else if e1 > n { pp.len() } else { e1.to_u64() }
-                    let svs: Vec<osh.core.ByteStr> = []
-                    if e0 > s0 { for sk in s0..e0 { svs.push(pp[sk].clone()) } }
+                let pp = st.core.scopes.current_pos_params().to_owned()
+                if zsh_slice_list_sub(pp, sb, st) is .Some(svs) {
                     return .Some(apply_zsh_param_flags_to_list(move svs, flags, st))
                 }
                 let n = zsh_parse_sub_idx(sb, st) ?? return .None
