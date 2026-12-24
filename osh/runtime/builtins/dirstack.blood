@@ -40,6 +40,48 @@ priv fn resolve_stack_index(spec: DirStackSpec, total: u64) -> Option<u64> {
     }
 }
 
+priv fn resolve_stack_spec_for(spec: DirStackSpec, total: u64, st: osh.state.ShellState) -> Option<u64> {
+    let eff = if st.core.options.dialect == .Zsh && st.session.zsh.get_opt("pushdminus") {
+        DirStackSpec { positive: !spec.positive, num: spec.num }
+    } else { spec }
+    resolve_stack_index(eff, total)
+}
+
+fn zsh_pushd_silent(st: osh.state.ShellState) -> bool {
+    st.core.options.dialect == .Zsh && (!st.core.options.interactive || st.session.zsh.get_opt("pushdsilent"))
+}
+
+priv fn pushd_into_dir(arg: osh.core.ByteStr, no_cd: bool, mut st: osh.state.ShellState, move old_pwd: osh.core.ByteStr, full: Vec<osh.core.ByteStr>) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let combined = if arg.len() > 0 && arg.byte_at(0) == '/' {
+        arg.clone()
+    } else {
+        let j = old_pwd.clone()
+        if j.len() == 0 || j.byte_at(j.len() - 1) != '/' { j.push_byte('/') }
+        j.push_other(arg)
+        move j
+    }
+    let logical_target = normalize_logical_path(combined.as_slice())
+    if no_cd { st.core.dirstack.push(move logical_target); return true }
+    try { osh.sys.FsOps.chdir(logical_target.as_slice())? } catch {
+        osh.sys.SysError { kind, .. } => {
+            osh.sys.write_stderr("${dirstack_err_pfx(st)}pushd: ${arg.to_str_lossy()}: ${kind.message()}\n")
+            return false
+        },
+    }
+    if st.core.options.dialect == .Zsh && st.session.zsh.get_opt("pushdignoredups") {
+        let next_full: Vec<osh.core.ByteStr> = [logical_target.clone()]
+        let skipped = false
+        for i in 0..full.len() {
+            if !skipped && osh.core.bytes_eq(full[i].as_slice(), logical_target.as_slice()) { skipped = true } else { next_full.push(full[i].clone()) }
+        }
+        store_dirstack_from_full(mut st, next_full)
+    } else {
+        st.core.dirstack.push(old_pwd.clone())
+    }
+    update_cwd_vars(mut st, move old_pwd, move logical_target)
+    true
+}
+
 priv fn build_full_dirstack(cwd: osh.core.ByteStr, stack: Vec<osh.core.ByteStr>) -> Vec<osh.core.ByteStr> {
     let full: Vec<osh.core.ByteStr> = [cwd.clone()]
     let i = stack.len()
@@ -207,7 +249,7 @@ pub fn builtin_dirs(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                 return 2u8
             },
         }
-        let pos = match resolve_stack_index(spec, full.len()) {
+        let pos = match resolve_stack_spec_for(spec, full.len(), st) {
             .Some(k) => k,
             .None => {
                 let nstr = spec_arg.slice(1, spec_arg.len())
@@ -261,29 +303,30 @@ pub fn builtin_pushd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) 
     let old_pwd = st.session.logical_cwd.clone()
     let full = build_full_dirstack(old_pwd, st.core.dirstack)
     if idx >= args.len() {
-        if full.len() < 2u64 {
-            osh.sys.write_stderr("${dirstack_err_pfx(st)}pushd: no other directory\n")
-            return 1u8
-        }
-        let target = full[1].clone()
-        if !no_cd {
-            try {
-                osh.sys.FsOps.chdir(target.as_slice())?
-            } catch {
-                osh.sys.SysError { kind, .. } => {
-                    osh.sys.write_stderr("${dirstack_err_pfx(st)}pushd: ${target.to_str_lossy()}: ${kind.message()}\n")
-                    return 1u8
-                },
+        if st.core.options.dialect == .Zsh && st.session.zsh.get_opt("pushdtohome") {
+            let target = match st.core.scopes.get_str("HOME") {
+                .Some(h) if !h.is_empty() => h,
+                _ => { osh.sys.write_stderr("${dirstack_err_pfx(st)}pushd: HOME not set\n"); return 1u8 },
             }
-            update_cwd_vars(mut st, move old_pwd, move target)
-            let swapped: Vec<osh.core.ByteStr> = [full[1].clone(), full[0].clone()]
-            for i in 2..full.len() {
-                swapped.push(full[i].clone())
-            }
-            store_dirstack_from_full(mut st, swapped)
+            if !pushd_into_dir(target, no_cd, mut st, move old_pwd, full) { return 1u8 }
         } else {
-            sync_dirstack_var(mut st)
-            return 0u8
+            if full.len() < 2u64 {
+                osh.sys.write_stderr("${dirstack_err_pfx(st)}pushd: no other directory\n")
+                return 1u8
+            }
+            let target = full[1].clone()
+            if !no_cd {
+                try { osh.sys.FsOps.chdir(target.as_slice())? } catch {
+                    osh.sys.SysError { kind, .. } => {
+                        osh.sys.write_stderr("${dirstack_err_pfx(st)}pushd: ${target.to_str_lossy()}: ${kind.message()}\n")
+                        return 1u8
+                    },
+                }
+                update_cwd_vars(mut st, move old_pwd, move target)
+                let swapped: Vec<osh.core.ByteStr> = [full[1].clone(), full[0].clone()]
+                for i in 2..full.len() { swapped.push(full[i].clone()) }
+                store_dirstack_from_full(mut st, swapped)
+            } else { sync_dirstack_var(mut st); return 0u8 }
         }
     } else {
         let arg = args[idx]
@@ -296,7 +339,7 @@ pub fn builtin_pushd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) 
                     return 2u8
                 },
             }
-            let k = match resolve_stack_index(spec, full.len()) {
+            let k = match resolve_stack_spec_for(spec, full.len(), st) {
                 .Some(pos) => pos,
                 .None => {
                     osh.sys.write_stderr("${dirstack_err_pfx(st)}pushd: ${arg.to_str_lossy()}: directory stack index out of range\n")
@@ -306,9 +349,7 @@ pub fn builtin_pushd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) 
             let rotated = rotate_full_left(full, k)
             if !no_cd && k != 0u64 {
                 let target = rotated[0].clone()
-                try {
-                    osh.sys.FsOps.chdir(target.as_slice())?
-                } catch {
+                try { osh.sys.FsOps.chdir(target.as_slice())? } catch {
                     osh.sys.SysError { kind, .. } => {
                         osh.sys.write_stderr("${dirstack_err_pfx(st)}pushd: ${target.to_str_lossy()}: ${kind.message()}\n")
                         return 1u8
@@ -317,40 +358,17 @@ pub fn builtin_pushd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) 
                 update_cwd_vars(mut st, move old_pwd, move target)
             }
             store_dirstack_from_full(mut st, rotated)
-            if no_cd {
-                sync_dirstack_var(mut st)
-                return 0u8
-            }
+            if no_cd { sync_dirstack_var(mut st); return 0u8 }
         } else {
-            let combined = if arg.len() > 0 && arg.byte_at(0) == '/' {
-                arg.clone()
-            } else {
-                let j = old_pwd.clone()
-                if j.len() == 0 || j.byte_at(j.len() - 1) != '/' { j.push_byte('/') }
-                j.push_other(arg)
-                move j
-            }
-            let logical_target = normalize_logical_path(combined.as_slice())
-            if no_cd {
-                st.core.dirstack.push(move logical_target)
-            } else {
-                try {
-                    osh.sys.FsOps.chdir(logical_target.as_slice())?
-                } catch {
-                    osh.sys.SysError { kind, .. } => {
-                        osh.sys.write_stderr("${dirstack_err_pfx(st)}pushd: ${arg.to_str_lossy()}: ${kind.message()}\n")
-                        return 1u8
-                    },
-                }
-                st.core.dirstack.push(old_pwd.clone())
-                update_cwd_vars(mut st, move old_pwd, move logical_target)
-            }
+            if !pushd_into_dir(arg, no_cd, mut st, move old_pwd, full) { return 1u8 }
         }
     }
     sync_dirstack_var(mut st)
-    let new_full = build_full_dirstack(st.session.logical_cwd, st.core.dirstack)
-    let out = format_dirstack_full(new_full, st.core.scopes.get_str("HOME"), false, false, false)
-    let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    if !zsh_pushd_silent(st) {
+        let new_full = build_full_dirstack(st.session.logical_cwd, st.core.dirstack)
+        let out = format_dirstack_full(new_full, st.core.scopes.get_str("HOME"), false, false, false)
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    }
     0u8
 }
 
@@ -416,7 +434,7 @@ pub fn builtin_popd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
         return 1u8
     }
     let full = build_full_dirstack(st.session.logical_cwd, st.core.dirstack)
-    let k = match resolve_stack_index(spec, full.len()) {
+    let k = match resolve_stack_spec_for(spec, full.len(), st) {
         .Some(pos) => pos,
         .None => {
             osh.sys.write_stderr("${dirstack_err_pfx(st)}popd: ${spec_arg.to_str_lossy()}: directory stack index out of range\n")
@@ -449,9 +467,11 @@ pub fn builtin_popd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
         store_dirstack_from_full(mut st, kept)
     }
     sync_dirstack_var(mut st)
-    let new_full = build_full_dirstack(st.session.logical_cwd, st.core.dirstack)
-    let out = format_dirstack_full(new_full, st.core.scopes.get_str("HOME"), false, false, false)
-    let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    if !zsh_pushd_silent(st) {
+        let new_full = build_full_dirstack(st.session.logical_cwd, st.core.dirstack)
+        let out = format_dirstack_full(new_full, st.core.scopes.get_str("HOME"), false, false, false)
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    }
     0u8
 }
 
@@ -661,42 +681,15 @@ pub fn builtin_pwd(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 
 /// Maps a Linux signal number or Bash pseudo-signal ID to its canonical `SIG*` display name.
 pub fn trap_signal_display_name(sig: i32) -> str {
     match sig {
-        0 => "EXIT",
-        1 => "SIGHUP",
-        2 => "SIGINT",
-        3 => "SIGQUIT",
-        4 => "SIGILL",
-        5 => "SIGTRAP",
-        6 => "SIGABRT",
-        7 => "SIGBUS",
-        8 => "SIGFPE",
-        9 => "SIGKILL",
-        10 => "SIGUSR1",
-        11 => "SIGSEGV",
-        12 => "SIGUSR2",
-        13 => "SIGPIPE",
-        14 => "SIGALRM",
-        15 => "SIGTERM",
-        16 => "SIGSTKFLT",
-        17 => "SIGCHLD",
-        18 => "SIGCONT",
-        19 => "SIGSTOP",
-        20 => "SIGTSTP",
-        21 => "SIGTTIN",
-        22 => "SIGTTOU",
-        23 => "SIGURG",
-        24 => "SIGXCPU",
-        25 => "SIGXFSZ",
-        26 => "SIGVTALRM",
-        27 => "SIGPROF",
-        28 => "SIGWINCH",
-        29 => "SIGIO",
-        30 => "SIGPWR",
-        31 => "SIGSYS",
-        1001 => "DEBUG",
-        1002 => "ERR",
-        1003 => "RETURN",
-        _ => "",
+        0 => "EXIT", 1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT",
+        4 => "SIGILL", 5 => "SIGTRAP", 6 => "SIGABRT", 7 => "SIGBUS",
+        8 => "SIGFPE", 9 => "SIGKILL", 10 => "SIGUSR1", 11 => "SIGSEGV",
+        12 => "SIGUSR2", 13 => "SIGPIPE", 14 => "SIGALRM", 15 => "SIGTERM",
+        16 => "SIGSTKFLT", 17 => "SIGCHLD", 18 => "SIGCONT", 19 => "SIGSTOP",
+        20 => "SIGTSTP", 21 => "SIGTTIN", 22 => "SIGTTOU", 23 => "SIGURG",
+        24 => "SIGXCPU", 25 => "SIGXFSZ", 26 => "SIGVTALRM", 27 => "SIGPROF",
+        28 => "SIGWINCH", 29 => "SIGIO", 30 => "SIGPWR", 31 => "SIGSYS",
+        1001 => "DEBUG", 1002 => "ERR", 1003 => "RETURN", _ => "",
     }
 }
 

@@ -40,7 +40,18 @@ pub fn parse_script_with_zsh_parse_opts(
     ignorebraces: bool,
     cshjunkieloops: bool,
 ) -> osh.hir.HirUnit fails { ParseError } {
-    let lowered = desugar_zsh_script_with_parse_opts(src, ignorebraces, cshjunkieloops)?
+    parse_script_with_zsh_all_opts(src, rc_quotes, ignorebraces, cshjunkieloops, false)?
+}
+
+/// Parses a Zsh script with `rc_quotes`, `ignorebraces`, `cshjunkieloops`, and `cshjunkiequotes` options.
+pub fn parse_script_with_zsh_all_opts(
+    src: [u8],
+    rc_quotes: bool,
+    ignorebraces: bool,
+    cshjunkieloops: bool,
+    cshjunkiequotes: bool,
+) -> osh.hir.HirUnit fails { ParseError } {
+    let lowered = desugar_zsh_script_with_all_opts(src, ignorebraces, cshjunkieloops, cshjunkiequotes)?
     let u = parse_script_zsh_opts(lowered.as_slice(), rc_quotes)?
     try {
         osh.hir.verify_unit(u)?
@@ -108,7 +119,17 @@ pub fn desugar_zsh_script_with_parse_opts(
     ignorebraces: bool,
     cshjunkieloops: bool,
 ) -> osh.core.ByteStr fails { ParseError } {
-    let st = ZshState { counter: 0u64, ignorebraces, cshjunkieloops }
+    desugar_zsh_script_with_all_opts(src, ignorebraces, cshjunkieloops, false)?
+}
+
+/// Lowers Zsh 5.9.3 surface constructs with `ignorebraces`, `cshjunkieloops`, and `cshjunkiequotes` options.
+pub fn desugar_zsh_script_with_all_opts(
+    src: [u8],
+    ignorebraces: bool,
+    cshjunkieloops: bool,
+    cshjunkiequotes: bool,
+) -> osh.core.ByteStr fails { ParseError } {
+    let st = ZshState { counter: 0u64, ignorebraces, cshjunkieloops, cshjunkiequotes }
     let out = osh.core.ByteStr.empty()
     rewrite_zsh_into(src, mut st, mut out, 0u32)?
     move out
@@ -120,6 +141,71 @@ priv struct ZshState {
     counter: u64
     ignorebraces: bool
     cshjunkieloops: bool
+    cshjunkiequotes: bool
+}
+
+priv fn zsh_line_at(s: [u8], pos: u64) -> u32 {
+    let ln: u32 = 1u32
+    let k: u64 = 0u64
+    let lim = if pos < s.len { pos } else { s.len }
+    while k < lim {
+        if s[k] == '\n' { ln += 1u32 }
+        k += 1u64
+    }
+    ln
+}
+
+priv fn zsh_scan_cshjunkie_squote(
+    s: [u8],
+    i: u64,
+    mut out: osh.core.ByteStr,
+) -> u64 fails { ParseError } {
+    out.push_byte('\'')
+    let j = i + 1u64
+    let open_line = zsh_line_at(s, i)
+    while j < s.len {
+        let c = s[j]
+        if c == '\'' {
+            out.push_byte('\'')
+            return j + 1u64
+        }
+        if c == '\\' && j + 1u64 < s.len && s[j + 1u64] == '\n' {
+            out.push_byte('\n')
+            j += 2u64
+            continue
+        }
+        if c == '\n' {
+            fail parse_err(osh.core.Span.new(i.to_u32(), (i + 1u64).to_u32(), open_line, 1u32), "unterminated single quote")
+        }
+        out.push_byte(c)
+        j += 1u64
+    }
+    fail parse_err(osh.core.Span.new(i.to_u32(), (i + 1u64).to_u32(), open_line, 1u32), "unterminated single quote")
+}
+
+/// Checks a `${(` site at `pos` in `s` for a bare `$ident` immediately after
+/// parameter expansion flags (e.g. `${(el.20..X.)$bar}` -> `bad substitution`, `E01options #27`).
+priv fn zsh_check_flag_bare_param_at(s: [u8], pos: u64) fails { ParseError } {
+    if pos + 2u64 >= s.len || s[pos] != '$' || s[pos + 1u64] != '{' || s[pos + 2u64] != '(' { return }
+    let close = match zsh_find_close_balanced(s, pos + 2u64, '(', ')') {
+        .Some(c) => c,
+        .None => return,
+    }
+    if close + 2u64 < s.len && s[close + 1u64] == '$' && zsh_is_ident_start(s[close + 2u64]) {
+        let ln = zsh_line_at(s, pos)
+        fail parse_err(osh.core.Span.new(pos.to_u32(), (close + 3u64).to_u32(), ln, 1u32), "bad substitution")
+    }
+}
+
+priv fn zsh_check_flag_bare_param_dq(s: [u8], start: u64, end: u64) fails { ParseError } {
+    let k = start + 1u64
+    while k + 2u64 < end {
+        if s[k] == '\\' && k + 1u64 < end { k += 2u64; continue }
+        if s[k] == '$' && s[k + 1u64] == '{' && s[k + 2u64] == '(' {
+            zsh_check_flag_bare_param_at(s, k)?
+        }
+        k += 1u64
+    }
 }
 
 priv fn next_id(mut st: ZshState) -> u64 {
@@ -200,9 +286,14 @@ priv fn rewrite_zsh_into(
             while i < s.len && s[i] != '\n' { out.push_byte(s[i]); i += 1u64 }
             continue
         }
+        if ch == '\'' && st.cshjunkiequotes {
+            i = zsh_scan_cshjunkie_squote(s, i, mut out)?
+            at_cmd = false; continue
+        }
         if ch == '\\' || ch == '\'' || ch == '"' || (ch == '$' && i + 1u64 < s.len && s[i + 1u64] == '\'') {
             let end = zsh_scan_quoted_or_escape(s, i)
             if ch == '"' {
+                zsh_check_flag_bare_param_dq(s, i, end)?
                 let norm_dq = normalize_zsh_plus_params(normalize_zsh_array_slices(s[i..end]).as_slice())
                 out.push_slice(norm_dq.as_slice())
             } else {
@@ -277,7 +368,7 @@ priv fn rewrite_zsh_into(
                 i = next; at_cmd = false; continue
             }
             if zsh_match_kw(s, i, "end") {
-                fail parse_err(osh.core.Span.zero(), "unexpected token 'end'")
+                fail parse_err(osh.core.Span.new(i.to_u32(), (i + 3u64).to_u32(), zsh_line_at(s, i), 1u32), "unexpected token 'end'")
             }
         }
         // Zsh disowned background operators `&|` and `&!` lower to `&`
@@ -395,6 +486,9 @@ priv fn rewrite_zsh_into(
         }
         if ch == ')' || ch == '<' || ch == '>' {
             out.push_byte(ch); i += 1u64; at_cmd = false; continue
+        }
+        if ch == '$' && i + 2u64 < s.len && s[i + 1u64] == '{' && s[i + 2u64] == '(' {
+            zsh_check_flag_bare_param_at(s, i)?
         }
         let end = zsh_scan_word_end(s, i)
         if end == i {

@@ -259,11 +259,28 @@ priv fn zsh_glob_match_simple(pat: [u8], text: [u8]) -> bool {
     pi == pat.len
 }
 
-/// Zsh `integer` builtin (equivalent to `typeset -i`).
+/// Zsh `integer` builtin (equivalent to `typeset -i`, truncating float literals like `3.141` -> `3`).
 pub fn builtin_integer(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
     let wrapped: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("-i")]
     let i: u64 = 0u64
-    while i < args.len() { wrapped.push(args[i].clone()); i += 1u64 }
+    while i < args.len() {
+        let a = args[i]
+        if a.find_byte('=', 0) is .Some(eq) {
+            let rhs = a.slice(eq + 1u64, a.len())
+            if rhs.contains_byte('.') || rhs.contains_byte('e') || rhs.contains_byte('E') {
+                let (fv, inv) = parse_printf_f64(rhs.as_slice(), true)
+                if !inv {
+                    let nw = a.slice(0u64, eq + 1u64)
+                    nw.push_i64(fv.to_i64())
+                    wrapped.push(move nw)
+                    i += 1u64
+                    continue
+                }
+            }
+        }
+        wrapped.push(a.clone())
+        i += 1u64
+    }
     builtin_declare(wrapped, mut st)
 }
 
@@ -280,7 +297,7 @@ priv fn zsh_parse_opt_u8(s: [u8]) -> Option<u8> {
     .Some(v.to_u8())
 }
 
-priv fn zsh_apply_float_attrs(mut st: osh.state.ShellState, args: Vec<osh.core.ByteStr>, start_idx: u64, fmt: u8, prec: u8, global_scope: bool) {
+priv fn zsh_apply_float_attrs(mut st: osh.state.ShellState, args: Vec<osh.core.ByteStr>, start_idx: u64, fmt: u8, prec: u8, has_prec: bool, global_scope: bool) {
     let fidx: u64 = if global_scope || st.core.scopes.frames.len() <= 1u64 { 0u64 } else { st.core.scopes.frames.len() - 1u64 }
     let i = start_idx
     while i < args.len() {
@@ -290,13 +307,14 @@ priv fn zsh_apply_float_attrs(mut st: osh.state.ShellState, args: Vec<osh.core.B
             let tf = if st.core.scopes.frames[fidx].vars.contains(name) { fidx } else { find_var_frame(st, name) }
             if st.core.scopes.frames[tf].vars.index_of_opt(name) is .Some(slot) {
                 st.core.scopes.frames[tf].vars.with_value_mut(slot) { mut cell =>
+                    let eff_prec = if has_prec || cell.attrs.float_fmt == 0u8 || cell.attrs.float_prec == 0u8 { prec } else { cell.attrs.float_prec }
                     cell.attrs.float_fmt = fmt
-                    cell.attrs.float_prec = prec
+                    cell.attrs.float_prec = eff_prec
                     if cell.attrs.is_set && !cell.attrs.indexed && !cell.attrs.assoc {
                         let (fv, inv) = parse_printf_f64(cell.value.as_slice(), true)
                         if !inv {
                             let spec: u8 = if fmt == 1u8 { 'f' } else { 'e' }
-                            let dp: u64 = if fmt == 1u8 { prec.to_u64() } else if prec > 0u8 { (prec - 1u8).to_u64() } else { 0u64 }
+                            let dp: u64 = if fmt == 1u8 { eff_prec.to_u64() } else if eff_prec > 0u8 { (eff_prec - 1u8).to_u64() } else { 0u64 }
                             let (fp, fb) = format_printf_float(fv, spec, .Some(dp), false, false, false)
                             fp.push_other(fb); cell.value = move fp
                         }
@@ -312,6 +330,7 @@ priv fn zsh_apply_float_attrs(mut st: osh.state.ShellState, args: Vec<osh.core.B
 pub fn builtin_float(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
     let fmt: u8 = 2u8
     let prec: u8 = 10u8
+    let has_prec = false
     let global_scope = false
     let wrapped: Vec<osh.core.ByteStr> = []
     let i: u64 = 0u64
@@ -325,9 +344,9 @@ pub fn builtin_float(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) 
                 let fpos: u64 = if s[1] == 'g' { global_scope = true; wrapped.push(osh.core.ByteStr.from_str("-g")); 2u64 } else { 1u64 }
                 fmt = if s[fpos] == 'F' { 1u8 } else { 2u8 }
                 if s.len > fpos + 1u64 {
-                    if zsh_parse_opt_u8(s[fpos + 1u64..s.len]) is .Some(p) { prec = p }
+                    if zsh_parse_opt_u8(s[fpos + 1u64..s.len]) is .Some(p) { prec = p; has_prec = true }
                 } else if i + 1u64 < args.len() {
-                    if zsh_parse_opt_u8(args[i + 1u64].as_slice()) is .Some(p) { prec = p; i += 1u64 }
+                    if zsh_parse_opt_u8(args[i + 1u64].as_slice()) is .Some(p) { prec = p; has_prec = true; i += 1u64 }
                 }
                 i += 1u64; continue
             }
@@ -338,8 +357,36 @@ pub fn builtin_float(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) 
         in_opts = false
         wrapped.push(a.clone()); i += 1u64
     }
+    let prev_precs: Map<osh.core.ByteStr, u8> = Map.new()
+    if !has_prec {
+        let wi: u64 = 0u64
+        while wi < wrapped.len() {
+            let wa = wrapped[wi]
+            let wn = if wa.find_byte('=', 0) is .Some(eq) { wa.slice(0u64, eq) } else { wa.clone() }
+            if osh.core.is_valid_name(wn.as_slice()) {
+                if st.core.scopes.lookup_cell_raw(wn) is .Some(pc) && pc.attrs.float_fmt != 0u8 && pc.attrs.float_prec != 0u8 {
+                    prev_precs.insert(wn, pc.attrs.float_prec)
+                }
+            }
+            wi += 1u64
+        }
+    }
     let rc = builtin_declare(wrapped.clone(), mut st)
-    if rc == 0u8 { zsh_apply_float_attrs(mut st, wrapped, 0u64, fmt, prec, global_scope) }
+    if rc == 0u8 {
+        if !has_prec && prev_precs.len() > 0u64 {
+            let wi: u64 = 0u64
+            while wi < wrapped.len() {
+                let wa = wrapped[wi]
+                let wn = if wa.find_byte('=', 0) is .Some(eq) { wa.slice(0u64, eq) } else { wa.clone() }
+                let wp = match prev_precs.get_view(wn) { .Some(p) => p.to_owned(), .None => prec }
+                let one: Vec<osh.core.ByteStr> = [wa.clone()]
+                zsh_apply_float_attrs(mut st, one, 0u64, fmt, wp, true, global_scope)
+                wi += 1u64
+            }
+        } else {
+            zsh_apply_float_attrs(mut st, wrapped, 0u64, fmt, prec, has_prec, global_scope)
+        }
+    }
     rc
 }
 
