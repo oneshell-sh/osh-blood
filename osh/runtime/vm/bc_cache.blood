@@ -1,6 +1,6 @@
 namespace osh.vm
 
-pub const MIN_BC_CACHE_LEN: u64 = 2048u64
+pub const MIN_BC_CACHE_LEN: u64 = 512u64
 
 /// Returns dialect & parse-option bitflags affecting `HirUnit` shape.
 pub fn compute_dialect_flags(st: osh.state.ShellState) -> u64 {
@@ -464,4 +464,186 @@ pub fn release_bc_cache_mmaps(mut st: osh.state.ShellState) needs { osh.sys.Shel
     st.session.bc_cache.mmaps.clear()
     st.session.bc_cache.lazy_dirs.clear()
     st.session.bc_cache.has_lazy_funcs = false
+}
+
+/// Attempts a zero-read `OBC1` cache hit for a file path without opening or reading source bytes.
+pub fn try_prepare_cached_path_only(
+    mut st: osh.state.ShellState,
+    path: osh.core.ByteStr,
+) -> Option<(osh.hir.HirUnit, osh.state.BytecodeChunk)> needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+    if path.is_empty() || is_noexec_active(st) || st.core.options.history || st.core.options.histexpand {
+        return .None
+    }
+    if !osh.sys.FsOps.access(path.as_slice(), osh.sys.R_OK) { return .None }
+    let cache_dir = resolve_bc_cache_dir(st)?
+    let meta = (try { osh.sys.ShellExtOps.stat_meta(path.as_slice(), true)? }).ok()?
+    if (meta.mode & 0o170000u32) != 0o100000u32 || meta.size.to_u64() < MIN_BC_CACHE_LEN {
+        return .None
+    }
+    let dflags = compute_dialect_flags(st)
+    let afp = compute_alias_fp(st)
+    let cache_path = bc_cache_path_for(cache_dir, path, dflags, afp)
+    let pair = try_mmap_load_obc1(cache_path, dflags, afp, meta, mut st)?
+    st.session.bc_cache.hits += 1u64
+    .Some(move pair)
+}
+
+/// Executes a preloaded `OBC1` sourced script with full `source_stack`, `sargs`, and `RETURN` trap parity.
+pub fn exec_sourced_preloaded_at(
+    mut st: osh.state.ShellState,
+    source_path: osh.core.ByteStr,
+    skel_unit: osh.hir.HirUnit,
+    skel_chunk: osh.state.BytecodeChunk,
+    sargs: Vec<osh.core.ByteStr>,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let saved_params: Vec<osh.core.ByteStr> = []
+    if sargs.len() > 0 {
+        let cur = st.core.scopes.current_pos_params()
+        for i in 0..cur.len() { saved_params.push(cur[i].clone()) }
+        st.core.scopes.set_pos_params(sargs.clone())
+    }
+    let caller_line = st.core.cur_line
+    let saved_fsl = st.core.func_start_line
+    let saved_arg0 = st.core.arg0.clone()
+    let pushed_src = !source_path.is_empty()
+    if (st.core.options.dialect is .Zsh) && pushed_src && !st.session.zsh.get_opt("nofunctionargzero") {
+        st.core.arg0 = source_path.clone()
+    }
+    st.core.func_stack.push(osh.core.ByteStr.from_str("source"))
+    if pushed_src { st.core.source_stack.push(source_path.clone()) }
+    st.core.call_lines.push(caller_line)
+    st.core.func_depth += 1
+    st.core.func_start_line = 0u32
+    let rc = exec_loaded_obc1(skel_unit, skel_chunk, mut st)
+    st.core.func_depth -= 1
+    st.core.func_start_line = saved_fsl
+    if pushed_src && st.core.source_stack.len() > 0 { let _ = try { st.core.source_stack.pop()? } }
+    if st.core.func_stack.len() > 0 { let _ = try { st.core.func_stack.pop()? } }
+    if st.core.call_lines.len() > 0 { let _ = try { st.core.call_lines.pop()? } }
+    st.core.cur_line = caller_line
+    st.core.arg0 = move saved_arg0
+    if saved_params.len() > 0 && should_restore_sourced_pos_params(st, sargs) {
+        st.core.scopes.set_pos_params(move saved_params)
+    }
+    if st.core.func_stack.len() == 0u64 || st.core.options.functrace {
+        let has_ret_trap = match st.core.traps.get_view(1003) { .Some(h) => !h.is_empty(), .None => false }
+        if !has_ret_trap { trace_at_line(mut st, caller_line) }
+        run_return_trap(mut st, caller_line)
+    }
+    rc
+}
+
+/// Loads a single cached Zsh autoload function directly from its `OBC1` cache entry without reading source bytes.
+pub fn try_load_cached_autoload_func(
+    mut st: osh.state.ShellState,
+    name: osh.core.ByteStr,
+    src_path: osh.core.ByteStr,
+    autoload_dflags: u64,
+) -> Option<osh.state.FuncEntry> needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+    if !osh.sys.FsOps.access(src_path.as_slice(), osh.sys.R_OK) { return .None }
+    let cache_dir = resolve_bc_cache_dir(st)?
+    let meta = (try { osh.sys.ShellExtOps.stat_meta(src_path.as_slice(), true)? }).ok()?
+    if (meta.mode & 0o170000u32) != 0o100000u32 || meta.size.to_u64() < MIN_BC_CACHE_LEN {
+        return .None
+    }
+    let cache_path = bc_cache_path_for(cache_dir, src_path, autoload_dflags, 0u64)
+    let reg = (try { osh.sys.ShellExtOps.mmap_file_ro(cache_path.as_slice())? }).ok()?
+    if reg.len < OBC1_HEADER_LEN {
+        osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len)
+        return .None
+    }
+    let blob = osh.state.CachedMmapBlob { addr: reg.addr, len: reg.len }
+    let hdr_buf = match read_mmap_bytes(blob, 0u64, OBC1_HEADER_LEN) {
+        .Some(b) => b,
+        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+    }
+    let hdr = match decode_obc1_header(hdr_buf.view_of()) {
+        .Some(h) => h,
+        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+    }
+    if hdr.dialect_flags != autoload_dflags || hdr.alias_fp != 0u64 || hdr.func_dir_count != 1u32
+        || hdr.src_dev != meta.dev || hdr.src_ino != meta.ino || hdr.src_size != meta.size.to_u64()
+        || hdr.src_mtime_sec != meta.mtime_sec || hdr.src_mtime_nsec != meta.mtime_nsec
+    {
+        osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len)
+        return .None
+    }
+    let dir_buf = match read_mmap_bytes(blob, hdr.func_dir_off.to_u64(), OBC1_FUNC_ENTRY_LEN) {
+        .Some(b) => b,
+        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+    }
+    let dir_entries = match decode_func_dir(dir_buf.view_of(), 1u32, 0u32, reg.len) {
+        .Some(v) if v.len() == 1u64 => v,
+        _ => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+    }
+    let ld = dir_entries[0].1
+    let src_buf = match read_mmap_bytes(blob, ld.src_off.to_u64(), ld.src_len.to_u64()) {
+        .Some(b) => b,
+        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+    }
+    let slab_buf = match read_mmap_bytes(blob, ld.blob_off.to_u64(), ld.blob_len.to_u64()) {
+        .Some(b) => b,
+        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+    }
+    osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len)
+    if obc_fnv1a32_pair(src_buf.view_of(), slab_buf.view_of()) != ld.slab_checksum {
+        return .None
+    }
+    let (fn_unit, fn_bc) = decode_unit_and_chunk(slab_buf.view_of())?
+    let fn_root = fn_unit.root
+    let fid = st.alloc_func_id()
+    st.bump_func_epoch()
+    st.session.bc_cache.hits += 1u64
+    .Some(osh.state.FuncEntry {
+        name: name.clone(),
+        unit: move fn_unit,
+        body: fn_root,
+        body_src: osh.core.ByteStr.from_bytes(src_buf.view_of()),
+        source_file: src_path.clone(),
+        exported: false,
+        is_multiline_brace: ld.is_multiline_brace,
+        body_open_line: ld.open_line,
+        func_id: fid,
+        cached_bc: .Some(move fn_bc),
+        lazy_ref: .None,
+    })
+}
+
+/// Persists a parsed Zsh autoload function as a single-entry `OBC1` cache file.
+pub fn store_cached_autoload_func(
+    mut st: osh.state.ShellState,
+    name: osh.core.ByteStr,
+    src_path: osh.core.ByteStr,
+    autoload_dflags: u64,
+    fn_unit: osh.hir.HirUnit,
+    fn_body: osh.hir.StmtId,
+    fn_src: osh.core.ByteStr,
+    is_ml: bool,
+) needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+    let cache_dir = match resolve_bc_cache_dir(st) { .Some(d) => d, .None => return }
+    let meta = match (try { osh.sys.ShellExtOps.stat_meta(src_path.as_slice(), true)? }).ok() {
+        .Some(m) => m,
+        .None => return,
+    }
+    if (meta.mode & 0o170000u32) != 0o100000u32 || meta.size.to_u64() < MIN_BC_CACHE_LEN { return }
+    let wrap = osh.hir.HirUnit.new()
+    wrap.is_zsh = fn_unit.is_zsh
+    wrap.rc_quotes = fn_unit.rc_quotes
+    wrap.zsh_posix_ident = fn_unit.zsh_posix_ident
+    for s in fn_unit.stmts { wrap.stmts.push(osh.hir.clone_stmt(s)) }
+    for we in fn_unit.words { wrap.words.push(osh.hir.clone_word_expr(we)) }
+    for r in fn_unit.redirs { wrap.redirs.push(osh.hir.clone_redir(r)) }
+    for a in fn_unit.ariths { wrap.ariths.push(osh.hir.clone_arith(a)) }
+    for ca in fn_unit.case_arms { wrap.case_arms.push(osh.hir.clone_case_arm(ca)) }
+    for c in fn_unit.conds { wrap.conds.push(osh.hir.clone_cond(c)) }
+    let fsid = wrap.push_stmt(.FuncDef { name: name.clone(), body: fn_body, body_src: fn_src.clone() })
+    if is_ml { wrap.multiline_funcs.push(fsid.idx().to_u32()) }
+    wrap.root = fsid
+    let image = encode_obc1_image(
+        wrap, autoload_dflags, 0u64,
+        meta.dev, meta.ino, meta.size.to_u64(), meta.mtime_sec, meta.mtime_nsec,
+    )
+    let cache_path = bc_cache_path_for(cache_dir, src_path, autoload_dflags, 0u64)
+    st.session.bc_cache.writes += 1u64
+    write_obc_file_atomic(cache_dir, cache_path, image.view_of(), st.core.shell_pid, st.session.bc_cache.writes)
 }
