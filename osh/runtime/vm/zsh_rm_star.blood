@@ -1,0 +1,135 @@
+namespace osh.vm
+
+priv fn zrm_basename(p: [u8]) -> [u8] {
+    let i = p.len
+    while i > 0u64 {
+        if p[i - 1u64] == '/' { return p[i..p.len] }
+        i -= 1u64
+    }
+    p
+}
+
+priv fn zrm_word_unquoted_text(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> Option<osh.core.ByteStr> {
+    let parts = u.words[wid.idx()].parts
+    if parts.len() == 0u64 { return .None }
+    let out = osh.core.ByteStr.empty()
+    let has_star = false
+    for p in parts {
+        match p {
+            .Literal(lit) => {
+                out.push_other(lit)
+                if lit.contains_byte('*') { has_star = true }
+            },
+            _ => return .None,
+        }
+    }
+    if has_star { .Some(move out) } else { .None }
+}
+
+priv fn zrm_star_target_dir(raw: [u8], cwd: [u8]) -> Option<osh.core.ByteStr> {
+    if raw.len == 1u64 && raw[0] == '*' {
+        return .Some(osh.core.ByteStr.from_bytes(cwd))
+    }
+    if raw.len >= 2u64 && raw[raw.len - 1u64] == '*' && raw[raw.len - 2u64] == '/' {
+        if raw.len == 2u64 {
+            return .Some(osh.core.ByteStr.from_str("/"))
+        }
+        return .Some(osh.core.ByteStr.from_bytes(raw[0u64..(raw.len - 2u64)]))
+    }
+    .None
+}
+
+priv fn zrm_count_dir_entries(dir: [u8]) -> Option<u64> needs { osh.sys.FsOps } {
+    let entries = try { osh.sys.FsOps.readdir(dir)? } catch { _ => return .None }
+    let count: u64 = 0u64
+    for ent in entries {
+        let s = ent.as_slice()
+        if (s.len == 1u64 && s[0] == '.') || (s.len == 2u64 && s[0] == '.' && s[1] == '.') {
+            continue
+        }
+        count += 1u64
+        if count > 100u64 { return .Some(101u64) }
+    }
+    .Some(count)
+}
+
+priv fn zrm_run_stty(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => return false }
+    if pid == 0 {
+        let argv: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("/bin/stty")]
+        for a in args { argv.push(a.clone()) }
+        let code = exec_external_here(argv, [], st, true)
+        osh.sys.ProcessOps.exit_raw(code.to_i32())
+    }
+    let wres = try { osh.sys.ProcessOps.waitpid(pid, false)? } catch { _ => return false }
+    wait_status_code(wres.status) == 0u8
+}
+
+priv fn zrm_read_reply_byte(st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let is_tty = osh.sys.FdIo.isatty(0)
+    let raw_ok = false
+    if is_tty {
+        raw_ok = zrm_run_stty([osh.core.ByteStr.from_str("-icanon"), osh.core.ByteStr.from_str("-echo"), osh.core.ByteStr.from_str("min"), osh.core.ByteStr.from_str("1"), osh.core.ByteStr.from_str("time"), osh.core.ByteStr.from_str("0")], st)
+    }
+    let b1 = std.bytes.Bytes.zeroed(1u64)
+    let n = try { osh.sys.FdIo.read(0, mut b1.slice_mut(0u64, 1u64))? } catch { _ => 0u64 }
+    if raw_ok {
+        let _ = zrm_run_stty([osh.core.ByteStr.from_str("icanon"), osh.core.ByteStr.from_str("echo")], st)
+    }
+    if n > 0u64 { b1.view_of()[0] } else { 0u8 }
+}
+
+/// Checks Zsh `RM_STAR_SILENT` before executing external `rm`: prompts on stderr when an
+/// unquoted `*` or `<dir>/*` argument is present in interactive mode with `rmstarsilent` off.
+/// Returns `true` to proceed with `rm`, or `false` to abort cleanly (setting status `1`).
+pub fn check_zsh_rm_star_ok(
+    u: osh.hir.HirUnit,
+    words: Vec<osh.hir.WordId>,
+    argv: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) || !st.core.options.interactive { return true }
+    if st.session.zsh.get_opt("rmstarsilent") || argv.len() < 2u64 || words.len() < 2u64 { return true }
+    let cmd_base = zrm_basename(argv[0].as_slice())
+    if !osh.core.bytes_eq(cmd_base, "rm") { return true }
+    let shell_name = std.text.from_utf8_lossy(zrm_basename(st.core.arg0.as_slice()))
+    let cwd = st.session.logical_cwd.as_slice()
+    let opts_done = false
+    for wi in 1u64..words.len() {
+        let raw_opt = zrm_word_unquoted_text(u, words[wi])
+        if raw_opt is .None {
+            if !opts_done {
+                let ps = u.words[words[wi].idx()].parts
+                if ps.len() == 1u64 && (ps[0] is .Literal(lit)) {
+                    if lit.eq_str("--") { opts_done = true }
+                    else if lit.len() == 0u64 || lit.byte_at(0) != '-' { opts_done = true }
+                } else {
+                    opts_done = true
+                }
+            }
+            continue
+        }
+        let raw = raw_opt ?? osh.core.ByteStr.empty()
+        if !opts_done && raw.len() > 0u64 && raw.byte_at(0) == '-' { continue }
+        opts_done = true
+        let dir_opt = zrm_star_target_dir(raw.as_slice(), cwd)
+        if dir_opt is .None { continue }
+        let dir = dir_opt ?? osh.core.ByteStr.empty()
+        let count = match zrm_count_dir_entries(dir.as_slice()) {
+            .Some(c) if c > 0u64 => c,
+            _ => continue,
+        }
+        let qty = if count > 100u64 { "more than 100" } else { "all ${count}" }
+        let dir_str = dir.to_str_lossy()
+        let msg = osh.core.ByteStr.from_str("${shell_name}: sure you want to delete ${qty} files in ${dir_str} [yn]? ")
+        msg.push_byte(7u8)
+        let _ = try { osh.sys.FdIo.write(2, msg.as_slice())? } catch { _ => 0u64 }
+        let ch = zrm_read_reply_byte(st)
+        let _ = try { osh.sys.FdIo.write(2, "\n")? } catch { _ => 0u64 }
+        if ch != 'y' && ch != 'Y' {
+            st.core.last_status = 1u8
+            return false
+        }
+    }
+    true
+}
