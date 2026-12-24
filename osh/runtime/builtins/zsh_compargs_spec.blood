@@ -1,0 +1,701 @@
+namespace osh.builtins
+
+// Specification parser (`CaDef`) for Zsh `comparguments -i` / `-I` (`zsh/computil`).
+// Parses option specs, positional and rest argument specs, exclusion lists `(...)`,
+// mutually exclusive sets (`- name` / `- (name)`), and named groups (`+ name` / `+ (name)`).
+
+priv fn ca_set_new(name: osh.core.ByteStr, internal_excl: bool) -> CaSet {
+    let groups: Vec<CaGroup> = [CaGroup {
+        name: osh.core.ByteStr.empty(),
+        internal_excl: false,
+    }]
+    CaSet {
+        name: name.clone(),
+        internal_excl,
+        groups: move groups,
+        opts: [],
+        pos_args: [],
+        rest_arg: .None,
+        next_pos: 1u64,
+    }
+}
+
+priv fn ca_set_group_or_insert(mut set: CaSet, name: [u8], internal_excl: bool) -> u64 {
+    let i: u64 = 0u64
+    while i < set.groups.len() {
+        if osh.core.bytes_eq(set.groups[i].name.as_slice(), name) {
+            if internal_excl {
+                let gname = set.groups[i].name.clone()
+                set.groups[i] = CaGroup { name: move gname, internal_excl: true }
+            }
+            return i
+        }
+        i += 1u64
+    }
+    let idx = set.groups.len()
+    set.groups.push(CaGroup {
+        name: osh.core.ByteStr.from_bytes(name),
+        internal_excl,
+    })
+    idx
+}
+
+priv fn ca_set_or_insert(mut sets: Vec<CaSet>, name: [u8], internal_excl: bool) -> u64 {
+    let i: u64 = 1u64
+    while i < sets.len() {
+        if osh.core.bytes_eq(sets[i].name.as_slice(), name) {
+            if internal_excl {
+                sets[i].internal_excl = true
+            }
+            return i
+        }
+        i += 1u64
+    }
+    let idx = sets.len()
+    sets.push(ca_set_new(osh.core.ByteStr.from_bytes(name), internal_excl))
+    idx
+}
+
+priv fn ca_strip_paren_name(raw: [u8]) -> ([u8], bool) {
+    if raw.len >= 2u64 && raw[0] == '(' && raw[raw.len - 1u64] == ')' {
+        (raw[1..raw.len - 1u64], true)
+    } else {
+        (raw, false)
+    }
+}
+
+priv fn ca_all_ascii_digits(bs: [u8]) -> bool {
+    if bs.len == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] < '0' || bs[i] > '9' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ca_parse_u64_digits(bs: [u8]) -> Option<u64> {
+    if !ca_all_ascii_digits(bs) { return .None }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        val = val * 10u64 + (bs[i] - '0').to_u64()
+        i += 1u64
+    }
+    .Some(val)
+}
+
+priv fn ca_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn ca_has_set_or_group(def: CaDef, name: [u8]) -> bool {
+    if name.len == 0u64 { return false }
+    let si: u64 = 0u64
+    while si < def.sets.len() {
+        let s = def.sets[si]
+        if osh.core.bytes_eq(s.name.as_slice(), name) { return true }
+        let gi: u64 = 0u64
+        while gi < s.groups.len() {
+            if osh.core.bytes_eq(s.groups[gi].name.as_slice(), name) { return true }
+            gi += 1u64
+        }
+        si += 1u64
+    }
+    false
+}
+
+priv fn ca_find_scoped_excl_split(tok: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tok.len {
+        if tok[i] == '-' && i > 0u64 && i + 1u64 < tok.len {
+            let nxt = tok[i + 1u64]
+            if nxt == '-' || nxt == '+' || nxt == ':' || nxt == '*'
+                || ca_all_ascii_digits(tok[i + 1u64..tok.len])
+            {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ca_parse_excl_item(item: [u8]) -> Option<ExclItem> {
+    if osh.core.bytes_eq(item, "-") {
+        return .Some(ExclItem.AllOpts)
+    }
+    if osh.core.bytes_eq(item, ":") {
+        return .Some(ExclItem.AllArgs)
+    }
+    if osh.core.bytes_eq(item, "*") {
+        return .Some(ExclItem.RestArg)
+    }
+    if ca_parse_u64_digits(item) is .Some(n) {
+        return .Some(ExclItem.PosArg(n))
+    }
+    if item.len > 0u64 && (item[0] == '-' || item[0] == '+') {
+        return .Some(ExclItem.Opt(osh.core.ByteStr.from_bytes(item)))
+    }
+    .None
+}
+
+/// Resolves a raw exclusion token against known set/group names in `def`.
+pub fn ca_classify_excl(def: CaDef, tok: [u8]) -> ExclTarget {
+    if osh.core.bytes_eq(tok, "-") {
+        return ExclTarget.Global(ExclItem.AllOpts)
+    }
+    if osh.core.bytes_eq(tok, ":") {
+        return ExclTarget.Global(ExclItem.AllArgs)
+    }
+    if osh.core.bytes_eq(tok, "*") {
+        return ExclTarget.Global(ExclItem.RestArg)
+    }
+    if ca_parse_u64_digits(tok) is .Some(n) {
+        return ExclTarget.Global(ExclItem.PosArg(n))
+    }
+    if tok.len > 0u64 && (tok[0] == '-' || tok[0] == '+') {
+        return ExclTarget.Global(ExclItem.Opt(osh.core.ByteStr.from_bytes(tok)))
+    }
+    if ca_find_scoped_excl_split(tok) is .Some(split) {
+        let scope = tok[0..split]
+        let item = tok[split + 1u64..tok.len]
+        if ca_parse_excl_item(item) is .Some(parsed) {
+            return ExclTarget.Scoped {
+                scope: osh.core.ByteStr.from_bytes(scope),
+                item: move parsed,
+            }
+        }
+    }
+    if ca_has_set_or_group(def, tok) {
+        return ExclTarget.WholeScope(osh.core.ByteStr.from_bytes(tok))
+    }
+    let i: u64 = 1u64
+    while i < tok.len {
+        if tok[i] == '-' && ca_has_set_or_group(def, tok[0..i]) {
+            let scope = tok[0..i]
+            let tail = tok[i + 1u64..tok.len]
+            if ca_parse_excl_item(tail) is .Some(parsed) {
+                return ExclTarget.Scoped {
+                    scope: osh.core.ByteStr.from_bytes(scope),
+                    item: move parsed,
+                }
+            }
+            return ExclTarget.Scoped {
+                scope: osh.core.ByteStr.from_bytes(scope),
+                item: ExclItem.Opt(osh.core.ByteStr.from_bytes(tail)),
+            }
+        }
+        i += 1u64
+    }
+    ExclTarget.WholeScope(osh.core.ByteStr.from_bytes(tok))
+}
+
+priv fn ca_parse_leading_exclusions(raw: [u8]) -> (Vec<osh.core.ByteStr>, bool, [u8]) {
+    if raw.len == 0u64 || raw[0] != '(' {
+        return ([], false, raw)
+    }
+    let close: u64 = 0u64
+    let found = false
+    let i: u64 = 1u64
+    while i < raw.len {
+        if raw[i] == ')' {
+            close = i
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        return ([], false, raw)
+    }
+    let tokens: Vec<osh.core.ByteStr> = []
+    let p: u64 = 1u64
+    while p < close {
+        while p < close && ca_is_ascii_ws(raw[p]) { p += 1u64 }
+        let start = p
+        while p < close && !ca_is_ascii_ws(raw[p]) { p += 1u64 }
+        if p > start {
+            tokens.push(osh.core.ByteStr.from_bytes(raw[start..p]))
+        }
+    }
+    let explicit_empty = tokens.len() == 0u64
+    (move tokens, explicit_empty, raw[close + 1u64..raw.len])
+}
+
+priv fn ca_is_arg_spec(body: [u8]) -> bool {
+    if body.len == 0u64 { return false }
+    if body[0] == ':' { return true }
+    if body.len >= 2u64 && body[0] == '*' && body[1] == ':' { return true }
+    let d: u64 = 0u64
+    while d < body.len && body[d] >= '0' && body[d] <= '9' { d += 1u64 }
+    d > 0u64 && d < body.len && body[d] == ':'
+}
+
+priv fn ca_split_msg_and_action(raw: [u8]) -> (osh.core.ByteStr, osh.core.ByteStr) {
+    let msg = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == '\\' && i + 1u64 < raw.len {
+            msg.push_byte(raw[i + 1u64])
+            i += 2u64
+        } else if raw[i] == ':' {
+            let act_raw = raw[i + 1u64..raw.len]
+            let action = if act_raw.len == 0u64 {
+                osh.core.ByteStr.from_str(" ")
+            } else {
+                osh.core.ByteStr.from_bytes(act_raw)
+            }
+            return (move msg, move action)
+        } else {
+            msg.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    (move msg, osh.core.ByteStr.from_str(" "))
+}
+
+priv fn ca_parse_normal_arg_spec(
+    body: [u8],
+    next_pos: u64,
+    exclusions: Vec<osh.core.ByteStr>,
+    explicit_empty_excl: bool,
+    group_idx: u64,
+) -> CaArg {
+    let colon: u64 = 0u64
+    while colon < body.len && body[colon] != ':' { colon += 1u64 }
+    let head = body[0..colon]
+    let after = if colon < body.len { body[colon + 1u64..body.len] } else { body[body.len..body.len] }
+    let colons: u8 = 1u8
+    while after.len > 0u64 && after[0] == ':' && colons < 3u8 {
+        colons += 1u8
+        after = after[1..after.len]
+    }
+    let pos: Option<u64> = .None
+    let optional = false
+    let rest_mode: u8 = 0u8
+    if osh.core.bytes_eq(head, "*") {
+        rest_mode = colons
+    } else if head.len == 0u64 {
+        pos = .Some(next_pos)
+        optional = colons >= 2u8
+    } else {
+        let p = match ca_parse_u64_digits(head) {
+            .Some(v) => v,
+            .None => next_pos,
+        }
+        pos = .Some(p)
+        optional = colons >= 2u8
+    }
+    let (msg, act) = ca_split_msg_and_action(after)
+    CaArg {
+        pos,
+        optional,
+        rest_mode,
+        stop_pat: .None,
+        message: move msg,
+        action: move act,
+        exclusions: ca_clone_bs_vec(exclusions),
+        explicit_empty_excl,
+        group_idx,
+    }
+}
+
+priv fn ca_parse_opt_arg_chain(raw: [u8], group_idx: u64) -> Vec<CaArg> {
+    let args: Vec<CaArg> = []
+    let i: u64 = 0u64
+    let arg_num: u64 = 1u64
+    while i < raw.len && raw[i] == ':' {
+        i += 1u64
+        let optional = false
+        let stop_pat: Option<osh.core.ByteStr> = .None
+        let rest_mode: u8 = 0u8
+        if i < raw.len && raw[i] == '*' {
+            i += 1u64
+            let pat = osh.core.ByteStr.empty()
+            while i < raw.len {
+                if raw[i] == '\\' && i + 1u64 < raw.len {
+                    pat.push_byte(raw[i + 1u64])
+                    i += 2u64
+                } else if raw[i] == ':' {
+                    break
+                } else {
+                    pat.push_byte(raw[i])
+                    i += 1u64
+                }
+            }
+            stop_pat = .Some(move pat)
+            while i < raw.len && raw[i] == ':' && rest_mode < 3u8 {
+                rest_mode += 1u8
+                i += 1u64
+            }
+        } else if i < raw.len && raw[i] == ':' {
+            optional = true
+            i += 1u64
+        }
+        let msg = osh.core.ByteStr.empty()
+        while i < raw.len {
+            if raw[i] == '\\' && i + 1u64 < raw.len {
+                msg.push_byte(raw[i + 1u64])
+                i += 2u64
+            } else if raw[i] == ':' {
+                break
+            } else {
+                msg.push_byte(raw[i])
+                i += 1u64
+            }
+        }
+        let act = osh.core.ByteStr.empty()
+        if i < raw.len && raw[i] == ':' {
+            i += 1u64
+            let paren: u64 = 0u64
+            let brace: u64 = 0u64
+            while i < raw.len {
+                let b = raw[i]
+                if b == '\\' && i + 1u64 < raw.len {
+                    if paren == 0u64 && brace == 0u64 && raw[i + 1u64] == ':' {
+                        act.push_byte(':')
+                    } else {
+                        act.push_byte('\\')
+                        act.push_byte(raw[i + 1u64])
+                    }
+                    i += 2u64
+                    continue
+                }
+                if b == ':' && paren == 0u64 && brace == 0u64 {
+                    break
+                }
+                if b == '(' { paren += 1u64 }
+                else if b == ')' { if paren > 0u64 { paren -= 1u64 } }
+                else if b == '{' { brace += 1u64 }
+                else if b == '}' { if brace > 0u64 { brace -= 1u64 } }
+                act.push_byte(b)
+                i += 1u64
+            }
+        }
+        let action = if act.is_empty() {
+            osh.core.ByteStr.from_str(" ")
+        } else {
+            move act
+        }
+        args.push(CaArg {
+            pos: .Some(arg_num),
+            optional,
+            rest_mode,
+            stop_pat: move stop_pat,
+            message: move msg,
+            action: move action,
+            exclusions: [],
+            explicit_empty_excl: false,
+            group_idx,
+        })
+        arg_num += 1u64
+    }
+    move args
+}
+
+priv fn ca_replace_pct_d(tpl: [u8], repl: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    while i < tpl.len {
+        if tpl[i] == '%' && i + 1u64 < tpl.len && tpl[i + 1u64] == 'd' {
+            out.push_slice(repl)
+            i += 2u64
+        } else {
+            out.push_byte(tpl[i])
+            i += 1u64
+        }
+    }
+    move out
+}
+
+priv fn ca_clone_args(args: Vec<CaArg>) -> Vec<CaArg> {
+    let out: Vec<CaArg> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        let ex: Vec<osh.core.ByteStr> = []
+        let ei: u64 = 0u64
+        while ei < a.exclusions.len() {
+            ex.push(a.exclusions[ei].clone())
+            ei += 1u64
+        }
+        out.push(CaArg {
+            pos: a.pos,
+            optional: a.optional,
+            rest_mode: a.rest_mode,
+            stop_pat: a.stop_pat.clone(),
+            message: a.message.clone(),
+            action: a.action.clone(),
+            exclusions: move ex,
+            explicit_empty_excl: a.explicit_empty_excl,
+            group_idx: a.group_idx,
+        })
+        i += 1u64
+    }
+    move out
+}
+
+priv fn ca_clone_bs_vec(xs: Vec<osh.core.ByteStr>) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i += 1u64
+    }
+    move out
+}
+
+priv fn ca_spec_parse_opt(
+    raw_body: [u8],
+    exclusions: Vec<osh.core.ByteStr>,
+    explicit_empty_excl: bool,
+    group_idx: u64,
+    auto_desc: osh.core.ByteStr,
+) -> Vec<CaOpt> {
+    let body = raw_body
+    let repeatable = false
+    let hidden = false
+    while body.len > 0u64 {
+        if body[0] == '*' {
+            repeatable = true
+            body = body[1..body.len]
+        } else if body[0] == '!' {
+            hidden = true
+            body = body[1..body.len]
+        } else {
+            break
+        }
+    }
+    let has_dual = false
+    let first_sign: u8 = 0u8
+    let opt_start: u64 = 0u64
+    if body.len >= 3u64 && ((body[0] == '-' && body[1] == '+') || (body[0] == '+' && body[1] == '-')) {
+        has_dual = true
+        first_sign = body[0]
+        opt_start = 2u64
+    }
+    let scan = body[opt_start..body.len]
+    let name_bytes: Vec<u8> = []
+    let name_esc: Vec<bool> = []
+    let i: u64 = 0u64
+    while i < scan.len {
+        let b = scan[i]
+        if b == '\\' && i + 1u64 < scan.len {
+            name_bytes.push(scan[i + 1u64])
+            name_esc.push(true)
+            i += 2u64
+        } else if b == '[' || b == ':' {
+            break
+        } else {
+            name_bytes.push(b)
+            name_esc.push(false)
+            i += 1u64
+        }
+    }
+    let desc = osh.core.ByteStr.empty()
+    if i < scan.len && scan[i] == '[' {
+        i += 1u64
+        while i < scan.len {
+            if scan[i] == '\\' && i + 1u64 < scan.len {
+                desc.push_byte(scan[i + 1u64])
+                i += 2u64
+            } else if scan[i] == ']' {
+                i += 1u64
+                break
+            } else {
+                desc.push_byte(scan[i])
+                i += 1u64
+            }
+        }
+    }
+    let args: Vec<CaArg> = if i < scan.len && scan[i] == ':' {
+        ca_parse_opt_arg_chain(scan[i..scan.len], group_idx)
+    } else {
+        []
+    }
+    let name_len = name_bytes.len()
+    let arg_mode = OptArgMode.Next
+    if args.len() > 0u64 && name_len >= 2u64 {
+        let last_b = name_bytes[name_len - 1u64]
+        let last_e = name_esc[name_len - 1u64]
+        let prev_b = name_bytes[name_len - 2u64]
+        let prev_e = name_esc[name_len - 2u64]
+        if prev_b == '=' && !prev_e && last_b == '-' && !last_e && name_len >= 3u64 {
+            arg_mode = OptArgMode.MandEqual
+            name_len -= 2u64
+        } else if last_b == '=' && !last_e {
+            arg_mode = OptArgMode.OptEqual
+            name_len -= 1u64
+        } else if last_b == '+' && !last_e {
+            arg_mode = OptArgMode.DirectOrNext
+            name_len -= 1u64
+        } else if last_b == '-' && !last_e && name_len >= 3u64 {
+            arg_mode = OptArgMode.DirectOnly
+            name_len -= 1u64
+        }
+    }
+    if desc.is_empty() && !auto_desc.is_empty() && args.len() > 0u64 {
+        let first_msg = args[0].message.as_slice()
+        if first_msg.len > 0u64 {
+            desc = ca_replace_pct_d(auto_desc.as_slice(), first_msg)
+        }
+    }
+    let base = osh.core.ByteStr.empty()
+    let bi: u64 = 0u64
+    while bi < name_len {
+        base.push_byte(name_bytes[bi])
+        bi += 1u64
+    }
+    if has_dual {
+        let second_sign: u8 = if first_sign == '-' { '+' } else { '-' }
+        let n1 = osh.core.ByteStr.empty()
+        n1.push_byte(first_sign)
+        n1.push_other(base)
+        let n2 = osh.core.ByteStr.empty()
+        n2.push_byte(second_sign)
+        n2.push_other(base)
+        let ex2 = ca_clone_bs_vec(exclusions)
+        let args2 = ca_clone_args(args)
+        let ex1 = ca_clone_bs_vec(exclusions)
+        return [
+            CaOpt {
+                name: move n1,
+                arg_mode: arg_mode.clone(),
+                repeatable,
+                hidden,
+                desc: desc.clone(),
+                exclusions: move ex1,
+                explicit_empty_excl,
+                group_idx,
+                args: move args,
+            },
+            CaOpt {
+                name: move n2,
+                arg_mode: arg_mode.clone(),
+                repeatable,
+                hidden,
+                desc: move desc,
+                exclusions: move ex2,
+                explicit_empty_excl,
+                group_idx,
+                args: move args2,
+            },
+        ]
+    }
+    let ex0 = ca_clone_bs_vec(exclusions)
+    [CaOpt {
+        name: move base,
+        arg_mode,
+        repeatable,
+        hidden,
+        desc: move desc,
+        exclusions: move ex0,
+        explicit_empty_excl,
+        group_idx,
+        args: move args,
+    }]
+}
+
+priv fn ca_parse_single_spec(mut set: CaSet, grp_idx: u64, raw: [u8], auto_desc: osh.core.ByteStr) {
+    if raw.len == 0u64 { return }
+    let (exclusions, explicit_empty_excl, body) = ca_parse_leading_exclusions(raw)
+    if body.len == 0u64 { return }
+    if ca_is_arg_spec(body) {
+        let arg = ca_parse_normal_arg_spec(body, set.next_pos, ca_clone_bs_vec(exclusions), explicit_empty_excl, grp_idx)
+        if arg.pos is .Some(p) {
+            if p + 1u64 > set.next_pos { set.next_pos = p + 1u64 }
+            set.pos_args.push(move arg)
+        } else {
+            set.rest_arg = .Some(move arg)
+        }
+        return
+    }
+    let opts = ca_spec_parse_opt(body, ca_clone_bs_vec(exclusions), explicit_empty_excl, grp_idx, auto_desc)
+    let oi: u64 = 0u64
+    while oi < opts.len() {
+        set.opts.push(opts[oi].clone())
+        oi += 1u64
+    }
+}
+
+/// Parses `comparguments -i|-I <autod> [flags...] [:] <specs...>` starting at `start_idx`.
+pub fn ca_parse_cadef(args: [osh.core.ByteStr], start_idx: u64, is_cap_i: bool) -> CaDef {
+    let sets: Vec<CaSet> = [ca_set_new(osh.core.ByteStr.empty(), false)]
+    let def = CaDef {
+        single_letter: false,
+        no_opts_after_ddash: false,
+        stop_pattern: .None,
+        matcher: osh.core.ByteStr.empty(),
+        auto_desc: osh.core.ByteStr.empty(),
+        sets: move sets,
+    }
+    let idx = start_idx
+    if is_cap_i && idx < args.len {
+        idx += 1u64
+    }
+    if idx < args.len {
+        def.auto_desc = args[idx].clone()
+        idx += 1u64
+    }
+    while idx < args.len {
+        let tok = args[idx].as_slice()
+        if osh.core.bytes_eq(tok, ":") {
+            idx += 1u64
+            break
+        }
+        if osh.core.bytes_eq(tok, "-s") {
+            def.single_letter = true
+            idx += 1u64
+        } else if osh.core.bytes_eq(tok, "-S") {
+            def.no_opts_after_ddash = true
+            idx += 1u64
+        } else if osh.core.bytes_eq(tok, "-A") {
+            if idx + 1u64 < args.len {
+                def.stop_pattern = .Some(args[idx + 1u64].clone())
+                idx += 2u64
+            } else {
+                idx += 1u64
+            }
+        } else if tok.len >= 2u64 && tok[0] == '-' && tok[1] == 'A' {
+            def.stop_pattern = .Some(osh.core.ByteStr.from_bytes(tok[2..tok.len]))
+            idx += 1u64
+        } else if osh.core.bytes_eq(tok, "-M") {
+            if idx + 1u64 < args.len {
+                def.matcher = args[idx + 1u64].clone()
+                idx += 2u64
+            } else {
+                idx += 1u64
+            }
+        } else if tok.len >= 2u64 && tok[0] == '-' && tok[1] == 'M' {
+            def.matcher = osh.core.ByteStr.from_bytes(tok[2..tok.len])
+            idx += 1u64
+        } else if osh.core.bytes_eq(tok, "-w") || osh.core.bytes_eq(tok, "-W") || osh.core.bytes_eq(tok, "-C") {
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+    let cur_set: u64 = 0u64
+    let cur_grp: u64 = 0u64
+    while idx < args.len {
+        let raw = args[idx].as_slice()
+        if osh.core.bytes_eq(raw, "-") && idx + 1u64 < args.len {
+            let (sname, iexcl) = ca_strip_paren_name(args[idx + 1u64].as_slice())
+            cur_set = ca_set_or_insert(mut def.sets, sname, iexcl)
+            cur_grp = 0u64
+            idx += 2u64
+            continue
+        }
+        if osh.core.bytes_eq(raw, "+") && idx + 1u64 < args.len {
+            let (gname, iexcl) = ca_strip_paren_name(args[idx + 1u64].as_slice())
+            cur_set = 0u64
+            cur_grp = ca_set_group_or_insert(mut def.sets[0], gname, iexcl)
+            idx += 2u64
+            continue
+        }
+        ca_parse_single_spec(mut def.sets[cur_set], cur_grp, raw, def.auto_desc)
+        idx += 1u64
+    }
+    move def
+}

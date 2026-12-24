@@ -1,0 +1,560 @@
+namespace osh.builtins
+
+// Per-set command-line walker for Zsh `comparguments -i`/`-I`.
+
+fn ca_visible_sets(set_idx: u64) -> Vec<u64> {
+    if set_idx == 0u64 { [0u64] } else { [0u64, set_idx] }
+}
+
+fn ca_new_set_walk(set_idx: u64) -> SetWalk {
+    SetWalk {
+        set_idx,
+        active: true,
+        opts_ended: false,
+        excl: ca_excl_state_empty(),
+        used_opts: Set.new(),
+        pending_arg: .None,
+        next_normal_pos: 1u64,
+        rest_start_word: .None,
+        last_opt_end_word: 0u64,
+        normarg_idx: .None,
+        line_args: [],
+        opt_args: Map.new(),
+    }
+}
+
+fn ca_has_any_normal_args(walk: SetWalk, def: CaDef) -> bool {
+    let vis = ca_visible_sets(walk.set_idx)
+    for si in vis {
+        if si < def.sets.len() {
+            if def.sets[si].pos_args.len() > 0u64 || def.sets[si].rest_arg.is_some() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn ca_opt_args_ensure(mut opt_args: Map<osh.core.ByteStr, Vec<osh.core.ByteStr>>, name: osh.core.ByteStr) {
+    if !opt_args.contains(name) {
+        opt_args.insert(name.clone(), [])
+    }
+}
+
+fn ca_opt_args_push(mut opt_args: Map<osh.core.ByteStr, Vec<osh.core.ByteStr>>, name: osh.core.ByteStr, val: osh.core.ByteStr) {
+    let existing_opt: Option<Vec<osh.core.ByteStr>> = try { .Some(opt_args.get(name)?.clone()) } catch { _ => .None }
+    let vals: Vec<osh.core.ByteStr> = match existing_opt {
+        .Some(existing) => existing,
+        .None => [],
+    }
+    vals.push(val.clone())
+    opt_args.insert(name.clone(), move vals)
+}
+
+fn ca_lookup_exact_opt(walk: SetWalk, def: CaDef, word: [u8]) -> Option<CaOptRef> {
+    let has_matcher = !def.matcher.is_empty()
+    let m_spec = def.matcher.as_slice()
+    let fallback: Option<CaOptRef> = .None
+    let vis = ca_visible_sets(walk.set_idx)
+    let vi = vis.len()
+    while vi > 0u64 {
+        vi -= 1u64
+        let si = vis[vi]
+        if si >= def.sets.len() { continue }
+        let oi: u64 = 0u64
+        while oi < def.sets[si].opts.len() {
+            let opt = def.sets[si].opts[oi]
+            let exact = osh.core.bytes_eq(opt.name.as_slice(), word)
+            if !exact && has_matcher && word.len == opt.name.len() {
+                exact = ca_match_prefix_with_spec(word, opt.name.as_slice(), m_spec).is_some()
+            }
+            if exact {
+                if !ca_is_opt_excluded(walk, def, si, opt) {
+                    return .Some(CaOptRef { set_idx: si, opt_idx: oi })
+                }
+                if fallback.is_none() {
+                    fallback = .Some(CaOptRef { set_idx: si, opt_idx: oi })
+                }
+            }
+            oi += 1u64
+        }
+    }
+    fallback
+}
+
+fn ca_opt_exists_in_other_set(walk: SetWalk, def: CaDef, word: [u8]) -> bool {
+    if walk.set_idx == 0u64 { return false }
+    let si: u64 = 1u64
+    while si < def.sets.len() {
+        if si == walk.set_idx { si += 1u64; continue }
+        for o in def.sets[si].opts {
+            let ns = o.name.as_slice()
+            if osh.core.bytes_eq(ns, word) { return true }
+            let is_eq = o.arg_mode is .OptEqual || o.arg_mode is .MandEqual
+            if is_eq && word.len > ns.len && osh.core.bytes_eq(word[0u64..ns.len], ns) && word[ns.len] == '=' {
+                return true
+            }
+        }
+        si += 1u64
+    }
+    false
+}
+
+fn ca_next_pending_for(def: CaDef, opt_ref: CaOptRef, arg_idx: u64, start_word_idx: u64) -> PendingOptArg {
+    let opt = def.sets[opt_ref.set_idx].opts[opt_ref.opt_idx]
+    if opt.args[arg_idx].stop_pat.is_some() {
+        .VarLen {
+            opt_ref: CaOptRef { set_idx: opt_ref.set_idx, opt_idx: opt_ref.opt_idx },
+            opt_name: opt.name.clone(),
+            arg_idx,
+            start_word_idx,
+        }
+    } else {
+        .Fixed {
+            opt_ref: CaOptRef { set_idx: opt_ref.set_idx, opt_idx: opt_ref.opt_idx },
+            opt_name: opt.name.clone(),
+            arg_idx,
+        }
+    }
+}
+
+fn ca_activate_option(
+    mut walk: SetWalk,
+    def: CaDef,
+    opt_ref: CaOptRef,
+    attached_val: Option<[u8]>,
+    word_idx: u64,
+) {
+    let si = opt_ref.set_idx
+    let oi = opt_ref.opt_idx
+    let opt = def.sets[si].opts[oi]
+    let name = opt.name.clone()
+    let _ = walk.used_opts.insert(name.clone())
+    ca_opt_args_ensure(mut walk.opt_args, name)
+    let has_attached = false
+    if attached_val is .Some(v) {
+        has_attached = true
+        ca_opt_args_push(mut walk.opt_args, name, osh.core.ByteStr.from_bytes(v))
+    }
+    ca_apply_exclusions(mut walk, def, si, opt.group_idx, opt.exclusions.view_of(), opt.explicit_empty_excl, .None)
+    let next_arg_idx: u64 = if has_attached { 1u64 } else { 0u64 }
+    if next_arg_idx < opt.args.len() {
+        let direct_or_mand = opt.arg_mode is .DirectOnly || opt.arg_mode is .MandEqual
+        if !direct_or_mand || has_attached {
+            walk.pending_arg = .Some(ca_next_pending_for(def, opt_ref, next_arg_idx, word_idx + 1u64))
+        }
+    }
+}
+
+fn ca_try_consume_option_word(mut walk: SetWalk, def: CaDef, w: [u8], word_idx: u64) -> bool {
+    // 4a. Exact option name match.
+    if ca_lookup_exact_opt(walk, def, w) is .Some(oref) {
+        ca_activate_option(mut walk, def, oref, .None, word_idx)
+        return true
+    }
+    // 4b. `--opt=val` (OptEqual / MandEqual).
+    let eq_pos: Option<u64> = .None
+    let ei: u64 = 0u64
+    while ei < w.len {
+        if w[ei] == '=' { eq_pos = .Some(ei); break }
+        ei += 1u64
+    }
+    if eq_pos is .Some(eq) {
+        let head = w[0u64..eq]
+        let val = w[eq + 1u64..w.len]
+        if ca_lookup_exact_opt(walk, def, head) is .Some(oref) {
+            let mode = def.sets[oref.set_idx].opts[oref.opt_idx].arg_mode
+            if mode is .OptEqual || mode is .MandEqual {
+                ca_activate_option(mut walk, def, oref, .Some(val), word_idx)
+                return true
+            }
+        }
+    }
+    // 4c. Direct attached arg (`-a+`, `-a-`, or `-a=` with `-s`).
+    let vis = ca_visible_sets(walk.set_idx)
+    let vi = vis.len()
+    while vi > 0u64 {
+        vi -= 1u64
+        let si = vis[vi]
+        if si >= def.sets.len() { continue }
+        let oi: u64 = 0u64
+        while oi < def.sets[si].opts.len() {
+            let opt = def.sets[si].opts[oi]
+            let allow_direct = (opt.arg_mode is .DirectOrNext || opt.arg_mode is .DirectOnly)
+                || (def.single_letter && opt.arg_mode is .OptEqual)
+            let ns = opt.name.as_slice()
+            if allow_direct && w.len > ns.len && osh.core.bytes_eq(w[0u64..ns.len], ns) {
+                ca_activate_option(mut walk, def, CaOptRef { set_idx: si, opt_idx: oi }, .Some(w[ns.len..w.len]), word_idx)
+                return true
+            }
+            oi += 1u64
+        }
+    }
+    // 4d. Single-letter option stacking (`-s`, e.g. `-ab`, `-ad`, `-abval`).
+    if def.single_letter && w.len >= 3u64 && (w[0u64] == '-' || w[0u64] == '+') && w[1u64] != w[0u64] {
+        let sign = w[0u64]
+        let parsed_refs: Vec<CaOptRef> = []
+        let parsed_vals: Vec<Option<[u8]>> = []
+        let pos: u64 = 1u64
+        let ok = true
+        while pos < w.len {
+            let pair = osh.core.ByteStr.empty()
+            pair.push_byte(sign)
+            pair.push_byte(w[pos])
+            if ca_lookup_exact_opt(walk, def, pair.as_slice()) is .Some(oref) {
+                let opt = def.sets[oref.set_idx].opts[oref.opt_idx]
+                let takes_direct = opt.args.len() > 0u64
+                    && (opt.arg_mode is .DirectOrNext || opt.arg_mode is .DirectOnly || opt.arg_mode is .OptEqual)
+                if takes_direct && pos + 1u64 < w.len {
+                    let val = w[pos + 1u64..w.len]
+                    if opt.arg_mode is .OptEqual && val.len > 0u64 && val[0u64] == '=' {
+                        val = val[1u64..val.len]
+                    }
+                    parsed_refs.push(oref)
+                    parsed_vals.push(.Some(val))
+                    break
+                }
+                parsed_refs.push(oref)
+                parsed_vals.push(.None)
+                pos += 1u64
+            } else {
+                ok = false
+                break
+            }
+        }
+        if ok && parsed_refs.len() > 0u64 {
+            let k: u64 = 0u64
+            while k < parsed_refs.len() {
+                ca_activate_option(mut walk, def, parsed_refs[k], parsed_vals[k], word_idx)
+                k += 1u64
+            }
+            return true
+        }
+    }
+    false
+}
+
+fn ca_consume_normal_arg(mut walk: SetWalk, def: CaDef, w: [u8], word_idx: u64) {
+    if walk.normarg_idx.is_none() {
+        walk.normarg_idx = .Some(word_idx + 1u64)
+    }
+    walk.line_args.push(osh.core.ByteStr.from_bytes(w))
+    let cur_pos = walk.next_normal_pos
+    let matched_si: u64 = 0u64
+    let matched_arg: Option<CaArg> = .None
+    let vis = ca_visible_sets(walk.set_idx)
+    let vi = vis.len()
+    while vi > 0u64 && matched_arg.is_none() {
+        vi -= 1u64
+        let si = vis[vi]
+        if si >= def.sets.len() { continue }
+        for a in def.sets[si].pos_args {
+            if a.pos == .Some(cur_pos) && !ca_is_arg_excluded(walk, si, a) {
+                matched_si = si
+                matched_arg = .Some(CaArg {
+                    pos: a.pos, optional: a.optional, rest_mode: a.rest_mode,
+                    stop_pat: a.stop_pat.clone(), message: a.message.clone(), action: a.action.clone(),
+                    exclusions: a.exclusions.clone(), explicit_empty_excl: a.explicit_empty_excl, group_idx: a.group_idx,
+                })
+                break
+            }
+        }
+    }
+    if matched_arg.is_none() {
+        vi = vis.len()
+        while vi > 0u64 {
+            vi -= 1u64
+            let si = vis[vi]
+            if si >= def.sets.len() { continue }
+            if def.sets[si].rest_arg is .Some(a) && !ca_is_arg_excluded(walk, si, a) {
+                if walk.rest_start_word.is_none() { walk.rest_start_word = .Some(word_idx) }
+                if a.rest_mode >= 2u8 { walk.opts_ended = true }
+                matched_si = si
+                matched_arg = .Some(CaArg {
+                    pos: a.pos, optional: a.optional, rest_mode: a.rest_mode,
+                    stop_pat: a.stop_pat.clone(), message: a.message.clone(), action: a.action.clone(),
+                    exclusions: a.exclusions.clone(), explicit_empty_excl: a.explicit_empty_excl, group_idx: a.group_idx,
+                })
+                break
+            }
+        }
+    }
+    if matched_arg is .Some(arg) {
+        ca_apply_exclusions(mut walk, def, matched_si, arg.group_idx, arg.exclusions.view_of(), arg.explicit_empty_excl, .None)
+    }
+    walk.next_normal_pos += 1u64
+}
+
+fn ca_consume_word(mut walk: SetWalk, def: CaDef, w: [u8], word_idx: u64) {
+    if !walk.active { return }
+    // 1. Variable-length option arg (`:*pat:...`).
+    if walk.pending_arg is .Some(pa) {
+        match pa {
+            .VarLen { opt_ref, opt_name, arg_idx, start_word_idx: _ } => {
+                walk.last_opt_end_word = word_idx
+                let si = opt_ref.set_idx
+                let oi = opt_ref.opt_idx
+                if def.sets[si].opts[oi].args[arg_idx].stop_pat is .Some(pat) {
+                    if !pat.is_empty() && zp_glob_match(pat.as_slice(), w, false) {
+                        walk.pending_arg = .None
+                        return
+                    }
+                }
+                ca_opt_args_push(mut walk.opt_args, opt_name.clone(), osh.core.ByteStr.from_bytes(w))
+                return
+            },
+            .Fixed { opt_ref, opt_name, arg_idx } => {
+                let si = opt_ref.set_idx
+                let oi = opt_ref.opt_idx
+                let opt = def.sets[si].opts[oi]
+                let arg = opt.args[arg_idx]
+                if !arg.optional {
+                    walk.last_opt_end_word = word_idx
+                    ca_opt_args_push(mut walk.opt_args, opt_name.clone(), osh.core.ByteStr.from_bytes(w))
+                    // Zsh quirk (Y03 line 644): if an option-arg matches another known option, fire its exclusions.
+                    if ca_lookup_exact_opt(walk, def, w) is .Some(oref) {
+                        let other = def.sets[oref.set_idx].opts[oref.opt_idx]
+                        let _ = walk.used_opts.insert(other.name.clone())
+                        ca_apply_exclusions(mut walk, def, oref.set_idx, other.group_idx, other.exclusions.view_of(), other.explicit_empty_excl, .None)
+                    }
+                    if arg_idx + 1u64 < opt.args.len() {
+                        walk.pending_arg = .Some(ca_next_pending_for(def, opt_ref, arg_idx + 1u64, word_idx + 1u64))
+                    } else {
+                        walk.pending_arg = .None
+                    }
+                    return
+                }
+                let is_dd = def.no_opts_after_ddash && osh.core.bytes_eq(w, osh.core.ByteStr.from_str("--").as_slice())
+                let is_opt_word = !walk.opts_ended && (ca_lookup_exact_opt(walk, def, w).is_some() || is_dd)
+                if is_opt_word {
+                    walk.pending_arg = .None
+                } else {
+                    walk.last_opt_end_word = word_idx
+                    ca_opt_args_push(mut walk.opt_args, opt_name.clone(), osh.core.ByteStr.from_bytes(w))
+                    walk.pending_arg = .None
+                    return
+                }
+            },
+        }
+    }
+    // 3. `--` option terminator under `-S`.
+    if !walk.opts_ended && def.no_opts_after_ddash && w.len == 2u64 && w[0u64] == '-' && w[1u64] == '-' {
+        walk.opts_ended = true
+        walk.last_opt_end_word = word_idx
+        return
+    }
+    // 4. Known option matching (exact, `=val`, direct attached, or `-s` stacked).
+    if !walk.opts_ended && ca_try_consume_option_word(mut walk, def, w, word_idx) {
+        walk.last_opt_end_word = word_idx
+        return
+    }
+    // 5. Foreign option belonging to another named set disables this set.
+    if !walk.opts_ended && ca_opt_exists_in_other_set(walk, def, w) {
+        walk.active = false
+        return
+    }
+    // 6. `-A <pattern>` handling on unrecognized words.
+    if !walk.opts_ended && def.stop_pattern is .Some(pat) {
+        if zp_glob_match(pat.as_slice(), w, false) { return }
+        walk.opts_ended = true
+    }
+    // 7. Unrecognized word when no normal args exist in this set.
+    if !ca_has_any_normal_args(walk, def) {
+        if !(w.len > 0u64 && (w[0u64] == '-' || w[0u64] == '+')) {
+            walk.active = false
+        }
+        return
+    }
+    // 8. Consume as a normal positional or rest argument.
+    ca_consume_normal_arg(mut walk, def, w, word_idx)
+}
+
+fn ca_subc_opt_arg(opt_name: osh.core.ByteStr, arg_idx_1: u64) -> osh.core.ByteStr {
+    let s = osh.core.ByteStr.from_str("option-")
+    s.push_other(opt_name)
+    s.push_byte('-')
+    s.push_other(int_to_bytestr(arg_idx_1.to_i64()))
+    move s
+}
+
+fn ca_subc_normal_arg(def: CaDef, si: u64, pos: Option<u64>) -> osh.core.ByteStr {
+    let s = osh.core.ByteStr.empty()
+    if si != 0u64 && si < def.sets.len() && !def.sets[si].name.is_empty() {
+        s.push_other(def.sets[si].name)
+        s.push_byte('-')
+    }
+    s.push_other(osh.core.ByteStr.from_str("argument-"))
+    match pos {
+        .Some(p) => s.push_other(int_to_bytestr(p.to_i64())),
+        .None => s.push_other(osh.core.ByteStr.from_str("rest")),
+    }
+    move s
+}
+
+/// Walks `words` at 1-based `cur_word` against `def` and returns `(ok, CaOutputState)`.
+fn ca_evaluate_comparguments(
+    def: CaDef,
+    words: [osh.core.ByteStr],
+    cur_word: u64,
+    prefix: osh.core.ByteStr,
+    alwopt: osh.core.ByteStr,
+) -> (bool, CaOutputState) {
+    let cur_1: u64 = if cur_word >= 1u64 { cur_word } else { 1u64 }
+    let cur_idx: u64 = cur_1 - 1u64
+    let allow_opt_with_arg = alwopt.eq_str("arg")
+    let walks: Vec<SetWalk> = []
+    if def.sets.len() <= 1u64 {
+        walks.push(ca_new_set_walk(0u64))
+    } else {
+        let si: u64 = 1u64
+        while si < def.sets.len() {
+            walks.push(ca_new_set_walk(si))
+            si += 1u64
+        }
+    }
+    // Walk all words strictly before the cursor (`1..cur_idx`).
+    let idx: u64 = 1u64
+    while idx < words.len && idx < cur_idx {
+        let ws = words[idx].as_slice()
+        let wi: u64 = 0u64
+        while wi < walks.len() {
+            ca_consume_word(mut walks[wi], def, ws, idx)
+            wi += 1u64
+        }
+        idx += 1u64
+    }
+    let out = ca_output_state_empty(def.matcher.clone())
+    // Populate `-L` lookup table for every option with >= 1 argument.
+    for st in def.sets {
+        for opt in st.opts {
+            if opt.args.len() > 0u64 && !out.opt_first_arg.contains(opt.name) {
+                let a0 = opt.args[0u64]
+                out.opt_first_arg.insert(opt.name.clone(), CaOptFirstArg {
+                    message: a0.message.clone(),
+                    action: a0.action.clone(),
+                    subc: ca_subc_opt_arg(opt.name, 1u64),
+                })
+            }
+        }
+    }
+    let active_walks: Vec<SetWalk> = []
+    for w in walks {
+        if w.active { active_walks.push(w.clone()) }
+    }
+    if active_walks.len() == 0u64 {
+        out.init_failed = true
+        return (false, move out)
+    }
+    for w in active_walks {
+        if ca_has_any_normal_args(w, def) { out.has_normal_args = true; break }
+    }
+    // Merge `-W` (`line_args`, `opt_args`) and `-n` (`normarg_idx`) from first active walk.
+    out.line_args = active_walks[0u64].line_args.clone()
+    out.opt_args = active_walks[0u64].opt_args.clone()
+    out.normarg_idx = active_walks[0u64].normarg_idx
+    // 1. Check if any active walk is completing a pending option argument at `cur_idx`.
+    let in_mand_opt_arg = false
+    let in_opt_opt_arg = false
+    for w in active_walks {
+        if w.pending_arg is .Some(pa) {
+            match pa {
+                .VarLen { opt_ref, opt_name: _, arg_idx, start_word_idx } => {
+                    in_mand_opt_arg = true
+                    let opt = def.sets[opt_ref.set_idx].opts[opt_ref.opt_idx]
+                    let arg = opt.args[arg_idx]
+                    ca_push_unique_arg(mut out, arg.message, arg.action, ca_subc_opt_arg(opt.name, arg_idx + 1u64))
+                    if arg.rest_mode >= 2u8 {
+                        let end_idx: u64 = words.len
+                        if arg.stop_pat is .Some(pat) && !pat.is_empty() {
+                            let wi = start_word_idx
+                            while wi < words.len {
+                                if wi >= cur_idx && zp_glob_match(pat.as_slice(), words[wi].as_slice(), false) {
+                                    end_idx = wi + 1u64
+                                    break
+                                }
+                                wi += 1u64
+                            }
+                        }
+                        let floor_end = cur_idx + 1u64
+                        out.words_slice = .Some(CaWordsSlice {
+                            start: start_word_idx,
+                            end: if end_idx > floor_end { end_idx } else { floor_end },
+                        })
+                    }
+                },
+                .Fixed { opt_ref, opt_name: _, arg_idx } => {
+                    let opt = def.sets[opt_ref.set_idx].opts[opt_ref.opt_idx]
+                    let arg = opt.args[arg_idx]
+                    if arg.optional { in_opt_opt_arg = true } else { in_mand_opt_arg = true }
+                    ca_push_unique_arg(mut out, arg.message, arg.action, ca_subc_opt_arg(opt.name, arg_idx + 1u64))
+                },
+            }
+        }
+    }
+    if in_mand_opt_arg {
+        out.allow_opts = false
+        return (true, move out)
+    }
+    // 2. Check if `PREFIX` contains a direct/equals-attached option argument.
+    let ps = prefix.as_slice()
+    if ps.len > 0u64 {
+        if ca_match_attached_opt_in_prefix(def, active_walks.view_of(), ps, allow_opt_with_arg) is .Some(att) {
+            out.prefix_strip_len = att.strip_len
+            ca_push_unique_arg(mut out, att.message, att.action, ca_subc_opt_arg(att.opt_name, 1u64))
+            if att.also_opts {
+                ca_collect_options(def, active_walks.view_of(), ps, mut out)
+            } else {
+                out.allow_opts = false
+            }
+            return (true, move out)
+        }
+    }
+    // 3. Collect active normal positional/rest arguments across active sets (reverse order).
+    let rest_slice_mode: u8 = 0u8
+    let rest_start: u64 = cur_idx
+    let normal_opts_allowed = false
+    let awi = active_walks.len()
+    while awi > 0u64 {
+        awi -= 1u64
+        let w = active_walks[awi]
+        if !w.opts_ended { normal_opts_allowed = true }
+        let vis = ca_visible_sets(w.set_idx)
+        for si in vis {
+            if si >= def.sets.len() { continue }
+            let found_pos = false
+            for a in def.sets[si].pos_args {
+                if a.pos == .Some(w.next_normal_pos) && !ca_is_arg_excluded(w, si, a) {
+                    ca_push_unique_arg(mut out, a.message, a.action, ca_subc_normal_arg(def, si, a.pos))
+                    found_pos = true
+                }
+            }
+            if !found_pos && def.sets[si].rest_arg is .Some(r) && !ca_is_arg_excluded(w, si, r) {
+                if r.rest_mode > rest_slice_mode {
+                    rest_slice_mode = r.rest_mode
+                    if r.rest_mode == 2u8 {
+                        let lo = w.last_opt_end_word + 1u64
+                        rest_start = if lo < cur_idx { lo } else { cur_idx }
+                    } else {
+                        rest_start = w.rest_start_word ?? cur_idx
+                    }
+                }
+                ca_push_unique_arg(mut out, r.message, r.action, ca_subc_normal_arg(def, si, .None))
+            }
+        }
+    }
+    if rest_slice_mode >= 2u8 {
+        out.words_slice = .Some(CaWordsSlice { start: rest_start, end: words.len })
+    }
+    if rest_slice_mode >= 3u8 { normal_opts_allowed = false }
+    // 4. Collect available options for `-O` (and `-s` stacking mode).
+    if normal_opts_allowed || in_opt_opt_arg {
+        let opt_walks: Vec<SetWalk> = []
+        for w in active_walks {
+            if !w.opts_ended { opt_walks.push(w.clone()) }
+        }
+        if opt_walks.len() > 0u64 {
+            ca_collect_options(def, opt_walks.view_of(), ps, mut out)
+        }
+    }
+    (true, move out)
+}

@@ -1,0 +1,419 @@
+namespace osh.builtins
+
+// Option collection, attached-prefix matching, and `-s` single-letter stacking
+// for `comparguments` (`zsh/computil`).
+
+fn ca_bytes_starts_with(hay: [u8], pfx: [u8]) -> bool {
+    if pfx.len > hay.len { return false }
+    let i: u64 = 0u64
+    while i < pfx.len {
+        if hay[i] != pfx[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn ca_clone_excl_state(e: CaExclState) -> CaExclState {
+    let excl_groups: Vec<CaGrpRef> = []
+    for g in e.excl_groups { excl_groups.push(CaGrpRef { set_idx: g.set_idx, grp_idx: g.grp_idx }) }
+    let excl_set_pos: Vec<CaSetPosRef> = []
+    for p in e.excl_set_pos { excl_set_pos.push(CaSetPosRef { set_idx: p.set_idx, pos: p.pos }) }
+    let excl_set_opt_names: Vec<CaSetOptRef> = []
+    for r in e.excl_set_opt_names { excl_set_opt_names.push(CaSetOptRef { set_idx: r.set_idx, name: r.name.clone() }) }
+    let excl_grp_opts: Vec<CaGrpRef> = []
+    for g in e.excl_grp_opts { excl_grp_opts.push(CaGrpRef { set_idx: g.set_idx, grp_idx: g.grp_idx }) }
+    let excl_grp_args: Vec<CaGrpRef> = []
+    for g in e.excl_grp_args { excl_grp_args.push(CaGrpRef { set_idx: g.set_idx, grp_idx: g.grp_idx }) }
+    let excl_grp_rest: Vec<CaGrpRef> = []
+    for g in e.excl_grp_rest { excl_grp_rest.push(CaGrpRef { set_idx: g.set_idx, grp_idx: g.grp_idx }) }
+    let excl_grp_pos: Vec<CaGrpPosRef> = []
+    for p in e.excl_grp_pos { excl_grp_pos.push(CaGrpPosRef { set_idx: p.set_idx, grp_idx: p.grp_idx, pos: p.pos }) }
+    let excl_grp_opt_names: Vec<CaGrpOptRef> = []
+    for r in e.excl_grp_opt_names {
+        excl_grp_opt_names.push(CaGrpOptRef { set_idx: r.set_idx, grp_idx: r.grp_idx, name: r.name.clone() })
+    }
+    CaExclState {
+        excl_all_opts: e.excl_all_opts,
+        excl_all_args: e.excl_all_args,
+        excl_rest_arg: e.excl_rest_arg,
+        excl_pos_args: e.excl_pos_args.clone(),
+        excl_opts: e.excl_opts.clone(),
+        excl_groups,
+        excl_set_opts: e.excl_set_opts.clone(),
+        excl_set_args: e.excl_set_args.clone(),
+        excl_set_rest: e.excl_set_rest.clone(),
+        excl_set_pos,
+        excl_set_opt_names,
+        excl_grp_opts,
+        excl_grp_args,
+        excl_grp_rest,
+        excl_grp_pos,
+        excl_grp_opt_names,
+    }
+}
+
+fn ca_clone_walk(w: SetWalk) -> SetWalk {
+    let pending_arg: Option<PendingOptArg> = match w.pending_arg {
+        .Some(.Fixed { opt_ref, opt_name, arg_idx }) => .Some(.Fixed {
+            opt_ref: CaOptRef { set_idx: opt_ref.set_idx, opt_idx: opt_ref.opt_idx },
+            opt_name: opt_name.clone(),
+            arg_idx,
+        }),
+        .Some(.VarLen { opt_ref, opt_name, arg_idx, start_word_idx }) => .Some(.VarLen {
+            opt_ref: CaOptRef { set_idx: opt_ref.set_idx, opt_idx: opt_ref.opt_idx },
+            opt_name: opt_name.clone(),
+            arg_idx,
+            start_word_idx,
+        }),
+        .None => .None,
+    }
+    let line_args: Vec<osh.core.ByteStr> = []
+    for la in w.line_args { line_args.push(la.clone()) }
+    let opt_args: Map<osh.core.ByteStr, Vec<osh.core.ByteStr>> = Map.new()
+    for k in w.opt_args.keys_view() {
+        let vals: Vec<osh.core.ByteStr> = []
+        if w.opt_args.get_view(k) is .Some(src) {
+            for sv in src.view_of() { vals.push(sv.clone()) }
+        }
+        opt_args.insert(k.clone(), vals)
+    }
+    SetWalk {
+        set_idx: w.set_idx,
+        active: w.active,
+        opts_ended: w.opts_ended,
+        excl: ca_clone_excl_state(w.excl),
+        used_opts: w.used_opts.clone(),
+        pending_arg,
+        next_normal_pos: w.next_normal_pos,
+        rest_start_word: w.rest_start_word,
+        last_opt_end_word: w.last_opt_end_word,
+        normarg_idx: w.normarg_idx,
+        line_args,
+        opt_args,
+    }
+}
+
+fn ca_entry_name(entry: [u8]) -> [u8] {
+    let i: u64 = 0u64
+    while i < entry.len {
+        if entry[i] == ':' { return entry[0u64..i] }
+        i += 1u64
+    }
+    entry
+}
+
+fn ca_entries_have_single_for(entries: Vec<osh.core.ByteStr>, sign: u8) -> bool {
+    for e in entries {
+        let name = ca_entry_name(e.as_slice())
+        if name.len == 2u64 && name[0u64] == sign { return true }
+    }
+    false
+}
+
+fn ca_entries_have_longer_prefix(entries: Vec<osh.core.ByteStr>, prefix: [u8]) -> bool {
+    for e in entries {
+        let name = ca_entry_name(e.as_slice())
+        if name.len > prefix.len && ca_bytes_starts_with(name, prefix) { return true }
+    }
+    false
+}
+
+fn ca_mode_is_direct_ok(mode: OptArgMode, single_letter: bool) -> bool {
+    match mode {
+        .DirectOrNext | .DirectOnly => true,
+        .OptEqual => single_letter,
+        .Next | .MandEqual => false,
+    }
+}
+
+fn ca_mode_is_equal(mode: OptArgMode) -> bool {
+    match mode {
+        .OptEqual | .MandEqual => true,
+        _ => false,
+    }
+}
+
+/// Matches a direct or `=`-attached option argument inside `$PREFIX` (rules 2a, 2b, 2c).
+pub fn ca_match_attached_opt_in_prefix(
+    def: CaDef,
+    walks: [SetWalk],
+    prefix: [u8],
+    allow_opt_with_arg: bool,
+) -> Option<AttachedOptMatch> {
+    // 2a. `--opt=val` or `-a=val` (exact `=` present in `prefix`).
+    let eq_pos: Option<u64> = .None
+    let pi: u64 = 0u64
+    while pi < prefix.len {
+        if prefix[pi] == '=' { eq_pos = .Some(pi); break }
+        pi += 1u64
+    }
+    if eq_pos is .Some(eq) {
+        let head = prefix[0u64..eq]
+        for w in walks {
+            if w.opts_ended { continue }
+            if ca_lookup_exact_opt(w, def, head) is .Some(oref) {
+                let opt = def.sets[oref.set_idx].opts[oref.opt_idx]
+                if opt.args.len() > 0u64 && ca_mode_is_equal(opt.arg_mode) {
+                    return .Some(AttachedOptMatch {
+                        strip_len: eq + 1u64,
+                        message: opt.args[0u64].message.clone(),
+                        action: opt.args[0u64].action.clone(),
+                        opt_name: opt.name.clone(),
+                        also_opts: false,
+                    })
+                }
+            }
+        }
+    }
+
+    // 2b. Direct option arg (`-a+`, `-a-`, or `-a=` with `-s`) when `prefix` is not
+    //     a strict prefix of another longer non-excluded option.
+    let has_longer_opt = false
+    for w in walks {
+        if w.opts_ended || has_longer_opt { continue }
+        for si in ca_visible_sets(w.set_idx) {
+            for opt in def.sets[si].opts {
+                if opt.hidden || ca_is_opt_excluded(w, def, si, opt) { continue }
+                let ns = opt.name.as_slice()
+                if ns.len > prefix.len && ca_bytes_starts_with(ns, prefix) {
+                    has_longer_opt = true
+                    break
+                }
+            }
+            if has_longer_opt { break }
+        }
+    }
+    if has_longer_opt { return .None }
+
+    for w in walks {
+        if w.opts_ended { continue }
+        for si in ca_visible_sets(w.set_idx) {
+            for opt in def.sets[si].opts {
+                if opt.args.len() == 0u64 || ca_is_opt_excluded(w, def, si, opt) { continue }
+                let ns = opt.name.as_slice()
+                if ca_mode_is_direct_ok(opt.arg_mode, def.single_letter) && ca_bytes_starts_with(prefix, ns) {
+                    if (opt.arg_mode is .OptEqual) && prefix.len > ns.len && prefix[ns.len] == '=' {
+                        continue
+                    }
+                    let also_opts = allow_opt_with_arg && prefix.len == ns.len
+                    return .Some(AttachedOptMatch {
+                        strip_len: ns.len,
+                        message: opt.args[0u64].message.clone(),
+                        action: opt.args[0u64].action.clone(),
+                        opt_name: opt.name.clone(),
+                        also_opts,
+                    })
+                }
+            }
+        }
+    }
+
+    // 2c. Stacked single-letter prefix ending in a direct-arg option (`-s`, e.g. `-ba1`).
+    if def.single_letter && prefix.len >= 3u64 && (prefix[0u64] == '-' || prefix[0u64] == '+') && prefix[1u64] != prefix[0u64] {
+        let sign = prefix[0u64]
+        for w in walks {
+            if w.opts_ended { continue }
+            let pos: u64 = 1u64
+            while pos < prefix.len {
+                let probe = osh.core.ByteStr.empty()
+                probe.push_byte(sign)
+                probe.push_byte(prefix[pos])
+                let oref = ca_lookup_exact_opt(w, def, probe.as_slice()) ?? break
+                let opt = def.sets[oref.set_idx].opts[oref.opt_idx]
+                let direct_ok = opt.args.len() > 0u64 && match opt.arg_mode {
+                    .DirectOrNext | .DirectOnly | .OptEqual => true,
+                    .Next | .MandEqual => false,
+                }
+                if direct_ok {
+                    let strip_len = if (opt.arg_mode is .OptEqual) && pos + 1u64 < prefix.len && prefix[pos + 1u64] == '=' {
+                        pos + 2u64
+                    } else {
+                        pos + 1u64
+                    }
+                    return .Some(AttachedOptMatch {
+                        strip_len,
+                        message: opt.args[0u64].message.clone(),
+                        action: opt.args[0u64].action.clone(),
+                        opt_name: opt.name.clone(),
+                        also_opts: false,
+                    })
+                }
+                pos += 1u64
+            }
+        }
+    }
+    .None
+}
+
+/// Collects remaining options across active walks into `out`, handling `-s` stacking
+/// and setting `out.single_mode`, `out.allow_opts`, and `out.exact_opt_only`.
+pub fn ca_collect_options(
+    def: CaDef,
+    walks: [SetWalk],
+    prefix: [u8],
+    mut out: CaOutputState,
+) {
+    let stack_walks: Vec<SetWalk> = []
+    let non_stack_idxs: Vec<u64> = []
+    let stacking_active = false
+    let exact_single_end: Option<OptArgMode> = .None
+
+    if def.single_letter && prefix.len >= 2u64 && (prefix[0u64] == '-' || prefix[0u64] == '+') && prefix[1u64] != prefix[0u64] {
+        let sign = prefix[0u64]
+        let is_exact_multi = false
+        if prefix.len >= 3u64 {
+            for w in walks {
+                if ca_lookup_exact_opt(w, def, prefix) is .Some(oref) {
+                    if !ca_is_opt_excluded(w, def, oref.set_idx, def.sets[oref.set_idx].opts[oref.opt_idx]) {
+                        is_exact_multi = true
+                        break
+                    }
+                }
+            }
+        }
+        if !is_exact_multi {
+            let pfx_bs = osh.core.ByteStr.from_bytes(prefix)
+            let wi: u64 = 0u64
+            while wi < walks.len {
+                let cw = ca_clone_walk(walks[wi])
+                let ok = true
+                let last_mode: OptArgMode = .Next
+                let ci: u64 = 1u64
+                while ci < prefix.len {
+                    let probe = osh.core.ByteStr.empty()
+                    probe.push_byte(sign)
+                    probe.push_byte(prefix[ci])
+                    let oref = match ca_lookup_exact_opt(cw, def, probe.as_slice()) {
+                        .Some(r) => r,
+                        .None => { ok = false; break },
+                    }
+                    let opt = def.sets[oref.set_idx].opts[oref.opt_idx]
+                    if ca_is_opt_excluded(cw, def, oref.set_idx, opt) {
+                        ok = false
+                        break
+                    }
+                    last_mode = if opt.args.len() == 0u64 { .Next } else { opt.arg_mode }
+                    let _ = cw.used_opts.insert(opt.name.clone())
+                    ca_apply_exclusions(
+                        mut cw, def, oref.set_idx, opt.group_idx,
+                        opt.exclusions.view_of(), opt.explicit_empty_excl, .Some(pfx_bs.clone()),
+                    )
+                    ci += 1u64
+                }
+                if ok {
+                    stack_walks.push(cw)
+                    stacking_active = true
+                    exact_single_end = .Some(last_mode)
+                } else {
+                    non_stack_idxs.push(wi)
+                }
+                wi += 1u64
+            }
+        }
+    }
+
+    let seen_names: Set<osh.core.ByteStr> = Set.new()
+    let eff_count = if stacking_active { stack_walks.len() + non_stack_idxs.len() } else { walks.len }
+    let ei: u64 = 0u64
+    while ei < eff_count {
+        let w = if stacking_active {
+            if ei < stack_walks.len() { stack_walks[ei] } else { walks[non_stack_idxs[ei - stack_walks.len()]] }
+        } else {
+            walks[ei]
+        }
+        for si in ca_visible_sets(w.set_idx) {
+            for opt in def.sets[si].opts {
+                if opt.hidden || ca_is_opt_excluded(w, def, si, opt) { continue }
+                if !seen_names.insert(opt.name.clone()) { continue }
+                let entry = ca_format_opt_entry(opt.name.as_slice(), opt.desc.as_slice())
+                match opt.arg_mode {
+                    .Next => out.opt_next.push(move entry),
+                    .DirectOnly => out.opt_direct.push(move entry),
+                    .DirectOrNext => out.opt_odirect.push(move entry),
+                    .OptEqual | .MandEqual => out.opt_equal.push(move entry),
+                }
+            }
+        }
+        ei += 1u64
+    }
+
+    let all_empty = out.opt_next.len() == 0u64
+        && out.opt_direct.len() == 0u64
+        && out.opt_odirect.len() == 0u64
+        && out.opt_equal.len() == 0u64
+    let exact_only_match = false
+    if prefix.len > 0u64 && all_empty {
+        for w in walks {
+            if ca_lookup_exact_opt(w, def, prefix) is .Some(oref) {
+                let opt = def.sets[oref.set_idx].opts[oref.opt_idx]
+                if !opt.hidden && !ca_is_opt_excluded(w, def, oref.set_idx, opt) {
+                    exact_only_match = true
+                    break
+                }
+            }
+        }
+    }
+
+    if stacking_active {
+        let sign = prefix[0u64]
+        let has_more_single = ca_entries_have_single_for(out.opt_next, sign)
+            || ca_entries_have_single_for(out.opt_direct, sign)
+            || ca_entries_have_single_for(out.opt_odirect, sign)
+            || ca_entries_have_single_for(out.opt_equal, sign)
+        let has_longer_multi = ca_entries_have_longer_prefix(out.opt_next, prefix)
+            || ca_entries_have_longer_prefix(out.opt_direct, prefix)
+            || ca_entries_have_longer_prefix(out.opt_odirect, prefix)
+            || ca_entries_have_longer_prefix(out.opt_equal, prefix)
+        if !has_more_single && !has_longer_multi {
+            let sm = match exact_single_end {
+                .Some(.DirectOnly | .DirectOrNext) => "direct",
+                .Some(.OptEqual | .MandEqual) => "equal",
+                _ => "next",
+            }
+            out.single_mode = .Some(osh.core.ByteStr.from_str(sm))
+        } else {
+            out.single_mode = .Some(osh.core.ByteStr.from_str("yes"))
+        }
+    }
+
+    out.allow_opts = !all_empty || stacking_active
+    out.exact_opt_only = exact_only_match
+}
+
+/// Escapes `:` and `\` in an option name and `\` in its description for `_describe`.
+pub fn ca_format_opt_entry(name: [u8], desc: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(name.len + desc.len + 4u64)
+    for b in name {
+        if b == ':' || b == '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    if desc.len > 0u64 {
+        out.push_byte(':')
+        for b in desc {
+            if b == '\\' { out.push_byte('\\') }
+            out.push_byte(b)
+        }
+    }
+    move out
+}
+
+/// Appends `(msg, act, subc)` to `out.{descrs,actions,subcs}` if not already present.
+pub fn ca_push_unique_arg(
+    mut out: CaOutputState,
+    msg: osh.core.ByteStr,
+    act: osh.core.ByteStr,
+    subc: osh.core.ByteStr,
+) {
+    let i: u64 = 0u64
+    while i < out.descrs.len() {
+        if osh.core.bytes_eq(out.descrs[i].as_slice(), msg.as_slice())
+            && osh.core.bytes_eq(out.actions[i].as_slice(), act.as_slice())
+            && osh.core.bytes_eq(out.subcs[i].as_slice(), subc.as_slice()) {
+            return
+        }
+        i += 1u64
+    }
+    out.descrs.push(msg.clone())
+    out.actions.push(act.clone())
+    out.subcs.push(subc.clone())
+}
