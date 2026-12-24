@@ -1,0 +1,244 @@
+namespace osh.builtins
+
+priv struct ZtcCap {
+    out: osh.core.ByteStr
+    err: osh.core.ByteStr
+}
+
+priv fn ZtcCap.new() -> ZtcCap {
+    ZtcCap { out: osh.core.ByteStr.empty(), err: osh.core.ByteStr.empty() }
+}
+
+priv fn ztc_out(inner: std.sync.Mutex<ZtcCap>) -> str { let s = ""; inner.with { b => s = b.out.to_str_lossy() }; s }
+priv fn ztc_err(inner: std.sync.Mutex<ZtcCap>) -> str { let s = ""; inner.with { b => s = b.err.to_str_lossy() }; s }
+priv fn ztc_clear(inner: std.sync.Mutex<ZtcCap>) { inner.with { mut b => b.out = osh.core.ByteStr.empty(); b.err = osh.core.ByteStr.empty() } }
+priv fn ztc_write_inner(inner: std.sync.Mutex<ZtcCap>, fd: i32, buf: [u8]) {
+    inner.with { mut b =>
+        if fd == 2 { b.err.push_slice(buf) } else { b.out.push_slice(buf) }
+    }
+}
+
+priv layer ZtcCapFdIo(state: Shared<std.sync.Mutex<ZtcCap>>): osh.sys.FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { 7 }
+    fn close(_fd: i32) fails { osh.sys.SysError } {}
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0u64 }
+    fn write(fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        state.with { inner => ztc_write_inner(inner, fd, buf) }
+        buf.len
+    }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 7 }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 3, write_fd: 4 } }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+priv fn ztc_bs(s: str) -> osh.core.ByteStr { osh.core.ByteStr.from_str(s) }
+
+priv fn ztc_state() -> osh.state.ShellState {
+    let st = osh.state.ShellState.new(.Zsh, ztc_bs("./zsh.tests"), 888, ztc_bs("/tmp"))
+    st.core.options.interactive = false
+    st.core.cur_line = 5u32
+    st
+}
+
+test "zsh tied format private scope and compat parity" {
+    let m = Shared.new(std.sync.Mutex.new(ZtcCap.new()))
+    provide { ZtcCapFdIo(m), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.ZshSysOps.Null, osh.sys.SignalOps.Null, osh.sys.ShellExtOps.Null } {
+        let st = ztc_state()
+        let o = ""
+        let e = ""
+
+        // hash hits, B02typeset #43/#45/#47
+        st.session.cmd_hash.insert(ztc_bs("mycmd"), ztc_bs("/bin/sh"))
+        st.core.cmd_hash_hits.insert(ztc_bs("mycmd"), 3u64)
+        assert builtin_hash([], mut st) == 0u8
+        m.with { inner => o = ztc_out(inner); ztc_clear(inner) }
+        assert o == "hits\tcommand\n   3\t/bin/sh\n"
+        assert builtin_declare([ztc_bs("-T"), ztc_bs("TS45"), ztc_bs("ta45=(poo par)")], mut st) == 0u8
+        assert st.core.scopes.get_str("TS45") is .Some(ts45) && ts45.eq_str("poo:par")
+        st.core.scopes.push_frame([])
+        assert builtin_declare([ztc_bs("-p"), ztc_bs("TS45"), ztc_bs("no_var45")], mut st) == 1u8
+        m.with { inner => o = ztc_out(inner); e = ztc_err(inner); ztc_clear(inner) }
+        assert o == "typeset -g -T TS45 ta45=( poo par )\n"
+        assert e == "./zsh.tests:typeset:5: no such variable: no_var45\n"
+        st.core.scopes.pop_frame()
+
+        // zmodload -L / -Ld and zpty_split_simple_cmd (preserves PS1 by skipping /bin/sh -c)
+        assert builtin_zmodload([ztc_bs("zsh/main"), ztc_bs("zsh/parameter")], mut st) == 0u8
+        assert builtin_zmodload([ztc_bs("-L")], mut st) == 0u8
+        m.with { inner => o = ztc_out(inner); ztc_clear(inner) }
+        assert o == "zmodload zsh/main\nzmodload zsh/parameter\n"
+        assert builtin_zmodload([ztc_bs("-Ld")], mut st) == 0u8
+        m.with { inner => o = ztc_out(inner); ztc_clear(inner) }
+        assert o == ""
+        let sp = zpty_split_simple_cmd(std.bytes.of_str("/tmp/zsh -f +Z").view_of())
+        assert sp is .Some(parts) && parts.len() == 3u64 && parts[0].eq_str("/tmp/zsh") && parts[1].eq_str("-f") && parts[2].eq_str("+Z")
+        assert zpty_split_simple_cmd(std.bytes.of_str("echo 'a<PROMPT>b'").view_of()).is_none()
+
+        // typeset -fu routes to builtin_functions -> autoload (A05execution.ztst)
+        assert zsh_try_typeset_compat([ztc_bs("-fu"), ztc_bs("functst_w84")], mut st) is .Some(0u8)
+        assert st.session.zsh.autoloads.contains(ztc_bs("functst_w84"))
+
+        // private + <name> prints declaration without scope error (V10private.ztst)
+        st.core.scopes.push_frame([])
+        assert builtin_private([ztc_bs("-A"), ztc_bs("pv_h84=(in fn)")], mut st) == 0u8
+        assert builtin_private([ztc_bs("+"), ztc_bs("pv_h84")], mut st) == 0u8
+        m.with { inner => o = ztc_out(inner); ztc_clear(inner) }
+        assert o == "pv_h84=( [in]=fn )\n"
+        st.core.scopes.pop_frame()
+
+        // B02typeset #9/#10/#11 (float precision preserve, int truncation & -i2 display)
+        assert builtin_float([ztc_bs("-E3"), ztc_bs("f85=3.14159")], mut st) == 0u8
+        assert builtin_float([ztc_bs("-F"), ztc_bs("f85")], mut st) == 0u8
+        assert st.core.scopes.get_str("f85") is .Some(fv85) && fv85.eq_str("3.142")
+        assert builtin_integer([ztc_bs("i85=3.141")], mut st) == 0u8
+        assert zsh_try_typeset_pad([ztc_bs("-i2"), ztc_bs("i85")], mut st, false, true) is .Some(0u8)
+        assert st.core.scopes.get_str("i85") is .Some(iv85) && iv85.eq_str("2#11")
+        assert zsh_try_typeset_compat([ztc_bs("-p"), ztc_bs("i85")], mut st) is .Some(0u8)
+        m.with { inner => o = ztc_out(inner); ztc_clear(inner) }
+        assert o == "typeset -i2 i85=3\n"
+        assert zsh_try_typeset_compat([ztc_bs("+m"), ztc_bs("i85")], mut st) is .Some(0u8)
+        m.with { inner => o = ztc_out(inner); ztc_clear(inner) }
+        assert o == "integer 2 i85\n"
+        assert builtin_float([ztc_bs("-E3"), ztc_bs("fi85=3.141")], mut st) == 0u8
+        assert zsh_try_typeset_pad([ztc_bs("-i2"), ztc_bs("fi85")], mut st, false, true) is .Some(0u8)
+        assert st.core.scopes.get_str("fi85") is .Some(fiv85) && fiv85.eq_str("2#11")
+
+        // B02typeset #16/#21 (local -T scope + -TU custom separator rebuild)
+        st.core.scopes.push_frame([])
+        assert zsh_try_typeset_ut([ztc_bs("-T"), ztc_bs("SC86=l:o:c:a:l"), ztc_bs("ar86")], mut st) is .Some(0u8)
+        assert st.core.scopes.frames[st.core.scopes.frames.len() - 1u64].vars.get_view(ztc_bs("SC86")).is_some()
+        assert zsh_try_typeset_ut([ztc_bs("-U"), ztc_bs("SC86")], mut st) is .Some(0u8)
+        assert st.core.scopes.get_str("SC86") is .Some(sc86) && sc86.eq_str("l:o:c:a")
+        assert zsh_try_typeset_ut([ztc_bs("-TU"), ztc_bs("MS86=here-we-go-go-again"), ztc_bs("ms86"), ztc_bs("-")], mut st) is .Some(0u8)
+        assert st.core.scopes.get_str("MS86") is .Some(ms86) && ms86.eq_str("here-we-go-again")
+        st.core.scopes.pop_frame()
+
+        // V01zmodload #38 (zmodload -Fa mod -b:feat disables feature on load)
+        let _ = builtin_zmodload([ztc_bs("-u"), ztc_bs("zsh/zutil")], mut st)
+        assert builtin_zmodload([ztc_bs("-Fa"), ztc_bs("zsh/zutil"), ztc_bs("-b:zregexparse")], mut st) == 0u8
+        assert builtin_zmodload([ztc_bs("zsh/zutil")], mut st) == 0u8
+        assert builtin_zmodload([ztc_bs("-Fe"), ztc_bs("zsh/zutil"), ztc_bs("+b:zparseopts"), ztc_bs("-b:zregexparse")], mut st) == 0u8
+
+        // D01prompt #1 (%N normalizes /path/to/zsh to zsh when source_stack is empty)
+        let saved_a0 = st.core.arg0.clone()
+        st.core.arg0 = ztc_bs("/tmp/test/bin/zsh")
+        assert osh.state.zsh_prompt_expand_full(std.bytes.of_str("%N").view_of(), st).eq_str("zsh")
+        st.core.arg0 = ztc_bs("/tmp/test/script.zsh")
+        assert osh.state.zsh_prompt_expand_full(std.bytes.of_str("%N").view_of(), st).eq_str("/tmp/test/script.zsh")
+        st.core.arg0 = move saved_a0
+
+        // D07multibyte #28 (UTF-8 printf width/prec), #42 (wide-char tab expand), bindkey -a / zle pending
+        let _ = try { st.core.scopes.set_var(ztc_bs("LC_ALL"), ztc_bs("C.UTF-8"), false)? } catch { _ => () }
+        assert zsh_builtin_printf_state([ztc_bs("%4.3s\\n"), ztc_bs("főobar")], mut st) == 0u8
+        m.with { inner => o = ztc_out(inner); ztc_clear(inner) }
+        assert o == " főo\n"
+        assert builtin_print([ztc_bs("-X8"), ztc_bs("-r"), ztc_bs("--"), ztc_bs("one\tＺＳＨ\tthree")], mut st) == 0u8
+        m.with { inner => o = ztc_out(inner); ztc_clear(inner) }
+        assert o == "one     ＺＳＨ  three\n"
+        assert builtin_bindkey([ztc_bs("-a"), ztc_bs("k"), ztc_bs("up-line")], mut st) == 0u8
+        assert st.session.zsh.keymaps.get_view(ztc_bs("vicmd")) is .Some(km) && km.get_view(ztc_bs("k")).is_some()
+        st.session.zsh.zle_pending_action = 0u8
+        assert builtin_zle([ztc_bs("accept-line")], mut st) == 0u8
+        assert builtin_zle([ztc_bs("-I")], mut st) == 0u8
+        assert st.session.zsh.zle_pending_action == 3u8
+        st.session.zsh.zle_pending_action = 0u8
+
+        // V10private part 1 (private records frame index via mark_private_in_frame)
+        st.core.scopes.push_frame([])
+        let pf_idx = st.core.scopes.frames.len() - 1u64
+        assert builtin_private([ztc_bs("pf_w89=1")], mut st) == 0u8
+        assert st.session.zsh.is_private_in_frame(pf_idx, ztc_bs("pf_w89"))
+        assert !st.session.zsh.is_private_in_frame(0u64, ztc_bs("pf_w89"))
+        st.core.scopes.pop_frame()
+
+        // E01options #94 (typeset -p emits ='' on unset scalar when !typesettounset)
+        let ro89 = osh.state.VarCell {
+            value: osh.core.ByteStr.empty(),
+            attrs: osh.state.VarAttrs { is_set: false, readonly: true },
+            indexed_elems: .None, assoc_elems: .None,
+        }
+        assert zsh_format_var_decl_p1_opts(ztc_bs("ro89"), ro89, false).eq_str("typeset -r ro89=''\n")
+        assert zsh_format_var_decl_p1_opts(ztc_bs("ro89"), ro89, true).eq_str("typeset -r ro89\n")
+
+        // E02xtrace #6 (which metafies non-ASCII / NUL func names under LC_ALL=C)
+        let saved_lc = st.core.scopes.get_str("LC_ALL")
+        let _ = try { st.core.scopes.set_var(ztc_bs("LC_ALL"), ztc_bs("C"), false)? } catch { _ => () }
+        assert which_quote_func_name(ztc_bs("ヌ"), st).eq_str("$$'\\M-c\\M-\\C-C\\M-\\C-L'")
+        let bz = osh.core.ByteStr.empty()
+        bz.push_str("ba"); bz.push_byte(0u8); bz.push_byte('z')
+        assert which_quote_func_name(bz, st).eq_str("$$'ba\\C-@z'")
+        if saved_lc is .Some(sl) { let _ = try { st.core.scopes.set_var(ztc_bs("LC_ALL"), move sl, false)? } catch { _ => () } }
+
+        // B02typeset -aU format and functions -W/+W (E01options #81)
+        let ua_m: Map<u64, osh.core.ByteStr> = Map.new()
+        ua_m.insert(0u64, ztc_bs("a")); ua_m.insert(1u64, ztc_bs("r")); ua_m.insert(2u64, ztc_bs("y"))
+        let ua_cell = osh.state.VarCell {
+            value: osh.core.ByteStr.empty(),
+            attrs: osh.state.VarAttrs { is_set: true, indexed: true, unique: true },
+            indexed_elems: .Some(move ua_m), assoc_elems: .None,
+        }
+        assert zsh_format_var_decl(ztc_bs("ua92"), ua_cell, true).eq_str("typeset -aU ua92=( a r y )\n")
+        let dummy_u = osh.hir.HirUnit.new()
+        let dummy_r = dummy_u.root
+        st.core.functions.insert(ztc_bs("fw92"), osh.state.FuncEntry {
+            name: ztc_bs("fw92"), unit: move dummy_u, body: dummy_r,
+            body_src: ztc_bs("{\n\t:\n}\n"), exported: false, traced: false, trace_local: false, source_file: osh.core.ByteStr.empty(),
+        })
+        assert builtin_functions([ztc_bs("-W"), ztc_bs("fw92")], mut st) == 0u8
+        assert st.session.zsh.warn_nested_fns.contains(ztc_bs("fw92"))
+        assert builtin_functions([ztc_bs("+W"), ztc_bs("fw92")], mut st) == 0u8
+        assert !st.session.zsh.warn_nested_fns.contains(ztc_bs("fw92"))
+
+        // disable -r inserts disabled_reswords; private error prefix respects is_multiline_brace
+        assert builtin_disable([ztc_bs("-r"), ztc_bs("typeset")], mut st) == 0u8
+        assert st.session.zsh.disabled_reswords.contains(ztc_bs("typeset"))
+        let saved_a0b = st.core.arg0.clone()
+        let saved_ln = st.core.cur_line
+        st.core.arg0 = ztc_bs("(anon)")
+        st.core.cur_line = 1u32
+        st.core.func_stack.push(ztc_bs("fw92"))
+        assert zsh_private_err_pfx(st) == "(anon):private: "
+        let mu = osh.hir.HirUnit.new()
+        let mr = mu.root
+        st.core.functions.insert(ztc_bs("fw93m"), osh.state.FuncEntry {
+            name: ztc_bs("fw93m"), unit: move mu, body: mr,
+            body_src: ztc_bs("{\n\t:\n}\n"), exported: false, traced: false, trace_local: false, source_file: osh.core.ByteStr.empty(), is_multiline_brace: true,
+        })
+        let _ = try { st.core.func_stack.pop()? }
+        st.core.func_stack.push(ztc_bs("fw93m"))
+        assert zsh_private_err_pfx(st) == "(anon):private:1: "
+        let _ = try { st.core.func_stack.pop()? }
+        st.core.arg0 = move saved_a0b
+        st.core.cur_line = saved_ln
+
+        // tied parameters with NUL and custom separators emit trailing separator in typeset -p
+        let nul_sc = osh.core.ByteStr.empty()
+        nul_sc.push_byte('l'); nul_sc.push_byte(0u8); nul_sc.push_byte('o'); nul_sc.push_byte(0u8)
+        nul_sc.push_byte('c'); nul_sc.push_byte(0u8); nul_sc.push_byte('a')
+        let nul_arg = ztc_bs("NS94=")
+        nul_arg.push_other(nul_sc)
+        let nul_sep = osh.core.ByteStr.empty()
+        nul_sep.push_byte(0u8)
+        assert zsh_try_typeset_ut([ztc_bs("-TU"), nul_arg, ztc_bs("ns94"), nul_sep], mut st) is .Some(0u8)
+        assert zsh_try_typeset_compat([ztc_bs("-p"), ztc_bs("NS94"), ztc_bs("ns94")], mut st) is .Some(0u8)
+        m.with { inner => o = ztc_out(inner); ztc_clear(inner) }
+        assert o == "typeset -UT NS94 ns94=( l o c a ) ''\ntypeset -aUT NS94 ns94=( l o c a ) ''\n"
+        assert zsh_try_typeset_ut([ztc_bs("-T"), ztc_bs("CS94=a;b"), ztc_bs("cs94"), ztc_bs(";")], mut st) is .Some(0u8)
+        assert zsh_try_typeset_compat([ztc_bs("-p"), ztc_bs("CS94"), ztc_bs("cs94")], mut st) is .Some(0u8)
+        m.with { inner => o = ztc_out(inner); ztc_clear(inner) }
+        assert o == "typeset -T CS94 cs94=( a b ) ';'\ntypeset -aT CS94 cs94=( a b ) ';'\n"
+        assert zsh_try_typeset_ut([ztc_bs("-TU"), ztc_bs("DS94=a-b-b"), ztc_bs("ds94"), ztc_bs("-")], mut st) is .Some(0u8)
+        assert zsh_try_typeset_compat([ztc_bs("-p"), ztc_bs("DS94"), ztc_bs("ds94")], mut st) is .Some(0u8)
+        m.with { inner => o = ztc_out(inner); ztc_clear(inner) }
+        assert o == "typeset -UT DS94 ds94=( a b ) -\ntypeset -aUT DS94 ds94=( a b ) -\n"
+        assert zsh_try_typeset_ut([ztc_bs("+T"), ztc_bs("DS94")], mut st) is .Some(1u8)
+        m.with { inner => e = ztc_err(inner); ztc_clear(inner) }
+        assert e == "zsh.tests:typeset:5: use unset to remove tied variables\n"
+    }
+    std.sync.Shared.release_mutex(move m)
+}

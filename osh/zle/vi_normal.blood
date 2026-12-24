@@ -1,0 +1,275 @@
+namespace osh.zle
+
+priv fn vi_first_nonblank_on_line(bytes: [u8], ls: u64, le: u64) -> u64 {
+    let p = ls
+    while p < le && (bytes[p] == ' ' || bytes[p] == '\t') {
+        p += 1u64
+    }
+    if p < le { p } else if ls < le { le - 1u64 } else { ls }
+}
+
+/// Indents every non-blank logical line in `[start_line, end_line]` with a leading `\t`,
+/// leaving blank lines empty and positioning the cursor on the first non-blank of `start_line`.
+pub fn vi_indent_lines(mut buf: LineBuffer, start_line: u64, end_line: u64) -> bool {
+    if buf.bytes.len() == 0u64 { return false }
+    let bs = buf.text_str()
+    let s = bs.as_slice()
+    let total = total_logical_lines(s)
+    if start_line >= total { return false }
+    let lo = start_line
+    let hi = if end_line >= total { total - 1u64 } else { end_line }
+    let next: Vec<u8> = []
+    let line = 0u64
+    let i = 0u64
+    let changed = false
+    while i <= s.len {
+        let ls = i
+        while i < s.len && s[i] != '\n' {
+            i += 1u64
+        }
+        let le = i
+        if line >= lo && line <= hi && le > ls {
+            next.push('\t')
+            changed = true
+        }
+        let j = ls
+        while j < le {
+            next.push(s[j])
+            j += 1u64
+        }
+        if i < s.len {
+            next.push('\n')
+            i += 1u64
+            line += 1u64
+        } else {
+            break
+        }
+    }
+    if !changed { return false }
+    buf.checkpoint()
+    buf.bytes = move next
+    let nbs = buf.text_str()
+    let ns = nbs.as_slice()
+    let t_start = pos_at_line_col(ns, lo, 0u64)
+    let t_end = line_end_at(ns, t_start)
+    buf.cursor = vi_first_nonblank_on_line(ns, t_start, t_end)
+    true
+}
+
+priv fn vi_exec_indent_motion(mut e: ZleEditor, key: Key, count: u64) -> bool {
+    let eff = if count == 0u64 { 1u64 } else { count }
+    let bs = e.buf.text_str()
+    let (cur_line, _) = cursor_line_col(bs.as_slice(), e.buf.cursor)
+    let range_opt: Option<(u64, u64)> = match key {
+        .Char('>') => .Some((cur_line, cur_line + eff - 1u64)),
+        .Char('j') => .Some((cur_line, cur_line + eff)),
+        .Char('k') => {
+            let lo = if cur_line >= eff { cur_line - eff } else { 0u64 }
+            .Some((lo, cur_line))
+        },
+        _ => .None,
+    }
+    if range_opt is .Some((lo, hi)) {
+        if e.undo_ring.auto_undo && e.undo_ring.len() == 0u64 {
+            e.undo_ring.record(e.buf)
+        }
+        let ok = vi_indent_lines(mut e.buf, lo, hi)
+        if ok && e.undo_ring.auto_undo {
+            e.undo_ring.record(e.buf)
+        }
+        return true
+    }
+    false
+}
+
+/// Handles pending Vi `>` indent motion and numeric count prefixes in `ViNormal`.
+/// Returns `(consumed, outcome)`.
+pub fn handle_vi_normal_prefix(mut e: ZleEditor, key: Key) -> (bool, Option<EditOutcome>) {
+    if e.runtime.vi_indent_count > 0u64 {
+        let count = e.runtime.vi_indent_count
+        e.runtime.vi_indent_count = 0u64
+        if key == .Esc || key == .Ctrl('g') {
+            return (true, .None)
+        }
+        if key == .Ctrl('c') {
+            return (true, .Some(e.send_break()))
+        }
+        let _ = vi_exec_indent_motion(mut e, key, count)
+        return (true, .None)
+    }
+    if key is .Char(cp) && ((cp >= '1' && cp <= '9') || (cp == '0' && e.prefix_arg.is_active())) {
+        e.prefix_arg.push_digit(cp - 0x30u32)
+        return (true, .None)
+    }
+    if key == .Char('>') {
+        let count = if e.prefix_arg.is_active() {
+            let n = e.prefix_arg.take_count()
+            if n > 0 { n.to_u64() } else { 1u64 }
+        } else {
+            1u64
+        }
+        e.runtime.vi_indent_count = count
+        return (true, .None)
+    }
+    if e.prefix_arg.is_active() {
+        if key == .Esc || key == .Ctrl('g') {
+            e.prefix_arg.reset()
+            return (true, .None)
+        }
+        if key == .Char('J') {
+            let raw_n = e.prefix_arg.take_count()
+            let joins = if raw_n > 2 { raw_n.to_u64() - 1u64 } else { 1u64 }
+            if e.undo_ring.auto_undo && e.undo_ring.len() == 0u64 { e.undo_ring.record(e.buf) }
+            let changed = false
+            let ji = 0u64
+            while ji < joins {
+                if vi_join_lines(mut e.buf) { changed = true } else { break }
+                ji += 1u64
+            }
+            if changed && e.undo_ring.auto_undo { e.undo_ring.record(e.buf) }
+            return (true, .None)
+        }
+        if key == .Char('h') || key == .Char('l') || key == .Char('j') || key == .Char('k') || key == .Char('x') {
+            let n = e.prefix_arg.take_count()
+            let reps = if n > 0 { n.to_u64() } else { 1u64 }
+            let ri = 0u64
+            while ri < reps {
+                let _ = handle_vi_normal_key(mut e, key)
+                ri += 1u64
+            }
+            return (true, .None)
+        }
+        e.prefix_arg.reset()
+    }
+    (false, .None)
+}
+
+/// Dispatches fallback `vicmd` keys (motions, open-line, replace, history/multiline `j`/`k`).
+pub fn handle_vi_normal_key(mut e: ZleEditor, key: Key) -> Option<EditOutcome> {
+    if e.undo_ring.auto_undo && e.undo_ring.len() == 0u64 {
+        match key {
+            .Char('x') | .Char('D') | .Char('p') | .Char('w') | .Char('W') | .Char('b') | .Char('B') | .Char('e') | .Char('d') | .Char('c') | .Char('y') | .Char('$') | .Char('0') | .Char('^') | .Char('i') | .Char('a') | .Char('"') | .Char('\'') => {
+                e.undo_ring.record(e.buf)
+            },
+            _ => (),
+        }
+    }
+    let op_res = handle_vi_op_key(mut e.vi_op, mut e.buf, key)
+    if op_res.handled {
+        if op_res.mutated && e.undo_ring.auto_undo {
+            e.undo_ring.record(e.buf)
+        }
+        return .None
+    }
+    if key != .Char('k') && key != .Char('j') {
+        e.vi_op.last_col = .None
+    }
+    match key {
+        .Char('h') => e.buf.move_left(),
+        .Char('l') => e.buf.move_right(),
+        .Char('0') => e.buf.move_home(),
+        .Char('^') => e.buf.move_home(),
+        .Char('$') => e.buf.move_end(),
+        .Char('b') => e.buf.move_word_left(),
+        .Char('w') => e.buf.move_word_right(),
+        .Char('i') => e.buf.vi_enter_insert(),
+        .Char('a') => e.buf.vi_append(),
+        .Char('I') => { e.buf.move_home(); e.buf.vi_enter_insert() },
+        .Char('A') => { e.buf.move_end(); e.buf.vi_append() },
+        .Char('R') => {
+            e.runtime.overwrite_mode = true
+            e.buf.vi_enter_insert()
+        },
+        .Char('o') => {
+            let bs = e.buf.text_str()
+            let le = line_end_at(bs.as_slice(), e.buf.cursor)
+            e.buf.checkpoint()
+            e.buf.replace_range(le, le, osh.core.ByteStr.from_str("\n").as_slice())
+            e.buf.vi_enter_insert()
+            if e.undo_ring.auto_undo { e.undo_ring.record(e.buf) }
+        },
+        .Char('O') => {
+            let bs = e.buf.text_str()
+            let ls = line_start_at(bs.as_slice(), e.buf.cursor)
+            e.buf.checkpoint()
+            e.buf.replace_range(ls, ls, osh.core.ByteStr.from_str("\n").as_slice())
+            e.buf.cursor = ls
+            e.buf.vi_enter_insert()
+            if e.undo_ring.auto_undo { e.undo_ring.record(e.buf) }
+        },
+        .Char('x') => {
+            if e.buf.delete_char() {
+                e.vi_op.change_state.record(.DeleteChar)
+                if e.undo_ring.auto_undo { e.undo_ring.record(e.buf) }
+            }
+        },
+        .Char('D') => {
+            if e.buf.kill_to_end() {
+                e.vi_op.change_state.record(.KillToEnd)
+                if e.undo_ring.auto_undo { e.undo_ring.record(e.buf) }
+            }
+        },
+        .Char('p') => { let _ = e.buf.yank() },
+        .Char('u') => { let _ = e.undo() },
+        .Char('k') => {
+            let bs = e.buf.text_str()
+            let s = bs.as_slice()
+            let (line, col) = cursor_line_col(s, e.buf.cursor)
+            let want = e.vi_op.last_col ?? col
+            e.vi_op.last_col = .Some(want)
+            if line > 0u64 {
+                let np = pos_at_line_col(s, line - 1u64, want)
+                if np > 0u64 && np < e.buf.bytes.len() && e.buf.bytes[np] == '\n' && e.buf.bytes[np - 1u64] != '\n' {
+                    np = prev_char_boundary(e.buf.bytes, np)
+                }
+                e.buf.cursor = np
+            } else {
+                e.vi_op.last_col = .None
+                let _ = up_line_or_history(mut e.buf, mut e.history)
+            }
+        },
+        .Char('j') => {
+            let bs = e.buf.text_str()
+            let s = bs.as_slice()
+            let (line, col) = cursor_line_col(s, e.buf.cursor)
+            let total = total_logical_lines(s)
+            let want = e.vi_op.last_col ?? col
+            e.vi_op.last_col = .Some(want)
+            if line + 1u64 < total {
+                let np = pos_at_line_col(s, line + 1u64, want)
+                if np > 0u64 && np < e.buf.bytes.len() && e.buf.bytes[np] == '\n' && e.buf.bytes[np - 1u64] != '\n' {
+                    np = prev_char_boundary(e.buf.bytes, np)
+                }
+                e.buf.cursor = np
+            } else {
+                e.vi_op.last_col = .None
+                let _ = down_line_or_history(mut e.buf, mut e.history)
+            }
+        },
+        .Char('-') => {
+            e.vi_op.last_col = .None
+            let bs = e.buf.text_str()
+            let s = bs.as_slice()
+            let (line, _) = cursor_line_col(s, e.buf.cursor)
+            if line > 0u64 {
+                let ls = pos_at_line_col(s, line - 1u64, 0u64)
+                let le = line_end_at(s, ls)
+                e.buf.cursor = vi_first_nonblank_on_line(s, ls, le)
+            } else {
+                let _ = up_line_or_history(mut e.buf, mut e.history)
+            }
+        },
+        .Enter => {
+            e.history.reset_nav()
+            return .Some(.Submit(e.buf.text_str()))
+        },
+        .Ctrl('c') => {
+            return .Some(e.send_break())
+        },
+        .Ctrl('d') => {
+            if e.buf.is_empty() { return .Some(.Eof) }
+        },
+        _ => (),
+    }
+    .None
+}
