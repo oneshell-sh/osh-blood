@@ -31,6 +31,7 @@ pub struct ViOpState {
     pub find_state: ViFindState
     pub change_state: ViChangeState
     pub last_col: Option<u64> = .None
+    pub force_mode: i32 = 0
 }
 
 pub fn ViOpState.new() -> ViOpState {
@@ -39,12 +40,14 @@ pub fn ViOpState.new() -> ViOpState {
         find_state: ViFindState.new(),
         change_state: ViChangeState.new(),
         last_col: .None,
+        force_mode: 0,
     }
 }
 
 pub fn ViOpState.reset(mut s: ViOpState) {
     s.pending = .None
     s.change_state.waiting_replace = false
+    s.force_mode = 0
 }
 
 pub fn ViOpState.is_pending(s: ViOpState) -> bool {
@@ -109,7 +112,12 @@ pub fn apply_vi_line_op(op: ViOperator, mut buf: LineBuffer) -> ViKeyResult {
         if b == '\n' { has_nl = true; break }
     }
     if !has_nl {
-        return apply_vi_operator(op, mut buf, 0u64, len)
+        let orig_cur = buf.cursor
+        let res = apply_vi_operator(op, mut buf, 0u64, len)
+        if op == .Yank {
+            buf.cursor = orig_cur
+        }
+        return res
     }
     let bs = buf.text_str()
     let bslice = bs.as_slice()
@@ -126,7 +134,7 @@ pub fn apply_vi_line_op(op: ViOperator, mut buf: LineBuffer) -> ViKeyResult {
     }
     let orig_cur = buf.cursor
     let res = apply_vi_operator(op, mut buf, del_start, del_end)
-    if op == .Yank && ls == le {
+    if op == .Yank {
         buf.cursor = orig_cur
     }
     if op == .Delete && res.mutated {
@@ -196,11 +204,46 @@ pub fn vi_matching_bracket(bytes: Vec<u8>, cur: u64) -> Option<u64> {
     .None
 }
 
+priv fn vi_expand_linewise_bounds(bytes: Vec<u8>, start: u64, end: u64) -> (u64, u64) {
+    let len = bytes.len()
+    let lo = if start <= end { start } else { end }
+    let hi = if start <= end { end } else { start }
+    if lo > len { lo = len }
+    if hi > len { hi = len }
+    let ls = lo
+    while ls > 0u64 && bytes[ls - 1u64] != '\n' {
+        ls -= 1u64
+    }
+    let he = if hi > lo && hi <= len && bytes[hi - 1u64] == '\n' { hi - 1u64 } else { hi }
+    while he < len && bytes[he] != '\n' {
+        he += 1u64
+    }
+    if he < len && bytes[he] == '\n' {
+        he += 1u64
+    } else if ls > 0u64 {
+        ls -= 1u64
+    }
+    (ls, he)
+}
+
+priv fn apply_vi_operator_forced(op: ViOperator, force: i32, mut buf: LineBuffer, start: u64, end: u64) -> ViKeyResult {
+    if force == 2 {
+        let (ls, he) = vi_expand_linewise_bounds(buf.bytes, start, end)
+        return apply_vi_operator(op, mut buf, ls, he)
+    }
+    apply_vi_operator(op, mut buf, start, end)
+}
+
 priv fn handle_op_motion_key(op: ViOperator, mut s: ViOpState, mut buf: LineBuffer, key: Key) -> ViKeyResult {
     s.pending = .None
+    let force = s.force_mode
     let cur = buf.cursor
     let len = buf.bytes.len()
     let is_change = op == .Change
+    let keep_force = key == .Char('i') || key == .Char('a') || key == .Char('f') || key == .Char('F') || key == .Char('t') || key == .Char('T')
+    if !keep_force {
+        s.force_mode = 0
+    }
     match key {
         .Esc => ViKeyResult { handled: true, mutated: false },
         .Char('d') => if op == .Delete {
@@ -272,11 +315,11 @@ priv fn handle_op_motion_key(op: ViOperator, mut s: ViOpState, mut buf: LineBuff
         },
         .Char('l') | .Char(' ') => {
             let end = next_char_boundary(buf.bytes, cur)
-            apply_vi_operator(op, mut buf, cur, end)
+            apply_vi_operator_forced(op, force, mut buf, cur, end)
         },
         .Char('h') => {
             let start = prev_char_boundary(buf.bytes, cur)
-            apply_vi_operator(op, mut buf, start, cur)
+            apply_vi_operator_forced(op, force, mut buf, start, cur)
         },
         .Char('%') => {
             if vi_matching_bracket(buf.bytes, cur) is .Some(target) {
@@ -330,6 +373,25 @@ priv fn handle_op_motion_key(op: ViOperator, mut s: ViOpState, mut buf: LineBuff
                 buf.cursor = np
                 return ViKeyResult { handled: true, mutated: false }
             }
+            if force == 1 {
+                let col = s.last_col ?? cur_col
+                let tgt_start = pos_at_line_col(bslice, tgt_line, 0u64)
+                let tgt_end = line_end_at(bslice, tgt_start)
+                let tgt_len = tgt_end - tgt_start
+                let np = pos_at_line_col(bslice, tgt_line, col)
+                if !is_up && col > tgt_len && tgt_start > 0u64 {
+                    np = tgt_start - 1u64
+                } else if np >= tgt_end && tgt_end > tgt_start {
+                    np = prev_char_boundary(buf.bytes, tgt_end)
+                }
+                let lo_p = if cur <= np { cur } else { np }
+                let hi_p = if cur <= np { np } else { cur }
+                let res_f = apply_vi_operator(op, mut buf, lo_p, hi_p)
+                if op == .Delete && res_f.mutated && buf.cursor > 0u64 && buf.cursor < buf.bytes.len() && buf.bytes[buf.cursor] == '\n' && buf.bytes[buf.cursor - 1u64] != '\n' {
+                    buf.cursor = prev_char_boundary(buf.bytes, buf.cursor)
+                }
+                return res_f
+            }
             let del_s = lo_pos
             let del_e = hi_end
             if op == .Delete {
@@ -348,13 +410,13 @@ priv fn handle_op_motion_key(op: ViOperator, mut s: ViOpState, mut buf: LineBuff
     }
 }
 
-priv fn handle_op_textobj_key(op: ViOperator, inner: bool, mut buf: LineBuffer, key: Key) -> ViKeyResult {
+priv fn handle_op_textobj_key(op: ViOperator, inner: bool, force: i32, mut buf: LineBuffer, key: Key) -> ViKeyResult {
     let range: Option<(u64, u64)> = match key {
         .Char(cp) => vi_resolve_text_object(buf.bytes, buf.cursor, inner, cp.to_u8()),
         _ => .None,
     }
     if range is .Some((start, end)) {
-        return apply_vi_operator(op, mut buf, start, end)
+        return apply_vi_operator_forced(op, force, mut buf, start, end)
     }
     ViKeyResult { handled: true, mutated: false }
 }
@@ -375,7 +437,9 @@ pub fn handle_vi_op_key(mut s: ViOpState, mut buf: LineBuffer, key: Key) -> ViKe
         .Operator(op) => return handle_op_motion_key(op, mut s, mut buf, key),
         .OpTextObj(op, inner) => {
             s.pending = .None
-            let res = handle_op_textobj_key(op, inner, mut buf, key)
+            let force = s.force_mode
+            s.force_mode = 0
+            let res = handle_op_textobj_key(op, inner, force, mut buf, key)
             if op != .Yank && res.mutated {
                 if key is .Char(cp) {
                     s.change_state.record(.OpTextObj(op, inner, cp.to_u8()))

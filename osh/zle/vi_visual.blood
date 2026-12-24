@@ -49,6 +49,167 @@ pub fn vi_visual_apply_op(mut e: ZleEditor, op: ViOperator) -> bool {
     apply_visual_op_with_registers(mut e, op)
 }
 
+/// Applies linewise `Change` (`C`) over every line touched by the active visual selection.
+pub fn vi_visual_change_linewise(mut e: ZleEditor) -> bool {
+    let (raw_lo, raw_hi) = vi_visual_bounds(e.buf.bytes, e.mark_byte, e.buf.cursor, 2)
+    e.region_active = 0
+    e.kill_ring.reset_yank()
+    let len = e.buf.bytes.len()
+    let del_end = if raw_hi > raw_lo && raw_hi <= len && e.buf.bytes[raw_hi - 1u64] == '\n' {
+        raw_hi - 1u64
+    } else {
+        raw_hi
+    }
+    let cap = copy_slice_range(e.buf.bytes, raw_lo, raw_hi)
+    if e.undo_ring.auto_undo && e.undo_ring.len() == 0u64 {
+        e.undo_ring.record(e.buf)
+    }
+    let res = apply_vi_operator(.Change, mut e.buf, raw_lo, del_end)
+    e.mark_byte = e.buf.cursor
+    if !cap.is_empty() {
+        e.registers.record_delete(cap.as_slice())
+        e.kill_ring.push(cap.as_slice())
+    }
+    if res.mutated && e.undo_ring.auto_undo {
+        e.undo_ring.record(e.buf)
+    }
+    res.mutated
+}
+
+/// Replaces every non-newline character in the active visual selection with `cp` (`r<ch>`).
+pub fn vi_visual_replace_char(mut e: ZleEditor, cp: u32) -> bool {
+    let (lo, hi) = vi_visual_bounds(e.buf.bytes, e.mark_byte, e.buf.cursor, e.region_active)
+    e.region_active = 0
+    if hi <= lo { return false }
+    if e.undo_ring.auto_undo && e.undo_ring.len() == 0u64 {
+        e.undo_ring.record(e.buf)
+    }
+    let repl: Vec<u8> = []
+    let ch_bytes: Vec<u8> = []
+    encode_utf8_into(cp, mut ch_bytes)
+    let i = lo
+    while i < hi && i < e.buf.bytes.len() {
+        for b in ch_bytes { repl.push(b) }
+        i = next_char_boundary(e.buf.bytes, i)
+    }
+    let out_bs = osh.core.ByteStr.empty()
+    for b in repl { out_bs.push_byte(b) }
+    e.buf.checkpoint()
+    e.buf.replace_range(lo, hi, out_bs.as_slice())
+    let end_cur = if hi > lo { prev_char_boundary(e.buf.bytes, hi) } else { lo }
+    e.buf.cursor = clamp_char_boundary(e.buf.bytes, end_cur)
+    e.mark_byte = e.buf.cursor
+    if e.undo_ring.auto_undo {
+        e.undo_ring.record(e.buf)
+    }
+    true
+}
+
+/// Toggles ASCII case of every character inside the active visual selection (`~`).
+pub fn vi_visual_swap_case(mut e: ZleEditor) -> bool {
+    let (lo, hi) = vi_visual_bounds(e.buf.bytes, e.mark_byte, e.buf.cursor, e.region_active)
+    e.region_active = 0
+    if hi <= lo { return false }
+    if e.undo_ring.auto_undo && e.undo_ring.len() == 0u64 {
+        e.undo_ring.record(e.buf)
+    }
+    let out_bs = osh.core.ByteStr.empty()
+    let i = lo
+    while i < hi && i < e.buf.bytes.len() {
+        let b = e.buf.bytes[i]
+        let swapped = if b >= 'a' && b <= 'z' { b - 32u8 }
+        else if b >= 'A' && b <= 'Z' { b + 32u8 }
+        else { b }
+        out_bs.push_byte(swapped)
+        i += 1u64
+    }
+    e.buf.checkpoint()
+    e.buf.replace_range(lo, hi, out_bs.as_slice())
+    e.buf.cursor = clamp_char_boundary(e.buf.bytes, lo)
+    e.mark_byte = e.buf.cursor
+    if e.undo_ring.auto_undo {
+        e.undo_ring.record(e.buf)
+    }
+    true
+}
+
+/// Pastes the selected or default register over the active visual selection (`p` / `P`),
+/// handling charwise/linewise combinations and recording the replaced text into registers.
+pub fn vi_visual_put(mut e: ZleEditor, after: bool) -> bool {
+    let _ = after
+    let sel_linewise = e.region_active == 2
+    let (lo, hi) = vi_visual_bounds(e.buf.bytes, e.mark_byte, e.buf.cursor, e.region_active)
+    e.region_active = 0
+    e.kill_ring.reset_yank()
+    let reg = e.registers.selected ?? '"'
+    e.registers.clear_selected()
+    if reg == '_' {
+        if hi > lo {
+            e.buf.checkpoint()
+            e.buf.replace_range(lo, hi, osh.core.ByteStr.empty().as_slice())
+            vi_clamp_normal_cursor(mut e.buf)
+        }
+        return true
+    }
+    let repl_opt: Option<osh.core.ByteStr> = match e.registers.get(reg) {
+        .Some(v) => .Some(v),
+        .None => if reg == '"' && e.buf.kill_ring.len() > 0u64 {
+            .Some(e.buf.kill_ring[e.buf.kill_ring.len() - 1u64].clone())
+        } else {
+            .None
+        },
+    }
+    let repl = match repl_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if repl.is_empty() { return false }
+    let r_len = repl.len()
+    let repl_linewise = repl.byte_at(r_len - 1u64) == '\n'
+    let captured = copy_slice_range(e.buf.bytes, lo, hi)
+    if e.undo_ring.auto_undo && e.undo_ring.len() == 0u64 {
+        e.undo_ring.record(e.buf)
+    }
+    let ins_text = repl.clone()
+    let target_cur = lo
+    if sel_linewise && repl_linewise {
+        if hi == e.buf.bytes.len() && lo > 0u64 && r_len > 0u64 && ins_text.byte_at(r_len - 1u64) == '\n' {
+            ins_text = ins_text.slice(0u64, r_len - 1u64)
+        }
+        target_cur = lo
+    } else if !sel_linewise && repl_linewise {
+        let wrapped = osh.core.ByteStr.empty()
+        if lo > 0u64 { wrapped.push_byte('\n') }
+        wrapped.push_other(repl)
+        if hi == e.buf.bytes.len() && wrapped.len() > 0u64 && wrapped.byte_at(wrapped.len() - 1u64) == '\n' {
+            wrapped = wrapped.slice(0u64, wrapped.len() - 1u64)
+        }
+        ins_text = move wrapped
+        target_cur = if lo > 0u64 { lo + 1u64 } else { 0u64 }
+    } else if sel_linewise && !repl_linewise {
+        target_cur = lo
+    } else {
+        target_cur = if r_len > 0u64 { lo + r_len - 1u64 } else { lo }
+    }
+    e.buf.checkpoint()
+    e.buf.replace_range(lo, hi, ins_text.as_slice())
+    e.runtime.vi_last_was_reg = false
+    e.runtime.vi_last_put_reg = 0u8
+    e.runtime.vi_last_was_dd_linewise = false
+    if !captured.is_empty() {
+        e.registers.record_delete(captured.as_slice())
+        e.kill_ring.push(captured.as_slice())
+        e.buf.push_kill(captured.as_slice())
+    }
+    e.buf.cursor = clamp_char_boundary(e.buf.bytes, target_cur)
+    vi_clamp_normal_cursor(mut e.buf)
+    e.mark_byte = e.buf.cursor
+    if e.undo_ring.auto_undo {
+        e.undo_ring.record(e.buf)
+    }
+    true
+}
+
 /// Joins the current line with the following line (`J`), collapsing leading indentation to one space.
 pub fn vi_join_lines(mut buf: LineBuffer) -> bool {
     let len = buf.bytes.len()
