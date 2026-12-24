@@ -1,5 +1,16 @@
 namespace osh.vm
 
+priv fn zch_has_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 { return true }
+    if needle.len > hay.len { return false }
+    let i: u64 = 0u64
+    while i + needle.len <= hay.len {
+        if osh.core.bytes_eq(hay[i..(i + needle.len)], needle) { return true }
+        i += 1u64
+    }
+    false
+}
+
 priv fn zch_set_var(mut st: osh.state.ShellState, name: str, move val: osh.core.ByteStr) {
     let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str(name), move val, false)? } catch { _ => () }
 }
@@ -33,6 +44,8 @@ priv fn zch_clear_comp_vars(mut st: osh.state.ShellState) {
         "__osh_comp_matches", "__osh_comp_display", "__osh_comp_group",
         "__osh_comp_desc", "__osh_comp_nmatches",
         "__osh_comp_unambig", "__osh_comp_has_files", "__osh_comp_word_start",
+        "__osh_comp_grp_desc", "__osh_comp_grp_off", "__osh_comp_grp_files",
+        "__osh_comp_item_suffix",
     ]
     for vn in vars {
         let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str(vn))? } catch { _ => () }
@@ -44,7 +57,8 @@ priv fn zch_clear_menu_vars(mut st: osh.state.ShellState) {
         "__osh_comp_menu_active", "__osh_comp_menu_idx",
         "__osh_comp_menu_base_lbuf", "__osh_comp_menu_base_rbuf",
         "__osh_comp_menu_last_lbuf", "__osh_comp_menu_last_rbuf",
-        "__osh_comp_menu_items",
+        "__osh_comp_menu_items", "__osh_comp_menu_comp_fn",
+        "__osh_comp_menu_orig_lbuf", "__osh_comp_menu_orig_rbuf",
     ]
     for vn in vars {
         let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str(vn))? } catch { _ => () }
@@ -71,7 +85,7 @@ priv fn zch_try_menu_cycle(
     lbuf: osh.core.ByteStr,
     rbuf: osh.core.ByteStr,
     mut st: osh.state.ShellState,
-) -> bool {
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     let act = st.core.scopes.get_str("__osh_comp_menu_active") ?? osh.core.ByteStr.empty()
     if !act.eq_str("1") { return false }
     let last_l = st.core.scopes.get_str("__osh_comp_menu_last_lbuf") ?? osh.core.ByteStr.empty()
@@ -98,6 +112,19 @@ priv fn zch_try_menu_cycle(
     cur_bs.push_u64(next_l.len())
     let next_idx_bs = osh.core.ByteStr.empty()
     next_idx_bs.push_u64((idx + 1u64) % mitems.len())
+    let replay_fn = st.core.scopes.get_str("__osh_comp_menu_comp_fn") ?? osh.core.ByteStr.empty()
+    if !replay_fn.is_empty() && st.core.functions.contains(replay_fn) {
+        let orig_l = st.core.scopes.get_str("__osh_comp_menu_orig_lbuf") ?? lbuf.clone()
+        let orig_r = st.core.scopes.get_str("__osh_comp_menu_orig_rbuf") ?? rbuf.clone()
+        let rctx = osh.zle.capture_comp_context_from_buffers(orig_l.as_slice(), orig_r.as_slice())
+        let (rws, _) = zch_word_bounds(orig_l.as_slice(), orig_r.as_slice())
+        zch_init_comp_vars(mut st, rctx)
+        let rws_bs = osh.core.ByteStr.empty()
+        rws_bs.push_u64(rws)
+        zch_set_var(mut st, "__osh_comp_word_start", move rws_bs)
+        let _ = run_function_with_redirs(osh.hir.HirUnit.new(), [replay_fn], [], [], mut st)
+        zch_clear_comp_vars(mut st)
+    }
     zch_set_var(mut st, "LBUFFER", next_l.clone())
     zch_set_var(mut st, "RBUFFER", base_r.clone())
     zch_set_var(mut st, "BUFFER", move next_buf)
@@ -205,6 +232,7 @@ pub fn try_run_zle_inline(
     if !st.core.functions.contains(comp_fn) {
         let _ = try_load_zsh_autoload_checked(comp_fn, mut st)
     }
+    let invoked_fn = comp_fn.clone()
     let _ = run_function_with_redirs(osh.hir.HirUnit.new(), [comp_fn], [], [], mut st)
     let matches = st.core.scopes.array_values(osh.core.ByteStr.from_str("__osh_comp_matches"))
     let displays = st.core.scopes.array_values(osh.core.ByteStr.from_str("__osh_comp_display"))
@@ -214,10 +242,14 @@ pub fn try_run_zle_inline(
         .Some(hf) => hf.eq_str("1"),
         .None => false,
     }
+    let grp_descs = st.core.scopes.array_values(osh.core.ByteStr.from_str("__osh_comp_grp_desc"))
+    let grp_offs = st.core.scopes.array_values(osh.core.ByteStr.from_str("__osh_comp_grp_off"))
+    let grp_files = st.core.scopes.array_values(osh.core.ByteStr.from_str("__osh_comp_grp_files"))
     zch_clear_comp_vars(mut st)
 
     let cwd = st.session.logical_cwd.as_slice()
     let items: Vec<osh.zle.CompMenuItem> = []
+    let dedup_single = grp_offs.len() <= 1u64
     for mi in 0..matches.len() {
         let ins = matches[mi].clone()
         let raw_disp = if mi < displays.len() && !displays[mi].is_empty() { displays[mi].clone() } else { ins.clone() }
@@ -225,6 +257,16 @@ pub fn try_run_zle_inline(
         let is_dir = trailing_slash || (has_files && zch_is_dir_entry(cwd, ins.as_slice()))
         if is_dir && !trailing_slash {
             ins.push_byte('/')
+        }
+        if dedup_single {
+            let dup = false
+            for ex in items {
+                if osh.core.bytes_eq(ex.insertion.as_slice(), ins.as_slice()) && osh.core.bytes_eq(ex.display.as_slice(), raw_disp.as_slice()) {
+                    dup = true
+                    break
+                }
+            }
+            if dup { continue }
         }
         let disp = if is_dir && raw_disp.len() > 1u64 && raw_disp.byte_at(raw_disp.len() - 1u64) == '/' {
             raw_disp.slice(0u64, raw_disp.len() - 1u64)
@@ -266,8 +308,37 @@ pub fn try_run_zle_inline(
             new_rbuf = move next_r
         }
         if !single_apply {
-            let rep = osh.zle.format_comptest_report(desc.as_slice(), items, new_lbuf.as_slice(), new_rbuf.as_slice(), has_files)
-            osh.zle.write_all_fd(1, rep.as_slice())
+            if grp_offs.len() > 1u64 && grp_offs.len() == grp_descs.len() {
+                let gi: u64 = 0u64
+                let prev_nonempty_count: u64 = 0u64
+                while gi < grp_offs.len() {
+                    let s_opt: Option<u64> = try { std.num.parse_u64(grp_offs[gi].to_str_lossy())? }
+                    let g_start = s_opt ?? 0u64
+                    let g_end = if gi + 1u64 < grp_offs.len() {
+                        let e_opt: Option<u64> = try { std.num.parse_u64(grp_offs[gi + 1u64].to_str_lossy())? }
+                        e_opt ?? items.len()
+                    } else { items.len() }
+                    let g_items: Vec<osh.zle.CompMenuItem> = []
+                    let k = g_start
+                    while k < g_end && k < items.len() {
+                        g_items.push(items[k].clone())
+                        k += 1u64
+                    }
+                    let gd = grp_descs[gi]
+                    let is_dup_empty_desc = gi > 0u64 && gd.is_empty() && prev_nonempty_count > 0u64
+                    let is_dup_same_desc = gi > 0u64 && !gd.is_empty() && gd.eq_str(grp_descs[gi - 1u64].to_str_lossy())
+                    if !is_dup_empty_desc && !is_dup_same_desc && (g_items.len() > 0u64 || zch_has_bytes(gd.as_slice(), "<MESSAGE>")) {
+                        let g_hf = gi < grp_files.len() && grp_files[gi].eq_str("1")
+                        let rep = osh.zle.format_comptest_report(gd.as_slice(), g_items, new_lbuf.as_slice(), new_rbuf.as_slice(), g_hf)
+                        osh.zle.write_all_fd(1, rep.as_slice())
+                        if g_items.len() > 0u64 { prev_nonempty_count += 1u64 }
+                    }
+                    gi += 1u64
+                }
+            } else {
+                let rep = osh.zle.format_comptest_report(desc.as_slice(), items, new_lbuf.as_slice(), new_rbuf.as_slice(), has_files)
+                osh.zle.write_all_fd(1, rep.as_slice())
+            }
             if is_apply && items.len() > 1u64 {
                 let ls = lbuf.as_slice()
                 let base_l = osh.core.ByteStr.from_bytes(ls[0u64..ws])
@@ -279,9 +350,17 @@ pub fn try_run_zle_inline(
                 zch_set_var(mut st, "__osh_comp_menu_base_rbuf", new_rbuf.clone())
                 zch_set_var(mut st, "__osh_comp_menu_last_lbuf", new_lbuf.clone())
                 zch_set_var(mut st, "__osh_comp_menu_last_rbuf", new_rbuf.clone())
+                if !has_files && !invoked_fn.eq_str("_main_complete") {
+                    zch_set_var(mut st, "__osh_comp_menu_comp_fn", move invoked_fn)
+                    zch_set_var(mut st, "__osh_comp_menu_orig_lbuf", lbuf.clone())
+                    zch_set_var(mut st, "__osh_comp_menu_orig_rbuf", rbuf.clone())
+                }
                 let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("__osh_comp_menu_items"), mitems, false, false)? } catch { _ => () }
             }
         }
+    } else if !desc.is_empty() && zch_has_bytes(desc.as_slice(), "<MESSAGE>") {
+        let rep = osh.zle.format_comptest_report(desc.as_slice(), [], new_lbuf.as_slice(), new_rbuf.as_slice(), false)
+        osh.zle.write_all_fd(1, rep.as_slice())
     }
     st.core.last_status = 0u8
     .Some(.Done(0u8))
