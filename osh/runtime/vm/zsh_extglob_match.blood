@@ -193,7 +193,7 @@ priv fn zm_match_atoms(mut m: ZMatcher, seq_id: u64, ai: u64, ti: u64, stop_ti: 
         }
         return false
     }
-    let key_opt: Option<u64> = if stop_ti == m.text.len() { zm_key(seq_id, ai, ti, m.errs_left) } else { .None }
+    let key_opt: Option<u64> = if m.steps >= 16u64 && stop_ti == m.text.len() { zm_key(seq_id, ai, ti, m.errs_left) } else { .None }
     if key_opt is .Some(k) && m.fail_memo.contains(k) { return false }
     let atom = atoms[ai]
     let ok = false
@@ -294,25 +294,35 @@ priv fn zm_match_atoms(mut m: ZMatcher, seq_id: u64, ai: u64, ti: u64, stop_ti: 
                         .Range(lo, hi) => (lo, hi),
                         _ => (0u64, -1i64),
                     }
-                    let ends: Vec<u64> = [ti]
                     let hi_pos = ti
+                    let used_vec = false
+                    let ends: Vec<u64> = []
                     while hi_pos < stop_ti {
                         let step = zm_single_step(m, atom.kind, atom.case_mode, hi_pos, stop_ti)
                         if step == 0u64 { break }
-                        hi_pos += step
-                        ends.push(hi_pos)
+                        if !used_vec && step == 1u64 {
+                            hi_pos += 1u64
+                        } else {
+                            if !used_vec {
+                                used_vec = true
+                                for p in ti..=hi_pos { ends.push(p) }
+                            }
+                            hi_pos += step
+                            ends.push(hi_pos)
+                        }
                     }
-                    let count = ends.len() - 1u64
+                    let count = if used_vec { ends.len() - 1u64 } else { hi_pos - ti }
                     if max_r >= 0i64 && count > max_r.to_u64() { count = max_r.to_u64() }
                     while count >= min_r {
+                        let cur_end = if used_vec { ends[count] } else { ti + count }
                         m.errs_left = saved_errs
-                        if zm_match_atoms(mut m, seq_id, ai + 1u64, ends[count], stop_ti) {
+                        if zm_match_atoms(mut m, seq_id, ai + 1u64, cur_end, stop_ti) {
                             ok = true
                             break
                         }
-                        if saved_errs > 0u64 && ends[count] < stop_ti && (max_r < 0i64 || count < max_r.to_u64()) {
+                        if saved_errs > 0u64 && cur_end < stop_ti && (max_r < 0i64 || count < max_r.to_u64()) {
                             m.errs_left = saved_errs - 1u64
-                            if zm_match_atoms(mut m, seq_id, ai, ends[count] + 1u64, stop_ti) {
+                            if zm_match_atoms(mut m, seq_id, ai, cur_end + 1u64, stop_ti) {
                                 ok = true
                                 break
                             }
@@ -343,19 +353,7 @@ pub fn zsh_glob_match_ext_full(
     zsh_glob_match_ext_full_env(pat, q, text, extglob, std.bytes.of_str(" \t\n\x00").view_of(), std.bytes.of_str("*?_-.[]~=/&;!#$%^(){}<>").view_of())
 }
 
-/// Evaluates a Zsh glob with dynamic `IFS` and `WORDCHARS` for `[[:IFS:]]`/`[[:IFSSPACE:]]`/`[[:WORD:]]` (`D02glob #21`).
-pub fn zsh_glob_match_ext_full_env(
-    pat: [u8],
-    q: [bool],
-    text: [u8],
-    extglob: bool,
-    ifs: [u8],
-    wordchars: [u8],
-) -> (bool, bool, bool, Vec<(osh.core.ByteStr, u64, u64)>) {
-    if !(extglob || has_zsh_numglob(pat, q)) || !has_zsh_extglob_syntax(pat, q) {
-        if zsh_glob_match_top_pipes(pat, q, text) is .Some(pm_res) { return (pm_res, false, false, []) }
-        return (zsh_glob_match_ext(pat, q, text), false, false, [])
-    }
+priv fn zm_make_matcher(pat: [u8], q: [bool], ifs: [u8], wordchars: [u8]) -> (ZMatcher, u64) {
     let prog = ZPatProg {
         classes: [],
         groups: [],
@@ -369,12 +367,16 @@ pub fn zsh_glob_match_ext_full_env(
         approx_max: 0u64,
     }
     let root_id = z_compile_seq(mut prog, pat, q, 0u64, pat.len)
-    let tvec: Vec<u8> = []
-    for i in 0..text.len { tvec.push(text[i]) }
+    let need_dyn = false
+    for cls in prog.classes {
+        if cls.has_dyn { need_dyn = true; break }
+    }
     let ifsv: Vec<u8> = []
-    for i in 0..ifs.len { ifsv.push(ifs[i]) }
     let wcv: Vec<u8> = []
-    for i in 0..wordchars.len { wcv.push(wordchars[i]) }
+    if need_dyn {
+        for i in 0..ifs.len { ifsv.push(ifs[i]) }
+        for i in 0..wordchars.len { wcv.push(wordchars[i]) }
+    }
     let cap_set: Vec<bool> = []
     let cap_start: Vec<u64> = []
     let cap_end: Vec<u64> = []
@@ -383,9 +385,9 @@ pub fn zsh_glob_match_ext_full_env(
         cap_start.push(0u64)
         cap_end.push(0u64)
     }
-    let m = ZMatcher {
+    (ZMatcher {
         prog: move prog,
-        text: move tvec,
+        text: [],
         ifs: move ifsv,
         wordchars: move wcv,
         cap_set: move cap_set,
@@ -395,7 +397,24 @@ pub fn zsh_glob_match_ext_full_env(
         errs_left: 0u64,
         steps: 0u64,
         max_steps: 200000u64,
+    }, root_id)
+}
+
+priv fn zm_run_matcher(
+    mut m: ZMatcher,
+    root_id: u64,
+    text: [u8],
+) -> (bool, bool, bool, Vec<(osh.core.ByteStr, u64, u64)>) {
+    m.text.clear()
+    for i in 0..text.len { m.text.push(text[i]) }
+    for k in 0..m.cap_set.len() {
+        m.cap_set[k] = false
+        m.cap_start[k] = 0u64
+        m.cap_end[k] = 0u64
     }
+    if m.fail_memo.len() > 0u64 { m.fail_memo = Set.new() }
+    m.errs_left = 0u64
+    m.steps = 0u64
     let matched = zm_match_seq_full(mut m, root_id, 0u64, text.len)
     if !matched {
         return (false, m.prog.has_backrefs, m.prog.has_full_match, [])
@@ -414,6 +433,23 @@ pub fn zsh_glob_match_ext_full_env(
         }
     }
     (true, true, m.prog.has_full_match, move caps)
+}
+
+/// Evaluates a Zsh glob with dynamic `IFS` and `WORDCHARS` for `[[:IFS:]]`/`[[:IFSSPACE:]]`/`[[:WORD:]]` (`D02glob #21`).
+pub fn zsh_glob_match_ext_full_env(
+    pat: [u8],
+    q: [bool],
+    text: [u8],
+    extglob: bool,
+    ifs: [u8],
+    wordchars: [u8],
+) -> (bool, bool, bool, Vec<(osh.core.ByteStr, u64, u64)>) {
+    if !(extglob || has_zsh_numglob(pat, q)) || !has_zsh_extglob_syntax(pat, q) {
+        if zsh_glob_match_top_pipes(pat, q, text) is .Some(pm_res) { return (pm_res, false, false, []) }
+        return (zsh_glob_match_ext(pat, q, text), false, false, [])
+    }
+    let (m, root_id) = zm_make_matcher(pat, q, ifs, wordchars)
+    zm_run_matcher(mut m, root_id, text)
 }
 
 /// Backward-compatible wrapper returning `(matched, has_backrefs, captures)`.
@@ -540,6 +576,44 @@ pub fn trim_zsh_extglob_st(
 ) -> osh.core.ByteStr {
     let vs = val.as_slice()
     let n = vs.len
+    let use_compiled = has_zsh_extglob_syntax(pb, pq)
+    if use_compiled {
+        let (m, root_id) = zm_make_matcher(pb, pq, " \t\n\x00", "*?_-.[]~=/&;!#$%^(){}<>")
+        if is_pfx {
+            if longest {
+                let i = n
+                loop {
+                    let (ok, hb, hf, caps) = zm_run_matcher(mut m, root_id, vs[0..i])
+                    if ok { zge_record_match_state(mut st, vs, 0u64, i, hb, hf, caps); return val.slice(i, n) }
+                    if i == 0u64 { break }
+                    i -= 1u64
+                }
+            } else {
+                let i: u64 = 0u64
+                while i <= n {
+                    let (ok, hb, hf, caps) = zm_run_matcher(mut m, root_id, vs[0..i])
+                    if ok { zge_record_match_state(mut st, vs, 0u64, i, hb, hf, caps); return val.slice(i, n) }
+                    i += 1u64
+                }
+            }
+        } else if longest {
+            let i: u64 = 0u64
+            while i <= n {
+                let (ok, hb, hf, caps) = zm_run_matcher(mut m, root_id, vs[i..n])
+                if ok { zge_record_match_state(mut st, vs, i, n, hb, hf, caps); return val.slice(0u64, i) }
+                i += 1u64
+            }
+        } else {
+            let i = n
+            loop {
+                let (ok, hb, hf, caps) = zm_run_matcher(mut m, root_id, vs[i..n])
+                if ok { zge_record_match_state(mut st, vs, i, n, hb, hf, caps); return val.slice(0u64, i) }
+                if i == 0u64 { break }
+                i -= 1u64
+            }
+        }
+        return val.clone()
+    }
     if is_pfx {
         if longest {
             let i = n
