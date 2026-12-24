@@ -1,0 +1,337 @@
+namespace osh.zle
+
+/// Processes a single decoded key event purely against editor state (testable without a TTY).
+pub fn ZleEditor.handle_key(mut e: ZleEditor, key: Key, term_cols: u64) -> Option<EditOutcome> {
+    let cols = if term_cols == 0u64 { e.config.default_cols } else { term_cols }
+    if key == .PasteStart {
+        if e.menu.is_active() { e.menu.clear() }
+        return .None
+    }
+    if key == .PasteEnd {
+        if e.menu.is_active() { e.menu.clear() }
+        if e.search.active { e.search.accept() }
+        e.kill_ring.reset_yank()
+        let payload = e.decoder.take_paste()
+        e.apply_bracketed_paste(payload.as_slice())
+        return .None
+    }
+    if e.runtime.quoted_insert && e.buf.mode != .ViNormal {
+        e.runtime.quoted_insert = false
+        match key {
+            .Tab => e.buf.insert_bytes(osh.core.ByteStr.from_str("\t").as_slice()),
+            .Enter => e.buf.insert_bytes(osh.core.ByteStr.from_str("\n").as_slice()),
+            .Char(cp) => e.buf.insert_codepoint(cp),
+            .Ctrl(ch) => {
+                let bs = osh.core.ByteStr.empty()
+                bs.push_byte(if ch == ' ' { 0u8 } else { ch - 96u8 })
+                e.buf.insert_bytes(bs.as_slice())
+            },
+            _ => (),
+        }
+        return .None
+    }
+    if e.search.active {
+        return handle_search_mode_key(key, mut e.buf, mut e.history, mut e.search)
+    }
+    if e.vi_search.active {
+        return handle_vi_search_key(mut e.vi_search, key, mut e.buf, e.history)
+    }
+    if e.menu_search.active {
+        return handle_menu_search_key(mut e.menu_search, key, mut e.buf, mut e.menu, cols)
+    }
+    if !e.menu.is_active() && e.buf.mode == .Emacs {
+        if key is .Alt(cp) {
+            if cp >= '0' && cp <= '9' {
+                e.prefix_arg.push_digit(cp - 0x30u32)
+                e.hooks.record_widget_call(
+                    osh.core.ByteStr.from_str("digit-argument").as_slice(),
+                    key_to_bytes(key).as_slice(),
+                )
+                return .None
+            }
+            if cp == '-' {
+                e.prefix_arg.toggle_neg()
+                e.hooks.record_widget_call(
+                    osh.core.ByteStr.from_str("neg-argument").as_slice(),
+                    key_to_bytes(key).as_slice(),
+                )
+                return .None
+            }
+        }
+        if e.prefix_arg.is_active() {
+            if key == .Ctrl('g') || key == .Esc {
+                e.prefix_arg.reset()
+                return .None
+            }
+            let count = e.prefix_arg.take_count()
+            let (eff_key, repeat_n) = resolve_prefixed_key(key, count)
+            if repeat_n == 0u64 {
+                return .None
+            }
+            let saved_auto = e.undo_ring.auto_undo
+            if saved_auto && e.undo_ring.len() == 0u64 {
+                e.undo_ring.record(e.buf)
+            }
+            e.undo_ring.auto_undo = false
+            let out_rep: Option<EditOutcome> = .None
+            let ri = 0u64
+            while ri < repeat_n && out_rep is .None {
+                out_rep = e.handle_key(eff_key, cols)
+                ri += 1u64
+            }
+            e.undo_ring.auto_undo = saved_auto
+            if saved_auto {
+                e.undo_ring.record(e.buf)
+            }
+            return out_rep
+        }
+    }
+    if e.menu.is_active() {
+        match key {
+            .Tab => { let _ = e.menu.cycle(mut e.buf, 1i64); return .None },
+            .BackTab => { let _ = e.menu.cycle(mut e.buf, -1i64); return .None },
+            .Right => { let _ = e.menu.cycle(mut e.buf, 1i64); return .None },
+            .Left => { let _ = e.menu.cycle(mut e.buf, -1i64); return .None },
+            .Down => { let _ = e.menu.move_vertical(mut e.buf, 1i64, cols); return .None },
+            .Up => { let _ = e.menu.move_vertical(mut e.buf, -1i64, cols); return .None },
+            .Esc => { e.menu.cancel(mut e.buf); return .None },
+            .Ctrl('g') => { e.menu.cancel(mut e.buf); return .None },
+            .Enter => {
+                if e.menu.is_selecting() {
+                    e.menu.accept()
+                    return .None
+                }
+                e.menu.clear()
+            },
+            .Ctrl('c') => {
+                e.menu.cancel(mut e.buf)
+                return .Some(e.send_break())
+            },
+            _ => e.menu.clear(),
+        }
+    }
+    // Pending vi operator/find/text-object consumes the next key before vicmd keymap bindings
+    // so `d0`, `d$`, and `dfx` reach `handle_vi_op_key` intact.
+    if e.buf.mode == .ViNormal && e.vi_op.is_pending() {
+        if key == .Ctrl('c') {
+            e.vi_op.reset()
+            e.prefix_arg.reset()
+            return .Some(e.send_break())
+        }
+        if e.vi_op.pending is .Operator(op) && key is .Char(cp) && ((cp >= '1' && cp <= '9') || (cp == '0' && e.prefix_arg.is_active())) {
+            e.runtime.vi_op_pending = match op { .Delete => 'd', .Change => 'c', .Yank => 'y' }
+            e.runtime.vi_op_count = 1u64
+            e.vi_op.pending = .None
+            e.prefix_arg.push_digit(cp - 0x30u32)
+            return .None
+        }
+        return handle_vi_normal_key(mut e, key)
+    }
+    if !e.menu.is_active() && e.buf.mode == .ViNormal && e.region_active == 0 && e.pending_chord.is_empty() {
+        let (consumed, out_pre) = handle_vi_normal_prefix(mut e, key)
+        if consumed { return out_pre }
+    }
+    // Active vi visual mode intercepts operator keys (`d`/`x`/`c`/`s`/`y`) and cancel (`Esc`/`Ctrl-G`).
+    if e.buf.mode == .ViNormal && e.region_active != 0 {
+        if key == .Esc || key == .Ctrl('g') {
+            e.region_active = 0
+            return .None
+        }
+        if key == .Char('d') || key == .Char('x') {
+            let _ = vi_visual_apply_op(mut e, .Delete)
+            return .None
+        }
+        if key == .Char('c') || key == .Char('s') {
+            let _ = vi_visual_apply_op(mut e, .Change)
+            return .None
+        }
+        if key == .Char('y') {
+            let _ = vi_visual_apply_op(mut e, .Yank)
+            return .None
+        }
+    }
+    // In vi insert mode, standalone Esc enters vicmd and ESC+<printable/ctrl> exits
+    // to vicmd and immediately executes the command key (e.g. `goox\x1bcld`, `123\C-_\e\C-k`).
+    if e.buf.mode == .ViInsert && e.pending_chord.is_empty() {
+        if key == .Esc {
+            e.runtime.overwrite_mode = false
+            e.undo_ring.split_undo()
+            e.buf.vi_enter_normal()
+            return .None
+        }
+        if key is .Alt(cp) {
+            if vi_insert_alt_key(cp) is .Some(cmd_key) {
+                e.runtime.overwrite_mode = false
+                e.undo_ring.split_undo()
+                e.buf.vi_enter_normal()
+                return e.handle_key(cmd_key, cols)
+            }
+        }
+    }
+    // Dispatch bound Emacs/Vi/custom keymap widgets before hardcoded fallbacks.
+    match e.handle_key_effect(key, cols) {
+        .Submit(line) => return .Some(.Submit(line)),
+        .Redisplay => return .None,
+        .ClearScreen => return .None,
+        .RequestComplete => return .None,
+        .None => (),
+    }
+    // Any non-yank/yank-pop key disarms `Alt-Y` rotation.
+    if key != .Ctrl('y') && key != .Alt('y') {
+        e.kill_ring.reset_yank()
+    }
+    // Any non-prefix-search key ends the active prefix-search session.
+    if key != .Alt('p') && key != .Alt('n') && key != .Up && key != .Down {
+        e.prefix_search.reset()
+    }
+    // Record initial snapshot for auto-undo before mutating buffer.
+    if e.undo_ring.auto_undo && e.undo_ring.len() == 0u64 {
+        match key {
+            .Char(_) | .Backspace | .Delete | .Ctrl('k') | .Ctrl('u') | .Ctrl('w') | .Ctrl('y') | .Ctrl('t') => {
+                e.undo_ring.record(e.buf)
+            },
+            _ => (),
+        }
+    }
+    let is_mut = match key {
+        .Char(_) | .Backspace | .Delete | .Ctrl('k') | .Ctrl('u') | .Ctrl('w') | .Ctrl('y') | .Ctrl('t') => true,
+        _ => false,
+    }
+    if e.buf.mode == .ViNormal {
+        return handle_vi_normal_key(mut e, key)
+    }
+    let out: Option<EditOutcome> = match key {
+        .Enter => {
+            e.history.reset_nav()
+            .Some(.Submit(e.buf.text_str()))
+        },
+        .Esc => {
+            if e.buf.mode == .ViInsert {
+                e.buf.vi_enter_normal()
+            }
+            .None
+        },
+        .Char(cp) => {
+            if e.buf.mode == .ViInsert {
+                if e.undo_ring.change_no() <= 1u64 && e.vi_op.change_state.last == .None {
+                    e.runtime.vi_insert_typed = osh.core.ByteStr.empty()
+                    e.runtime.vi_had_prefill = !e.buf.is_empty()
+                    e.runtime.vi_insert_overstrike = e.runtime.overwrite_mode
+                }
+                let tmp_b: Vec<u8> = []
+                encode_utf8_into(cp, mut tmp_b)
+                for tb in tmp_b {
+                    e.runtime.vi_insert_typed.push_byte(tb)
+                }
+            }
+            if e.runtime.overwrite_mode && e.buf.cursor < e.buf.bytes.len() && e.buf.bytes[e.buf.cursor] != '\n' {
+                let _ = e.buf.delete_char()
+            }
+            e.buf.insert_codepoint(cp)
+            .None
+        },
+        .Backspace => { let _ = e.buf.backspace(); .None },
+        .Delete => { let _ = e.buf.delete_char(); .None },
+        .Left => { e.buf.move_left(); .None },
+        .Right => {
+            let ghost = active_ghost_text(e)
+            if e.buf.cursor == e.buf.bytes.len() && !ghost.is_empty() {
+                e.buf.insert_bytes(ghost.as_slice())
+                e.ghost_text = osh.core.ByteStr.empty()
+                e.hooks.clear_postdisplay()
+            } else {
+                e.buf.move_right()
+            }
+            .None
+        },
+        .Home => { e.buf.move_home(); .None },
+        .End => { e.buf.move_end(); .None },
+        .Up => {
+            let _ = up_line_or_history(mut e.buf, mut e.history)
+            .None
+        },
+        .Down => {
+            let _ = down_line_or_history(mut e.buf, mut e.history)
+            .None
+        },
+        .Ctrl('a') => { e.buf.move_visual_line_start(); .None },
+        .Ctrl('e') => { e.buf.move_visual_line_end(); .None },
+        .Ctrl('b') => { e.buf.move_left(); .None },
+        .Ctrl('f') => { e.buf.move_right(); .None },
+        .Ctrl('k') => { let _ = e.buf.kill_to_end(); .None },
+        .Ctrl('u') => { let _ = e.buf.kill_to_start(); .None },
+        .Ctrl('w') => {
+            if e.buf.delete_word_back() {
+                let kl = e.buf.kill_ring.len()
+                if kl > 0u64 {
+                    e.registers.record_delete(e.buf.kill_ring[kl - 1u64].as_slice())
+                    e.runtime.vi_last_was_dd_linewise = false
+                    e.runtime.vi_last_put_reg = 0u8
+                }
+            }
+            .None
+        },
+        .Ctrl('y') => { let _ = e.yank(); .None },
+        .Ctrl('t') => { let _ = e.buf.transpose_chars(); .None },
+        .Ctrl('v') => { e.runtime.quoted_insert = true; .None },
+        .Ctrl('r') => { e.search.start_dir(e.buf, .Backward); .None },
+        .Ctrl('s') => { e.search.start_dir(e.buf, .Forward); .None },
+        .Ctrl('l') => .None, // Inline redisplay without clearing screen.
+        .Ctrl('_') => { let _ = e.undo_ring.undo(mut e.buf); .None },
+        .Ctrl('p') => {
+            if e.history.prev(e.buf.text_str()) is .Some(prev) {
+                e.buf.set_text_and_cursor(prev.as_slice(), prev.len())
+            }
+            .None
+        },
+        .Ctrl('n') => {
+            if e.history.next() is .Some(nxt) {
+                e.buf.set_text_and_cursor(nxt.as_slice(), nxt.len())
+            }
+            .None
+        },
+        .Ctrl('d') => {
+            if e.buf.is_empty() { .Some(.Eof) }
+            else { let _ = e.buf.delete_char(); .None }
+        },
+        .Ctrl('c') => {
+            .Some(e.send_break())
+        },
+        .Ctrl('g') => {
+            if e.region_active != 0 {
+                e.region_active = 0
+                .None
+            } else {
+                .Some(e.send_break())
+            }
+        },
+        .Ctrl(' ') => {
+            e.set_mark_command()
+            .None
+        },
+        .Alt('b') => { e.buf.move_word_left(); .None },
+        .Alt('f') => { e.buf.move_word_right(); .None },
+        .Alt('d') => { let _ = e.buf.delete_word_forward(); .None },
+        .Alt('u') => { let _ = e.buf.upcase_word(); .None },
+        .Alt('l') => { let _ = e.buf.downcase_word(); .None },
+        .Alt('c') => { let _ = e.buf.capitalize_word(); .None },
+        .Alt('w') => { let _ = e.copy_region_as_kill(); .None },
+        .Alt('p') => { let _ = history_prefix_search_backward(mut e.prefix_search, mut e.buf, e.history); .None },
+        .Alt('n') => { let _ = history_prefix_search_forward(mut e.prefix_search, mut e.buf, e.history); .None },
+        .Alt('y') => { let _ = e.yank_pop(); .None },
+        .Alt('\r') => { self_insert_unmeta_newline(mut e.buf); .None },
+        .Alt('\n') => { self_insert_unmeta_newline(mut e.buf); .None },
+        _ => .None,
+    }
+    if e.undo_ring.auto_undo && is_mut {
+        if e.buf.mode == .ViInsert && key is .Char(_) {
+            e.undo_ring.record_session_char(e.buf)
+        } else {
+            e.undo_ring.record(e.buf)
+            if e.buf.mode == .ViInsert {
+                e.undo_ring.split_undo()
+            }
+        }
+    }
+    out
+}

@@ -7,6 +7,7 @@ pub struct UndoSnapshot {
     pub text: osh.core.ByteStr
     pub cursor: u64
     pub change_id: u64
+    pub session: u64 = 0u64
 }
 
 priv fn clone_undo_snap(s: UndoSnapshot) -> UndoSnapshot {
@@ -14,6 +15,7 @@ priv fn clone_undo_snap(s: UndoSnapshot) -> UndoSnapshot {
         text: s.text.clone(),
         cursor: s.cursor,
         change_id: s.change_id,
+        session: s.session,
     }
 }
 
@@ -45,6 +47,8 @@ pub struct UndoRing {
     pub split_pending: bool
     last_kind: UndoEditKind
     limit_no: Option<u64>
+    next_session_id: u64 = 1u64
+    active_typing_session: u64 = 0u64
 }
 
 pub fn UndoRing.new() -> UndoRing {
@@ -62,6 +66,8 @@ pub fn UndoRing.new() -> UndoRing {
         split_pending: false,
         last_kind: .Discrete,
         limit_no: .None,
+        next_session_id: 1u64,
+        active_typing_session: 0u64,
     }
 }
 
@@ -78,6 +84,8 @@ pub fn UndoRing.reset(mut r: UndoRing) {
     r.split_pending = false
     r.last_kind = .Discrete
     r.limit_no = .None
+    r.next_session_id = 1u64
+    r.active_typing_session = 0u64
 }
 
 /// Returns the active snapshot's monotonic change number (`$UNDO_CHANGE_NO`, or `0` if empty).
@@ -101,6 +109,7 @@ pub fn UndoRing.limit(r: UndoRing) -> Option<u64> {
 pub fn UndoRing.split_undo(mut r: UndoRing) {
     r.split_pending = true
     r.last_kind = .Discrete
+    r.active_typing_session = 0u64
 }
 
 /// Opens an undo transaction capturing the current buffer state so subsequent edits
@@ -168,16 +177,36 @@ pub fn UndoRing.record_typed(mut r: UndoRing, buf: LineBuffer, kind: UndoEditKin
     {
         let id = r.next_change_id
         r.next_change_id += 1u64
+        let sess = r.snapshots[r.cursor_idx].session
         r.snapshots[r.cursor_idx] = UndoSnapshot {
             text: buf.text_str(),
             cursor: buf.cursor,
             change_id: id,
+            session: sess,
         }
         return
     }
     r.record(buf)
     r.split_pending = false
     r.last_kind = kind
+}
+
+/// Records one typed character as its own snapshot (for single-char `undo` in `ViInsert`)
+/// while tagging consecutive characters with the same `session` id so `vi-undo-change`
+/// reverts the entire insert session in one step.
+pub fn UndoRing.record_session_char(mut r: UndoRing, buf: LineBuffer) {
+    if r.in_tx {
+        r.tx_dirty = true
+        return
+    }
+    if r.split_pending || r.active_typing_session == 0u64 || r.last_kind != .Typing {
+        r.active_typing_session = r.next_session_id
+        r.next_session_id += 1u64
+    }
+    let sess = r.active_typing_session
+    r.push_snapshot(buf, sess)
+    r.split_pending = false
+    r.last_kind = .Typing
 }
 
 pub fn UndoRing.len(r: UndoRing) -> u64 {
@@ -192,9 +221,16 @@ pub fn UndoRing.can_redo(r: UndoRing) -> bool {
     r.has_cursor && r.cursor_idx + 1u64 < r.snapshots.len()
 }
 
-/// Records the current `buf` state as a snapshot, deduplicating identical consecutive entries
-/// and truncating any redo tail past `cursor_idx`.
+/// Records the current `buf` state as a discrete snapshot with a fresh session id,
+/// deduplicating identical consecutive entries and truncating any redo tail past `cursor_idx`.
 pub fn UndoRing.record(mut r: UndoRing, buf: LineBuffer) {
+    let sess = r.next_session_id
+    r.next_session_id += 1u64
+    r.active_typing_session = 0u64
+    r.push_snapshot(buf, sess)
+}
+
+priv fn UndoRing.push_snapshot(mut r: UndoRing, buf: LineBuffer, session: u64) {
     let text = buf.text_str()
     let cur = buf.cursor
     if r.has_cursor && r.cursor_idx < r.snapshots.len() {
@@ -216,7 +252,7 @@ pub fn UndoRing.record(mut r: UndoRing, buf: LineBuffer) {
     }
     let id = r.next_change_id
     r.next_change_id += 1u64
-    r.snapshots.push(UndoSnapshot { text, cursor: cur, change_id: id })
+    r.snapshots.push(UndoSnapshot { text, cursor: cur, change_id: id, session })
     if r.snapshots.len() > MAX_UNDO_RING {
         let dropped: Vec<UndoSnapshot> = []
         let j = 1u64
@@ -259,10 +295,41 @@ pub fn UndoRing.undo(mut r: UndoRing, mut buf: LineBuffer) -> bool {
     true
 }
 
-/// Zsh `vi-undo-change` action: reverts the most recent change respecting `limit_no`.
+/// Zsh `vi-undo-change` action: reverts the entire contiguous insert/change session
+/// sharing the active snapshot's `session` id (respecting `limit_no`).
 pub fn UndoRing.vi_undo_change(mut r: UndoRing, mut buf: LineBuffer) -> bool {
     r.split_undo()
-    r.undo(mut buf)
+    if !r.has_cursor || r.snapshots.len() == 0u64 {
+        return false
+    }
+    let live_text = buf.text_str()
+    let active = r.snapshots[r.cursor_idx]
+    if active.text != live_text {
+        r.record(buf)
+    }
+    if r.cursor_idx == 0u64 {
+        return false
+    }
+    let tip_session = r.snapshots[r.cursor_idx].session
+    let target_idx = r.cursor_idx - 1u64
+    while tip_session != 0u64 && target_idx > 0u64 && r.snapshots[target_idx].session == tip_session {
+        if r.limit_no is .Some(min_id) {
+            if r.snapshots[target_idx - 1u64].change_id < min_id {
+                break
+            }
+        }
+        target_idx -= 1u64
+    }
+    if r.limit_no is .Some(min_id) {
+        if r.snapshots[target_idx].change_id < min_id {
+            return false
+        }
+    }
+    r.cursor_idx = target_idx
+    let target = r.snapshots[target_idx]
+    buf.set_text_and_cursor(target.text.as_slice(), target.cursor)
+    r.last_kind = .Discrete
+    true
 }
 
 /// Steps forward one snapshot in `r` and restores `buf`.
