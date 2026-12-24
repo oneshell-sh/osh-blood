@@ -88,6 +88,16 @@ static void osh_signal_handler(int sig) {
     }
 }
 
+static int osh_has_non_chld_pending(void) {
+    uint64_t mask = atomic_load_explicit(&g_pending_signals, memory_order_acquire);
+#ifdef SIGCHLD
+    if (SIGCHLD >= 1 && SIGCHLD <= 63) {
+        mask &= ~((uint64_t)1 << (SIGCHLD - 1));
+    }
+#endif
+    return mask != 0;
+}
+
 static char *dup_cstr(const uint8_t *buf, uint64_t len) {
     for (uint64_t i = 0; i < len; ++i) {
         if (buf[i] == 0) return NULL;
@@ -456,7 +466,7 @@ int32_t osh_sys_waitpid(int32_t pid, int32_t nohang, int32_t *out_pid, int32_t *
     pid_t rc;
     do {
         rc = waitpid((pid_t)pid, &status, opts);
-    } while (rc < 0 && errno == EINTR && atomic_load_explicit(&g_pending_signals, memory_order_acquire) == 0);
+    } while (rc < 0 && errno == EINTR && !osh_has_non_chld_pending());
     if (rc < 0) return errno;
     *out_pid = (int32_t)rc;
     if (rc == 0) {
@@ -506,7 +516,7 @@ int32_t osh_sys_waitpid_ex(
     pid_t rc;
     do {
         rc = waitpid((pid_t)pid, &status, opts);
-    } while (rc < 0 && errno == EINTR && atomic_load_explicit(&g_pending_signals, memory_order_acquire) == 0);
+    } while (rc < 0 && errno == EINTR && !osh_has_non_chld_pending());
     if (rc < 0) return errno;
     *out_pid = (int32_t)rc;
     if (rc == 0) {
