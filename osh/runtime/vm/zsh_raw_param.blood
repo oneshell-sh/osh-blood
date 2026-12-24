@@ -70,14 +70,64 @@ pub fn eval_zsh_raw_param(
         if try_eval_zsh_prompt_flag_list_raw(raw_body, st) is .Some(pvs) { return .Some(move pvs) }
         if try_eval_zsh_submatch(raw_body, mut st) is .Some(sm) { return .Some(move sm) }
     }
+    // Expand nested `${...}` inside `(...)` flag headers (e.g. `(mr:${(P)...}:: :)`, `D04parameter:2392`).
+    let exp_hdr_buf = osh.core.ByteStr.empty()
+    let raw_eff: [u8] = raw_body
+    if raw_body[0] == '(' && osh.parse.bytes_contains(raw_body, "$${") {
+        let fd: u64 = 1u64
+        let fi: u64 = 1u64
+        let has_nested_in_hdr = false
+        while fi < raw_body.len && fd > 0u64 {
+            if raw_body[fi] == '(' { fd += 1u64 }
+            else if raw_body[fi] == ')' { fd -= 1u64 }
+            else if raw_body[fi] == '$' && fi + 1u64 < raw_body.len && raw_body[fi + 1u64] == '{' {
+                has_nested_in_hdr = true
+                let bd: u64 = 1u64
+                let bj = fi + 2u64
+                while bj < raw_body.len && bd > 0u64 {
+                    if raw_body[bj] == '{' { bd += 1u64 } else if raw_body[bj] == '}' { bd -= 1u64 }
+                    bj += 1u64
+                }
+                fi = bj
+                continue
+            }
+            fi += 1u64
+        }
+        if has_nested_in_hdr && fd == 0u64 {
+            exp_hdr_buf.push_byte('(')
+            let hi: u64 = 1u64
+            let h_end = fi - 1u64
+            while hi < h_end {
+                if raw_body[hi] == '$' && hi + 1u64 < h_end && raw_body[hi + 1u64] == '{' {
+                    let bd: u64 = 1u64
+                    let bj = hi + 2u64
+                    while bj < h_end && bd > 0u64 {
+                        if raw_body[bj] == '{' { bd += 1u64 } else if raw_body[bj] == '}' { bd -= 1u64 }
+                        bj += 1u64
+                    }
+                    if bd == 0u64 {
+                        if eval_zsh_raw_param(raw_body[hi + 2u64..bj - 1u64], mut st) is .Some(hvs) {
+                            for hv in hvs { exp_hdr_buf.push_other(hv) }
+                        }
+                        hi = bj
+                        continue
+                    }
+                }
+                exp_hdr_buf.push_byte(raw_body[hi])
+                hi += 1u64
+            }
+            exp_hdr_buf.push_slice(raw_body[h_end..raw_body.len])
+            raw_eff = exp_hdr_buf.as_slice()
+        }
+    }
     let flags = ZshParamFlags {}
     let idx: u64 = 0u64
-    if raw_body[0] == '(' {
-        let (pf, used) = parse_zsh_param_flags(raw_body)?
+    if raw_eff[0] == '(' {
+        let (pf, used) = parse_zsh_param_flags(raw_eff)?
         flags = pf
         idx = used
     }
-    let rest = raw_body[idx..raw_body.len]
+    let rest = raw_eff[idx..raw_eff.len]
     if rest.len > 0u64 && rest[0] == '#' && flags.count_words {
         let nm = rest[1..rest.len]
         let inner_vals: Vec<osh.core.ByteStr> = if osh.core.is_valid_name(nm) {
@@ -120,6 +170,16 @@ pub fn eval_zsh_raw_param(
         let dv = if flags.quote && flags.quote_level == 6u8 { zsh_unescape_qplus_def(rest[2..rest.len]) } else { zsh_strip_outer_quotes(rest[2..rest.len]) }
         if dv.contains_byte('`') { return .None }
         if dv.contains_byte('$') { dv = zsh_expand_vars_simple(dv.as_slice(), st) }
+        if flags.quote && st.core.options.braceexpand && !st.session.zsh.get_opt("ignorebraces") && dv.contains_byte('{') {
+            if expand_brace_masked_field(dv.as_slice(), [], true, st.session.zsh.get_opt("braceccl")) is .Some(b_items) {
+                let q_list: Vec<osh.core.ByteStr> = []
+                for bi in b_items {
+                    let f_res = apply_zsh_param_flags_to_list([bi.bytes.clone()], flags, st)
+                    for fr in f_res { q_list.push(fr.clone()) }
+                }
+                return .Some(move q_list)
+            }
+        }
         return .Some(apply_zsh_param_flags_to_list([move dv], flags, st))
     }
     if rest.len >= 1u64 && rest[0] == '-' {
@@ -143,38 +203,52 @@ pub fn eval_zsh_raw_param(
     if eval_zsh_flag_subst_star(flags, rest, st) is .Some(ssv) {
         return .Some(move ssv)
     }
-    // `${(S)a//#%((#b)(*))/rep}` full-string anchored backref substitution (`D04parameter:2360`).
+    // `${(S)a//#%((#b)(*))/rep}` and `${arr[@]//(#b).../rep}` backref substitution (`D04parameter:2360,2392`).
     if st.session.zsh.get_opt("extendedglob") {
         let s1: Option<u64> = .None
         for qi in 0..rest.len { if rest[qi] == '/' { s1 = .Some(qi); break } }
-        if s1 is .Some(sl1) && sl1 > 0u64 && sl1 + 1u64 < rest.len && osh.core.is_valid_name(rest[0..sl1]) {
-            let rep_all = rest[sl1 + 1u64] == '/'
-            let ps = if rep_all { sl1 + 2u64 } else { sl1 + 1u64 }
-            let s2: Option<u64> = .None
-            for qj in ps..rest.len { if rest[qj] == '/' { s2 = .Some(qj); break } }
-            if s2 is .Some(sl2) {
-                let pb = rest[ps..sl2]
-                let has_b = osh.parse.bytes_contains(pb, "(#b)") || osh.parse.bytes_contains(pb, "(#m)")
-                if has_b && pb.len >= 6u64 && pb[0] == '#' && pb[1] == '%' {
-                    let rep_b = rest[sl2 + 1u64..rest.len]
-                    let nm = osh.core.ByteStr.from_bytes(rest[0..sl1])
-                    let vals = zsh_bare_array_values(st, nm) ?? (match st.core.scopes.get_value(nm) { .Some(v) => [move v], .None => [] })
-                    let out: Vec<osh.core.ByteStr> = []
-                    for v in vals {
-                        let pat_full = osh.core.ByteStr.from_str("(#b)(#s)")
-                        if pb.len >= 8u64 && pb[2] == '(' && pb[pb.len - 1u64] == ')' && pb[3] == '(' && pb[4] == '#' && (pb[5] == 'b' || pb[5] == 'm') && pb[6] == ')' {
-                            pat_full.push_slice(pb[7..pb.len - 1u64])
+        if s1 is .Some(sl1) && sl1 > 0u64 && sl1 + 1u64 < rest.len {
+            let lhs_b = rest[0..sl1]
+            let is_arr_at = lhs_b.len >= 4u64 && lhs_b[lhs_b.len - 3u64] == '['
+                && (lhs_b[lhs_b.len - 2u64] == '@' || lhs_b[lhs_b.len - 2u64] == '*')
+                && lhs_b[lhs_b.len - 1u64] == ']'
+            let nm_b = if is_arr_at { lhs_b[0..lhs_b.len - 3u64] } else { lhs_b }
+            if osh.core.is_valid_name(nm_b) {
+                let rep_all = rest[sl1 + 1u64] == '/'
+                let ps = if rep_all { sl1 + 2u64 } else { sl1 + 1u64 }
+                let s2: Option<u64> = .None
+                for qj in ps..rest.len { if rest[qj] == '/' { s2 = .Some(qj); break } }
+                if s2 is .Some(sl2) {
+                    let pb = rest[ps..sl2]
+                    let is_anchor_b = (osh.parse.bytes_contains(pb, "(#b)") || osh.parse.bytes_contains(pb, "(#m)"))
+                        && pb.len >= 6u64 && pb[0] == '#' && pb[1] == '%'
+                    let is_plain_b = pb.len >= 4u64 && pb[0] == '(' && pb[1] == '#' && (pb[2] == 'b' || pb[2] == 'm') && pb[3] == ')'
+                    if is_anchor_b || is_plain_b {
+                        let rep_b = rest[sl2 + 1u64..rest.len]
+                        let nm = osh.core.ByteStr.from_bytes(nm_b)
+                        let vals = zsh_bare_array_values(st, nm) ?? (match st.core.scopes.get_value(nm) { .Some(v) => [move v], .None => [] })
+                        let out: Vec<osh.core.ByteStr> = []
+                        let pat_full = if is_anchor_b {
+                            let pf_b = osh.core.ByteStr.from_str("(#b)(#s)")
+                            if pb.len >= 8u64 && pb[2] == '(' && pb[pb.len - 1u64] == ')' && pb[3] == '(' && pb[4] == '#' && (pb[5] == 'b' || pb[5] == 'm') && pb[6] == ')' {
+                                pf_b.push_slice(pb[7..pb.len - 1u64])
+                            } else {
+                                pf_b.push_slice(pb[2..pb.len])
+                            }
+                            pf_b.push_str("(#e)")
+                            move pf_b
                         } else {
-                            pat_full.push_slice(pb[2..pb.len])
+                            osh.core.ByteStr.from_bytes(pb)
                         }
-                        pat_full.push_str("(#e)")
-                        if zcf_replace_backref(v.as_slice(), pat_full.as_slice(), rep_b, rep_all, mut st) is .Some(rv) {
-                            out.push(move rv)
-                        } else {
-                            out.push(v.clone())
+                        for v in vals {
+                            if zcf_replace_backref(v.as_slice(), pat_full.as_slice(), rep_b, rep_all, mut st) is .Some(rv) {
+                                out.push(move rv)
+                            } else {
+                                out.push(v.clone())
+                            }
                         }
+                        return .Some(apply_zsh_param_flags_to_list(move out, flags, st))
                     }
-                    return .Some(apply_zsh_param_flags_to_list(move out, flags, st))
                 }
             }
         }
