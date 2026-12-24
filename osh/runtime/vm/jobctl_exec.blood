@@ -193,12 +193,97 @@ pub fn reset_caught_traps_for_subshell(mut st: osh.state.ShellState) needs { osh
     osh.sys.ShellExtOps.clear_sigchld_count()
 }
 
+priv fn exec_background_pipeline(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    stages: Vec<osh.hir.StmtId>,
+    mut st: osh.state.ShellState,
+    inherit_stdin: bool,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let n = stages.len()
+    let prev_read: Option<i32> = .None
+    let stage_pids: Vec<i32> = []
+    for i in 0u64..n {
+        let is_last = i + 1u64 == n
+        let next_pipe: Option<osh.sys.PipeFds> = if !is_last {
+            match try { osh.sys.FdIo.pipe(true)? } {
+                .Ok(pf) => .Some(pf),
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        }
+        let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
+        if pid == 0 {
+            reset_caught_traps_for_subshell(mut st)
+            if prev_read is .Some(pr) && pr != 0 {
+                let _ = try { osh.sys.FdIo.dup2(pr, 0)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+            } else if !st.core.options.interactive && !inherit_stdin && i == 0u64 {
+                let _ = open_and_dup(0, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_RDONLY)
+            }
+            if !st.core.options.interactive {
+                let _ = try { osh.sys.SignalOps.set_action(2, osh.sys.SIG_ACTION_IGNORE)? } catch { _ => () }
+                let _ = try { osh.sys.SignalOps.set_action(3, osh.sys.SIG_ACTION_IGNORE)? } catch { _ => () }
+            }
+            if next_pipe is .Some(np) {
+                let _ = try { osh.sys.FdIo.close(np.read_fd)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.dup2(np.write_fd, 1)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
+            }
+            st.core.subshell_depth += 1
+            let _ = st.core.traps.remove(0)
+            if !st.core.options.errtrace { let _ = st.core.traps.remove(1002) }
+            let chunk = compile_hir(u, stages[i])
+            let cf = exec_bytecode(u, chunk, mut st)
+            let code = match cf {
+                .Some(.Exit(c)) => c,
+                _ => st.core.last_status,
+            }
+            osh.sys.ProcessOps.exit_raw(run_exit_trap(mut st, code).to_i32())
+        }
+        if prev_read is .Some(pr) {
+            let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+        }
+        prev_read = match next_pipe {
+            .Some(np) => {
+                let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
+                .Some(np.read_fd)
+            },
+            .None => .None,
+        }
+        if pid > 0 {
+            stage_pids.push(pid)
+        }
+    }
+    if prev_read is .Some(pr) {
+        let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+    }
+    if stage_pids.len() == 0u64 {
+        st.core.last_status = 1u8
+        return
+    }
+    let last_pid = stage_pids[stage_pids.len() - 1u64]
+    st.core.last_bg_pid = last_pid
+    for sp in stage_pids { st.session.bg_pids.push(sp) }
+    register_bg_job_stages(u, sid, last_pid, stage_pids, mut st)
+    if st.core.subshell_depth == 0 && st.core.options.interactive && st.core.options.monitor && st.session.jobs.len() > 0u64 {
+        let jid = st.session.jobs[st.session.jobs.len() - 1u64].id
+        osh.sys.write_stderr("[${jid}] ${last_pid}\n")
+    }
+    st.core.last_status = 0u8
+}
+
 pub fn exec_background_ex(
     u: osh.hir.HirUnit,
     sid: osh.hir.StmtId,
     mut st: osh.state.ShellState,
     inherit_stdin: bool,
 ) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if u.stmts[sid.idx()] is .Pipeline { stages, negated } && !negated && stages.len() >= 2u64 {
+        exec_background_pipeline(u, sid, stages, mut st, inherit_stdin)
+        return
+    }
     let pid = try { osh.sys.ProcessOps.fork()? } catch {
         _ => { st.core.last_status = 1u8; return },
     }
