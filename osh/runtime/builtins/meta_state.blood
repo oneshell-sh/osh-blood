@@ -95,47 +95,141 @@ pub fn builtin_exec_state(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState)
     .NeedExec { argv: move argv, clear_env, login_argv0, argv0_override }
 }
 
+pub fn ensure_zwc_ext(path: osh.core.ByteStr) -> osh.core.ByteStr {
+    let s = path.as_slice()
+    if s.len >= 4u64 && s[s.len - 4u64] == '.' && s[s.len - 3u64] == 'z' && s[s.len - 2u64] == 'w' && s[s.len - 1u64] == 'c' {
+        return path.clone()
+    }
+    let out = path.clone()
+    out.push_str(".zwc")
+    move out
+}
+
+priv fn zwc_basename(path: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < path.len {
+        if path[i] == '/' { start = i + 1u64 }
+        i += 1u64
+    }
+    path[start..path.len]
+}
+
+priv fn run_zcompile_test(args: Vec<osh.core.ByteStr>, start_idx: u64) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+    if start_idx >= args.len() { return 1u8 }
+    let zwc_path = args[start_idx]
+    let raw = osh.core.ByteStr.empty()
+    try {
+        let fd = osh.sys.FdIo.open(zwc_path.as_slice(), osh.sys.O_RDONLY, 0u32)?
+        let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+        loop {
+            let n = osh.sys.FdIo.read(fd, mut buf.slice_mut(0u64, 4096u64))?
+            if n == 0u64 { break }
+            raw.push_slice(buf.view_of()[0..n])
+        }
+        let _ = osh.sys.FdIo.close(fd)?
+    } catch { _ => return 1u8 }
+    let rs = raw.as_slice()
+    if rs.len < 60u64 || is_malformed_zwc_header(rs, rs.len) { return 1u8 }
+    let le = rs[0] == 7u8 && rs[1] == 6u8 && rs[2] == 5u8 && rs[3] == 4u8
+    let be = rs[0] == 4u8 && rs[1] == 5u8 && rs[2] == 6u8 && rs[3] == 7u8
+    if !le && !be { return 1u8 }
+    let mapped = false
+    let members: Vec<osh.core.ByteStr> = []
+    if rs.len >= 65u64 && rs[60] == 'O' && rs[61] == 'S' && rs[62] == 'H' && rs[63] == 'M' {
+        mapped = rs[64] != 0u8
+        let cur = osh.core.ByteStr.empty()
+        let bi: u64 = 65u64
+        while bi < rs.len {
+            if rs[bi] == '\n' {
+                if !cur.is_empty() { members.push(move cur); cur = osh.core.ByteStr.empty() }
+            } else {
+                cur.push_byte(rs[bi])
+            }
+            bi += 1u64
+        }
+        if !cur.is_empty() { members.push(move cur) }
+    }
+    if start_idx + 1u64 == args.len() {
+        let out = osh.core.ByteStr.from_str(if mapped { "zwc file (mapped) for zsh-5.9.3\n" } else { "zwc file (read) for zsh-5.9.3\n" })
+        for m in members { out.push_other(m); out.push_byte('\n') }
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        return 0u8
+    }
+    let wi = start_idx + 1u64
+    while wi < args.len() {
+        let wanted = zwc_basename(args[wi].as_slice())
+        let found = false
+        for m in members {
+            if osh.core.bytes_eq(zwc_basename(m.as_slice()), wanted) { found = true; break }
+        }
+        if !found { return 1u8 }
+        wi += 1u64
+    }
+    0u8
+}
+
 /// Minimal Zsh `zcompile` builtin writing a valid 60-byte little-endian `.zwc` header
-/// (`0x04050607` magic, `npats = 0` at offset `56`) for each source file argument.
-pub fn builtin_zcompile(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+/// (`0x04050607` magic, `npats = 0` at offset `56`) plus an `OSHM` manifest for `zcompile -t`.
+pub fn builtin_zcompile(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+    let test_only = false
+    let mapped = false
     let idx: u64 = 0u64
     while idx < args.len() {
         if args[idx].eq_str("--") { idx += 1u64; break }
         let s = args[idx].as_slice()
         if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            match s[j] {
+                't' => test_only = true,
+                'M' => mapped = true,
+                'R' => mapped = false,
+                _ => (),
+            }
+            j += 1u64
+        }
         idx += 1u64
     }
+    if test_only { return run_zcompile_test(args, idx) }
     if idx >= args.len() {
         osh.sys.write_stderr("${ms_err_pfx(st)}zcompile: not enough arguments\n")
         return 1u8
     }
-    let hdr = osh.core.ByteStr.empty()
-    hdr.push_byte(7u8); hdr.push_byte(6u8); hdr.push_byte(5u8); hdr.push_byte(4u8)
-    for _ in 4..60 { hdr.push_byte(0u8) }
-    let rc: u8 = 0u8
-    while idx < args.len() {
-        let src = args[idx]
+    let zwc_path = ensure_zwc_ext(args[idx])
+    let srcs: Vec<osh.core.ByteStr> = []
+    if idx + 1u64 >= args.len() {
+        srcs.push(args[idx].clone())
+    } else {
+        let si = idx + 1u64
+        while si < args.len() { srcs.push(args[si].clone()); si += 1u64 }
+    }
+    let payload = osh.core.ByteStr.empty()
+    payload.push_byte(7u8); payload.push_byte(6u8); payload.push_byte(5u8); payload.push_byte(4u8)
+    for _ in 4..60 { payload.push_byte(0u8) }
+    payload.push_str("OSHM")
+    payload.push_byte(if mapped { 1u8 } else { 0u8 })
+    for src in srcs {
         let ok = try { osh.sys.FsOps.stat(src.as_slice())?.is_file() } catch { _ => false }
         if !ok {
             osh.sys.write_stderr("${ms_err_pfx(st)}zcompile: can't read file: ${src.to_str_lossy()}\n")
-            rc = 1u8
-        } else {
-            let out = src.clone()
-            out.push_str(".zwc")
-            try {
-                let fd = osh.sys.FdIo.open(out.as_slice(), osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC, 0o444u32)?
-                let _ = osh.sys.write_all(fd, hdr.as_slice())?
-                let _ = osh.sys.FdIo.close(fd)?
-            } catch {
-                _ => {
-                    osh.sys.write_stderr("${ms_err_pfx(st)}zcompile: can't write dump file: ${out.to_str_lossy()}\n")
-                    rc = 1u8
-                },
-            }
+            return 1u8
         }
-        idx += 1u64
+        payload.push_other(src)
+        payload.push_byte('\n')
     }
-    rc
+    let _ = try { osh.sys.ShellExtOps.unlink(zwc_path.as_slice())? } catch { _ => () }
+    try {
+        let fd = osh.sys.FdIo.open(zwc_path.as_slice(), osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC, 0o444u32)?
+        let _ = osh.sys.write_all(fd, payload.as_slice())?
+        let _ = osh.sys.FdIo.close(fd)?
+    } catch {
+        _ => {
+            osh.sys.write_stderr("${ms_err_pfx(st)}zcompile: can't write dump file: ${zwc_path.to_str_lossy()}\n")
+            return 1u8
+        },
+    }
+    0u8
 }
 
 /// Validates a Zsh `.zwc` wordcode header (`FD_PRELEN*4 + 8 = 56` holds `npats`).
