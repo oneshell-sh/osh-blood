@@ -1,13 +1,10 @@
 namespace osh.builtins
 
 /// Quotes a single byte string for `compquote`, matching Zsh's backslash-style quoting
-/// for shell metacharacters (or single-quoting when `use_posix` is requested via `-p`).
+/// for shell metacharacters (with `-p` forcing full backslash escaping regardless of `compstate[quoting]`).
 fn comp_quote_bytes_mode(bs: [u8], use_posix: bool, quoting: [u8]) -> osh.core.ByteStr {
-    if use_posix {
-        return osh.core.posix_quote(bs)
-    }
-    let in_double = osh.core.bytes_eq(quoting, "double")
-    let in_single = osh.core.bytes_eq(quoting, "single")
+    let in_double = !use_posix && osh.core.bytes_eq(quoting, "double")
+    let in_single = !use_posix && osh.core.bytes_eq(quoting, "single")
     let out = osh.core.ByteStr.with_capacity(bs.len)
     for i in 0u64..bs.len {
         let b = bs[i]
@@ -364,21 +361,37 @@ fn compfiles_split_dir_pat(clean_pat: [u8]) -> ([u8], [u8], [u8]) {
     }
 }
 
-/// Zsh `zsh/computil` `compfiles -p|-P|-r|-i ...` — filesystem match collector.
+fn compfiles_quote_glob(s: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(s.len)
+    for b in s {
+        let is_meta = b == '(' || b == ')' || b == '[' || b == ']' || b == '*' || b == '?'
+            || b == '|' || b == '~' || b == '#' || b == '^' || b == '<' || b == '>'
+        if is_meta { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    move out
+}
+
+/// Zsh `zsh/computil` `compfiles -p|-P|-r|-i ...` — builds escaped glob patterns
+/// matching real Zsh's `compfiles` contract so `_path_files` expands `tmp1=( $~tmp1 )`.
 pub fn builtin_compfiles(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FsOps } {
     if args.len() < 2u64 { return 1u8 }
     let mode = args[0]
-    let dot_bs = osh.core.ByteStr.from_str(".")
     if mode.eq_str("-r") {
         if args.len() < 3u64 || !osh.core.is_valid_name(args[1].as_slice()) { return 1u8 }
         let items = st.core.scopes.array_values(args[1])
         let pfx = args[2].as_slice()
+        if pfx.len == 0u64 {
+            return if items.len() == 1u64 { 0u8 } else { 1u8 }
+        }
         let exact: Vec<osh.core.ByteStr> = []
         let exact_dir: Vec<osh.core.ByteStr> = []
         for it in items {
             let s = it.as_slice()
             if osh.core.bytes_eq(s, pfx) { exact.push(it.clone()) }
             else if s.len > pfx.len && osh.core.bytes_eq(s[0u64..pfx.len], pfx) && s[pfx.len] == '/' {
+                exact_dir.push(it.clone())
+            } else if pfx[pfx.len - 1u64] == '/' && s.len >= pfx.len && osh.core.bytes_eq(s[0u64..pfx.len], pfx) {
                 exact_dir.push(it.clone())
             }
         }
@@ -398,42 +411,52 @@ pub fn builtin_compfiles(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellSta
     if mode.len() >= 2u64 && mode.byte_at(0u64) == '-' && (mode.byte_at(1u64) == 'p' || mode.byte_at(1u64) == 'P') {
         let target = args[1]
         if !osh.core.is_valid_name(target.as_slice()) { return 1u8 }
+        let is_big_p = mode.byte_at(1u64) == 'P'
         let out: Vec<osh.core.ByteStr> = []
-        let star_bs = osh.core.ByteStr.from_str("*")
+        let dirs = st.core.scopes.array_values(target)
         let pfx_raw = comp_get_scalar(st, "PREFIX")
-        let lp_raw = comp_get_scalar(st, "linepath")
-        let dp_raw = comp_get_scalar(st, "donepath")
-        let comb_bs = if !lp_raw.is_empty() || !dp_raw.is_empty() {
-            let cb = lp_raw.clone()
-            cb.push_other(dp_raw)
-            cb.push_other(pfx_raw)
-            move cb
+        let ps = pfx_raw.as_slice()
+        let pfx_unq: [u8] = if ps.len > 0u64 && (ps[0u64] == '"' || ps[0u64] == '\'') {
+            ps[1u64..ps.len]
         } else {
-            move pfx_raw
+            ps
         }
-        let pfx_s = comb_bs.as_slice()
-        let pfx_unq: [u8] = if pfx_s.len > 0u64 && (pfx_s[0u64] == '"' || pfx_s[0u64] == '\'') {
-            pfx_s[1u64..pfx_s.len]
+        let pfx_esc = compfiles_quote_glob(pfx_unq)
+        let pats: Vec<osh.core.ByteStr> = []
+        if is_big_p {
+            pats.push(osh.core.ByteStr.from_str("*(-/)"))
         } else {
-            pfx_s
+            if args.len() >= 8u64 {
+                let pi: u64 = 7u64
+                while pi < args.len() {
+                    if !args[pi].is_empty() { pats.push(args[pi].clone()) }
+                    pi += 1u64
+                }
+            }
+            if pats.len() == 0u64 {
+                let dirs_only = args.len() >= 6u64 && args[5].contains_byte('/')
+                pats.push(osh.core.ByteStr.from_str(if dirs_only { "*(-/)" } else { "*" }))
+            }
         }
-        let (def_dir, def_pfx, _unused) = compfiles_split_dir_pat(pfx_unq)
-        if args.len() >= 8u64 {
-            let pi: u64 = 7u64
-            while pi < args.len() {
-                let (clean_pat, pat_dirs) = compfiles_strip_qual(args[pi].as_slice())
-                let (dir_sl, pfx_out, base_pat) = compfiles_split_dir_pat(clean_pat)
-                let use_dir: [u8] = if pfx_out.len == 0u64 && def_pfx.len > 0u64 { def_dir } else { dir_sl }
-                let use_pfx: [u8] = if pfx_out.len == 0u64 && def_pfx.len > 0u64 { def_pfx } else { pfx_out }
-                let eff_pat: [u8] = if base_pat.len > 0u64 { base_pat } else { star_bs.as_slice() }
-                compfiles_collect_dir_pfx(use_dir, use_pfx, eff_pat, pat_dirs, mut out)
-                pi += 1u64
+        if dirs.len() > 0u64 {
+            for d in dirs {
+                let ds = d.as_slice()
+                let has_slash = ds.len > 0u64 && ds[ds.len - 1u64] == '/'
+                for p in pats {
+                    let item = compfiles_quote_glob(ds)
+                    if !has_slash && ds.len > 0u64 { item.push_byte('/') }
+                    item.push_other(pfx_esc)
+                    item.push_other(p)
+                    out.push(move item)
+                }
             }
         } else {
-            let dirs_only = args.len() >= 6u64 && args[5].contains_byte('/')
-            compfiles_collect_dir_pfx(def_dir, def_pfx, star_bs.as_slice(), dirs_only, mut out)
+            for p in pats {
+                let item = pfx_esc.clone()
+                item.push_other(p)
+                out.push(move item)
+            }
         }
-        out.sort()
         let _ = try { st.core.scopes.set_indexed_array(target.clone(), out, false, false)? } catch { _ => return 1u8 }
         return 0u8
     }
