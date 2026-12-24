@@ -34,6 +34,124 @@ pub fn zsh_lookup_dyn_assoc_mut(
     zsh_lookup_dyn_assoc(st, name, key)
 }
 
+priv fn is_zsh_dyn_builtin_widget(k: [u8]) -> bool {
+    match std.text.from_utf8_lossy(k) {
+        "accept-line" | "backward-char" | "backward-delete-char" | "backward-kill-word"
+        | "beginning-of-line" | "clear-screen" | "delete-char" | "down-line-or-history"
+        | "end-of-line" | "expand-or-complete" | "forward-char"
+        | "history-incremental-search-backward" | "kill-line" | "redisplay"
+        | "self-insert" | "up-line-or-history" => true,
+        _ => false,
+    }
+}
+
+priv fn is_zsh_dyn_builtin_name(k: [u8], st: osh.state.ShellState) -> bool {
+    let s = std.text.from_utf8_lossy(k)
+    match s {
+        "autoload" | "bg" | "bindkey" | "break" | "builtin" | "cd" | "command" | "compadd"
+        | "compctl" | "compdef" | "continue" | "declare" | "dirs" | "echo" | "emulate" | "eval"
+        | "exec" | "exit" | "export" | "false" | "fg" | "float" | "functions" | "getopts" | "hash"
+        | "integer" | "jobs" | "kill" | "let" | "limit" | "local" | "popd" | "print" | "printf"
+        | "private" | "pushd" | "pwd" | "read" | "readonly" | "return" | "set" | "setopt" | "shift"
+        | "source" | "test" | "times" | "trap" | "true" | "type" | "typeset" | "ulimit" | "umask"
+        | "unalias" | "unfunction" | "unset" | "unsetopt" | "wait" | "whence" | "zle" | "zmodload"
+        | "zparseopts" | "zformat" | "zregexparse" | "zstyle" => true,
+        "strftime" => zsh_builtin_enabled("strftime", st),
+        _ => false,
+    }
+}
+
+priv fn try_extract_literal_prefix_star(pat: [u8]) -> Option<osh.core.ByteStr> {
+    if pat.len == 0u64 || pat[pat.len - 1u64] != '*' { return .None }
+    let limit = pat.len - 1u64
+    let out = osh.core.ByteStr.with_capacity(limit)
+    let i: u64 = 0u64
+    while i < limit {
+        let b = pat[i]
+        if b == '\\' {
+            if i + 1u64 >= limit { return .None }
+            out.push_byte(pat[i + 1u64])
+            i += 2u64
+            continue
+        }
+        if b == '*' || b == '?' || b == '[' { return .None }
+        out.push_byte(b)
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+/// Scans `st.session.history` directly in reverse without materializing a `Map`.
+pub fn zsh_match_history_sub_flag(
+    st: osh.state.ShellState,
+    flag: u8,
+    exact: bool,
+    pat_bytes: [u8],
+    want_keys: bool,
+    want_vals: bool,
+) -> Vec<osh.core.ByteStr> {
+    let is_idx = flag == 'i' || flag == 'I'
+    let is_key_pat = flag == 'k' || flag == 'K'
+    let is_single = flag == 'i' || flag == 'r' || flag == 'k'
+    let use_ext = !exact && !is_key_pat && has_zsh_extglob_syntax(pat_bytes, [])
+    let lit_pfx: Option<osh.core.ByteStr> = if !exact && !is_idx && !is_key_pat && !use_ext {
+        try_extract_literal_prefix_star(pat_bytes)
+    } else { .None }
+    let pat: Option<osh.pattern.GlobPattern> = if lit_pfx.is_none() && !exact && !use_ext {
+        .Some(osh.pattern.compile_raw(pat_bytes))
+    } else { .None }
+    let out: Vec<osh.core.ByteStr> = []
+    let base = st.session.history_base
+    let hi = st.session.history.len()
+    while hi > 0u64 {
+        hi -= 1u64
+        let matched = false
+        let kb_cached: Option<osh.core.ByteStr> = .None
+        if is_key_pat {
+            let kb = osh.core.ByteStr.empty()
+            kb.push_u64(base + hi)
+            matched = osh.pattern.glob_match(osh.pattern.compile_raw(kb.as_slice()), pat_bytes)
+            kb_cached = .Some(move kb)
+        } else if is_idx {
+            let kb = osh.core.ByteStr.empty()
+            kb.push_u64(base + hi)
+            let ks = kb.as_slice()
+            matched = if exact { osh.core.bytes_eq(ks, pat_bytes) }
+                else if use_ext { let (gm, _, _, _) = zsh_glob_match_ext_full(pat_bytes, [], ks, true); gm }
+                else if pat is .Some(pm) { osh.pattern.glob_match(pm, ks) }
+                else { false }
+            kb_cached = .Some(move kb)
+        } else {
+            let vs = st.session.history[hi].as_slice()
+            if lit_pfx is .Some(pfx) {
+                let ps = pfx.as_slice()
+                matched = vs.len >= ps.len && osh.core.bytes_eq(vs[0u64..ps.len], ps)
+            } else if exact {
+                matched = osh.core.bytes_eq(vs, pat_bytes)
+            } else if use_ext {
+                let (gm, _, _, _) = zsh_glob_match_ext_full(pat_bytes, [], vs, true)
+                matched = gm
+            } else if pat is .Some(pm) {
+                matched = osh.pattern.glob_match(pm, vs)
+            }
+        }
+        if matched {
+            if want_keys && want_vals {
+                let kb = match move kb_cached { .Some(k) => move k, .None => { let k = osh.core.ByteStr.empty(); k.push_u64(base + hi); move k } }
+                out.push(move kb)
+                out.push(st.session.history[hi].clone())
+            } else if want_keys || is_idx {
+                let kb = match move kb_cached { .Some(k) => move k, .None => { let k = osh.core.ByteStr.empty(); k.push_u64(base + hi); move k } }
+                out.push(move kb)
+            } else {
+                out.push(st.session.history[hi].clone())
+            }
+            if is_single { break }
+        }
+    }
+    move out
+}
+
 /// Looks up one key in a Zsh dynamic associative parameter (`$options[k]`, `$commands[k]`,
 /// `$aliases[k]`, `$functions[k]`, `$parameters[k]`).
 pub fn zsh_lookup_dyn_assoc(
@@ -102,12 +220,13 @@ pub fn zsh_lookup_dyn_assoc(
         return .Some(move ts)
     }
     if name.eq_str("widgets") {
-        let wm = zsh_widgets_dyn_map(st)
-        return match wm.get_view(key) { .Some(v) => .Some(v.to_owned()), .None => .None }
+        if st.session.zsh.widgets.get_view(key) is .Some(v) { return .Some(v.to_owned()) }
+        if is_zsh_dyn_builtin_widget(key.as_slice()) { return .Some(osh.core.ByteStr.from_str("builtin")) }
+        return .None
     }
     if name.eq_str("builtins") {
-        let bm = zsh_builtins_dyn_map(st)
-        return match bm.get_view(key) { .Some(v) => .Some(v.to_owned()), .None => .None }
+        if is_zsh_dyn_builtin_name(key.as_slice(), st) { return .Some(osh.core.ByteStr.from_str("defined")) }
+        return .None
     }
     if name.eq_str("history") {
         let k_opt: Option<i64> = try { std.num.parse_i64(key.to_str_lossy().trim())? }

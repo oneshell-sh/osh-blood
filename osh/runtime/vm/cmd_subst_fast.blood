@@ -14,10 +14,23 @@ priv fn csf_is_meta(b: u8) -> bool {
 priv fn csf_is_allowed_builtin(cmd: osh.core.ByteStr, is_zsh: bool) -> bool {
     let s = cmd.to_str_lossy()
     match s {
-        "echo" | "true" | "false" | ":" | "pwd" => true,
-        "print" => is_zsh,
+        "echo" | "true" | "false" | ":" | "pwd" | "type" => true,
+        "print" | "whence" | "which" => is_zsh,
         _ => false,
     }
+}
+
+priv fn csf_has_unsafe_whence_flag(args: Vec<osh.core.ByteStr>) -> bool {
+    for a in args {
+        let s = a.as_slice()
+        if s.len == 0u64 || s[0] != '-' { break }
+        if s.len == 1u64 || (s.len == 2u64 && s[1] == '-') { break }
+        for j in 1..s.len {
+            let c = s[j]
+            if c == 'f' || c == 'm' || c == 's' { return true }
+        }
+    }
+    false
 }
 
 priv fn csf_has_unsafe_print_flag(args: Vec<osh.core.ByteStr>) -> bool {
@@ -66,7 +79,23 @@ priv fn csf_split_simple_args(src: [u8], st: osh.state.ShellState) -> Option<Vec
                 i += 1u64
                 while i < src.len && src[i] != '"' {
                     let dc = src[i]
-                    if dc == '\\' || dc == '`' || dc == '$' { return .None }
+                    if dc == '\\' || dc == '`' { return .None }
+                    if dc == '$' {
+                        if i + 1u64 >= src.len || !osh.core.is_name_start(src[i + 1u64]) { return .None }
+                        let ns = i + 1u64
+                        let ne = ns + 1u64
+                        while ne < src.len && osh.core.is_name_cont(src[ne]) { ne += 1u64 }
+                        let vname = osh.core.ByteStr.from_bytes(src[ns..ne])
+                        if st.core.scopes.lookup_cell(vname) is .Some(cell) {
+                            if cell.attrs.indexed || cell.attrs.assoc || cell.attrs.nameref { return .None }
+                            if !cell.attrs.is_set && st.core.options.nounset { return .None }
+                            w.push_other(cell.value)
+                        } else {
+                            return .None
+                        }
+                        i = ne
+                        continue
+                    }
                     w.push_byte(dc)
                     i += 1u64
                 }
@@ -113,7 +142,7 @@ priv fn csf_split_simple_args(src: [u8], st: osh.state.ShellState) -> Option<Vec
 pub fn try_exec_pure_builtin_cmd_subst(
     src: [u8],
     mut st: osh.state.ShellState,
-) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps } {
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec {
         return .None
     }
@@ -122,14 +151,20 @@ pub fn try_exec_pure_builtin_cmd_subst(
     if is_zsh && st.session.zsh.global_aliases.len() > 0u64 { return .None }
 
     let words = csf_split_simple_args(src, st)?
-    let cmd = words[0]
+    let cmd_idx: u64 = 0u64
+    if words[0].eq_str("builtin") && words.len() >= 2u64 {
+        if st.core.aliases.contains(words[0]) || st.core.functions.contains(words[0]) || st.session.disabled_builtins.contains(words[0]) {
+            return .None
+        }
+        cmd_idx = 1u64
+    }
+    let cmd = words[cmd_idx]
     if !csf_is_allowed_builtin(cmd, is_zsh) { return .None }
-    if st.core.aliases.contains(cmd) { return .None }
-    if st.core.functions.contains(cmd) { return .None }
+    if cmd_idx == 0u64 && (st.core.aliases.contains(cmd) || st.core.functions.contains(cmd)) { return .None }
     if st.session.disabled_builtins.contains(cmd) { return .None }
 
     let args: Vec<osh.core.ByteStr> = []
-    for ai in 1..words.len() { args.push(words[ai].clone()) }
+    for ai in (cmd_idx + 1u64)..words.len() { args.push(words[ai].clone()) }
 
     if cmd.eq_str(":") || cmd.eq_str("true") {
         st.core.last_status = 0u8
@@ -141,6 +176,7 @@ pub fn try_exec_pure_builtin_cmd_subst(
     }
     if cmd.eq_str("print") && csf_has_unsafe_print_flag(args) { return .None }
     if cmd.eq_str("printf") && csf_has_unsafe_printf_flag(args) { return .None }
+    if (cmd.eq_str("whence") || cmd.eq_str("which") || cmd.eq_str("type")) && csf_has_unsafe_whence_flag(args) { return .None }
 
     let p = try { osh.sys.FdIo.pipe(true)? } catch { _ => return .None }
     let had_fd1 = osh.sys.FdIo.fd_valid(1)
@@ -171,6 +207,14 @@ pub fn try_exec_pure_builtin_cmd_subst(
         osh.builtins.builtin_pwd(args, st)
     } else if cmd.eq_str("print") {
         osh.builtins.builtin_print(args, mut st)
+    } else if cmd.eq_str("whence") {
+        osh.builtins.builtin_whence(args, st)
+    } else if cmd.eq_str("which") {
+        let wa: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("-c")]
+        for a in args { wa.push(a.clone()) }
+        osh.builtins.builtin_whence(wa, st)
+    } else if cmd.eq_str("type") {
+        exec_type_builtin(args, mut st)
     } else {
         osh.builtins.builtin_printf_state(args, mut st)
     }

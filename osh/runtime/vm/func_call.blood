@@ -100,62 +100,40 @@ priv fn restore_extdebug_bash_argv(
     let _ = try { st.core.scopes.set_indexed_array(ck, prev_argc, false, false)? } catch { _ => () }
 }
 
-pub fn run_function_with_redirs(
-    u: osh.hir.HirUnit,
+priv fn restore_in_flight_func(
+    mut st: osh.state.ShellState,
+    move name: osh.core.ByteStr,
+    eff_fid: u64,
+    move entry_unit: osh.hir.HirUnit,
+    move entry_chunk: osh.state.BytecodeChunk,
+) {
+    if st.core.functions.remove(name.clone()) is .Some(cur) {
+        let cur_loc = cur
+        if cur_loc.func_id == eff_fid && cur_loc.in_flight {
+            cur_loc.unit = move entry_unit
+            cur_loc.cached_bc = .Some(move entry_chunk)
+            cur_loc.in_flight = false
+        }
+        st.core.functions.insert(move name, move cur_loc)
+    }
+}
+
+priv fn exec_func_body(
+    entry_unit: osh.hir.HirUnit,
+    entry_chunk: osh.state.BytecodeChunk,
+    entry_body: osh.hir.StmtId,
+    eff_fid: u64,
+    entry_is_file: bool,
+    entry_is_multiline: bool,
+    entry_is_single_brace: bool,
+    entry_open_line: u32,
+    entry_traced: bool,
+    first_ln: u32,
     argv: Vec<osh.core.ByteStr>,
     extra_env: Vec<osh.core.ByteStr>,
-    redirs: Vec<osh.hir.RedirId>,
+    move f2: Option<SavedFdFrame>,
     mut st: osh.state.ShellState,
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    hydrate_lazy_func(mut st, argv[0])
-    let entry_unit: osh.hir.HirUnit = match st.core.functions.get_view(argv[0]) {
-        .Some(fe) => fe.unit.clone(),
-        .None => return .None,
-    }
-    if st.core.options.dialect is .Zsh {
-        if st.core.scopes.get_str("FUNCNEST") is .Some(fns) {
-            if (try { std.num.parse_i64(fns.to_str_lossy().trim())? }).ok() is .Some(lim) && lim >= 0i64 && st.core.func_depth.to_i64() >= lim {
-                let pfx = if st.core.cur_line > 0u32 && !st.core.options.interactive {
-                    "${argv[0].to_str_lossy()}:${st.core.cur_line}: "
-                } else {
-                    "${argv[0].to_str_lossy()}: "
-                }
-                osh.sys.write_stderr("${pfx}maximum nested function level reached; increase FUNCNEST?\n")
-                st.core.last_status = 1u8
-                return .None
-            }
-        }
-    } else if st.core.options.dialect is .Bash {
-        if st.core.scopes.get_str("FUNCNEST") is .Some(fns) {
-            if (try { std.num.parse_i64(fns.to_str_lossy().trim())? }).ok() is .Some(lim) && lim > 0i64 && st.core.func_depth.to_i64() >= lim {
-                osh.sys.write_stderr("${diag_line_prefix(st)}${argv[0].to_str_lossy()}: maximum function nesting level exceeded (${lim})\n")
-                st.core.last_status = 1u8
-                return .None
-            }
-        }
-    }
-    let (entry_body, entry_func_id, entry_cached_bc): (osh.hir.StmtId, u64, Option<osh.state.BytecodeChunk>) = match st.core.functions.get_view(argv[0]) {
-        .Some(fe) => {
-            let cbc: Option<osh.state.BytecodeChunk> = match fe.cached_bc {
-                .Some(bc) => .Some(bc.clone()),
-                .None => .None,
-            }
-            (fe.body, fe.func_id, move cbc)
-        },
-        .None => return .None,
-    }
-    let frame_opt: Option<SavedFdFrame> = if redirs.len() > 0 { .Some(SavedFdFrame.new()) } else { .None }
-    let (rok, f2) = apply_redirs(u, redirs, mut st, frame_opt)
-    if !rok {
-        if f2 is .Some(fr) {
-        fr.restore(mut st)
-        for mpid in fr.multio_pids {
-            let _ = try { osh.sys.ProcessOps.waitpid(mpid, false)? } catch { _ => osh.sys.WaitResult { pid: 0, status: .Exited(0u8) } }
-        }
-    }
-        st.core.last_status = 1u8
-        return .None
-    }
     let fargs: Vec<osh.core.ByteStr> = []
     for i in 1..argv.len() { fargs.push(argv[i].clone()) }
     let saved_ext_argv: Option<(Vec<osh.core.ByteStr>, Vec<osh.core.ByteStr>)> = if !(st.core.options.dialect is .Zsh) && ((st.core.shopt.extra_bits >> 21u64) & 1u64) != 0u64 {
@@ -171,18 +149,9 @@ pub fn run_function_with_redirs(
     st.core.call_lines.push(caller_line)
     st.core.func_depth += 1
     if st.core.options.dialect is .Zsh { st.session.zsh.push_eval_context("shfunc") }
-    let (entry_is_file, entry_is_multiline, entry_is_single_brace, entry_open_line) = match st.core.functions.get_view(argv[0]) {
-        .Some(fe) => {
-            let bss = fe.body_src.as_slice()
-            let sb = !fe.is_multiline_brace && bss.len >= 1u64 && bss[0] == '{'
-            (!fe.source_file.is_empty(), fe.is_multiline_brace, sb, fe.body_open_line)
-        },
-        .None => (false, false, false, 0u32),
-    }
     let fn_hdr_line = calc_fn_return_line(entry_unit, entry_body, .None, caller_line)
     let is_braced = entry_unit.stmts[entry_body.idx()] is .BraceGroup
     let is_braceless_inline = (st.core.options.dialect is .Zsh) && !is_braced && !entry_is_file
-    let first_ln = first_stmt_line_pub(entry_unit, entry_body)
     st.core.func_start_line = if is_braceless_inline {
         0u32
     } else if (st.core.options.dialect is .Zsh) && is_braced && entry_open_line > 0u32 {
@@ -191,10 +160,6 @@ pub fn run_function_with_redirs(
         first_ln
     } else {
         fn_hdr_line
-    }
-    let entry_traced: bool = match st.core.functions.get_view(argv[0]) {
-        .Some(fe) => fe.traced,
-        .None => false,
     }
     if (st.core.options.functrace || entry_traced) && st.core.traps.len() > 0u64 { trace_at_line(mut st, fn_hdr_line) }
     let saved_arg0 = st.core.arg0.clone()
@@ -205,11 +170,13 @@ pub fn run_function_with_redirs(
     } else { .None }
     let saved_optind: Option<osh.core.ByteStr> = if st.core.options.dialect is .Zsh {
         let prev = st.core.scopes.get_str("OPTIND")
-        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("OPTIND"), osh.core.ByteStr.from_str("1"), false)? } catch { _ => () }
+        let need_reset = match prev { .Some(pv) => !pv.eq_str("1"), .None => true }
+        if need_reset {
+            let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("OPTIND"), osh.core.ByteStr.from_str("1"), false)? } catch { _ => () }
+        }
         prev
     } else { .None }
-    let fn_arg0_on = (match st.session.zsh.zsh_opts.get_view(osh.core.ByteStr.from_str("functionargzero")) { .Some(v) => v.to_owned(), .None => true })
-        && !st.session.zsh.get_opt("nofunctionargzero")
+    let fn_arg0_on = ((st.session.zsh.opt_bits & (1u64 << 39u64)) == 0u64) && !st.session.zsh.get_opt("nofunctionargzero")
     let fn0 = argv[0].as_slice()
     let is_anon = fn0.len >= 11u64 && osh.core.bytes_eq(fn0[0u64..11u64], "__osh_anon_")
     if (st.core.options.dialect is .Zsh) && fn_arg0_on {
@@ -256,24 +223,7 @@ pub fn run_function_with_redirs(
         let zchunk = compile_hir(zunit, entry_body)
         exec_bytecode(zunit, zchunk, mut st)
     } else {
-        let eff_fid = entry_func_id
-        let chunk = match move entry_cached_bc {
-            .Some(bc) => bc,
-            .None => {
-                let compiled = compile_hir(entry_unit, entry_body)
-                if st.core.functions.remove(argv[0].clone()) is .Some(fe_cur) {
-                    let fe_loc = fe_cur
-                    if fe_loc.func_id == 0u64 {
-                        fe_loc.func_id = st.alloc_func_id()
-                    }
-                    eff_fid = fe_loc.func_id
-                    fe_loc.cached_bc = .Some(compiled.clone())
-                    st.core.functions.insert(argv[0].clone(), move fe_loc)
-                }
-                compiled
-            },
-        }
-        exec_bytecode_with_owner(entry_unit, chunk, mut st, eff_fid, true)
+        exec_bytecode_with_owner(entry_unit, entry_chunk, mut st, eff_fid, true)
     }
     if st.core.options.dialect is .Zsh {
         st.session.zsh.prompt_parse_stack = move saved_pps
@@ -284,7 +234,7 @@ pub fn run_function_with_redirs(
     }
     st.core.suppress_errexit = saved_sup_err
     if (st.core.options.dialect is .Zsh) && cf is .Some(.Return(rc)) && rc != 0u8 && !st.core.err_trap_fired && st.core.options.errexit {
-        if st.core.traps.len() > 0u64 || st.core.functions.contains(osh.core.ByteStr.from_str("TRAPZERR")) {
+        if st.core.traps.len() > 0u64 || (st.core.has_trap_fns && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPZERR"))) {
             let saved_err = st.core.last_status
             st.core.last_status = rc
             let _ = run_err_trap_cf(mut st)
@@ -294,7 +244,9 @@ pub fn run_function_with_redirs(
     restore_sticky_func_opts(saved_sticky_opts, mut st)
     if st.core.options.dialect is .Zsh && st.core.scopes.frames.len() > 1u64 {
         let top_fi = st.core.scopes.frames.len() - 1u64
+        let had_loc = st.core.scopes.frames[top_fi].has_locale_var
         let _ = std.mem.replace(mut st.core.scopes.frames[top_fi], osh.state.ScopeFrame.new())
+        if had_loc { st.core.scopes.frames[top_fi].has_locale_var = true }
     }
     let local_opts_on = (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("localoptions")
     let forced_exit_ret = zsh_pop_func_exit_trap_cf(mut st, move saved_zsh_exit, match cf { .Some(.Exit(c)) => c, .Some(.Return(c)) => c, _ => st.core.last_status })
@@ -372,7 +324,13 @@ pub fn run_function_with_redirs(
     if saved_ext_argv is .Some(sa) { restore_extdebug_bash_argv(sa, mut st) }
     if st.core.options.dialect is .Zsh {
         let restore_oi = saved_optind ?? osh.core.ByteStr.from_str("1")
-        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("OPTIND"), move restore_oi, false)? } catch { _ => () }
+        let need_restore = match st.core.scopes.get_str("OPTIND") {
+            .Some(cv) => !osh.core.bytes_eq(cv.as_slice(), restore_oi.as_slice()),
+            .None => true,
+        }
+        if need_restore {
+            let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("OPTIND"), move restore_oi, false)? } catch { _ => () }
+        }
     }
     restore_temp_env_func(saved_env, mut st)
     if f2 is .Some(fr) {
@@ -397,6 +355,152 @@ pub fn run_function_with_redirs(
         },
         other => other,
     }
+}
+
+pub fn run_function_with_redirs(
+    u: osh.hir.HirUnit,
+    argv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
+    redirs: Vec<osh.hir.RedirId>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    hydrate_lazy_func(mut st, argv[0])
+    if !st.core.functions.contains(argv[0]) { return .None }
+    if st.core.options.dialect is .Zsh {
+        if st.core.scopes.get_str("FUNCNEST") is .Some(fns) {
+            if (try { std.num.parse_i64(fns.to_str_lossy().trim())? }).ok() is .Some(lim) && lim >= 0i64 && st.core.func_depth.to_i64() >= lim {
+                let pfx = if st.core.cur_line > 0u32 && !st.core.options.interactive {
+                    "${argv[0].to_str_lossy()}:${st.core.cur_line}: "
+                } else {
+                    "${argv[0].to_str_lossy()}: "
+                }
+                osh.sys.write_stderr("${pfx}maximum nested function level reached; increase FUNCNEST?\n")
+                st.core.last_status = 1u8
+                return .None
+            }
+        }
+    } else if st.core.options.dialect is .Bash {
+        if st.core.scopes.get_str("FUNCNEST") is .Some(fns) {
+            if (try { std.num.parse_i64(fns.to_str_lossy().trim())? }).ok() is .Some(lim) && lim > 0i64 && st.core.func_depth.to_i64() >= lim {
+                osh.sys.write_stderr("${diag_line_prefix(st)}${argv[0].to_str_lossy()}: maximum function nesting level exceeded (${lim})\n")
+                st.core.last_status = 1u8
+                return .None
+            }
+        }
+    }
+    let frame_opt: Option<SavedFdFrame> = if redirs.len() > 0 { .Some(SavedFdFrame.new()) } else { .None }
+    let (rok, f2) = apply_redirs(u, redirs, mut st, frame_opt)
+    if !rok {
+        if f2 is .Some(fr) {
+            fr.restore(mut st)
+            for mpid in fr.multio_pids {
+                let _ = try { osh.sys.ProcessOps.waitpid(mpid, false)? } catch { _ => osh.sys.WaitResult { pid: 0, status: .Exited(0u8) } }
+            }
+        }
+        st.core.last_status = 1u8
+        return .None
+    }
+    let fe_loc = match st.core.functions.remove(argv[0].clone()) {
+        .Some(f) => f,
+        .None => {
+            if f2 is .Some(fr) {
+                fr.restore(mut st)
+                for mpid in fr.multio_pids {
+                    let _ = try { osh.sys.ProcessOps.waitpid(mpid, false)? } catch { _ => osh.sys.WaitResult { pid: 0, status: .Exited(0u8) } }
+                }
+            }
+            return .None
+        },
+    }
+    if fe_loc.func_id == 0u64 { fe_loc.func_id = st.alloc_func_id() }
+    let eff_fid = fe_loc.func_id
+    let entry_body = fe_loc.body
+    let entry_traced = fe_loc.traced
+    let entry_is_file = !fe_loc.source_file.is_empty()
+    let entry_is_multiline = fe_loc.is_multiline_brace
+    let bss = fe_loc.body_src.as_slice()
+    let entry_is_single_brace = !fe_loc.is_multiline_brace && bss.len >= 1u64 && bss[0] == '{'
+    let entry_open_line = fe_loc.body_open_line
+    if !fe_loc.in_flight {
+        let entry_unit = std.mem.replace(mut fe_loc.unit, osh.hir.HirUnit.new())
+        let cached_opt = std.mem.replace(mut fe_loc.cached_bc, .None)
+        if fe_loc.cached_first_line == 0u32 {
+            fe_loc.cached_first_line = first_stmt_line_pub(entry_unit, entry_body)
+        }
+        let first_ln = fe_loc.cached_first_line
+        fe_loc.in_flight = true
+        st.core.functions.insert(argv[0].clone(), move fe_loc)
+        let entry_chunk = match move cached_opt {
+            .Some(bc) => bc,
+            .None => compile_hir(entry_unit, entry_body),
+        }
+        let res = exec_func_body(
+            entry_unit, entry_chunk, entry_body, eff_fid,
+            entry_is_file, entry_is_multiline, entry_is_single_brace, entry_open_line, entry_traced, first_ln,
+            argv.clone(), extra_env, move f2, mut st,
+        )
+        restore_in_flight_func(mut st, argv[0].clone(), eff_fid, move entry_unit, move entry_chunk)
+        return res
+    }
+    let first_ln = fe_loc.cached_first_line
+    let is_direct_self = eff_fid == st.core.active_func_id && entry_body.idx() < u.stmts.len()
+    let body_src_copy = if is_direct_self { osh.core.ByteStr.empty() } else { fe_loc.body_src.clone() }
+    st.core.functions.insert(argv[0].clone(), move fe_loc)
+    if is_direct_self {
+        let rec_chunk = match st.session.rec_bc_cache.remove(eff_fid) {
+            .Some(bc) => bc,
+            .None => compile_hir(u, entry_body),
+        }
+        let res = exec_func_body(
+            u, rec_chunk, entry_body, eff_fid,
+            entry_is_file, entry_is_multiline, entry_is_single_brace, entry_open_line, entry_traced, first_ln,
+            argv, extra_env, move f2, mut st,
+        )
+        st.session.rec_bc_cache.insert(eff_fid, move rec_chunk)
+        return res
+    }
+    let cached_rec = st.session.rec_func_cache.remove(eff_fid)
+    let (rec_unit, rec_chunk): (osh.hir.HirUnit, osh.state.BytecodeChunk) = match move cached_rec {
+        .Some(pair) => pair,
+        .None => {
+            let parsed_rec: Option<osh.hir.HirUnit> = if st.core.options.dialect is .Zsh {
+                (try {
+                    osh.parse.parse_script_with_zsh_all_opts(
+                        body_src_copy.as_slice(),
+                        st.session.zsh.get_opt("rcquotes"),
+                        st.session.zsh.get_opt("ignorebraces"),
+                        st.session.zsh.get_opt("cshjunkieloops"),
+                        st.session.zsh.get_opt("cshjunkiequotes"),
+                    )?
+                }).ok()
+            } else {
+                (try { osh.parse.parse_script_for_dialect(body_src_copy.as_slice(), st.core.options.dialect)? }).ok()
+            }
+            let ru = match move parsed_rec {
+                .Some(ru0) => ru0,
+                .None => {
+                    if f2 is .Some(fr) {
+                        fr.restore(mut st)
+                        for mpid in fr.multio_pids {
+                            let _ = try { osh.sys.ProcessOps.waitpid(mpid, false)? } catch { _ => osh.sys.WaitResult { pid: 0, status: .Exited(0u8) } }
+                        }
+                    }
+                    return .None
+                },
+            }
+            let rc = compile_hir(ru, ru.root)
+            (move ru, move rc)
+        },
+    }
+    let rec_body = rec_unit.root
+    let rec_first_ln = if first_ln > 0u32 { first_ln } else { first_stmt_line_pub(rec_unit, rec_body) }
+    let res = exec_func_body(
+        rec_unit, rec_chunk, rec_body, eff_fid,
+        entry_is_file, entry_is_multiline, entry_is_single_brace, entry_open_line, entry_traced, rec_first_ln,
+        argv, extra_env, move f2, mut st,
+    )
+    st.session.rec_func_cache.insert(eff_fid, (move rec_unit, move rec_chunk))
+    res
 }
 
 /// Runs a multi-stage pipeline with proper pipe FD closure and optional negation / pipefail.
