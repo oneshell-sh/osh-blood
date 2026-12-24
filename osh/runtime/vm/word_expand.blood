@@ -236,6 +236,26 @@ pub fn expand_word_to_fields(
                     }
                 }
             },
+            .DoubleQuoted(inner) => {
+                if inner.len() == 0u64 { return .Some([osh.core.ByteStr.empty()]) }
+                let out = osh.core.ByteStr.empty()
+                let ok = true
+                for ip in inner {
+                    match ip {
+                        .Literal(lb) | .Quoted(lb) => out.push_other(lb),
+                        .Param(pe) if pe.op is .Plain && pe.arg.is_none() && pe.subscript.is_none() && !pe.indirect
+                            && pe.name.len() > 0u64 && osh.core.is_name_start(pe.name.byte_at(0u64)) => {
+                            if st.core.scopes.lookup_cell(pe.name) is .Some(cell)
+                                && cell.attrs.is_set && !cell.attrs.indexed && !cell.attrs.assoc
+                                && !cell.attrs.nameref && cell.attrs.pad_mode == 0u8 && !cell.attrs.lazy_case {
+                                out.push_other(cell.value)
+                            } else { ok = false; break }
+                        },
+                        _ => { ok = false; break },
+                    }
+                }
+                if ok { return .Some([move out]) }
+            },
             _ => (),
         }
     }
@@ -351,33 +371,38 @@ pub fn finalize_segs_to_fields_checked(
     let b_ccl = is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_BRACECCL)
     let ignore_br = is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_IGNOREBRACES)
     if !(st.core.options.dialect is .Posix) && st.core.options.braceexpand && !ignore_br {
-        let braced: Vec<MaskedField> = []
-        for f in fields {
-            if f.bytes.contains_byte('{') {
-                if expand_brace_masked_field(f.bytes.as_slice(), f.quoted.view_of(), is_zsh, b_ccl) is .Some(items) {
-                    for it in items { braced.push(it.clone()) }
-                    continue
+        let any_brace = false
+        for f in fields { if f.bytes.contains_byte('{') { any_brace = true; break } }
+        if any_brace {
+            let braced: Vec<MaskedField> = []
+            for f in fields {
+                if f.bytes.contains_byte('{') {
+                    if expand_brace_masked_field(f.bytes.as_slice(), f.quoted.view_of(), is_zsh, b_ccl) is .Some(items) {
+                        for it in items { braced.push(it.clone()) }
+                        continue
+                    }
                 }
+                braced.push(MaskedField { bytes: f.bytes.clone(), quoted: f.quoted.clone() })
             }
-            braced.push(MaskedField { bytes: f.bytes.clone(), quoted: f.quoted.clone() })
+            fields = move braced
         }
-        fields = move braced
     }
     if st.core.options.noglob {
         let out: Vec<osh.core.ByteStr> = []
         for f in fields { out.push(f.bytes.clone()) }
         return .Some(move out)
     }
-    let gi = st.core.scopes.get_str("GLOBIGNORE")
-    let gs = st.core.scopes.get_str("GLOBSORT")
+    let gi_loaded = false
+    let gi: Option<osh.core.ByteStr> = .None
+    let gs: Option<osh.core.ByteStr> = .None
     let skip_post_eq = is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_SHFILEEXPANSION)
     let globbed: Vec<osh.core.ByteStr> = []
     for f in fields {
-        if is_zsh && !skip_post_eq && st.session.zsh.get_opt("equals")
-            && f.bytes.len() > 1u64 && f.bytes.byte_at(0u64) == '='
-            && !(f.quoted.len() > 0u64 && f.quoted[0])
-        {
-            if osh.parse.parse_zsh_eq_cmd(f.bytes.as_slice()) is .Some(eq_cmd) {
+        let fbs = f.bytes.as_slice()
+        let fqs = f.quoted.view_of()
+        let leading_eq = is_zsh && fbs.len > 1u64 && fbs[0] == '=' && !(fqs.len > 0u64 && fqs[0])
+        if leading_eq && !skip_post_eq && st.session.zsh.opt_bit(osh.state.ZOPT_EQUALS) {
+            if osh.parse.parse_zsh_eq_cmd(fbs) is .Some(eq_cmd) {
                 if find_in_path(eq_cmd.cmd.as_slice(), st, false).is_none() {
                     osh.sys.write_stderr("${diag_line_prefix(st)}${eq_cmd.cmd.to_str_lossy()} not found\n")
                     st.core.last_status = 1u8
@@ -385,12 +410,30 @@ pub fn finalize_segs_to_fields_checked(
                 }
             }
         }
-        let (expanded, failed) = if skip_post_eq && f.bytes.len() > 0u64 && f.bytes.byte_at(0u64) == '=' {
-            expand_zsh_glob_field(f.bytes.as_slice(), f.quoted.view_of(), st, gi.clone(), gs.clone())
-        } else {
-            expand_field_or_zsh_eq(f.bytes.as_slice(), f.quoted.view_of(), st, gi.clone(), gs.clone())
+        if !leading_eq {
+            let needs_glob = false
+            for bi in 0u64..fbs.len {
+                if !(bi < fqs.len && fqs[bi]) {
+                    let cb = fbs[bi]
+                    if cb == '*' || cb == '?' || cb == '[' || cb == '(' || cb == ')'
+                        || cb == '~' || cb == '^' || cb == '#' || cb == '<' || cb == '>' || cb == '\\' {
+                        needs_glob = true; break
+                    }
+                }
+            }
+            if !needs_glob { globbed.push(f.bytes.clone()); continue }
         }
-        if failed { report_glob_fail(f.bytes, f.quoted.view_of(), mut st); return .None }
+        if !gi_loaded {
+            gi = st.core.scopes.get_str("GLOBIGNORE")
+            gs = st.core.scopes.get_str("GLOBSORT")
+            gi_loaded = true
+        }
+        let (expanded, failed) = if skip_post_eq && fbs.len > 0u64 && fbs[0] == '=' {
+            expand_zsh_glob_field(fbs, fqs, st, gi.clone(), gs.clone())
+        } else {
+            expand_field_or_zsh_eq(fbs, fqs, st, gi.clone(), gs.clone())
+        }
+        if failed { report_glob_fail(f.bytes, fqs, mut st); return .None }
         for item in expanded { globbed.push(item.clone()) }
     }
     .Some(move globbed)
