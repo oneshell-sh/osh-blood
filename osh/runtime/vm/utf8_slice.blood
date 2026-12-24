@@ -186,21 +186,56 @@ pub fn eval_substr_arith(
     }
 }
 
+priv fn try_eval_bash_assoc_substr_word(
+    u: osh.hir.HirUnit,
+    name: osh.core.ByteStr,
+    wid: osh.hir.WordId,
+    mut st: osh.state.ShellState,
+) -> Option<i64> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Bash) { return .None }
+    let ps = u.words[wid.idx()].parts
+    if ps.len() != 3u64 { return .None }
+    let pre = match ps[0] { .Literal(b) => b, _ => return .None }
+    let suf = match ps[2] { .Literal(b) => b, _ => return .None }
+    let pbs = pre.as_slice()
+    if !suf.eq_str("]") || pbs.len < 2u64 || pbs[pbs.len - 1u64] != '[' { return .None }
+    let aname_b = pbs[0..pbs.len - 1u64]
+    if !osh.core.is_valid_name(aname_b) { return .None }
+    let aname = osh.core.ByteStr.from_bytes(aname_b)
+    if !(st.core.scopes.lookup_cell(aname) is .Some(c) && c.attrs.assoc) { return .None }
+    let ksegs: Vec<ExpSeg> = []
+    let kp_vec: Vec<osh.hir.WordPart> = [ps[1].clone()]
+    if !expand_parts(u, kp_vec, false, mut st, mut ksegs) { return .None }
+    let key = osh.core.ByteStr.empty()
+    for sg in ksegs { key.push_other(sg.bytes) }
+    let val = st.core.scopes.get_assoc_elem(aname, key) ?? return .Some(0i64)
+    eval_substr_arith(name, val.as_slice(), mut st)
+}
+
+priv fn eval_slice_word_i64(
+    u: osh.hir.HirUnit,
+    name: osh.core.ByteStr,
+    wid: osh.hir.WordId,
+    mut st: osh.state.ShellState,
+) -> Option<i64> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if try_eval_bash_assoc_substr_word(u, name, wid, mut st) is .Some(v) { return .Some(v) }
+    let raw = expand_word_scalar(u, wid, mut st)?
+    eval_substr_arith(name, raw.as_slice(), mut st)
+}
+
 /// Evaluates `${var:off[:len]}` bounds for array/positional slicing using `eval_substr_arith`.
 pub fn eval_slice_bounds_ex(
     u: osh.hir.HirUnit,
     pe: osh.hir.ParamExpand,
     mut st: osh.state.ShellState,
 ) -> Option<(i64, Option<u64>)> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    let off_raw = match pe.arg {
-        .Some(aw) => expand_word_scalar(u, aw, mut st)?,
-        .None => osh.core.ByteStr.from_str("0"),
+    let off = match pe.arg {
+        .Some(aw) => eval_slice_word_i64(u, pe.name, aw, mut st)?,
+        .None => 0i64,
     }
-    let off = eval_substr_arith(pe.name, off_raw.as_slice(), mut st)?
     let len_opt: Option<u64> = match pe.extra_arg {
         .Some(ew) => {
-            let lraw = expand_word_scalar(u, ew, mut st)?
-            let lval = eval_substr_arith(pe.name, lraw.as_slice(), mut st)?
+            let lval = eval_slice_word_i64(u, pe.name, ew, mut st)?
             if lval < 0i64 {
                 let lbl = format_raw_sub_label(u, ew)
                 if lbl.is_empty() {
@@ -310,9 +345,12 @@ pub fn expand_scalar_substr(
         push_seg_exp(mut segs, move res, in_dquote)
         return true
     }
-    let off = match eval_substr_arith(pe.name, off_raw.as_slice(), mut st) {
-        .Some(v) => v,
-        .None => return false,
+    let off = match pe.arg {
+        .Some(aw) => match try_eval_bash_assoc_substr_word(u, pe.name, aw, mut st) {
+            .Some(v) => v,
+            .None => eval_substr_arith(pe.name, off_raw.as_slice(), mut st) ?? return false,
+        },
+        .None => eval_substr_arith(pe.name, off_raw.as_slice(), mut st) ?? return false,
     }
     let len_opt: Option<i64> = match pe.extra_arg {
         .Some(ew) => {
@@ -326,15 +364,19 @@ pub fn expand_scalar_substr(
                     }
                 }
             }
-            let lraw = match expand_word_scalar(u, ew, mut st) { .Some(x) => x, .None => return false }
-            if (st.core.options.dialect is .Zsh) && lraw.is_empty() {
-                osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:${st.core.cur_line}: unrecognized modifier\n")
-                st.core.last_status = 1u8
-                return false
-            }
-            match eval_substr_arith(pe.name, lraw.as_slice(), mut st) {
-                .Some(v) => .Some(v),
-                .None => return false,
+            if try_eval_bash_assoc_substr_word(u, pe.name, ew, mut st) is .Some(bv) {
+                .Some(bv)
+            } else {
+                let lraw = match expand_word_scalar(u, ew, mut st) { .Some(x) => x, .None => return false }
+                if (st.core.options.dialect is .Zsh) && lraw.is_empty() {
+                    osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:${st.core.cur_line}: unrecognized modifier\n")
+                    st.core.last_status = 1u8
+                    return false
+                }
+                match eval_substr_arith(pe.name, lraw.as_slice(), mut st) {
+                    .Some(v) => .Some(v),
+                    .None => return false,
+                }
             }
         },
         .None => .None,
