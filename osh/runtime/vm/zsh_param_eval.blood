@@ -20,8 +20,174 @@ pub fn eval_zsh_tilde_alt(body: [u8], mut st: osh.state.ShellState) -> Option<os
     .Some(zsh_expand_vars_simple(unq, st))
 }
 
+/// Expands `$name` / `${...}` inside a Zsh `:#pat` filter pattern, quoting expanded
+/// bytes unless `${~...}` or `GLOB_SUBST` is active (`_arguments:508`).
+pub fn zsh_expand_filter_pat(
+    rhs: [u8],
+    mut st: osh.state.ShellState,
+) -> (osh.core.ByteStr, Vec<bool>) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    let has_dollar = false
+    for b in rhs {
+        if b == '$' { has_dollar = true; break }
+    }
+    if !has_dollar {
+        return (osh.core.ByteStr.from_bytes(rhs), [])
+    }
+    let gs = st.session.zsh.get_opt("globsubst")
+    let out = osh.core.ByteStr.with_capacity(rhs.len)
+    let q: Vec<bool> = []
+    let i: u64 = 0u64
+    while i < rhs.len {
+        let ch = rhs[i]
+        if ch == '\\' && i + 1u64 < rhs.len {
+            out.push_byte(rhs[i + 1u64])
+            q.push(true)
+            i += 2u64
+        } else if ch == '$' && i + 1u64 < rhs.len && rhs[i + 1u64] == '{' {
+            let depth: u64 = 1u64
+            let j = i + 2u64
+            while j < rhs.len && depth > 0u64 {
+                if rhs[j] == '{' { depth += 1u64 }
+                else if rhs[j] == '}' { depth -= 1u64 }
+                j += 1u64
+            }
+            if depth == 0u64 {
+                let inner_s = i + 2u64
+                let unq = gs
+                if inner_s < j - 1u64 && rhs[inner_s] == '~' {
+                    unq = true
+                    inner_s += 1u64
+                }
+                let inner = rhs[inner_s..j - 1u64]
+                if eval_zsh_raw_param(inner, mut st) is .Some(vs) {
+                    for vi in 0..vs.len() {
+                        if vi > 0u64 { out.push_byte(' '); q.push(!unq) }
+                        for vb in vs[vi].as_slice() { out.push_byte(vb); q.push(!unq) }
+                    }
+                }
+                i = j
+            } else {
+                out.push_byte(ch)
+                q.push(false)
+                i += 1u64
+            }
+        } else if ch == '$' && i + 1u64 < rhs.len && osh.core.is_name_start(rhs[i + 1u64]) {
+            let ns = i + 1u64
+            let ne = ns + 1u64
+            while ne < rhs.len && osh.core.is_name_cont(rhs[ne]) { ne += 1u64 }
+            if lookup_param(mut st, osh.core.ByteStr.from_bytes(rhs[ns..ne])) is .Some(v) {
+                for vb in v.as_slice() { out.push_byte(vb); q.push(!gs) }
+            }
+            i = ne
+        } else {
+            out.push_byte(ch)
+            q.push(false)
+            i += 1u64
+        }
+    }
+    (move out, move q)
+}
+
+/// Returns `true` if `p` is a Zsh parameter expansion with `^` (rc-expand-param)
+/// that distributes surrounding prefix/suffix across its elements in the current quote context.
+pub fn zsh_part_is_rc_expand(
+    u: osh.hir.HirUnit,
+    p: osh.hir.WordPart,
+    in_dquote: bool,
+    st: osh.state.ShellState,
+) -> bool {
+    let pe = match p {
+        .Param(inner_pe) => inner_pe,
+        _ => return false,
+    }
+    if pe.op is .BadSubst {
+        let raw = pe.name.as_slice()
+        let body = if raw.len > 4u64 && raw[0] == '$' && raw[1] == '{' && raw[raw.len - 1u64] == '}' {
+            raw[2..raw.len - 1u64]
+        } else { raw }
+        let has_at = false
+        let after_f = body
+        if body.len > 2u64 && body[0] == '(' {
+            if parse_zsh_param_flags(body) is .Some((pf, used)) {
+                has_at = pf.keep_array
+                after_f = body[used..body.len]
+            }
+        }
+        let has_caret = false
+        let mi: u64 = 0u64
+        while mi < after_f.len && (after_f[mi] == '=' || after_f[mi] == '~' || after_f[mi] == '^') {
+            if after_f[mi] == '^' { has_caret = true }
+            mi += 1u64
+        }
+        if !has_caret { return false }
+        if !in_dquote || has_at { return true }
+        return osh.parse.bytes_contains(after_f, "[@]")
+    }
+    if st.session.zsh.get_opt("rcexpandparam") && (pe.op is .Plain) {
+        if pe.subscript is .Some(sub_wid) {
+            let sw = u.words[sub_wid.idx()]
+            if sw.parts.len() == 1u64 {
+                if sw.parts[0] is .Literal(sl) && sl.eq_str("@") { return true }
+            }
+        } else if !in_dquote && zsh_bare_array_values(st, pe.name).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// Splits `src` into elements separated by `field_break` segments.
+pub fn split_segs_on_field_break(src: Vec<ExpSeg>) -> Vec<Vec<ExpSeg>> {
+    if src.len() == 0u64 { return [] }
+    let elems: Vec<Vec<ExpSeg>> = []
+    let cur: Vec<ExpSeg> = []
+    for sg in src {
+        if sg.field_break {
+            elems.push(move cur)
+            cur = []
+        } else {
+            cur.push(sg.clone())
+        }
+    }
+    elems.push(move cur)
+    move elems
+}
+
+/// Appends `p_segs + elem + s_segs` for each element in `mid_segs` (Cartesian with `s_segs` if `suf_has_rc`).
+pub fn zsh_append_rc_segs(
+    p_segs: Vec<ExpSeg>,
+    mid_segs: Vec<ExpSeg>,
+    s_segs: Vec<ExpSeg>,
+    suf_has_rc: bool,
+    in_dquote: bool,
+    mut out: Vec<ExpSeg>,
+) {
+    let elems = split_segs_on_field_break(mid_segs)
+    if elems.len() == 0u64 { return }
+    let s_elems: Vec<Vec<ExpSeg>> = if suf_has_rc {
+        split_segs_on_field_break(s_segs)
+    } else if s_segs.len() > 0u64 {
+        [s_segs.clone()]
+    } else {
+        [[]]
+    }
+    if s_elems.len() == 0u64 { return }
+    let first = true
+    for ei in 0..elems.len() {
+        for si in 0..s_elems.len() {
+            if !first {
+                out.push(ExpSeg { bytes: osh.core.ByteStr.empty(), quoted: false, split: false, field_break: true, star_break: in_dquote })
+            }
+            first = false
+            for ps in p_segs { out.push(ps.clone()) }
+            for ms in elems[ei] { out.push(ms.clone()) }
+            for ss in s_elems[si] { out.push(ss.clone()) }
+        }
+    }
+}
+
 /// Evaluates Zsh `${arr:|mod}` / `${arr:*mod}` honoring double-quote array joining (`D04parameter #24`).
-pub fn eval_zsh_filter_dquote(raw_body: [u8], in_dquote: bool, st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> {
+pub fn eval_zsh_filter_dquote(raw_body: [u8], in_dquote: bool, mut st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
     let flags = ZshParamFlags {}
     let idx: u64 = 0u64
     if raw_body.len > 0u64 && raw_body[0] == '(' {
@@ -41,7 +207,8 @@ pub fn eval_zsh_filter_dquote(raw_body: [u8], in_dquote: bool, st: osh.state.She
     }
     if is_len {
         let filtered = if op_ch == '#' {
-            zsh_filter_array_pat(base_vals, rhs, [], flags.keep_matched)
+            let (pb, pq) = zsh_expand_filter_pat(rhs, mut st)
+            zsh_filter_array_pat(base_vals, pb.as_slice(), pq.view_of(), flags.keep_matched)
         } else {
             let (ename, _) = split_zsh_name_sub(rhs)?
             let ev = zsh_bare_array_values(st, ename) ?? st.core.scopes.array_values(ename)
@@ -290,7 +457,7 @@ pub fn eval_zsh_raw_param_to_segs(
     } else {
         .None
     }
-    let vals = dq_nested ?? (eval_zsh_filter_dquote(body, in_dquote, st) ?? (eval_zsh_raw_param(eff_body.as_slice(), mut st) ?? return false))
+    let vals = dq_nested ?? (eval_zsh_filter_dquote(body, in_dquote, mut st) ?? (eval_zsh_raw_param(eff_body.as_slice(), mut st) ?? return false))
     if !in_dquote && (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("equals")
         && (pf_opt is .Some((pf_eq, _))) && pf_eq.quote && pf_eq.quote_level == 6u8 && vals.len() == 1u64
     {
