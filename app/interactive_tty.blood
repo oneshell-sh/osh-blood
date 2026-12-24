@@ -1,0 +1,129 @@
+namespace osh_cli
+
+priv fn set_sig_if_untrapped(st: osh.state.ShellState, name: str, action: i32) needs { osh.sys.SignalOps } {
+    if osh.sys.SignalOps.sig_num_by_name(name) is .Some(sig) {
+        if !st.core.traps.contains(sig) {
+            let _ = try { osh.sys.SignalOps.set_action(sig, action)? } catch { _ => () }
+        }
+    }
+}
+
+/// Installs interactive shell signal dispositions (`INT`/`CHLD`/`WINCH` caught,
+/// `QUIT`/`TSTP`/`TTIN`/`TTOU` ignored), preserving any explicit user traps.
+pub fn install_interactive_signals(st: osh.state.ShellState) needs { osh.sys.SignalOps } {
+    set_sig_if_untrapped(st, "INT", osh.sys.SIG_ACTION_CATCH)
+    set_sig_if_untrapped(st, "CHLD", osh.sys.SIG_ACTION_CATCH)
+    set_sig_if_untrapped(st, "WINCH", osh.sys.SIG_ACTION_CATCH)
+    set_sig_if_untrapped(st, "QUIT", osh.sys.SIG_ACTION_IGNORE)
+    set_sig_if_untrapped(st, "TSTP", osh.sys.SIG_ACTION_IGNORE)
+    set_sig_if_untrapped(st, "TTIN", osh.sys.SIG_ACTION_IGNORE)
+    set_sig_if_untrapped(st, "TTOU", osh.sys.SIG_ACTION_IGNORE)
+}
+
+/// Probes terminal size across stdout (1), stdin (0), stderr (2), optionally falling
+/// back to `80x24` before startup rc files run.
+pub fn sync_terminal_size(
+    mut st: osh.state.ShellState,
+    fallback_80x24: bool,
+) needs { osh.sys.TtyOps } {
+    let cols: u32 = 0u32
+    let rows: u32 = 0u32
+    let fds: Vec<i32> = [1, 0, 2]
+    for fd in fds {
+        if osh.sys.TtyOps.winsize(fd) is .Some(sz) && sz.cols > 0u32 && sz.rows > 0u32 {
+            cols = sz.cols
+            rows = sz.rows
+            break
+        }
+    }
+    if cols == 0u32 && fallback_80x24 {
+        cols = 80u32
+        rows = 24u32
+    }
+    if cols > 0u32 {
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("COLUMNS"), osh.core.ByteStr.from_str("${cols}"), false)? } catch { _ => () }
+    }
+    if rows > 0u32 {
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("LINES"), osh.core.ByteStr.from_str("${rows}"), false)? } catch { _ => () }
+    }
+}
+
+/// Restores interactive signals, controlling TTY ownership, initial cooked `termios`,
+/// clears stale pending signal flags, and refreshes `$COLUMNS`/`$LINES`.
+pub fn restore_interactive_tty(
+    mut st: osh.state.ShellState,
+    initial_termios: Option<osh.sys.SavedTermios>,
+    in_fd: i32,
+) needs { osh.sys.SignalOps, osh.sys.JobCtlOps, osh.sys.TtyOps } {
+    install_interactive_signals(st)
+    if osh.sys.TtyOps.isatty(in_fd) {
+        let _ = try { osh.sys.JobCtlOps.tcsetpgrp(in_fd, st.core.shell_pid)? } catch { _ => () }
+        if initial_termios is .Some(orig) {
+            let _ = try { osh.sys.TtyOps.raw_mode_restore(in_fd, osh.sys.SavedTermios { raw: orig.raw.clone() })? } catch { _ => () }
+        }
+    }
+    osh.sys.SignalOps.clear_pending()
+    sync_terminal_size(mut st, false)
+}
+
+/// Returns `true` when `$TERM` is case-insensitively `"dumb"`.
+pub fn is_dumb_term_state(st: osh.state.ShellState) -> bool {
+    match st.core.scopes.get_str("TERM") {
+        .Some(t) => osh.zle.is_dumb_term(t.as_slice()),
+        .None => false,
+    }
+}
+
+/// Returns `true` when modern terminal UX (`DEC 2026`, `OSC 133`, `2004h/l`) is enabled.
+pub fn modern_tty_enabled(st: osh.state.ShellState) -> bool {
+    if st.core.scopes.get_str("OSH_TERM_INTEGRATION") is .Some(v) && v.eq_str("0") {
+        return false
+    }
+    match st.core.scopes.get_str("TERM") {
+        .Some(t) => osh.zle.term_supports_modern_ux(t.as_slice()),
+        .None => false,
+    }
+}
+
+/// Emits `OSC 133;C` (command execution start) on `out_fd` when modern TTY UX is active.
+pub fn emit_osc133_cmd_start(
+    st: osh.state.ShellState,
+    out_fd: i32,
+) needs { osh.sys.FdIo, osh.sys.TtyOps } {
+    if modern_tty_enabled(st) && osh.sys.TtyOps.isatty(out_fd) {
+        osh.zle.write_all_fd(out_fd, "\x1b]133;C\x07")
+    }
+}
+
+/// Emits `OSC 133;D;<exit_code>` (command execution end) on `out_fd` when modern TTY UX is active.
+pub fn emit_osc133_cmd_end(
+    st: osh.state.ShellState,
+    out_fd: i32,
+    exit_code: u8,
+) needs { osh.sys.FdIo, osh.sys.TtyOps } {
+    if modern_tty_enabled(st) && osh.sys.TtyOps.isatty(out_fd) {
+        osh.zle.write_all_fd(out_fd, "\x1b]133;D;${exit_code}\x07")
+    }
+}
+
+/// Handles interactive EOF exit jobs policy for Zsh (`checkjobs`/`hup`) and Bash (`huponexit`).
+pub fn handle_interactive_exit_jobs(
+    mut st: osh.state.ShellState,
+    warned_once: bool,
+) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    if st.core.options.dialect is .Zsh {
+        return osh.vm.handle_zsh_exit_jobs(mut st, warned_once)
+    }
+    if (st.core.options.dialect is .Bash)
+        && st.core.options.interactive
+        && st.core.options.monitor
+        && ((st.core.shopt.extra_bits >> 32u64) & 1u64) != 0u64
+    {
+        for i in 0u64..st.session.jobs.len() {
+            let j = st.session.jobs[i]
+            if j.done || j.stopped { continue }
+            let _ = try { osh.sys.ProcessOps.kill(j.pid, 1)? } catch { _ => () }
+        }
+    }
+    false
+}

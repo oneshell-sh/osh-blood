@@ -158,6 +158,9 @@ priv fn run_user_zle_widget(
     let saved_vars = save_and_set_zle_params(editor, mut st, wname)
     st.session.zsh.zle_pending_action = 0u8
     if raw_active {
+        if editor.config.modern_tty && !editor.config.dumb_term && osh.sys.TtyOps.isatty(editor.config.out_fd) {
+            osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_DISABLE)
+        }
         let _ = try { osh.sys.TtyOps.raw_mode_restore(editor.config.in_fd, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })? } catch { _ => () }
         raw_active = false
     }
@@ -178,7 +181,13 @@ priv fn run_user_zle_widget(
         let (_, comp_tty) = run_zsh_compdef_bridge(mut editor, mut st, saved_tty, mut raw_active, (action & 16u8) != 0u8, true)
         if !raw_active {
             let re_tty = match try { osh.sys.TtyOps.raw_mode_enter(editor.config.in_fd)? } {
-                .Ok(t) => { raw_active = true; move t },
+                .Ok(t) => {
+                    raw_active = true
+                    if editor.config.modern_tty && !editor.config.dumb_term && osh.sys.TtyOps.isatty(editor.config.out_fd) {
+                        osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_ENABLE)
+                    }
+                    move t
+                },
                 .Err(_) => move comp_tty,
             }
             return (false, action, re_tty)
@@ -186,7 +195,13 @@ priv fn run_user_zle_widget(
         return (false, action, comp_tty)
     }
     let next_tty = match try { osh.sys.TtyOps.raw_mode_enter(editor.config.in_fd)? } {
-        .Ok(t) => { raw_active = true; move t },
+        .Ok(t) => {
+            raw_active = true
+            if editor.config.modern_tty && !editor.config.dumb_term && osh.sys.TtyOps.isatty(editor.config.out_fd) {
+                osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_ENABLE)
+            }
+            move t
+        },
         .Err(_) => osh.sys.SavedTermios { raw: saved_tty.raw.clone() },
     }
     (false, action, next_tty)
@@ -210,6 +225,9 @@ priv fn run_zsh_compdef_bridge(
     }
     init_comp_bridge_vars(mut st, ctx)
     if raw_active {
+        if editor.config.modern_tty && !editor.config.dumb_term && osh.sys.TtyOps.isatty(editor.config.out_fd) {
+            osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_DISABLE)
+        }
         let _ = try { osh.sys.TtyOps.raw_mode_restore(editor.config.in_fd, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })? } catch { _ => () }
         raw_active = false
     }
@@ -237,7 +255,13 @@ priv fn run_zsh_compdef_bridge(
         }
     }
     let next_tty = match try { osh.sys.TtyOps.raw_mode_enter(editor.config.in_fd)? } {
-        .Ok(t) => { raw_active = true; move t },
+        .Ok(t) => {
+            raw_active = true
+            if editor.config.modern_tty && !editor.config.dumb_term && osh.sys.TtyOps.isatty(editor.config.out_fd) {
+                osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_ENABLE)
+            }
+            move t
+        },
         .Err(_) => osh.sys.SavedTermios { raw: saved_tty.raw.clone() },
     }
     (handled, next_tty)
@@ -259,8 +283,15 @@ priv fn read_line_with_user_widgets(
 ) -> osh.zle.EditOutcome needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.TtyOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     let saved_tty = try { osh.sys.TtyOps.raw_mode_enter(editor.config.in_fd)? } catch { err => return .IoError(err) }
     let raw_active = true
+    let paste_on = editor.config.modern_tty && !editor.config.dumb_term && osh.sys.TtyOps.isatty(editor.config.out_fd)
+    if paste_on {
+        osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_ENABLE)
+    }
     defer {
         if raw_active {
+            if paste_on {
+                osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_DISABLE)
+            }
             let _ = try { osh.sys.TtyOps.raw_mode_restore(editor.config.in_fd, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })? } catch { _ => () }
         }
     }
@@ -317,10 +348,35 @@ priv fn read_line_with_user_widgets(
                 }
             }
             if !skip_read {
-                let n = try {
-                    osh.sys.FdIo.read(editor.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))?
-                } catch {
-                    err => return .IoError(err)
+                let n = match try { osh.sys.FdIo.read(editor.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))? } {
+                    .Ok(rn) => rn,
+                    .Err(err) => {
+                        if err.kind == .Interrupted {
+                            let mask = osh.sys.SignalOps.take_pending()
+                            let int_bit = match osh.sys.SignalOps.sig_num_by_name("INT") {
+                                .Some(s) => osh.sys.sig_bit(s),
+                                .None => 0u64,
+                            }
+                            let winch_bit = match osh.sys.SignalOps.sig_num_by_name("WINCH") {
+                                .Some(s) => osh.sys.sig_bit(s),
+                                .None => 0u64,
+                            }
+                            if (mask & int_bit) != 0u64 {
+                                let nl = editor.renderer.finish_line()
+                                osh.zle.write_all_fd(editor.config.out_fd, "^C")
+                                osh.zle.write_all_fd(editor.config.out_fd, nl.view_of())
+                                return .Interrupted
+                            }
+                            if (mask & winch_bit) != 0u64 {
+                                sync_terminal_size(mut st, false)
+                                cols = active_zle_cols(editor)
+                                let rframe = editor.render_inline_snapshot(cols)
+                                osh.zle.write_all_fd(editor.config.out_fd, rframe.view_of())
+                            }
+                            continue
+                        }
+                        return .IoError(err)
+                    },
                 }
                 if n == 0u64 {
                     flush_pending_macro(mut editor, active_km.as_slice(), mut macro_pending)
@@ -401,6 +457,23 @@ priv fn read_line_with_user_widgets(
                 }
             }
         }
+        if !accepted && editor.decoder.has_pending() {
+            let esc_wait = if editor.config.keytimeout_ms > 0 { editor.config.keytimeout_ms } else { 50 }
+            let esc_ready = match try { osh.sys.FdIo.poll_readable(editor.config.in_fd, esc_wait)? } {
+                .Ok(r) => r,
+                .Err(_) => true,
+            }
+            if !esc_ready {
+                while editor.decoder.next_key_flush() is .Some(fk) {
+                    if editor.handle_key(fk, cols) is .Some(outcome) {
+                        if outcome is .Submit(line) { editor.history.push(line.clone()) }
+                        let nl = editor.renderer.finish_line()
+                        osh.zle.write_all_fd(editor.config.out_fd, nl.view_of())
+                        return outcome
+                    }
+                }
+            }
+        }
         if !accepted && !rendered_in_batch {
             if !editor.menu.is_active() && !editor.search.active && !editor.vi_search.active {
                 let cur_txt = editor.buf.text_str()
@@ -425,6 +498,13 @@ pub fn run_interactive_zle_session(
     skip_zshrc: bool,
 ) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.TtyOps, osh.sys.FdWatchOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     st.core.options.interactive = true
+    install_interactive_signals(st)
+    let initial_termios: Option<osh.sys.SavedTermios> = if osh.sys.TtyOps.isatty(0) {
+        (try { osh.sys.TtyOps.get_termios(0)? }).ok()
+    } else {
+        .None
+    }
+    sync_terminal_size(mut st, true)
     if st.core.options.dialect is .Zsh {
         let zle_explicit_off = match st.session.zsh.zsh_opts.get_view(osh.core.ByteStr.from_str("zle")) {
             .Some(v) => !v.to_owned(),
@@ -459,6 +539,10 @@ pub fn run_interactive_zle_session(
         default_cols: 80u64,
         always_last_prompt: true,
         vi_mode: st.core.options.vi,
+        keytimeout_ms: read_keytimeout_ms(st),
+        modern_tty: modern_tty_enabled(st),
+        dumb_term: is_dumb_term_state(st),
+        emit_osc133: true,
     }
     let editor = osh.zle.ZleEditor.new(cfg)
     if st.core.options.dialect is .Zsh { editor.set_auto_suggest(true) }
@@ -472,16 +556,10 @@ pub fn run_interactive_zle_session(
         let _ = hist_tracker.on_startup(mut editor.history)
     }
     let rc: u8 = 0u8
+    let exit_warned = false
     loop {
+        sync_terminal_size(mut st, false)
         if st.core.options.dialect is .Zsh {
-            if osh.sys.TtyOps.winsize(editor.config.in_fd) is .Some(sz) {
-                if sz.cols > 0u32 {
-                    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("COLUMNS"), osh.core.ByteStr.from_str("${sz.cols}"), false)? } catch { _ => () }
-                }
-                if sz.rows > 0u32 {
-                    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("LINES"), osh.core.ByteStr.from_str("${sz.rows}"), false)? } catch { _ => () }
-                }
-            }
             osh.vm.run_zsh_hook(mut st, "precmd", [])
         }
         let default_ps1 = if st.core.options.dialect is .Zsh { "%# " } else { "$ " }
@@ -504,23 +582,29 @@ pub fn run_interactive_zle_session(
             move raw_prompt
         }
         editor.config.vi_mode = st.core.options.vi
+        editor.config.keytimeout_ms = read_keytimeout_ms(st)
+        editor.config.modern_tty = modern_tty_enabled(st)
+        editor.config.dumb_term = is_dumb_term_state(st)
+        editor.config.emit_osc133 = true
         editor.buf.mode = if st.core.options.vi { .ViInsert } else { .Emacs }
         let has_macros = sync_zsh_zle_bindings(st, mut editor)
         let path_env = st.core.scopes.get_str("PATH") ?? osh.core.ByteStr.empty()
-        let has_buf_stack = (st.core.options.dialect is .Zsh) && st.session.zsh.buf_stack.len() > 0u64
-        let overstrike = (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("overstrike")
-        let outcome = if (st.core.options.dialect is .Zsh) && (st.session.zsh.widgets.len() > 0u64 || has_macros || st.session.zsh.compdefs.len() > 0u64 || has_buf_stack || overstrike) {
-            read_line_with_user_widgets(mut editor, mut st, path_env.as_slice(), [], has_macros)
-        } else {
-            editor.read_line_interactive(path_env.as_slice(), [])
-        }
+        let outcome = read_line_with_user_widgets(mut editor, mut st, path_env.as_slice(), [], has_macros)
         match outcome {
-            .Eof | .IoError(_) => break,
+            .Eof => {
+                if handle_interactive_exit_jobs(mut st, exit_warned) {
+                    exit_warned = true
+                    continue
+                }
+                break
+            },
+            .IoError(_) => break,
             .Interrupted => {
                 rc = 130u8
                 st.core.last_status = 130u8
             },
             .Submit(line) => {
+                exit_warned = false
                 if st.core.options.dialect is .Zsh {
                     let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("region_highlight"))? } catch { _ => () }
                 }
@@ -530,9 +614,12 @@ pub fn run_interactive_zle_session(
                     if st.core.options.dialect is .Zsh {
                         osh.vm.run_zsh_hook(mut st, "preexec", [line.clone()])
                     }
+                    emit_osc133_cmd_start(st, editor.config.out_fd)
                     st.core.zsh_err_abort = false
                     rc = osh.vm.eval_script(mut st, line.as_slice())
                     st.core.zsh_err_abort = false
+                    emit_osc133_cmd_end(st, editor.config.out_fd, rc)
+                    restore_interactive_tty(mut st, initial_termios.clone(), editor.config.in_fd)
                     if st.core.exit_requested is .Some(ec) {
                         rc = ec
                         break

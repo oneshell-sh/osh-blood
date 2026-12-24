@@ -82,6 +82,10 @@ pub struct ZleConfig {
     pub default_cols: u64
     pub always_last_prompt: bool
     pub vi_mode: bool
+    pub keytimeout_ms: i32 = 50
+    pub modern_tty: bool = false
+    pub dumb_term: bool = false
+    pub emit_osc133: bool = false
 }
 
 pub fn ZleConfig.default_for(prompt: str) -> ZleConfig {
@@ -349,6 +353,18 @@ pub fn ZleEditor.current_frame(e: ZleEditor, term_cols: u64) -> RenderFrame {
         menu_rows,
         term_cols: cols,
         always_last_prompt: e.config.always_last_prompt,
+        modern_tty: e.config.modern_tty,
+        dumb_term: e.config.dumb_term,
+        emit_osc133: e.config.emit_osc133,
+    }
+}
+
+priv fn should_flush_pending_esc(mut e: ZleEditor) -> bool needs { osh.sys.FdIo } {
+    if !e.decoder.has_pending() { return false }
+    let wait_ms = if e.config.keytimeout_ms > 0 { e.config.keytimeout_ms } else { 50 }
+    match try { osh.sys.FdIo.poll_readable(e.config.in_fd, wait_ms)? } {
+        .Ok(ready) => !ready,
+        .Err(_) => false,
     }
 }
 
@@ -529,7 +545,16 @@ pub fn ZleEditor.read_line_interactive(
     builtins: Vec<osh.core.ByteStr>,
 ) -> EditOutcome needs { osh.sys.FdIo, osh.sys.TtyOps, osh.sys.FsOps } {
     let saved = try { osh.sys.TtyOps.raw_mode_enter(e.config.in_fd)? } catch { err => return .IoError(err) }
-    defer { let _ = try { osh.sys.TtyOps.raw_mode_restore(e.config.in_fd, saved)? } catch { _ => () } }
+    let paste_on = e.config.modern_tty && !e.config.dumb_term && osh.sys.TtyOps.isatty(e.config.out_fd)
+    if paste_on {
+        write_all_fd(e.config.out_fd, BRACKETED_PASTE_ENABLE)
+    }
+    defer {
+        if paste_on {
+            write_all_fd(e.config.out_fd, BRACKETED_PASTE_DISABLE)
+        }
+        let _ = try { osh.sys.TtyOps.raw_mode_restore(e.config.in_fd, saved)? } catch { _ => () }
+    }
     e.buf.clear()
     e.menu.clear()
     e.undo_ring.reset()
@@ -563,10 +588,19 @@ pub fn ZleEditor.read_line_interactive(
             let _ = e.drain_unread_keys()
             cols = active_term_cols(e)
         } else {
-            let n = try {
-                osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))?
-            } catch {
-                err => return .IoError(err)
+            let n = match try { osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))? } {
+                .Ok(rn) => rn,
+                .Err(err) => {
+                    if err.kind == .Interrupted {
+                        let next_cols = active_term_cols(e)
+                        if next_cols != cols {
+                            cols = next_cols
+                            redisplay_editor(mut e, cols)
+                        }
+                        continue
+                    }
+                    return .IoError(err)
+                },
             }
             if n == 0u64 { return drain_eof(mut e, cols) }
             e.decoder.feed(read_buf.view_of()[0..n])
@@ -580,6 +614,16 @@ pub fn ZleEditor.read_line_interactive(
                 let nl = e.renderer.finish_line()
                 write_all_fd(e.config.out_fd, nl.view_of())
                 return outcome
+            }
+        }
+        if should_flush_pending_esc(mut e) {
+            while e.decoder.next_key_flush() is .Some(fk) {
+                if e.handle_key(fk, cols) is .Some(outcome) {
+                    if outcome is .Submit(line) { e.history.push(line.clone()) }
+                    let nl = e.renderer.finish_line()
+                    write_all_fd(e.config.out_fd, nl.view_of())
+                    return outcome
+                }
             }
         }
         redisplay_editor(mut e, cols)
@@ -598,7 +642,16 @@ pub fn ZleEditor.read_line_interactive_env(
 /// Runs an interactive line-editing session with raw-mode enter/restore and inline redisplay.
 pub fn ZleEditor.read_line(mut e: ZleEditor) -> EditOutcome needs { osh.sys.FdIo, osh.sys.TtyOps } {
     let saved = try { osh.sys.TtyOps.raw_mode_enter(e.config.in_fd)? } catch { err => return .IoError(err) }
-    defer { let _ = try { osh.sys.TtyOps.raw_mode_restore(e.config.in_fd, saved)? } catch { _ => () } }
+    let paste_on = e.config.modern_tty && !e.config.dumb_term && osh.sys.TtyOps.isatty(e.config.out_fd)
+    if paste_on {
+        write_all_fd(e.config.out_fd, BRACKETED_PASTE_ENABLE)
+    }
+    defer {
+        if paste_on {
+            write_all_fd(e.config.out_fd, BRACKETED_PASTE_DISABLE)
+        }
+        let _ = try { osh.sys.TtyOps.raw_mode_restore(e.config.in_fd, saved)? } catch { _ => () }
+    }
     e.buf.clear()
     e.menu.clear()
     e.undo_ring.reset()
@@ -613,10 +666,19 @@ pub fn ZleEditor.read_line(mut e: ZleEditor) -> EditOutcome needs { osh.sys.FdIo
             let _ = e.drain_unread_keys()
             cols = active_term_cols(e)
         } else {
-            let n = try {
-                osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))?
-            } catch {
-                err => return .IoError(err)
+            let n = match try { osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))? } {
+                .Ok(rn) => rn,
+                .Err(err) => {
+                    if err.kind == .Interrupted {
+                        let next_cols = active_term_cols(e)
+                        if next_cols != cols {
+                            cols = next_cols
+                            redisplay_editor(mut e, cols)
+                        }
+                        continue
+                    }
+                    return .IoError(err)
+                },
             }
             if n == 0u64 { return drain_eof(mut e, cols) }
             e.decoder.feed(read_buf.view_of()[0..n])
@@ -628,6 +690,16 @@ pub fn ZleEditor.read_line(mut e: ZleEditor) -> EditOutcome needs { osh.sys.FdIo
                 let nl = e.renderer.finish_line()
                 write_all_fd(e.config.out_fd, nl.view_of())
                 return outcome
+            }
+        }
+        if should_flush_pending_esc(mut e) {
+            while e.decoder.next_key_flush() is .Some(fk) {
+                if e.handle_key(fk, cols) is .Some(outcome) {
+                    if outcome is .Submit(line) { e.history.push(line.clone()) }
+                    let nl = e.renderer.finish_line()
+                    write_all_fd(e.config.out_fd, nl.view_of())
+                    return outcome
+                }
             }
         }
         redisplay_editor(mut e, cols)

@@ -33,6 +33,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1065,6 +1066,23 @@ static int tcsetattr_retry(int fd, const struct termios *tio) {
         if (errno != EINTR || attempt == OSH_TERMIOS_MAX_RETRIES) return errno;
     }
     return EINTR;
+}
+
+int32_t osh_sys_tty_get_termios(
+    int32_t fd,
+    uint8_t *out_saved, uint64_t saved_cap,
+    uint64_t *out_saved_len
+) {
+    if (out_saved_len == NULL) return EINVAL;
+    *out_saved_len = (uint64_t)sizeof(struct termios);
+    if (out_saved == NULL || saved_cap < (uint64_t)sizeof(struct termios)) {
+        return ERANGE;
+    }
+    struct termios orig;
+    int err = tcgetattr_retry(fd, &orig);
+    if (err != 0) return err;
+    memcpy(out_saved, &orig, sizeof(orig));
+    return 0;
 }
 
 int32_t osh_sys_tty_raw_enter(
@@ -2904,5 +2922,93 @@ int32_t osh_sys_decode_mb_char(
     }
     *out_cp = (uint32_t)wc;
     *out_consumed = (uint64_t)n;
+    return 0;
+}
+
+int32_t osh_sys_mmap_file_ro(
+    const uint8_t *path, uint64_t path_len,
+    uint64_t *out_addr, uint64_t *out_len
+) {
+    if (out_addr == NULL || out_len == NULL) return EINVAL;
+    *out_addr = 0;
+    *out_len = 0;
+    char *cpath = dup_cstr(path, path_len);
+    if (cpath == NULL) return path_len > 0 ? EINVAL : ENOENT;
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd;
+    do {
+        fd = open(cpath, flags);
+    } while (fd < 0 && errno == EINTR);
+    int err = (fd < 0) ? errno : 0;
+    free(cpath);
+    if (fd < 0) return err;
+#ifndef O_CLOEXEC
+    {
+        int cur = fcntl(fd, F_GETFD);
+        if (cur >= 0) fcntl(fd, F_SETFD, cur | FD_CLOEXEC);
+    }
+#endif
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        err = errno;
+        close(fd);
+        return err;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > (64u * 1024u * 1024u)) {
+        close(fd);
+        return EINVAL;
+    }
+    size_t sz = (size_t)st.st_size;
+    void *p = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    err = (p == MAP_FAILED) ? errno : 0;
+    close(fd);
+    if (p == MAP_FAILED) return err;
+    *out_addr = (uint64_t)(uintptr_t)p;
+    *out_len = (uint64_t)sz;
+    return 0;
+}
+
+int32_t osh_sys_munmap_ro(uint64_t addr, uint64_t len) {
+    if (addr == 0 || len == 0) return 0;
+    if (munmap((void *)(uintptr_t)addr, (size_t)len) != 0) return errno;
+    return 0;
+}
+
+int32_t osh_sys_mmap_read_slice(
+    uint64_t addr, uint64_t total_len, uint64_t off,
+    uint8_t *dst, uint64_t dst_len
+) {
+    if (dst_len == 0) return 0;
+    if (addr == 0 || dst == NULL || off > total_len || dst_len > total_len - off) {
+        return EINVAL;
+    }
+    memcpy(dst, (const uint8_t *)(uintptr_t)addr + (size_t)off, (size_t)dst_len);
+    return 0;
+}
+
+int32_t osh_sys_mkdir_p(const uint8_t *path, uint64_t path_len, uint32_t mode) {
+    if (path_len == 0) return EINVAL;
+    char *cpath = dup_cstr(path, path_len);
+    if (cpath == NULL) return EINVAL;
+    for (char *p = cpath + 1; *p != '\0'; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(cpath, (mode_t)mode) < 0 && errno != EEXIST) {
+                int err = errno;
+                free(cpath);
+                return err;
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(cpath, (mode_t)mode) < 0 && errno != EEXIST) {
+        int err = errno;
+        free(cpath);
+        return err;
+    }
+    free(cpath);
     return 0;
 }
