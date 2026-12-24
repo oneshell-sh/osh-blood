@@ -1,0 +1,349 @@
+namespace osh.builtins
+
+struct CaUnambigSplit {
+    lhs: osh.core.ByteStr
+    rhs: osh.core.ByteStr
+    insert_positions: osh.core.ByteStr
+}
+
+fn ca_push_ip(mut ip: osh.core.ByteStr, pos: u64) {
+    if !ip.is_empty() { ip.push_byte(':') }
+    ip.push_u64(pos)
+}
+
+fn ca_split_with_anchors(
+    pfx: [u8], cand: [u8], pi: u64, ci_pos: u64,
+    case_rule: CaCaseRule, anchors: Vec<CaRightAnchor>, mut out_pos: Vec<u64>,
+) -> bool {
+    if pi >= pfx.len { return true }
+    let pb = pfx[pi]
+    if ca_matches_any_anchor(pfx, pi, anchors) is .Some(allow_cross) {
+        let scan = ci_pos
+        while scan < cand.len {
+            if ca_matches_any_anchor(cand, scan, anchors) is .Some(_) {
+                if ca_bytes_match_case(pb, cand[scan], case_rule.mode) {
+                    let saved = out_pos.len()
+                    out_pos.push(scan)
+                    if ca_split_with_anchors(pfx, cand, pi + 1u64, scan + 1u64, case_rule, anchors, mut out_pos) {
+                        return true
+                    }
+                    while out_pos.len() > saved {
+                        let _ = try { out_pos.pop()? } catch { _ => break }
+                    }
+                }
+                if !allow_cross { return false }
+            }
+            scan += 1u64
+        }
+        return false
+    }
+    if ci_pos >= cand.len || !ca_bytes_match_case(pb, cand[ci_pos], case_rule.mode) { return false }
+    ca_split_with_anchors(pfx, cand, pi + 1u64, ci_pos + 1u64, case_rule, anchors, mut out_pos)
+}
+
+fn ca_seg_lcp(segs_all: Vec<Vec<osh.core.ByteStr>>, k: u64) -> (osh.core.ByteStr, bool) {
+    if segs_all.len() == 0u64 { return (osh.core.ByteStr.empty(), false) }
+    let first = segs_all[0u64][k].as_slice()
+    let max_len = first.len
+    let differs = false
+    let i: u64 = 1u64
+    while i < segs_all.len() {
+        let cur = segs_all[i][k].as_slice()
+        let lim = if cur.len < max_len { cur.len } else { max_len }
+        let p: u64 = 0u64
+        while p < lim && cur[p] == first[p] { p += 1u64 }
+        if p < max_len || cur.len != first.len { differs = true }
+        max_len = p
+        i += 1u64
+    }
+    (osh.core.ByteStr.from_bytes(first[0u64..max_len]), differs)
+}
+
+fn ca_common_prefix_ci(items: Vec<osh.core.ByteStr>, mode: u8) -> u64 {
+    if items.len() == 0u64 { return 0u64 }
+    let first = items[0u64].as_slice()
+    let max_len = first.len
+    let i: u64 = 1u64
+    while i < items.len() {
+        let cur = items[i].as_slice()
+        let lim = if cur.len < max_len { cur.len } else { max_len }
+        let p: u64 = 0u64
+        while p < lim && ca_bytes_match_case(first[p], cur[p], mode) { p += 1u64 }
+        max_len = p
+        i += 1u64
+    }
+    max_len
+}
+
+fn ca_compute_anchor_split(
+    word_pfx: [u8],
+    word_sfx: [u8],
+    items: Vec<osh.core.ByteStr>,
+    anchors: Vec<CaRightAnchor>,
+    case_rule: CaCaseRule,
+    ws_off: u64,
+) -> Option<CaUnambigSplit> {
+    let full_bs = osh.core.ByteStr.from_bytes(word_pfx)
+    if word_sfx.len > 0u64 { full_bs.push_slice(word_sfx) }
+    let full_pfx = full_bs.as_slice()
+    if items.len() < 2u64 || anchors.len() == 0u64 || full_pfx.len == 0u64 {
+        return .None
+    }
+    let first_anc_in_pfx: Option<u64> = .None
+    let pi: u64 = 0u64
+    while pi < full_pfx.len {
+        if ca_matches_any_anchor(full_pfx, pi, anchors).is_some() {
+            first_anc_in_pfx = .Some(pi)
+            break
+        }
+        pi += 1u64
+    }
+    if first_anc_in_pfx.is_none() { return .None }
+
+    let segs_all: Vec<Vec<osh.core.ByteStr>> = []
+    let n_segs: u64 = 0u64
+    for it in items {
+        let cs = it.as_slice()
+        let apos: Vec<u64> = []
+        if !ca_split_with_anchors(full_pfx, cs, 0u64, 0u64, case_rule, anchors, mut apos) {
+            return .None
+        }
+        let segs: Vec<osh.core.ByteStr> = []
+        let prev: u64 = 0u64
+        for ap in apos {
+            if ap == prev && segs.len() > 0u64 { continue }
+            segs.push(osh.core.ByteStr.from_bytes(cs[prev..ap]))
+            prev = ap
+        }
+        segs.push(osh.core.ByteStr.from_bytes(cs[prev..cs.len]))
+        if n_segs == 0u64 { n_segs = segs.len() }
+        else if segs.len() != n_segs { return .None }
+        segs_all.push(move segs)
+    }
+    if n_segs < 2u64 { return .None }
+
+    // Check if seg 0 itself contains a common inner punctuation anchor (e.g. `a.b` vs `c.d` before `:`).
+    let seg0_first = segs_all[0u64][0u64].as_slice()
+    let has_common_inner = false
+    let inner_ch: u8 = 0u8
+    let scan0: u64 = 1u64
+    while scan0 < seg0_first.len {
+        let ch = seg0_first[scan0]
+        let is_alnum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+        if !is_alnum && ca_matches_any_anchor(seg0_first, scan0, anchors).is_some() {
+            let all_have = true
+            let ii: u64 = 1u64
+            while ii < segs_all.len() {
+                let s0 = segs_all[ii][0u64].as_slice()
+                let found = false
+                for b in s0 { if b == ch { found = true; break } }
+                if !found { all_have = false; break }
+                ii += 1u64
+            }
+            if all_have {
+                has_common_inner = true
+                inner_ch = ch
+                break
+            }
+        }
+        scan0 += 1u64
+    }
+    if has_common_inner && first_anc_in_pfx == .Some(0u64) {
+        let lhs_ci = osh.core.ByteStr.empty()
+        lhs_ci.push_byte(inner_ch)
+        lhs_ci.push_slice(full_pfx)
+        let ip_ci = osh.core.ByteStr.empty()
+        ca_push_ip(mut ip_ci, ws_off)
+        ca_push_ip(mut ip_ci, ws_off + 1u64)
+        ca_push_ip(mut ip_ci, ws_off + lhs_ci.len())
+        return .Some(CaUnambigSplit { lhs: move lhs_ci, rhs: osh.core.ByteStr.empty(), insert_positions: move ip_ci })
+    }
+
+    let lcps: Vec<osh.core.ByteStr> = []
+    let diffs: Vec<bool> = []
+    let k: u64 = 0u64
+    while k < n_segs {
+        let pair = ca_seg_lcp(segs_all, k)
+        lcps.push(pair.0)
+        diffs.push(pair.1)
+        k += 1u64
+    }
+    let any_diff = false
+    let last_diff: u64 = 0u64
+    let ki: u64 = 0u64
+    while ki < n_segs {
+        if diffs[ki] { any_diff = true; last_diff = ki }
+        ki += 1u64
+    }
+    if !any_diff { return .None }
+
+    // Determine split point between `lhs` (before cursor) and `rhs` (after cursor).
+    let split_after: u64 = last_diff
+    let lead_anc_empty = first_anc_in_pfx == .Some(0u64) && diffs[0u64] && lcps[0u64].is_empty()
+    if first_anc_in_pfx == .Some(0u64) && diffs[0u64] && !lcps[0u64].is_empty() {
+        split_after = 0u64
+    } else if word_sfx.len > 0u64 {
+        // Keep an existing `SUFFIX` (e.g. `PREFIX="5", SUFFIX="23"` on tab 2) in `RBUFFER`
+        // when a segment boundary aligns right at `word_pfx.len`.
+        let acc_len: u64 = 0u64
+        let bi: u64 = 0u64
+        while bi + 1u64 < n_segs {
+            acc_len += lcps[bi].len()
+            if acc_len == word_pfx.len && (diffs[bi] || diffs[bi + 1u64]) {
+                let tail = osh.core.ByteStr.empty()
+                let ti = bi + 1u64
+                while ti < n_segs { tail.push_other(lcps[ti]); ti += 1u64 }
+                if osh.core.bytes_eq(tail.as_slice(), word_sfx) {
+                    split_after = bi
+                    break
+                }
+            }
+            bi += 1u64
+        }
+    }
+    let lhs = osh.core.ByteStr.empty()
+    let rhs = osh.core.ByteStr.empty()
+    let ip = osh.core.ByteStr.empty()
+    let running: u64 = 0u64
+    let si: u64 = 0u64
+    while si < n_segs {
+        let seg = lcps[si]
+        running += seg.len()
+        if si <= split_after { lhs.push_other(seg) } else { rhs.push_other(seg) }
+        if diffs[si] && !(lead_anc_empty && si + 1u64 == n_segs) {
+            ca_push_ip(mut ip, ws_off + running)
+        }
+        si += 1u64
+    }
+    if !diffs[n_segs - 1u64] {
+        ca_push_ip(mut ip, ws_off + running)
+    }
+    .Some(CaUnambigSplit { lhs: move lhs, rhs: move rhs, insert_positions: move ip })
+}
+
+fn ca_compute_unambig_split(
+    word_pfx: [u8],
+    word_sfx: [u8],
+    items: Vec<osh.core.ByteStr>,
+    spec: [u8],
+    ws_off: u64,
+) -> CaUnambigSplit {
+    if items.len() == 0u64 {
+        return CaUnambigSplit {
+            lhs: osh.core.ByteStr.empty(),
+            rhs: osh.core.ByteStr.empty(),
+            insert_positions: osh.core.ByteStr.empty(),
+        }
+    }
+    if items.len() == 1u64 {
+        let single = items[0u64].clone()
+        let ip = osh.core.ByteStr.empty()
+        ca_push_ip(mut ip, ws_off + single.len())
+        return CaUnambigSplit { lhs: move single, rhs: osh.core.ByteStr.empty(), insert_positions: move ip }
+    }
+    let case_rule = ca_extract_case_rule(spec)
+    let anchors = ca_extract_right_anchors(spec)
+    if anchors.len() > 0u64 && !ca_has_wildcard_left_anchor(spec) {
+        if ca_compute_anchor_split(word_pfx, word_sfx, items, anchors, case_rule, ws_off) is .Some(sp) {
+            return move sp
+        }
+    }
+    let plain = ca_unambig_prefix(items)
+    if plain.is_empty() && case_rule.mode == 3u8 && !case_rule.preserve && word_pfx.len > 0u64 {
+        let ci_len = ca_common_prefix_ci(items, case_rule.mode)
+        if ci_len >= word_pfx.len {
+            let lhs = osh.core.ByteStr.from_bytes(word_pfx[0u64..1u64])
+            let rhs = osh.core.ByteStr.from_bytes(word_pfx[1u64..word_pfx.len])
+            if ci_len > word_pfx.len {
+                let first = items[0u64].as_slice()
+                rhs.push_slice(first[word_pfx.len..ci_len])
+            }
+            let ip = osh.core.ByteStr.empty()
+            ca_push_ip(mut ip, ws_off + lhs.len())
+            ca_push_ip(mut ip, ws_off + lhs.len() + rhs.len())
+            return CaUnambigSplit { lhs: move lhs, rhs: move rhs, insert_positions: move ip }
+        }
+    }
+    let ip = osh.core.ByteStr.empty()
+    ca_push_ip(mut ip, ws_off + plain.len())
+    CaUnambigSplit { lhs: move plain, rhs: osh.core.ByteStr.empty(), insert_positions: move ip }
+}
+
+fn ca_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn ca_cmp_sort_keys(a: [u8], b: [u8], numeric: bool) -> i32 {
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len && j < b.len {
+        if a[i] == '\\' { i += 1u64; continue }
+        if b[j] == '\\' { j += 1u64; continue }
+        if numeric && ca_is_digit(a[i]) && ca_is_digit(b[j]) {
+            let i0 = i
+            let j0 = j
+            while i < a.len && ca_is_digit(a[i]) { i += 1u64 }
+            while j < b.len && ca_is_digit(b[j]) { j += 1u64 }
+            let ia = i0
+            let jb = j0
+            while ia < i && a[ia] == '0' { ia += 1u64 }
+            while jb < j && b[jb] == '0' { jb += 1u64 }
+            let la = i - ia
+            let lb = j - jb
+            if la != lb { return if la < lb { -1i32 } else { 1i32 } }
+            while ia < i {
+                if a[ia] != b[jb] { return if a[ia] < b[jb] { -1i32 } else { 1i32 } }
+                ia += 1u64; jb += 1u64
+            }
+            if (i - i0) != (j - j0) { return if (i - i0) < (j - j0) { -1i32 } else { 1i32 } }
+            continue
+        }
+        if a[i] != b[j] { return if a[i] < b[j] { -1i32 } else { 1i32 } }
+        i += 1u64
+        j += 1u64
+    }
+    while i < a.len && a[i] == '\\' { i += 1u64 }
+    while j < b.len && b[j] == '\\' { j += 1u64 }
+    if i == a.len && j == b.len { 0i32 } else if i == a.len { -1i32 } else { 1i32 }
+}
+
+fn ca_sort_dedup_pairs_ex(
+    mut m: Vec<osh.core.ByteStr>,
+    mut d: Vec<osh.core.ByteStr>,
+    numeric: bool,
+    reverse: bool,
+) {
+    let n = m.len()
+    if n <= 1u64 || d.len() != n { return }
+    let i: u64 = 1u64
+    while i < n {
+        let km = m[i].clone()
+        let kd = d[i].clone()
+        let j = i
+        while j > 0u64 {
+            let cmp = ca_cmp_sort_keys(km.as_slice(), m[j - 1u64].as_slice(), numeric)
+            let before = if reverse { cmp > 0i32 } else { cmp < 0i32 }
+            if !before { break }
+            m[j] = m[j - 1u64].clone()
+            d[j] = d[j - 1u64].clone()
+            j -= 1u64
+        }
+        m[j] = move km
+        d[j] = move kd
+        i += 1u64
+    }
+    let um: Vec<osh.core.ByteStr> = []
+    let ud: Vec<osh.core.ByteStr> = []
+    let k: u64 = 0u64
+    while k < n {
+        if um.len() > 0u64
+            && osh.core.bytes_eq(um[um.len() - 1u64].as_slice(), m[k].as_slice())
+            && osh.core.bytes_eq(ud[ud.len() - 1u64].as_slice(), d[k].as_slice()) {
+            k += 1u64
+            continue
+        }
+        um.push(m[k].clone())
+        ud.push(d[k].clone())
+        k += 1u64
+    }
+    m = move um
+    d = move ud
+}
