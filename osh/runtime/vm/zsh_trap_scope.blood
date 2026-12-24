@@ -1,0 +1,208 @@
+namespace osh.vm
+
+/// Saved function-scoped Zsh trap, option, and `private` variable state.
+pub struct ZshSavedExitTrap {
+    pub active: bool
+    pub trap0: Option<osh.core.ByteStr>
+    pub trap_fn: Option<osh.state.FuncEntry>
+    pub saved_traps: Vec<(i32, osh.core.ByteStr)>
+    pub saved_trap_fns: Vec<(osh.core.ByteStr, osh.state.FuncEntry)>
+    pub saved_opts: Option<Vec<(osh.core.ByteStr, bool)>>
+    pub saved_private: Vec<(osh.core.ByteStr, osh.state.VarCell)>
+    pub keep_exit: bool = false
+    pub saved_patchars: Option<Vec<osh.core.ByteStr>> = .None
+    pub exit_only: bool = false
+    pub saved_hidden_private_env: Vec<(osh.core.ByteStr, osh.core.ByteStr)> = []
+}
+
+/// Builds extra `KEY=VALUE` child environment pairs for exported scalar `private`
+/// variables hidden in an outer function scope, unless overridden in current scope or `extra_env`.
+pub fn build_hidden_private_extra_env(
+    st: osh.state.ShellState,
+    extra_env: Vec<osh.core.ByteStr>,
+) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let hi = st.session.zsh.hidden_private_env.len()
+    while hi > 0u64 {
+        hi -= 1u64
+        let pair = st.session.zsh.hidden_private_env[hi]
+        let pk = pair.0
+        if !seen.insert(pk.clone()) { continue }
+        let overridden_by_scope = st.core.scopes.lookup_cell_raw(pk) is .Some(c) && c.attrs.exported && c.attrs.is_set
+        if overridden_by_scope { continue }
+        let overridden_by_extra = false
+        for ev in extra_env {
+            let es = ev.as_slice()
+            let ps = pk.as_slice()
+            if es.len > ps.len && es[ps.len] == '=' && osh.core.bytes_eq(es[0u64..ps.len], ps) {
+                overridden_by_extra = true
+                break
+            }
+        }
+        if overridden_by_extra { continue }
+        let kv = pk.clone()
+        kv.push_byte('=')
+        kv.push_other(pair.1)
+        out.push(move kv)
+    }
+    for ev in extra_env { out.push(ev.clone()) }
+    move out
+}
+
+priv fn is_zsh_trap_fn_name(name: osh.core.ByteStr) -> bool {
+    let s = name.as_slice()
+    s.len > 4u64 && s[0] == 'T' && s[1] == 'R' && s[2] == 'A' && s[3] == 'P' && !name.eq_str("TRAPEXIT")
+}
+
+/// Snapshots options (`localoptions`), traps (`localtraps`), and hides caller `private` vars.
+pub fn zsh_push_func_exit_trap(mut st: osh.state.ShellState) -> ZshSavedExitTrap {
+    if !(st.core.options.dialect is .Zsh) {
+        return ZshSavedExitTrap { active: false, trap0: .None, trap_fn: .None, saved_traps: [], saved_trap_fns: [], saved_opts: .None, saved_private: [] }
+    }
+    let opts_snap: Vec<(osh.core.ByteStr, bool)> = []
+    for ok in st.session.zsh.zsh_opts.keys() {
+        if st.session.zsh.zsh_opts.get_view(ok) is .Some(ov) {
+            opts_snap.push((ok.clone(), ov.to_owned()))
+        }
+    }
+    let patchars_snap: Vec<osh.core.ByteStr> = []
+    for pc_item in st.session.zsh.disabled_patchars.items_view() {
+        patchars_snap.push(pc_item.clone())
+    }
+    let saved_private: Vec<(osh.core.ByteStr, osh.state.VarCell)> = []
+    let saved_hidden_env: Vec<(osh.core.ByteStr, osh.core.ByteStr)> = []
+    for hp in st.session.zsh.hidden_private_env {
+        saved_hidden_env.push((hp.0.clone(), hp.1.clone()))
+    }
+    if st.session.zsh.private_vars.len() > 0u64 && st.core.scopes.frames.len() >= 2u64 {
+        let caller_idx = st.core.scopes.frames.len() - 2u64
+        let pnames: Vec<osh.core.ByteStr> = []
+        for pk in st.session.zsh.private_vars.items_view() { pnames.push(pk.clone()) }
+        for pn in pnames {
+            if st.core.scopes.frames[caller_idx].vars.remove(pn) is .Some(cell) {
+                if cell.attrs.exported && cell.attrs.is_set && !cell.attrs.indexed && !cell.attrs.assoc {
+                    st.session.zsh.hidden_private_env.push((pn.clone(), cell.value.clone()))
+                }
+                saved_private.push((pn.clone(), move cell))
+            }
+        }
+    }
+    if !st.session.zsh.get_opt("localtraps") {
+        let local_exit_only = !st.session.zsh.get_opt("posixtraps")
+        if !local_exit_only {
+            return ZshSavedExitTrap { active: false, trap0: .None, trap_fn: .None, saved_traps: [], saved_trap_fns: [], saved_opts: .Some(move opts_snap), saved_private: move saved_private, keep_exit: false, saved_patchars: .Some(move patchars_snap), exit_only: false, saved_hidden_private_env: move saved_hidden_env }
+        }
+        let t0 = st.core.traps.remove(0)
+        let tf = st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT"))
+        return ZshSavedExitTrap { active: true, trap0: move t0, trap_fn: move tf, saved_traps: [], saved_trap_fns: [], saved_opts: .Some(move opts_snap), saved_private: move saved_private, keep_exit: false, saved_patchars: .Some(move patchars_snap), exit_only: true, saved_hidden_private_env: move saved_hidden_env }
+    }
+    let keep_exit = st.session.zsh.get_opt("posixtraps")
+    let t0: Option<osh.core.ByteStr> = if keep_exit { .None } else { st.core.traps.remove(0) }
+    let tf: Option<osh.state.FuncEntry> = if keep_exit { .None } else { st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT")) }
+    let saved_traps: Vec<(i32, osh.core.ByteStr)> = []
+    for sig in st.core.traps.keys() {
+        if sig != 0 {
+            if st.core.traps.get_view(sig) is .Some(act) {
+                saved_traps.push((sig, act.to_owned()))
+            }
+        }
+    }
+    let saved_trap_fns: Vec<(osh.core.ByteStr, osh.state.FuncEntry)> = []
+    for fk in st.core.functions.keys() {
+        if is_zsh_trap_fn_name(fk) {
+            if st.core.functions.get_view(fk) is .Some(fe) {
+                saved_trap_fns.push((fk.clone(), fe.to_owned()))
+            }
+        }
+    }
+    ZshSavedExitTrap { active: true, trap0: move t0, trap_fn: move tf, saved_traps: move saved_traps, saved_trap_fns: move saved_trap_fns, saved_opts: .Some(move opts_snap), saved_private: move saved_private, keep_exit: keep_exit, saved_hidden_private_env: move saved_hidden_env }
+}
+
+/// Runs any function-local `EXIT`/`TRAPEXIT` and restores traps, options, and caller `private` vars.
+/// Returns `.Some(.Return(rc))` when a ksh-style `EXIT` trap executes an explicit `return rc`.
+pub fn zsh_pop_func_exit_trap_cf(
+    mut st: osh.state.ShellState,
+    move saved: ZshSavedExitTrap,
+    status: u8,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let forced_cf: Option<osh.builtins.ControlFlow> = .None
+    if saved.active {
+        let local_t0: Option<osh.core.ByteStr> = if saved.keep_exit {
+            .None
+        } else {
+            match st.core.traps.remove(0) {
+                .Some(a) if !a.is_empty() => .Some(move a),
+                _ => .None,
+            }
+        }
+        let local_tf: Option<osh.state.FuncEntry> = if saved.keep_exit {
+            .None
+        } else {
+            st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT"))
+        }
+        let saved_status = st.core.last_status
+        st.core.last_status = status
+        if local_t0 is .Some(action) {
+            if eval_script_cf(mut st, action.as_slice()) is .Some(.Return(rc)) {
+                forced_cf = .Some(.Return(rc))
+            }
+        } else if local_tf is .Some(fe) {
+            let k = osh.core.ByteStr.from_str("TRAPEXIT")
+            st.core.functions.insert(k.clone(), move fe)
+            let dummy = osh.hir.HirUnit.new()
+            let _ = run_function_with_redirs(dummy, [k.clone()], [], [], mut st)
+            let _ = st.core.functions.remove(k)
+        }
+        st.core.last_status = saved_status
+        if saved.exit_only {
+            let _ = st.core.traps.remove(0)
+            if saved.trap0 is .Some(prev0) { st.core.traps.insert(0, move prev0) }
+            let _ = st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT"))
+            if saved.trap_fn is .Some(prev_fn) { st.core.functions.insert(osh.core.ByteStr.from_str("TRAPEXIT"), move prev_fn) }
+        } else {
+            let cur_sigs: Vec<i32> = st.core.traps.keys()
+            for sig in cur_sigs {
+                if !saved.keep_exit || sig != 0 { let _ = st.core.traps.remove(sig) }
+            }
+            if !saved.keep_exit && saved.trap0 is .Some(prev0) { st.core.traps.insert(0, move prev0) }
+            for pair in saved.saved_traps { st.core.traps.insert(pair.0, pair.1.clone()) }
+            let cur_fns: Vec<osh.core.ByteStr> = st.core.functions.keys()
+            for fk in cur_fns {
+                if (!saved.keep_exit && fk.eq_str("TRAPEXIT")) || is_zsh_trap_fn_name(fk) {
+                    let _ = st.core.functions.remove(fk)
+                }
+            }
+            if !saved.keep_exit && saved.trap_fn is .Some(prev_fn) { st.core.functions.insert(osh.core.ByteStr.from_str("TRAPEXIT"), move prev_fn) }
+            for fpair in saved.saved_trap_fns { st.core.functions.insert(fpair.0.clone(), fpair.1.clone()) }
+        }
+    }
+    if saved.saved_opts is .Some(opts_snap) && st.session.zsh.get_opt("localoptions") {
+        let restore_patchars = st.session.zsh.get_opt("localpatterns")
+        st.session.zsh.zsh_opts = Map.new()
+        for op in opts_snap { st.session.zsh.zsh_opts.insert(op.0.clone(), op.1) }
+        if restore_patchars && saved.saved_patchars is .Some(pcs) {
+            st.session.zsh.disabled_patchars = Set.new()
+            for pc_item in pcs {
+                let _ = st.session.zsh.disabled_patchars.insert(pc_item.clone())
+            }
+        }
+    }
+    if saved.saved_private.len() > 0u64 && st.core.scopes.frames.len() >= 2u64 {
+        let caller_idx = st.core.scopes.frames.len() - 2u64
+        for pair in saved.saved_private {
+            st.core.scopes.frames[caller_idx].vars.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    st.session.zsh.hidden_private_env = saved.saved_hidden_private_env
+    forced_cf
+}
+
+/// Runs any function-local `EXIT`/`TRAPEXIT` and restores traps, options, and caller `private` vars.
+pub fn zsh_pop_func_exit_trap(
+    mut st: osh.state.ShellState,
+    move saved: ZshSavedExitTrap,
+    status: u8,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let _ = zsh_pop_func_exit_trap_cf(mut st, move saved, status)
+}
