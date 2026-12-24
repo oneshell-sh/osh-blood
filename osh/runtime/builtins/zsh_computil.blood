@@ -1,0 +1,319 @@
+namespace osh.builtins
+
+/// Quotes a single byte string for `compquote`, matching Zsh's backslash-style quoting
+/// for shell metacharacters (or single-quoting when `use_posix` is requested via `-p`).
+fn comp_quote_bytes(bs: [u8], use_posix: bool) -> osh.core.ByteStr {
+    if use_posix {
+        return osh.core.posix_quote(bs)
+    }
+    let out = osh.core.ByteStr.with_capacity(bs.len)
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        let needs_esc = b == ' ' || b == '\t' || b == '\n' || b == '\'' || b == '"'
+            || b == '\\' || b == '$' || b == '`' || b == '*' || b == '?'
+            || b == '[' || b == ']' || b == '(' || b == ')' || b == '{'
+            || b == '}' || b == '<' || b == '>' || b == '|' || b == '&'
+            || b == ';' || b == '#' || b == '~' || b == '!'
+        if needs_esc { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    move out
+}
+
+fn comp_get_scalar(st: osh.state.ShellState, name: str) -> osh.core.ByteStr {
+    match st.core.scopes.get_str(name) {
+        .Some(v) => v,
+        .None => osh.core.ByteStr.empty(),
+    }
+}
+
+fn comp_set_scalar(mut st: osh.state.ShellState, name: str, move val: osh.core.ByteStr) -> bool {
+    let key = osh.core.ByteStr.from_str(name)
+    match try { st.core.scopes.set_var(key, move val, false)? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn comp_parse_u64(bs: [u8]) -> Option<u64> {
+    if bs.len == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > 1000000000u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+fn comp_strip_prefix_glob(text: [u8], pat: [u8]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let end: u64 = 0u64
+    while end <= text.len {
+        if zp_glob_match(pat, text[0u64..end], false) {
+            best = .Some(end)
+        }
+        end += 1u64
+    }
+    best
+}
+
+fn comp_strip_suffix_glob(text: [u8], pat: [u8]) -> Option<u64> {
+    let start: u64 = 0u64
+    while start <= text.len {
+        if zp_glob_match(pat, text[start..text.len], false) {
+            return .Some(start)
+        }
+        start += 1u64
+    }
+    .None
+}
+
+fn comp_is_active(st: osh.state.ShellState) -> bool {
+    match st.core.scopes.get_str("compstate") {
+        .Some(_) => true,
+        .None => match st.core.scopes.lookup_cell_raw(osh.core.ByteStr.from_str("compstate")) {
+            .Some(c) => c.attrs.assoc || c.attrs.is_set,
+            .None => false,
+        },
+    }
+}
+
+/// Zsh `compquote [-p] [-l] name ...` — quotes scalar or indexed-array parameter values in place.
+pub fn builtin_compquote(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 {
+    let use_posix = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let s = args[i].as_slice()
+        if s.len >= 2u64 && s[0] == '-' {
+            if args[i].eq_str("--") {
+                i += 1u64
+                break
+            }
+            let j: u64 = 1u64
+            while j < s.len {
+                match s[j] {
+                    'p' => use_posix = true,
+                    'l' => (),
+                    _ => return 1u8,
+                }
+                j += 1u64
+            }
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i >= args.len() { return 0u8 }
+    let rc: u8 = 0u8
+    while i < args.len() {
+        let vname = args[i]
+        if !osh.core.is_valid_name(vname.as_slice()) {
+            rc = 1u8
+            i += 1u64
+            continue
+        }
+        match st.core.scopes.lookup_cell_raw(vname) {
+            .Some(cell) if cell.attrs.indexed => {
+                let vals = st.core.scopes.array_values(vname)
+                let qvals: Vec<osh.core.ByteStr> = []
+                for v in vals {
+                    qvals.push(comp_quote_bytes(v.as_slice(), use_posix))
+                }
+                let _ = try { st.core.scopes.set_indexed_array(vname.clone(), qvals, false, false)? } catch { _ => rc = 1u8 }
+            },
+            .Some(cell) if cell.attrs.is_set && !cell.attrs.assoc => {
+                let qv = comp_quote_bytes(cell.value.as_slice(), use_posix)
+                let _ = try { st.core.scopes.set_var(vname.clone(), move qv, false)? } catch { _ => rc = 1u8 }
+            },
+            .Some(_) => (),
+            .None => rc = 1u8,
+        }
+        i += 1u64
+    }
+    rc
+}
+
+/// Zsh `compset -p|-s|-P|-S|-n|-q ...` — mutates completion prefix/suffix/words state.
+pub fn builtin_compset(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 {
+    if args.len() == 0u64 { return 1u8 }
+    let flag = args[0]
+    if flag.eq_str("-p") {
+        if args.len() < 2u64 { return 1u8 }
+        let n = comp_parse_u64(args[1].as_slice()) ?? return 1u8
+        let pfx = comp_get_scalar(st, "PREFIX")
+        if n > pfx.len() { return 1u8 }
+        let ipfx = comp_get_scalar(st, "IPREFIX")
+        ipfx.push_other(pfx.slice(0u64, n))
+        let rest = pfx.slice(n, pfx.len())
+        if !comp_set_scalar(mut st, "IPREFIX", move ipfx) { return 1u8 }
+        if !comp_set_scalar(mut st, "PREFIX", move rest) { return 1u8 }
+        return 0u8
+    }
+    if flag.eq_str("-s") {
+        if args.len() < 2u64 { return 1u8 }
+        let n = comp_parse_u64(args[1].as_slice()) ?? return 1u8
+        let sfx = comp_get_scalar(st, "SUFFIX")
+        if n > sfx.len() { return 1u8 }
+        let split = sfx.len() - n
+        let moved = sfx.slice(split, sfx.len())
+        moved.push_other(comp_get_scalar(st, "ISUFFIX"))
+        let rest = sfx.slice(0u64, split)
+        if !comp_set_scalar(mut st, "ISUFFIX", move moved) { return 1u8 }
+        if !comp_set_scalar(mut st, "SUFFIX", move rest) { return 1u8 }
+        return 0u8
+    }
+    if flag.eq_str("-P") {
+        let pat_idx: u64 = 1u64
+        if args.len() >= 3u64 && comp_parse_u64(args[1].as_slice()).is_some() {
+            pat_idx = 2u64
+        }
+        if pat_idx >= args.len() { return 1u8 }
+        let pfx = comp_get_scalar(st, "PREFIX")
+        let end = comp_strip_prefix_glob(pfx.as_slice(), args[pat_idx].as_slice()) ?? return 1u8
+        let ipfx = comp_get_scalar(st, "IPREFIX")
+        ipfx.push_other(pfx.slice(0u64, end))
+        let rest = pfx.slice(end, pfx.len())
+        if !comp_set_scalar(mut st, "IPREFIX", move ipfx) { return 1u8 }
+        if !comp_set_scalar(mut st, "PREFIX", move rest) { return 1u8 }
+        return 0u8
+    }
+    if flag.eq_str("-S") {
+        let pat_idx: u64 = 1u64
+        if args.len() >= 3u64 && comp_parse_u64(args[1].as_slice()).is_some() {
+            pat_idx = 2u64
+        }
+        if pat_idx >= args.len() { return 1u8 }
+        let sfx = comp_get_scalar(st, "SUFFIX")
+        let start = comp_strip_suffix_glob(sfx.as_slice(), args[pat_idx].as_slice()) ?? return 1u8
+        let moved = sfx.slice(start, sfx.len())
+        moved.push_other(comp_get_scalar(st, "ISUFFIX"))
+        let rest = sfx.slice(0u64, start)
+        if !comp_set_scalar(mut st, "ISUFFIX", move moved) { return 1u8 }
+        if !comp_set_scalar(mut st, "SUFFIX", move rest) { return 1u8 }
+        return 0u8
+    }
+    if flag.eq_str("-n") {
+        if args.len() < 2u64 { return 1u8 }
+        let words_key = osh.core.ByteStr.from_str("words")
+        let words = st.core.scopes.array_values(words_key)
+        let begin_u = comp_parse_u64(args[1].as_slice()) ?? return 1u8
+        if begin_u == 0u64 || begin_u > words.len() { return 1u8 }
+        let start_0 = begin_u - 1u64
+        let end_0 = if args.len() >= 3u64 {
+            match comp_parse_u64(args[2].as_slice()) {
+                .Some(e) if e <= words.len() && e >= begin_u => e,
+                _ => return 1u8,
+            }
+        } else {
+            words.len()
+        }
+        let cur_u = comp_parse_u64(comp_get_scalar(st, "CURRENT").as_slice()) ?? 1u64
+        if cur_u < begin_u || cur_u > end_0 { return 1u8 }
+        let sliced: Vec<osh.core.ByteStr> = []
+        let wi = start_0
+        while wi < end_0 {
+            sliced.push(words[wi].clone())
+            wi += 1u64
+        }
+        let new_cur = int_to_bytestr((cur_u - start_0).to_i64())
+        let _ = try { st.core.scopes.set_indexed_array(words_key, sliced, false, false)? } catch { _ => return 1u8 }
+        if !comp_set_scalar(mut st, "CURRENT", move new_cur) { return 1u8 }
+        return 0u8
+    }
+    if flag.eq_str("-q") {
+        return 0u8
+    }
+    1u8
+}
+
+fn compfiles_collect_dir(dir: [u8], pat: [u8], dirs_only: bool, mut out: Vec<osh.core.ByteStr>) needs { osh.sys.FsOps } {
+    let entries = try { osh.sys.FsOps.readdir(dir)? } catch { _ => return }
+    let show_hidden = pat.len > 0u64 && pat[0] == '.'
+    for entry in entries {
+        let eb = entry.as_slice()
+        if entry.eq_str(".") || entry.eq_str("..") { continue }
+        if !show_hidden && eb.len > 0u64 && eb[0] == '.' { continue }
+        if pat.len > 0u64 && !zp_glob_match(pat, eb, false) { continue }
+        if dirs_only {
+            let full = osh.core.ByteStr.from_bytes(dir)
+            if !full.is_empty() && full.byte_at(full.len() - 1u64) != '/' { full.push_byte('/') }
+            full.push_other(entry)
+            let is_dir = match try { osh.sys.FsOps.stat(full.as_slice())? } {
+                .Ok(info) => info.is_dir(),
+                .Err(_) => false,
+            }
+            if !is_dir { continue }
+        }
+        out.push(entry.clone())
+    }
+}
+
+/// Zsh `zsh/computil` `compfiles -p|-P|-r ...` — minimal filesystem match collector.
+pub fn builtin_compfiles(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FsOps } {
+    if args.len() < 2u64 { return 1u8 }
+    let mode = args[0]
+    let dot_bs = osh.core.ByteStr.from_str(".")
+    if mode.eq_str("-r") {
+        let out: Vec<osh.core.ByteStr> = []
+        compfiles_collect_dir(dot_bs.as_slice(), args[1].as_slice(), false, mut out)
+        return if out.len() > 0u64 { 0u8 } else { 1u8 }
+    }
+    if mode.eq_str("-p") || mode.eq_str("-P") {
+        let target = args[1]
+        if !osh.core.is_valid_name(target.as_slice()) { return 1u8 }
+        let dirs_only = args.len() >= 6u64 && args[5].contains_byte('/')
+        let star_bs = osh.core.ByteStr.from_str("*")
+        let pat: [u8] = if args.len() >= 7u64 { args[6].as_slice() } else { star_bs.as_slice() }
+        let out: Vec<osh.core.ByteStr> = []
+        compfiles_collect_dir(dot_bs.as_slice(), pat, dirs_only, mut out)
+        out.sort()
+        let _ = try { st.core.scopes.set_indexed_array(target.clone(), out, false, false)? } catch { _ => return 1u8 }
+        return 0u8
+    }
+    1u8
+}
+
+/// Zsh `zsh/computil` `comptags` — returns `1` outside an active completion context.
+pub fn builtin_comptags(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 {
+    let _ = args
+    if !comp_is_active(st) { return 1u8 }
+    1u8
+}
+
+/// Zsh `zsh/computil` `comptry` — returns `1` outside an active completion context.
+pub fn builtin_comptry(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 {
+    let _ = args
+    if !comp_is_active(st) { return 1u8 }
+    1u8
+}
+
+/// Zsh `zsh/computil` `compgroups` — returns `1` outside an active completion context.
+pub fn builtin_compgroups(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 {
+    let _ = args
+    if !comp_is_active(st) { return 1u8 }
+    1u8
+}
+
+/// Zsh `zsh/computil` `compdescribe` — returns `1` outside an active completion context.
+pub fn builtin_compdescribe(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 {
+    let _ = args
+    if !comp_is_active(st) { return 1u8 }
+    1u8
+}
+
+/// Zsh `zsh/computil` `comparguments` — returns `1` outside an active completion context.
+pub fn builtin_comparguments(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 {
+    let _ = args
+    if !comp_is_active(st) { return 1u8 }
+    1u8
+}
+
+/// Zsh `zsh/computil` `compvalues` — returns `1` outside an active completion context.
+pub fn builtin_compvalues(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 {
+    let _ = args
+    if !comp_is_active(st) { return 1u8 }
+    1u8
+}
