@@ -124,13 +124,22 @@ pub fn has_user_tab_binding(st: osh.state.ShellState, active_km: osh.core.ByteSt
 }
 
 /// Synchronizes Zsh `bindkey` widget bindings and macros into `editor`.
+/// Processes `"main"` first so explicit `emacs`/`viins` bindings take precedence.
 pub fn sync_zsh_zle_bindings(st: osh.state.ShellState, mut editor: osh.zle.ZleEditor) -> bool {
     if !(st.core.options.dialect is .Zsh) { return false }
     let main_km = if st.core.options.vi { "viins" } else { "emacs" }
     editor.select_keymap(osh.core.ByteStr.from_str(main_km).as_slice())
     editor.clear_macros()
     let has_macros = false
+    let main_name = osh.core.ByteStr.from_str("main")
+    let ordered: Vec<osh.core.ByteStr> = []
+    if st.session.zsh.keymaps.get_view(main_name).is_some() {
+        ordered.push(main_name.clone())
+    }
     for km_name in st.session.zsh.keymaps.keys_view() {
+        if !km_name.eq_str("main") { ordered.push(km_name.clone()) }
+    }
+    for km_name in ordered {
         if st.session.zsh.keymaps.get_view(km_name) is .Some(bindings) {
             let target_km = if km_name.eq_str("main") {
                 osh.core.ByteStr.from_str(main_km)
@@ -158,17 +167,27 @@ priv fn set_zle_var(mut st: osh.state.ShellState, name: str, val: osh.core.ByteS
     let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str(name), val.clone(), false)? } catch { _ => () }
 }
 
-/// Saves prior ZLE parameter values and populates `BUFFER`, `LBUFFER`, `RBUFFER`,
-/// `CURSOR`, `MARK`, `REGION_ACTIVE`, `region_active`, and `LASTWIDGET` before a widget runs.
+/// Saves prior ZLE parameter values and populates editing & hook parameters before a widget runs.
+/// Ensures `$region_highlight` exists as an indexed array without resetting it on exit.
 pub fn save_and_set_zle_params(
     editor: osh.zle.ZleEditor,
     mut st: osh.state.ShellState,
-) -> Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> {
+    wname: osh.core.ByteStr,
+) -> (Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)>, osh.core.ByteStr, osh.core.ByteStr, osh.core.ByteStr, osh.core.ByteStr, osh.core.ByteStr) {
     let snap = editor.sync_zle_params()
-    let names: Vec<str> = ["BUFFER", "LBUFFER", "RBUFFER", "CURSOR", "MARK", "REGION_ACTIVE", "region_active", "LASTWIDGET"]
+    let names: Vec<str> = [
+        "BUFFER", "LBUFFER", "RBUFFER", "CURSOR", "MARK",
+        "REGION_ACTIVE", "region_active", "LASTWIDGET",
+        "WIDGET", "PREBUFFER", "KEYMAP", "KEYS_QUEUED_COUNT", "PENDING",
+        "POSTDISPLAY", "PREDISPLAY",
+    ]
     let saved: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)> = []
     for nm in names {
         saved.push((osh.core.ByteStr.from_str(nm), st.core.scopes.get_str(nm)))
+    }
+    let rh_name = osh.core.ByteStr.from_str("region_highlight")
+    if st.core.scopes.lookup_cell(rh_name) is .None {
+        let _ = try { st.core.scopes.set_indexed_array(rh_name, [], false, false)? } catch { _ => () }
     }
     let cur_bs = osh.core.ByteStr.empty()
     cur_bs.push_u64(snap.cursor)
@@ -176,6 +195,16 @@ pub fn save_and_set_zle_params(
     mark_bs.push_u64(snap.mark)
     let reg_bs = osh.core.ByteStr.empty()
     reg_bs.push_i64(snap.region_active.to_i64())
+    let km_str = match editor.buf.mode {
+        .ViNormal => "vicmd",
+        .ViInsert => "viins",
+        _ => "emacs",
+    }
+    let orig_buf = snap.buffer.clone()
+    let orig_lbuf = snap.lbuffer.clone()
+    let orig_rbuf = snap.rbuffer.clone()
+    let orig_post = editor.hooks.postdisplay.clone()
+    let orig_pre = editor.hooks.predisplay.clone()
     set_zle_var(mut st, "BUFFER", snap.buffer)
     set_zle_var(mut st, "LBUFFER", snap.lbuffer)
     set_zle_var(mut st, "RBUFFER", snap.rbuffer)
@@ -184,20 +213,58 @@ pub fn save_and_set_zle_params(
     set_zle_var(mut st, "REGION_ACTIVE", reg_bs.clone())
     set_zle_var(mut st, "region_active", reg_bs)
     set_zle_var(mut st, "LASTWIDGET", editor.hooks.last_widget.clone())
-    move saved
+    set_zle_var(mut st, "WIDGET", wname)
+    set_zle_var(mut st, "PREBUFFER", editor.prebuffer.clone())
+    set_zle_var(mut st, "KEYMAP", osh.core.ByteStr.from_str(km_str))
+    set_zle_var(mut st, "KEYS_QUEUED_COUNT", osh.core.ByteStr.from_str("0"))
+    set_zle_var(mut st, "PENDING", osh.core.ByteStr.from_str("0"))
+    set_zle_var(mut st, "POSTDISPLAY", orig_post.clone())
+    set_zle_var(mut st, "PREDISPLAY", orig_pre.clone())
+    (move saved, orig_buf, orig_lbuf, orig_rbuf, orig_post, orig_pre)
 }
 
 /// Applies widget mutations of ZLE parameters back onto `editor` and restores saved shell vars.
 pub fn apply_and_restore_zle_params(
     mut editor: osh.zle.ZleEditor,
     mut st: osh.state.ShellState,
-    saved: Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)>,
+    state_pkg: (Vec<(osh.core.ByteStr, Option<osh.core.ByteStr>)>, osh.core.ByteStr, osh.core.ByteStr, osh.core.ByteStr, osh.core.ByteStr, osh.core.ByteStr),
 ) {
+    let saved = state_pkg.0
+    let orig_buf = state_pkg.1
+    let orig_lbuf = state_pkg.2
+    let orig_rbuf = state_pkg.3
+    let orig_post = state_pkg.4
+    let orig_pre = state_pkg.5
     let snap = editor.sync_zle_params()
-    if st.core.scopes.get_str("BUFFER") is .Some(b) { snap.set_buffer(b.as_slice()) }
-    if st.core.scopes.get_str("CURSOR") is .Some(cv) {
-        if (try { std.num.parse_i64(cv.to_str_lossy())? }).ok() is .Some(ci) && ci >= 0 {
-            snap.set_cursor(ci.to_u64())
+    let cur_buf_opt = st.core.scopes.get_str("BUFFER")
+    let cur_l_opt = st.core.scopes.get_str("LBUFFER")
+    let cur_r_opt = st.core.scopes.get_str("RBUFFER")
+    let l_changed = match cur_l_opt { .Some(lv) => !osh.core.bytes_eq(lv.as_slice(), orig_lbuf.as_slice()), .None => false }
+    let r_changed = match cur_r_opt { .Some(rv) => !osh.core.bytes_eq(rv.as_slice(), orig_rbuf.as_slice()), .None => false }
+    let b_changed = match cur_buf_opt { .Some(bv) => !osh.core.bytes_eq(bv.as_slice(), orig_buf.as_slice()), .None => false }
+    if l_changed || r_changed {
+        let next_l = cur_l_opt ?? orig_lbuf
+        let next_r = cur_r_opt ?? orig_rbuf
+        let lr_comb = next_l.clone()
+        lr_comb.push_other(next_r)
+        let buf_diverged = match cur_buf_opt { .Some(bv) => b_changed && !osh.core.bytes_eq(bv.as_slice(), lr_comb.as_slice()), .None => false }
+        if buf_diverged {
+            if cur_buf_opt is .Some(b) { snap.set_buffer(b.as_slice()) }
+            if st.core.scopes.get_str("CURSOR") is .Some(cv) {
+                if (try { std.num.parse_i64(cv.to_str_lossy())? }).ok() is .Some(ci) && ci >= 0 {
+                    snap.set_cursor(ci.to_u64())
+                }
+            }
+        } else {
+            snap.set_rbuffer(next_r.as_slice())
+            snap.set_lbuffer(next_l.as_slice())
+        }
+    } else {
+        if cur_buf_opt is .Some(b) { snap.set_buffer(b.as_slice()) }
+        if st.core.scopes.get_str("CURSOR") is .Some(cv) {
+            if (try { std.num.parse_i64(cv.to_str_lossy())? }).ok() is .Some(ci) && ci >= 0 {
+                snap.set_cursor(ci.to_u64())
+            }
         }
     }
     if st.core.scopes.get_str("MARK") is .Some(mv) {
@@ -211,6 +278,12 @@ pub fn apply_and_restore_zle_params(
         }
     }
     if st.core.scopes.get_str("LASTWIDGET") is .Some(lw) { editor.hooks.last_widget = lw }
+    if st.core.scopes.get_str("POSTDISPLAY") is .Some(pd) && !osh.core.bytes_eq(pd.as_slice(), orig_post.as_slice()) {
+        editor.hooks.set_postdisplay(pd.as_slice())
+    }
+    if st.core.scopes.get_str("PREDISPLAY") is .Some(pre) && !osh.core.bytes_eq(pre.as_slice(), orig_pre.as_slice()) {
+        editor.hooks.set_predisplay(pre.as_slice())
+    }
     editor.apply_zle_params(snap)
     for pair in saved {
         match pair.1 {
