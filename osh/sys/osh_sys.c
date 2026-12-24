@@ -3100,3 +3100,38 @@ int32_t osh_sys_posix_spawn_simple(
     *out_pid = (int32_t)pid;
     return 0;
 }
+
+static uint64_t osh_fnv1a64_slice(const uint8_t *p, uint64_t len) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (uint64_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 0x00000100000001B3ULL;
+    }
+    return h;
+}
+
+static uint64_t osh_obc1_mix(uint64_t seed, const uint8_t *p, uint64_t len) {
+    uint64_t h = osh_fnv1a64_slice(p, len);
+    uint64_t x = seed ^ h;
+    return x ^ (x >> 33) ^ (h << 13);
+}
+
+int32_t osh_sys_mmap_obc1_verify(
+    uint64_t addr,
+    uint64_t total_len,
+    uint64_t top_off,
+    uint64_t top_len,
+    uint64_t dir_off,
+    uint64_t dir_len,
+    uint64_t expected_csum
+) {
+    if (addr == 0 || total_len < 88) return EINVAL;
+    if (top_off > total_len || top_len > total_len - top_off) return EINVAL;
+    if (dir_off > total_len || dir_len > total_len - dir_off) return EINVAL;
+    const uint8_t *base = (const uint8_t *)(uintptr_t)addr;
+    uint64_t csum = 0xCBF29CE484222325ULL;
+    csum = osh_obc1_mix(csum, base, 80);
+    csum = osh_obc1_mix(csum, base + (size_t)top_off, top_len);
+    csum = osh_obc1_mix(csum, base + (size_t)dir_off, dir_len);
+    return (csum == expected_csum) ? 0 : EINVAL;
+}
