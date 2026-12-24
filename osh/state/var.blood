@@ -65,10 +65,11 @@ pub struct ScopeFrame {
     pub getopts_char_idx: u64 = 0u64
     pub unset_locals: Set<osh.core.ByteStr> = Set.new()
     pub has_locale_var: bool = false
+    pub name_bloom: u64 = 0u64
 }
 
 pub fn ScopeFrame.new() -> ScopeFrame {
-    ScopeFrame { vars: Map.new(), pos_params: [], getopts_char_idx: 0u64, unset_locals: Set.new(), has_locale_var: false }
+    ScopeFrame { vars: Map.new(), pos_params: [], getopts_char_idx: 0u64, unset_locals: Set.new(), has_locale_var: false, name_bloom: 0u64 }
 }
 
 /// Stacked shell variable scopes with global + function-local frames and positional params.
@@ -84,7 +85,7 @@ pub fn ScopeStack.new() -> ScopeStack {
 }
 
 pub fn ScopeStack.push_frame(mut st: ScopeStack, move pos_params: Vec<osh.core.ByteStr>) {
-    st.frames.push(ScopeFrame { vars: Map.new(), pos_params, getopts_char_idx: 0u64, has_locale_var: false })
+    st.frames.push(ScopeFrame { vars: Map.new(), pos_params, getopts_char_idx: 0u64, has_locale_var: false, name_bloom: 0u64 })
 }
 
 pub fn ScopeStack.pop_frame(mut st: ScopeStack) {
@@ -97,12 +98,13 @@ pub fn ScopeStack.pop_frame(mut st: ScopeStack) {
 
 /// Returns the innermost frame index containing `OPTIND`, or `0` if absent.
 pub fn ScopeStack.optind_frame_idx(st: ScopeStack) -> u64 {
+    let k = osh.core.ByteStr.from_str("OPTIND")
+    let mask = scope_name_bloom(k)
     let i = st.frames.len()
     while i > 0 {
         i -= 1
-        if st.frames[i].vars.contains(osh.core.ByteStr.from_str("OPTIND")) {
-            return i
-        }
+        if i > 0u64 && (st.frames[i].name_bloom & mask) != mask { continue }
+        if st.frames[i].vars.contains(k) { return i }
     }
     0u64
 }
@@ -118,11 +120,12 @@ pub fn ScopeStack.set_pos_params(mut st: ScopeStack, move params: Vec<osh.core.B
 
 pub fn ScopeStack.lookup_cell_raw(st: ScopeStack, name: osh.core.ByteStr) -> Option<view VarCell> {
     let i = st.frames.len()
+    if i == 1u64 { return st.frames[0].vars.get_view(name) }
+    let mask = scope_name_bloom(name)
     while i > 0 {
         i -= 1
-        if st.frames[i].vars.get_view(name) is .Some(cell) {
-            return .Some(cell)
-        }
+        if i > 0u64 && (st.frames[i].name_bloom & mask) != mask { continue }
+        if st.frames[i].vars.get_view(name) is .Some(cell) { return .Some(cell) }
     }
     .None
 }
@@ -130,9 +133,11 @@ pub fn ScopeStack.lookup_cell_raw(st: ScopeStack, name: osh.core.ByteStr) -> Opt
 /// Returns `(frame_idx, is_set, exported, value)` for the innermost frame binding `name`.
 pub fn ScopeStack.lookup_cell_frame(st: ScopeStack, name: osh.core.ByteStr) -> Option<(u64, bool, bool, osh.core.ByteStr)> {
     let target = if st.has_nameref { st.resolve_nameref(name) } else { name }
+    let mask = scope_name_bloom(target)
     let i = st.frames.len()
     while i > 0 {
         i -= 1
+        if i > 0u64 && (st.frames[i].name_bloom & mask) != mask { continue }
         if st.frames[i].vars.get_view(target) is .Some(cell) {
             return .Some((i, cell.attrs.is_set, cell.attrs.exported, cell.value.clone()))
         }
@@ -167,8 +172,8 @@ pub fn ScopeStack.restore_var_cell(
         return
     }
     match move prev_val {
-        .Some(v) => st.frames[frame_idx].vars.insert(target.clone(), VarCell.scalar(move v, VarAttrs { exported: prev_exported, readonly: false, is_set: true })),
-        .None => st.frames[frame_idx].vars.insert(target.clone(), VarCell.empty(VarAttrs { exported: prev_exported, readonly: false, is_set: false })),
+        .Some(v) => st.frames[frame_idx].put_var(target.clone(), VarCell.scalar(move v, VarAttrs { exported: prev_exported, readonly: false, is_set: true })),
+        .None => st.frames[frame_idx].put_var(target.clone(), VarCell.empty(VarAttrs { exported: prev_exported, readonly: false, is_set: false })),
     }
     if is_locale_var_name(target) { st.frames[frame_idx].has_locale_var = true; st.recompute_utf8_locale() }
 }
@@ -324,9 +329,11 @@ priv fn set_var_raw_below(
     if target.eq_str("SHELLOPTS") || target.eq_str("BASHOPTS") {
         fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
     }
+    let mask = scope_name_bloom(target)
     let i = if max_frame <= st.frames.len() { max_frame } else { st.frames.len() }
     while i > 0 {
         i -= 1
+        if i > 0u64 && (st.frames[i].name_bloom & mask) != mask { continue }
         if st.frames[i].vars.index_of_opt(target) is .Some(slot) {
             let old_attrs = st.frames[i].vars.values_view()[slot].attrs
             if old_attrs.readonly {
@@ -392,11 +399,11 @@ priv fn set_var_raw_below(
     let ui = max_frame
     while ui > 1u64 {
         ui -= 1u64
-        if st.frames[ui].unset_locals.contains(target) {
+        if !st.frames[ui].unset_locals.is_empty() && st.frames[ui].unset_locals.contains(target) {
             let _ = st.frames[ui].unset_locals.remove(target)
             if target.eq_str("OPTIND") { st.frames[ui].getopts_char_idx = 0u64 }
             let attrs = VarAttrs { exported: allexport, readonly: false, is_set: true }
-            st.frames[ui].vars.insert(target.clone(), VarCell.scalar(move value, attrs))
+            st.frames[ui].put_var(target.clone(), VarCell.scalar(move value, attrs))
             if is_locale_var_name(target) { st.frames[ui].has_locale_var = true; st.recompute_utf8_locale() }
             return
         }
@@ -412,9 +419,11 @@ priv fn set_var_raw_below(
 /// Marks or clears `is_temp` on the innermost existing cell binding `name`.
 pub fn ScopeStack.set_temp_flag(mut st: ScopeStack, name: osh.core.ByteStr, is_temp: bool) {
     let target = if st.has_nameref { st.resolve_nameref(name) } else { name }
+    let mask = scope_name_bloom(target)
     let i = st.frames.len()
     while i > 0u64 {
         i -= 1u64
+        if i > 0u64 && (st.frames[i].name_bloom & mask) != mask { continue }
         if st.frames[i].vars.index_of_opt(target) is .Some(slot) {
             let vals = st.frames[i].vars.values_view_mut()
             vals[slot].attrs.is_temp = is_temp
@@ -559,16 +568,16 @@ pub fn ScopeStack.set_local(
                 st.frames[idx].getopts_char_idx = 0u64
             }
             let exp = inherited_temp.is_some()
-            st.frames[idx].vars.insert(name.clone(), VarCell.scalar(move v, VarAttrs { exported: exp, readonly: false, is_set: true }))
+            st.frames[idx].put_var(name.clone(), VarCell.scalar(move v, VarAttrs { exported: exp, readonly: false, is_set: true }))
             if is_locale_var_name(name) { st.frames[idx].has_locale_var = true; st.recompute_utf8_locale() }
         },
         .None => {
             match inherited_temp {
                 .Some((tv, tset)) if tset => {
-                    st.frames[idx].vars.insert(name.clone(), VarCell.scalar(move tv, VarAttrs { exported: true, readonly: false, is_set: true }))
+                    st.frames[idx].put_var(name.clone(), VarCell.scalar(move tv, VarAttrs { exported: true, readonly: false, is_set: true }))
                 },
                 _ => {
-                    st.frames[idx].vars.insert(name.clone(), VarCell.empty(
+                    st.frames[idx].put_var(name.clone(), VarCell.empty(
                         VarAttrs { exported: false, readonly: false, is_set: false },
                     ))
                 },
@@ -584,9 +593,11 @@ pub fn ScopeStack.set_attr(
     export_flag: bool,
     readonly_flag: bool,
 ) {
+    let mask = scope_name_bloom(name)
     let i = st.frames.len()
     while i > 0 {
         i -= 1
+        if i > 0u64 && (st.frames[i].name_bloom & mask) != mask { continue }
         if st.frames[i].vars.index_of_opt(name) is .Some(slot) {
             st.frames[i].vars.with_value_mut(slot) { mut cell =>
                 cell.attrs.exported = cell.attrs.exported || export_flag
@@ -601,9 +612,11 @@ pub fn ScopeStack.set_attr(
 }
 
 pub fn ScopeStack.unset_var_raw(mut st: ScopeStack, target: osh.core.ByteStr) fails { VarError } {
+    let mask = scope_name_bloom(target)
     let i = st.frames.len()
     while i > 0 {
         i -= 1
+        if i > 0u64 && (st.frames[i].name_bloom & mask) != mask { continue }
         if st.frames[i].vars.get_view(target) is .Some(cell) {
             if cell.attrs.readonly {
                 fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
