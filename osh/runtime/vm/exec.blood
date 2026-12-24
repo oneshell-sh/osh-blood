@@ -87,6 +87,7 @@ pub fn exec_simple_parts(
     let cshng_matched = false
     let cshng_unmatched: u64 = 0u64
     let noglob_saved: Option<bool> = .None
+    let zsh_login_argv0 = false
     for wi in 0..words.len() {
         let wid = words[wi]
         if wi == 0u64 && words.len() > 1u64 && (st.core.options.dialect is .Zsh) {
@@ -96,6 +97,12 @@ pub fn exec_simple_parts(
             {
                 noglob_saved = .Some(st.core.options.noglob)
                 st.core.options.noglob = true
+                continue
+            }
+            if wps.len() == 1u64 && (wps[0] is .Literal(lb) && osh.core.bytes_eq(lb.as_slice(), "-"))
+                && !st.core.functions.contains(osh.core.ByteStr.from_str("-"))
+            {
+                zsh_login_argv0 = true
                 continue
             }
         }
@@ -182,8 +189,29 @@ pub fn exec_simple_parts(
     if st.core.exit_requested is .Some(ec) && !(st.core.options.dialect is .Zsh && st.core.eval_depth > 0u32 && ec == 127u8) {
         return (.Some(.Exit(ec)), false)
     }
+    // Bash `set -k` (`keyword`): treat valid `name=val` words anywhere on the command line
+    // as environment assignments (or shell assignments if no command word remains).
+    let kw_assigns: Vec<osh.core.ByteStr> = []
+    if st.core.options.keyword && !(st.core.options.dialect is .Zsh) && argv.len() > 0u64 {
+        let kept_argv: Vec<osh.core.ByteStr> = []
+        for a in argv {
+            if is_keyword_assign_bytes(a.as_slice()) {
+                kw_assigns.push(a.clone())
+            } else {
+                kept_argv.push(a.clone())
+            }
+        }
+        if kw_assigns.len() > 0u64 {
+            argv = move kept_argv
+        }
+    }
     // Expansion can yield zero fields (e.g. unquoted empty variable).
     if argv.len() == 0 {
+        if kw_assigns.len() > 0u64 {
+            let cf = exec_assign_only(u, assigns, redirs, mut st)
+            apply_keyword_assigns_to_shell(kw_assigns, mut st)
+            return (cf, false)
+        }
         if assigns.len() == 0 && redirs.len() == 0 && (st.core.options.dialect is .Zsh) {
             let has_cs = false
             for wid in words {
@@ -201,6 +229,9 @@ pub fn exec_simple_parts(
             if st.core.exit_requested is .Some(ec) { return (.Some(.Exit(ec)), false) }
             return (.None, false)
         },
+    }
+    if kw_assigns.len() > 0u64 {
+        for kv in kw_assigns { extra_env.push(kv.clone()) }
     }
     // Print xtrace if enabled (prefix assignments first, matching Bash)
     if st.core.options.xtrace {
@@ -312,7 +343,11 @@ pub fn exec_simple_parts(
     if exec_direct {
         let (rok, _) = apply_redirs(u, redirs, mut st, .None)
         if !rok { osh.sys.ProcessOps.exit_raw(1) }
-        let code = exec_external_here(argv, extra_env, st, false)
+        let code = if zsh_login_argv0 {
+            exec_external_opts(argv, extra_env, st, false, false, true, .None, false)
+        } else {
+            exec_external_here(argv, extra_env, st, false)
+        }
         osh.sys.ProcessOps.exit_raw(code.to_i32())
     }
     if st.core.options.hashall && !argv[0].contains_byte('/') {
@@ -337,10 +372,75 @@ pub fn exec_simple_parts(
             return (.None, false)
         }
     }
-    st.core.last_status = spawn_and_wait_fg_ext(u, argv, extra_env, redirs, false, mut st)
+    st.core.last_status = if zsh_login_argv0 {
+        spawn_and_wait_login_ext(u, argv, extra_env, redirs, mut st)
+    } else {
+        spawn_and_wait_fg_ext(u, argv, extra_env, redirs, false, mut st)
+    }
     update_zsh_last_arg(argv, mut st)
     if st.core.options.dialect is .Zsh { st.session.zsh.last_signed_status = .None }
     (.None, false)
+}
+
+/// Returns true when `bs` has the form `<valid_ident>=<value>` for Bash `set -k`.
+pub fn is_keyword_assign_bytes(bs: [u8]) -> bool {
+    let eq: u64 = 0u64
+    let found = false
+    for i in 0u64..bs.len {
+        if bs[i] == '=' { eq = i; found = true; break }
+    }
+    found && eq > 0u64 && osh.core.is_valid_name(bs[0u64..eq])
+}
+
+priv fn apply_keyword_assigns_to_shell(kvs: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    for kv in kvs {
+        let bs = kv.as_slice()
+        let eq: u64 = 0u64
+        for i in 0u64..bs.len { if bs[i] == '=' { eq = i; break } }
+        let nm = osh.core.ByteStr.from_bytes(bs[0u64..eq])
+        let val = osh.core.ByteStr.from_bytes(bs[eq + 1u64..bs.len])
+        let _ = try { st.core.scopes.set_var(nm, move val, st.core.options.allexport)? } catch { _ => () }
+    }
+}
+
+priv fn spawn_and_wait_login_ext(
+    u: osh.hir.HirUnit,
+    argv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
+    redirs: Vec<osh.hir.RedirId>,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let pid = try { osh.sys.ProcessOps.fork()? } catch {
+        osh.sys.SysError { kind, .. } => {
+            osh.sys.write_stderr("fork: ${kind.message()}\n")
+            return 1u8
+        },
+    }
+    if pid == 0 {
+        prepare_child_jobctl(st, 0)
+        if redirs.len() > 0 {
+            let (rok, _) = apply_redirs(u, redirs, mut st, .None)
+            if !rok { osh.sys.ProcessOps.exit_raw(1) }
+        }
+        let child_extra = if (st.core.options.dialect is .Zsh) && st.session.zsh.hidden_private_env.len() > 0u64 {
+            build_hidden_private_extra_env(st, extra_env)
+        } else {
+            extra_env
+        }
+        let code = exec_external_opts(argv, child_extra, st, false, false, true, .None, false)
+        osh.sys.ProcessOps.exit_raw(code.to_i32())
+    }
+    let took_tty = handover_fg_tty(st, pid)
+    let wres = osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
+    loop {
+        match try { osh.sys.ProcessOps.waitpid(pid, false)? } {
+            .Ok(r) => { wres = r; break },
+            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+            .Err(_) => break,
+        }
+    }
+    if took_tty { reclaim_fg_tty(st) }
+    wait_status_code(wres.status)
 }
 
 /// Updates Zsh `$_` to the last argument of the executed simple command
@@ -392,6 +492,7 @@ priv fn run_zsh_debug_trap(
     }
     st.core.in_debug_trap = true
     st.core.cur_line = trap_line
+    st.core.func_start_line = 0u32
     let expanded = expand_aliases_in_source(handler.as_slice(), st)
     let ret_cf: Option<osh.builtins.ControlFlow> = match try { parse_script_for_state(expanded.as_slice(), st)? } {
         .Ok(unit) => {

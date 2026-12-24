@@ -1,0 +1,158 @@
+namespace osh.vm
+
+@derive(Copy)
+pub enum CfAction {
+    JumpTo(u64)
+    ReturnUp(osh.builtins.ControlFlow)
+}
+
+pub fn truncate_fors(mut fors: Vec<ForState>, target_len: u64) {
+    while fors.len() > target_len {
+        let _ = try { fors.pop()? }
+    }
+}
+
+pub fn handle_control_flow(
+    cf: osh.builtins.ControlFlow,
+    mut loops: Vec<LoopFrame>,
+    mut fors: Vec<ForState>,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> CfAction needs { osh.sys.FdIo } {
+    match cf {
+        .Break(levels) => {
+            st.core.last_status = 0u8
+            if loops.len() == 0 {
+                restore_all_frames(mut redir_frames, mut st)
+                return .ReturnUp(.Break(levels))
+            }
+            let rem = levels
+            let target: u64 = 0
+            let target_for_depth = fors.len()
+            while rem > 0 && loops.len() > 0 {
+                let fr = try { loops.pop()? } catch { _ => break }
+                if st.core.loop_depth > 0 { st.core.loop_depth -= 1 }
+                target = fr.break_pc.to_u64()
+                target_for_depth = fr.for_depth
+                rem -= 1
+            }
+            truncate_fors(mut fors, target_for_depth)
+            if rem > 0 {
+                if st.core.loop_depth == 0u32 {
+                    return .JumpTo(target)
+                }
+                restore_all_frames(mut redir_frames, mut st)
+                return .ReturnUp(.Break(rem))
+            }
+            .JumpTo(target)
+        },
+        .Continue(levels) => {
+            if loops.len() == 0 {
+                restore_all_frames(mut redir_frames, mut st)
+                return .ReturnUp(.Continue(levels))
+            }
+            let rem = levels
+            let target_for_depth = fors.len()
+            while rem > 1 && loops.len() > 0 {
+                if loops.len() == 1 && st.core.loop_depth <= 1u32 { break }
+                let fr = try { loops.pop()? } catch { _ => break }
+                if st.core.loop_depth > 0 { st.core.loop_depth -= 1 }
+                target_for_depth = fr.for_depth
+                rem -= 1
+            }
+            if loops.len() == 0 {
+                truncate_fors(mut fors, target_for_depth)
+                restore_all_frames(mut redir_frames, mut st)
+                return .ReturnUp(.Continue(rem))
+            }
+            let top_i = loops.len() - 1
+            let top = loops[top_i]
+            loops[top_i].last_body_status = 0u8
+            st.core.last_status = 0u8
+            let keep = top.for_depth + (if top.is_for { 1 } else { 0 })
+            truncate_fors(mut fors, keep)
+            .JumpTo(top.cont_pc.to_u64())
+        },
+        other => {
+            restore_all_frames(mut redir_frames, mut st)
+            .ReturnUp(other)
+        },
+    }
+}
+
+pub fn set_for_var(
+    name: osh.core.ByteStr,
+    move val: osh.core.ByteStr,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo } {
+    if st.core.scopes.has_nameref {
+        let fi = st.core.scopes.frames.len()
+        while fi > 0u64 {
+            fi -= 1u64
+            if st.core.scopes.frames[fi].vars.index_of_opt(name) is .Some(slot) {
+                let attrs = st.core.scopes.frames[fi].vars.values_view()[slot].attrs
+                if attrs.nameref {
+                    if attrs.readonly {
+                        osh.sys.write_stderr("${diag_line_prefix(st)}${name.to_str_lossy()}: readonly variable\n")
+                        st.core.last_status = 1u8
+                        return false
+                    }
+                    if !attrs.is_set && !osh.core.is_valid_name(val.as_slice()) {
+                        osh.sys.write_stderr("${diag_line_prefix(st)}`${val.to_str_lossy()}': not a valid identifier\n")
+                        st.core.last_status = 1u8
+                        return false
+                    }
+                    let new_attrs = osh.state.VarAttrs {
+                        exported: attrs.exported || st.core.options.allexport,
+                        readonly: false,
+                        is_set: true,
+                        integer: attrs.integer,
+                        lower: attrs.lower,
+                        upper: attrs.upper,
+                        capcase: attrs.capcase,
+                        nameref: true,
+                        indexed: attrs.indexed,
+                        assoc: attrs.assoc,
+                    }
+                    let vals = st.core.scopes.frames[fi].vars.values_view_mut()
+                    vals[slot].attrs = new_attrs
+                    vals[slot].value = move val
+                    return true
+                }
+                break
+            }
+        }
+    }
+    if (st.core.options.dialect is .Zsh) && (st.core.scopes.lookup_cell(name) is .Some(c) && c.attrs.integer) {
+        let s = val.as_slice()
+        let i: u64 = 0u64
+        while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1u64 }
+        if i > 0u64 { val = osh.core.ByteStr.from_bytes(s[i..s.len]) }
+    }
+    try {
+        st.core.scopes.set_var(name, move val, st.core.options.allexport)?
+        true
+    } catch {
+        osh.state.VarError { name: en, msg } => {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${en}: ${msg}\n")
+            st.core.last_status = 1u8
+            false
+        },
+    }
+}
+
+pub fn restore_all_frames(mut frames: Vec<SavedFdFrame>, mut st: osh.state.ShellState) needs { osh.sys.FdIo } {
+    while frames.len() > 0 {
+        if (try { frames.pop()? }).ok() is .Some(fr) {
+            fr.restore(mut st)
+        }
+    }
+}
+
+/// Parses and executes a POSIX `sh` script string against `st`.
+pub fn eval_script(
+    mut st: osh.state.ShellState,
+    src: [u8],
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    eval_script_smart(mut st, src)
+}
