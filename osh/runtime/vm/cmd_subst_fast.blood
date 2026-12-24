@@ -187,3 +187,65 @@ pub fn try_exec_pure_builtin_cmd_subst(
     st.core.last_status = rc
     .Some(out.strip_trailing_newlines())
 }
+
+priv fn csf_strip_trailing_err_devnull(src: [u8]) -> ([u8], bool) {
+    let end = src.len
+    while end > 0u64 && csf_is_ws(src[end - 1u64]) { end -= 1u64 }
+    let suf: [u8] = "2>/dev/null"
+    if end > suf.len && osh.core.bytes_eq(src[end - suf.len..end], suf) && csf_is_ws(src[end - suf.len - 1u64]) {
+        return (src[0u64..end - suf.len], true)
+    }
+    (src[0u64..end], false)
+}
+
+/// Zero-fork `posix_spawn` fast path for simple external command substitutions
+/// (e.g. `$(git rev-parse HEAD)`, `$(dircolors -b)`). Returns `.None` to fall back to `fork()`.
+pub fn try_exec_posix_spawn_cmd_subst(
+    src: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.options.restricted {
+        return .None
+    }
+    if st.core.traps.len() > 0u64 { return .None }
+    let is_zsh = st.core.options.dialect is .Zsh
+    if is_zsh && (st.session.zsh.global_aliases.len() > 0u64 || st.session.zsh.hidden_private_env.len() > 0u64) {
+        return .None
+    }
+    let (trimmed, err_devnull) = csf_strip_trailing_err_devnull(src)
+    let words = csf_split_simple_args(trimmed, st)?
+    let cmd = words[0]
+    if lookup_enabled_builtin(cmd.to_str_lossy(), st) is .Some(_) { return .None }
+    if st.core.aliases.contains(cmd) { return .None }
+    if st.core.functions.contains(cmd) { return .None }
+    if is_zsh && st.session.zsh.autoloads.contains(cmd) { return .None }
+    let path = resolve_exec_path(cmd, st, false)?
+    let p = try { osh.sys.FdIo.pipe(true)? } catch { _ => return .None }
+    let envp = st.core.scopes.exported_env_pairs()
+    append_exported_funcs_env(mut envp, st)
+    append_lazy_exported_funcs_env(mut envp, st)
+    let mask = compute_reset_sig_mask(st)
+    let pid = match try {
+        osh.sys.ShellExtOps.posix_spawn_simple(path.as_slice(), words, envp, p.write_fd, p.read_fd, false, err_devnull, mask)?
+    } {
+        .Ok(c) => c,
+        .Err(_) => {
+            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+            return .None
+        },
+    }
+    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+    let out = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
+    let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+    let wres = osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
+    loop {
+        match try { osh.sys.ProcessOps.waitpid(pid, false)? } {
+            .Ok(r) => { wres = r; break },
+            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+            .Err(_) => break,
+        }
+    }
+    st.core.last_status = wait_status_code(wres.status)
+    .Some(out.strip_trailing_newlines())
+}

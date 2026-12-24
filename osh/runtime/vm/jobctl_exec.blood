@@ -97,6 +97,95 @@ pub fn execve_with_sig_restore(
     }
 }
 
+priv fn classify_simple_devnull_redirs(
+    u: osh.hir.HirUnit,
+    redirs: Vec<osh.hir.RedirId>,
+) -> Option<(bool, bool)> {
+    let out_null = false
+    let err_null = false
+    for rid in redirs {
+        let r = u.redirs[rid.idx()]
+        if r.var_name is .Some(_) { return .None }
+        let parts = u.words[r.target.idx()].parts
+        if parts.len() != 1u64 { return .None }
+        let lit_opt: Option<osh.core.ByteStr> = match parts[0] {
+            .Literal(lb) => .Some(lb.clone()),
+            .Quoted(qb) => .Some(qb.clone()),
+            _ => .None,
+        }
+        let lit = lit_opt?
+        match r.op {
+            .Write | .Clobber => {
+                if !lit.eq_str("/dev/null") { return .None }
+                match r.fd {
+                    .None | .Some(1) => out_null = true,
+                    .Some(2) => err_null = true,
+                    _ => return .None,
+                }
+            },
+            .WriteBoth => {
+                if !lit.eq_str("/dev/null") || r.fd is .Some(_) { return .None }
+                out_null = true
+                err_null = true
+            },
+            .DupOut => {
+                if r.fd == .Some(2) && lit.eq_str("1") && out_null {
+                    err_null = true
+                } else {
+                    return .None
+                }
+            },
+            _ => return .None,
+        }
+    }
+    .Some((out_null, err_null))
+}
+
+priv fn try_posix_spawn_fg_ext(
+    u: osh.hir.HirUnit,
+    argv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
+    redirs: Vec<osh.hir.RedirId>,
+    use_default_path: bool,
+    mut st: osh.state.ShellState,
+) -> Option<u8> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if st.core.options.monitor || st.core.options.restricted || argv.len() == 0u64 {
+        return .None
+    }
+    if (st.core.options.dialect is .Zsh) && st.session.zsh.hidden_private_env.len() > 0u64 {
+        return .None
+    }
+    if !(st.core.options.dialect is .Zsh) && extra_env.len() > 0u64 {
+        return .None
+    }
+    let (out_null, err_null) = classify_simple_devnull_redirs(u, redirs)?
+    let path = resolve_exec_path_env(argv[0], extra_env, st, use_default_path)?
+    let envp = merge_env_pairs(st.core.scopes.exported_env_pairs(), extra_env)
+    append_exported_funcs_env(mut envp, st)
+    append_lazy_exported_funcs_env(mut envp, st)
+    let mask = compute_reset_sig_mask(st)
+    let pid = match try {
+        osh.sys.ShellExtOps.posix_spawn_simple(path.as_slice(), argv, envp, -1, -1, out_null, err_null, mask)?
+    } {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let wres = osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
+    loop {
+        match try { osh.sys.ProcessOps.waitpid(pid, false)? } {
+            .Ok(r) => { wres = r; break },
+            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+            .Err(_) => break,
+        }
+    }
+    let fg_code = wait_status_code(wres.status)
+    if wres.pid > 0 && (st.core.options.dialect is .Bash) && has_active_chld_trap(st) {
+        st.core.last_status = fg_code
+        let _ = dispatch_pending_traps_with_chld(mut st, .Some(1u64))
+    }
+    .Some(fg_code)
+}
+
 /// Shared foreground spawn/PGID/TTY-handover/wait/reclaim helper used by normal
 /// external commands, `time <ext>`, and `command <ext>`.
 pub fn spawn_and_wait_fg_ext(
@@ -107,6 +196,9 @@ pub fn spawn_and_wait_fg_ext(
     use_default_path: bool,
     mut st: osh.state.ShellState,
 ) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if try_posix_spawn_fg_ext(u, argv, extra_env, redirs, use_default_path, mut st) is .Some(rc) {
+        return rc
+    }
     let pid = try { osh.sys.ProcessOps.fork()? } catch {
         osh.sys.SysError { kind, .. } => {
             osh.sys.write_stderr("fork: ${kind.message()}\n")

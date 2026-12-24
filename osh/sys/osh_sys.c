@@ -25,6 +25,7 @@
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -3010,5 +3011,92 @@ int32_t osh_sys_mkdir_p(const uint8_t *path, uint64_t path_len, uint32_t mode) {
         return err;
     }
     free(cpath);
+    return 0;
+}
+
+int32_t osh_sys_posix_spawn_simple(
+    const uint8_t *path, uint64_t path_len,
+    const uint8_t *argv_nul, uint64_t argv_len,
+    const uint8_t *envp_nul, uint64_t envp_len,
+    int32_t dup_stdout_fd,
+    int32_t close_extra_fd,
+    int32_t stdout_devnull,
+    int32_t stderr_devnull,
+    uint64_t reset_mask,
+    int32_t *out_pid
+) {
+    if (out_pid == NULL || path_len == 0) return EINVAL;
+    char *cpath = dup_cstr(path, path_len);
+    if (cpath == NULL) return EINVAL;
+    char **argv = NULL;
+    char **envp = NULL;
+    int err = parse_nul_list(argv_nul, argv_len, &argv);
+    if (err != 0) {
+        free(cpath);
+        return err;
+    }
+    err = parse_nul_list(envp_nul, envp_len, &envp);
+    if (err != 0) {
+        free(argv);
+        free(cpath);
+        return err;
+    }
+
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    err = posix_spawn_file_actions_init(&fa);
+    if (err != 0) {
+        free(envp);
+        free(argv);
+        free(cpath);
+        return err;
+    }
+    err = posix_spawnattr_init(&attr);
+    if (err != 0) {
+        (void)posix_spawn_file_actions_destroy(&fa);
+        free(envp);
+        free(argv);
+        free(cpath);
+        return err;
+    }
+
+    if (close_extra_fd >= 0) {
+        (void)posix_spawn_file_actions_addclose(&fa, close_extra_fd);
+    }
+    if (dup_stdout_fd >= 0) {
+        if (dup_stdout_fd != 1) {
+            (void)posix_spawn_file_actions_adddup2(&fa, dup_stdout_fd, 1);
+            (void)posix_spawn_file_actions_addclose(&fa, dup_stdout_fd);
+        }
+    } else if (stdout_devnull != 0) {
+        (void)posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    }
+    if (stderr_devnull != 0) {
+        (void)posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    }
+    if (reset_mask != 0) {
+        sigset_t dfl;
+        sigemptyset(&dfl);
+        uint64_t m = reset_mask;
+        for (int sig = 1; sig <= 63 && m != 0; ++sig) {
+            uint64_t bit = (uint64_t)1 << (sig - 1);
+            if ((m & bit) != 0) {
+                sigaddset(&dfl, sig);
+                m &= ~bit;
+            }
+        }
+        (void)posix_spawnattr_setsigdefault(&attr, &dfl);
+        (void)posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+    }
+
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, cpath, &fa, &attr, argv, envp);
+    (void)posix_spawnattr_destroy(&attr);
+    (void)posix_spawn_file_actions_destroy(&fa);
+    free(envp);
+    free(argv);
+    free(cpath);
+    if (rc != 0) return rc;
+    *out_pid = (int32_t)pid;
     return 0;
 }
