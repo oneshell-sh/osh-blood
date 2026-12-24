@@ -1,0 +1,391 @@
+namespace osh.vm
+
+/// Executes `.DefFunc`, returning `(early_cf, clear_osr_cache)`.
+pub fn exec_def_func_op(
+    u: osh.hir.HirUnit,
+    stmt: osh.hir.StmtId,
+    debug_sublist_depth: u32,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> (Option<osh.builtins.ControlFlow>, bool) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let .FuncDef { name, body, body_src } = u.stmts[stmt.idx()] else {
+        return (.None, false)
+    }
+    let (fn_unit, fn_body) = compact_func_unit(u, body)
+    let eff_name = expand_zsh_func_name(name, mut st)
+    let zsh_pre_def_dbg = (st.core.options.dialect is .Zsh) && debug_sublist_depth == 0u32 && !st.core.in_debug_trap && st.session.zsh.get_opt("debugbeforecmd")
+    let zsh_post_def_dbg = (st.core.options.dialect is .Zsh) && debug_sublist_depth == 0u32 && !st.core.in_debug_trap && !st.session.zsh.get_opt("debugbeforecmd")
+    if zsh_pre_def_dbg
+        && !st.core.functions.contains(osh.core.ByteStr.from_str("TRAPDEBUG"))
+        && st.core.traps.get_view(1001) is .Some(h) && !h.is_empty()
+    {
+        let fl = first_stmt_line_pub(u, body)
+        if fl > 0u32 { st.core.cur_line = if u.is_func_multiline(stmt) && fl > 1u32 { fl - 1u32 } else { fl } }
+        let cmd = eff_name.clone()
+        cmd.push_str(" () ")
+        cmd.push_other(body_src)
+        st.core.cur_command = move cmd
+        match run_zsh_debug_trap(mut st) {
+            .Cf(dcf) => {
+                restore_all_frames(mut redir_frames, mut st)
+                return (.Some(dcf), false)
+            },
+            _ => (),
+        }
+    }
+    if st.core.options.posix && !(st.core.options.dialect is .Zsh) {
+        if lookup_enabled_builtin(eff_name.as_slice(), st) is .Some(sbk) && osh.builtins.is_special_builtin(sbk) {
+            if st.core.subshell_end_line > 0u32 { st.core.cur_line = st.core.subshell_end_line }
+            osh.sys.write_stderr("${diag_line_prefix(st)}`${eff_name.to_str_lossy()}': is a special builtin\n")
+            st.core.last_status = 2u8
+            st.core.exit_requested = .Some(2u8)
+            return (.Some(.Exit(2u8)), false)
+        }
+    }
+    if st.core.readonly_funcs.contains(eff_name) {
+        if !(st.core.options.dialect is .Zsh) {
+            let fl = first_stmt_line_pub(u, body)
+            if fl > 0u32 { st.core.cur_line = fl + 1u32 }
+        }
+        osh.sys.write_stderr("${diag_line_prefix(st)}${eff_name.to_str_lossy()}: readonly function\n")
+        st.core.last_status = 1u8
+        return (.None, false)
+    }
+    if st.core.options.dialect is .Zsh {
+        let _ = st.session.zsh.sticky_func_opts.remove(eff_name)
+        if eff_name.eq_str("TRAPCHLD") {
+            if osh.sys.SignalOps.sig_num_by_name("CHLD") is .Some(cs) {
+                let _ = try { osh.sys.SignalOps.set_action(cs, osh.sys.SIG_ACTION_CATCH)? } catch { _ => () }
+            }
+        }
+    }
+    let en = eff_name.as_slice()
+    let is_anon_def = st.core.options.dialect is .Zsh && en.len >= 11u64 && osh.core.bytes_eq(en[0u64..11u64], "__osh_anon_")
+    let is_self_redef = (st.core.options.dialect is .Zsh) && !is_anon_def && zsh_is_func_self_redef(st, eff_name)
+    let prev_traced = false
+    let prev_trace_local = false
+    if is_self_redef && st.core.functions.get_view(eff_name) is .Some(pfe) {
+        prev_traced = pfe.traced
+        prev_trace_local = pfe.trace_local
+    }
+    let cur_src: Option<osh.core.ByteStr> = if st.core.options.dialect is .Zsh {
+        let enc_src: Option<osh.core.ByteStr> = if st.core.func_stack.len() > 0u64 {
+            let enc_fn = st.core.func_stack[st.core.func_stack.len() - 1u64]
+            match st.core.functions.get_view(enc_fn) {
+                .Some(efe) if !efe.source_file.is_empty() => .Some(efe.source_file.clone()),
+                _ => .None,
+            }
+        } else { .None }
+        if enc_src is .Some(_) {
+            move enc_src
+        } else if st.core.source_stack.len() > 0u64 {
+            .Some(st.core.source_stack[st.core.source_stack.len() - 1u64].clone())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let is_ml = u.is_func_multiline(stmt)
+    let open_line = u.func_body_open_line(stmt)
+    st.define_func(eff_name.clone(), move fn_unit, fn_body, body_src.clone())
+    if prev_traced || (cur_src is .Some(_)) || is_ml || open_line > 0u32 {
+        if st.core.functions.remove(eff_name.clone()) is .Some(nfe) {
+            let nfe_loc = nfe
+            if prev_traced {
+                nfe_loc.traced = true
+                nfe_loc.trace_local = prev_trace_local
+            }
+            if cur_src is .Some(sf) { nfe_loc.source_file = move sf }
+            if is_ml { nfe_loc.is_multiline_brace = true }
+            if open_line > 0u32 { nfe_loc.body_open_line = open_line }
+            st.core.functions.insert(eff_name.clone(), move nfe_loc)
+        }
+    }
+    if !is_anon_def {
+        st.core.last_status = 0u8
+    }
+    if zsh_post_def_dbg {
+        let fl = first_stmt_line_pub(u, body)
+        if fl > 0u32 { st.core.cur_line = if u.is_func_multiline(stmt) && fl > 1u32 { fl - 1u32 } else { fl } }
+        let cmd = eff_name.clone()
+        cmd.push_str(" () ")
+        cmd.push_other(body_src)
+        st.core.cur_command = move cmd
+        if run_zsh_post_debug(mut st) is .Some(dcf) {
+            restore_all_frames(mut redir_frames, mut st)
+            return (.Some(dcf), true)
+        }
+    }
+    (.None, true)
+}
+
+/// Executes `.ForInit`.
+pub fn exec_for_init_op(
+    u: osh.hir.HirUnit,
+    stmt: osh.hir.StmtId,
+    mut fors: Vec<ForState>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let .For { var, words, body, .. } = u.stmts[stmt.idx()] else { return .None }
+    if !(st.core.options.dialect is .Zsh) && !osh.core.is_valid_name(var.as_slice()) {
+        let fl = first_stmt_line_pub(u, body)
+        if fl > 0u32 && st.core.cur_line + 1u32 == fl { st.core.cur_line = fl }
+        let pfx = if st.core.cur_line > 0u32 { "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}" } else { st.core.arg0.to_str_lossy() }
+        osh.sys.write_stderr("${pfx}: `${var.to_str_lossy()}': not a valid identifier\n")
+        st.core.last_status = 1u8
+        if st.core.options.posix && !st.core.options.interactive {
+            st.core.exit_requested = .Some(1u8)
+            return .Some(.Exit(1u8))
+        }
+        fors.push(ForState { var_name: var.clone(), items: [], idx: 0 })
+        return .None
+    }
+    let items: Vec<osh.core.ByteStr> = []
+    match words {
+        .None => {
+            let params = st.core.scopes.current_pos_params()
+            for i in 0..params.len() { items.push(params[i].clone()) }
+        },
+        .Some(ws) => {
+            for wid in ws {
+                if expand_word_to_fields(u, wid, mut st) is .Some(fields) {
+                    for f in fields { items.push(f.clone()) }
+                }
+            }
+        },
+    }
+    if (st.core.options.dialect is .Zsh) && (items.len() == 0u64 || u.stmts[body.idx()] is .Empty) {
+        st.core.last_status = 0u8
+    }
+    fors.push(ForState { var_name: var.clone(), items: move items, idx: 0 })
+    .None
+}
+
+/// Executes `.ForNext`, returning `(early_cf, next_pc_opt)`.
+pub fn exec_for_next_op(
+    u: osh.hir.HirUnit,
+    stmt: osh.hir.StmtId,
+    done_pc: u32,
+    mut fors: Vec<ForState>,
+    mut st: osh.state.ShellState,
+) -> (Option<osh.builtins.ControlFlow>, Option<u64>) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if fors.len() == 0 { return (.None, .Some(done_pc.to_u64())) }
+    let top_i = fors.len() - 1
+    let idx = fors[top_i].idx
+    if idx >= fors[top_i].items.len() {
+        let _ = try { fors.pop()? }
+        return (.None, .Some(done_pc.to_u64()))
+    }
+    if st.core.traps.len() > 0u64 && !st.core.in_debug_trap {
+        if u.stmts[stmt.idx()] is .For { body, .. } {
+            let fl = first_stmt_line_pub(u, body)
+            if fl > 1u32 { st.core.cur_line = fl - 1u32 }
+        }
+        let _ = run_debug_trap(mut st)
+    }
+    let name = fors[top_i].var_name.clone()
+    let val = fors[top_i].items[idx].clone()
+    fors[top_i].idx = idx + 1
+    if st.core.options.xtrace { emit_xtrace_for(name, fors[top_i].items, st) }
+    if !(st.core.options.dialect is .Zsh) && u.stmts[stmt.idx()] is .For { body, .. } {
+        let fl = first_stmt_line_pub(u, body)
+        if fl > 0u32 && st.core.cur_line < fl { st.core.cur_line = fl }
+    }
+    if !set_for_var(name, move val, mut st) {
+        let _ = try { fors.pop()? }
+        if st.core.options.posix && !st.core.options.interactive {
+            st.core.exit_requested = .Some(1u8)
+            return (.Some(.Exit(1u8)), .None)
+        }
+        return (.None, .Some(done_pc.to_u64()))
+    }
+    (.None, .None)
+}
+
+/// Executes `.CaseMatch`, returning a `CfAction` if control flow jumps out of the case.
+pub fn exec_case_match_op(
+    u: osh.hir.HirUnit,
+    stmt: osh.hir.StmtId,
+    mut loops: Vec<LoopFrame>,
+    mut fors: Vec<ForState>,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<CfAction> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let .Case { subject, arms, line, .. } = u.stmts[stmt.idx()] else { return .None }
+    if line > 0u32 && !st.core.in_debug_trap && st.core.traps.len() > 0u64 {
+        st.core.cur_line = line
+        trace_at_line(mut st, line)
+    }
+    let subj = expand_word_scalar(u, subject, mut st) ?? osh.core.ByteStr.empty()
+    if st.core.options.xtrace { emit_xtrace_case(subj, st) }
+    let matched = false
+    let falling_through = false
+    let abort_case = false
+    for aid in arms {
+        let arm = u.case_arms[aid.idx()]
+        let run_arm = falling_through
+        if !run_arm {
+            for pwid in arm.patterns {
+                let (pat, qmask): (osh.core.ByteStr, Vec<bool>) = match eval_case_pattern(u, pwid, arm.body, mut st) {
+                    .Matched { pat: p, qmask: qm } => (p, qm),
+                    .ArithError => { abort_case = true; matched = true; break },
+                    .ExpandError => (osh.core.ByteStr.empty(), []),
+                }
+                let hit = if st.core.options.dialect is .Zsh {
+                    let (m, has_br, caps) = zsh_glob_match_ext_captures(pat.as_slice(), qmask.view_of(), subj.as_slice(), st.session.zsh.get_opt("extendedglob"))
+                    if m && has_br {
+                        let fc = if is_utf8_locale(st) { zsh_caps_to_utf8(subj.as_slice(), caps) } else { caps }
+                        store_zsh_match_caps(mut st, fc)
+                    }
+                    m
+                } else if st.core.shopt.extglob {
+                    osh.pattern.extglob_match(pat.as_slice(), qmask.view_of(), subj.as_slice(), st.core.shopt.nocasematch)
+                } else {
+                    osh.pattern.glob_match(osh.pattern.compile_masked(pat.as_slice(), qmask.view_of()), subj.as_slice())
+                }
+                if hit { run_arm = true; break }
+            }
+        }
+        if abort_case { break }
+        if run_arm {
+            matched = true
+            let sub_chunk = compile_hir(u, arm.body)
+            if exec_bytecode_inner(u, sub_chunk, mut st, false) is .Some(cf) {
+                return .Some(handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st))
+            }
+            match arm.term {
+                .Break => break,
+                .Fallthrough => falling_through = true,
+                .Continue => falling_through = false,
+            }
+        }
+    }
+    if !matched { st.core.last_status = 0u8 }
+    .None
+}
+
+/// Executes `.ArithForInit`.
+pub fn exec_arith_for_init_op(
+    u: osh.hir.HirUnit,
+    stmt: osh.hir.StmtId,
+    mut loops: Vec<LoopFrame>,
+    mut fors: Vec<ForState>,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<CfAction> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let .ArithFor { init: .Some(ai), body, raw_init, line, .. } = u.stmts[stmt.idx()] else { return .None }
+    let fl = first_stmt_line_pub(u, body)
+    let eff_l = if !(st.core.options.dialect is .Zsh) && line > 0u32 { line } else if fl > 1u32 { fl - 1u32 } else { 0u32 }
+    if st.core.traps.len() > 0u64 && !st.core.in_debug_trap {
+        if eff_l > 0u32 { st.core.cur_line = eff_l }
+        let _ = run_debug_trap(mut st)
+    } else if eff_l > 0u32 {
+        st.core.cur_line = eff_l
+    }
+    if st.core.options.xtrace { emit_xtrace_arith_for(u, ai, st) }
+    match try { eval_arith_io(u, ai, mut st)? } {
+        .Ok(_) => .None,
+        .Err(ArithErr { msg }) => {
+            osh.sys.write_stderr(format_arith_for_err(u, ai, raw_init, msg, st))
+            st.core.last_status = 1u8
+            .Some(handle_control_flow(.Break(1u32), mut loops, mut fors, mut redir_frames, mut st))
+        },
+    }
+}
+
+/// Executes `.ArithForCond`, returning `Some(done_pc)` when the loop terminates.
+pub fn exec_arith_for_cond_op(
+    u: osh.hir.HirUnit,
+    stmt: osh.hir.StmtId,
+    done_pc: u32,
+    mut st: osh.state.ShellState,
+) -> Option<u64> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let .ArithFor { cond: .Some(ac), body, raw_cond, line, .. } = u.stmts[stmt.idx()] else { return .None }
+    let fl = first_stmt_line_pub(u, body)
+    let eff_l = if !(st.core.options.dialect is .Zsh) && line > 0u32 { line } else if fl > 1u32 { fl - 1u32 } else { 0u32 }
+    if st.core.traps.len() > 0u64 && !st.core.in_debug_trap {
+        if eff_l > 0u32 { st.core.cur_line = eff_l }
+        let _ = run_debug_trap(mut st)
+    } else if eff_l > 0u32 {
+        st.core.cur_line = eff_l
+    }
+    if st.core.options.xtrace { emit_xtrace_arith_for(u, ac, st) }
+    match try { eval_arith_io(u, ac, mut st)? } {
+        .Ok(v) => if v == 0 { .Some(done_pc.to_u64()) } else { .None },
+        .Err(ArithErr { msg }) => {
+            osh.sys.write_stderr(format_arith_for_err(u, ac, raw_cond, msg, st))
+            st.core.last_status = 1u8
+            .Some(done_pc.to_u64())
+        },
+    }
+}
+
+/// Executes `.ArithForStep`.
+pub fn exec_arith_for_step_op(
+    u: osh.hir.HirUnit,
+    stmt: osh.hir.StmtId,
+    mut loops: Vec<LoopFrame>,
+    mut fors: Vec<ForState>,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<CfAction> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let .ArithFor { step: .Some(ast), body, raw_step, line, .. } = u.stmts[stmt.idx()] else { return .None }
+    let fl = first_stmt_line_pub(u, body)
+    let eff_l = if !(st.core.options.dialect is .Zsh) && line > 0u32 { line } else if fl > 1u32 { fl - 1u32 } else { 0u32 }
+    if st.core.traps.len() > 0u64 && !st.core.in_debug_trap {
+        if eff_l > 0u32 { st.core.cur_line = eff_l }
+        let _ = run_debug_trap(mut st)
+    } else if eff_l > 0u32 {
+        st.core.cur_line = eff_l
+    }
+    if st.core.options.xtrace { emit_xtrace_arith_for_raw(u, ast, raw_step, st) }
+    match try { eval_arith_io(u, ast, mut st)? } {
+        .Ok(_) => .None,
+        .Err(ArithErr { msg }) => {
+            osh.sys.write_stderr(format_arith_for_err(u, ast, raw_step, msg, st))
+            st.core.last_status = 1u8
+            .Some(handle_control_flow(.Break(1u32), mut loops, mut fors, mut redir_frames, mut st))
+        },
+    }
+}
+
+/// Executes `.SelectInit`.
+pub fn exec_select_init_op(
+    u: osh.hir.HirUnit,
+    stmt: osh.hir.StmtId,
+    mut fors: Vec<ForState>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let .Select { var, words, body, .. } = u.stmts[stmt.idx()] else { return .None }
+    if !(st.core.options.dialect is .Zsh) {
+        if st.core.func_depth > 0u32 && st.core.func_start_line > 0u32 {
+            st.core.cur_line = st.core.func_start_line
+        } else {
+            let fl = first_stmt_line_pub(u, body)
+            if fl > 0u32 && st.core.cur_line < fl { st.core.cur_line = fl }
+        }
+    }
+    if !(st.core.options.dialect is .Zsh) && !osh.core.is_valid_name(var.as_slice()) {
+        let pfx = if st.core.cur_line > 0u32 { "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}" } else { st.core.arg0.to_str_lossy() }
+        osh.sys.write_stderr("${pfx}: `${var.to_str_lossy()}': not a valid identifier\n")
+        st.core.last_status = 1u8
+        if st.core.options.posix && !st.core.options.interactive {
+            st.core.exit_requested = .Some(1u8)
+            return .Some(.Exit(1u8))
+        }
+        fors.push(ForState { var_name: var.clone(), items: [], idx: 0 })
+        return .None
+    }
+    let items: Vec<osh.core.ByteStr> = []
+    match words {
+        .None => { let ps = st.core.scopes.current_pos_params(); for i in 0..ps.len() { items.push(ps[i].clone()) } },
+        .Some(ws) => { for wid in ws { if expand_word_to_fields(u, wid, mut st) is .Some(fs) { for f in fs { items.push(f.clone()) } } } },
+    }
+    if items.len() > 0 { select_print_menu_for_dialect(items, st) }
+    if (st.core.options.dialect is .Zsh) && items.len() == 0u64 {
+        st.core.last_status = 0u8
+    }
+    fors.push(ForState { var_name: var.clone(), items: move items, idx: 0 })
+    .None
+}
