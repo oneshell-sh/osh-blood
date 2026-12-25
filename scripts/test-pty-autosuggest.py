@@ -348,6 +348,74 @@ def test_builtin_ghost_ctrl_e(shell: str) -> list[str]:
     return failures
 
 
+def test_builtin_autosuggest_preexec_clear(shell: str) -> list[str]:
+    failures: list[str] = []
+    d = tempfile.mkdtemp(prefix="osh-pty-basclear-")
+    proc = None
+    master = -1
+    try:
+        env = dict(os.environ, HOME=d, TERM="xterm-256color", PS1="AS> ", OSH_NO_RCS="1")
+        proc, master = _spawn_pty([shell, "zsh", "-f", "-i"], env, cwd=d)
+        buf = bytearray()
+        if not _wait_for(master, buf, b"AS> ", 5.0):
+            return [f"builtin-as-clear: prompt timeout: {bytes(buf)!r}"]
+
+        os.write(master, b"echo alpha_ghost_line\r")
+        if not _wait_for(master, buf, b"alpha_ghost_line\r\n", 5.0):
+            return [f"builtin-as-clear: seed cmd failed: {bytes(buf)!r}"]
+        _wait_for(master, buf, b"AS> ", 3.0, start=max(0, len(buf) - 16))
+        _drain(master, buf, 0.15)
+
+        # Case 1: Enter clears built-in auto_suggest ghost before CRLF + execution.
+        before_type = len(buf)
+        os.write(master, b"echo alp")
+        if not _wait_for(master, buf, b"\x1b[90mha_ghost_line\x1b[0m", 5.0, start=before_type):
+            failures.append(f"builtin-as-clear[enter]: ghost did not render: {bytes(buf[before_type:])!r}")
+        before_enter = len(buf)
+        os.write(master, b"\r")
+        if not _wait_for(master, buf, b"alp\r\n", 5.0, start=before_enter):
+            failures.append(f"builtin-as-clear[enter]: executed output missing: {bytes(buf[before_enter:])!r}")
+        else:
+            after = bytes(buf[before_enter:])
+            nl = after.find(b"\r\n")
+            if nl == -1:
+                failures.append(f"builtin-as-clear[enter]: missing CRLF: {after!r}")
+            else:
+                pre_exec = after[:nl]
+                if b"\x1b[90m" in pre_exec or b"ha_ghost_line" in pre_exec:
+                    failures.append(f"builtin-as-clear[enter]: stale ghost left in pre-exec output: {pre_exec!r}")
+
+        _drain(master, buf, 0.15)
+
+        # Case 2: SIGINT (kill -INT) clears built-in auto_suggest ghost before ^C.
+        before_sig_type = len(buf)
+        os.write(master, b"echo alp")
+        if not _wait_for(master, buf, b"\x1b[90mha_ghost_line\x1b[0m", 5.0, start=before_sig_type):
+            failures.append(f"builtin-as-clear[sigint]: ghost did not render: {bytes(buf[before_sig_type:])!r}")
+        before_sig = len(buf)
+        if proc is not None:
+            os.kill(proc.pid, signal.SIGINT)
+        if not _wait_for(master, buf, b"^C", 5.0, start=before_sig):
+            failures.append(f"builtin-as-clear[sigint]: missing ^C on SIGINT: {bytes(buf[before_sig:])!r}")
+        else:
+            _wait_for(master, buf, b"AS> ", 3.0, start=before_sig)
+            _drain(master, buf, 0.1)
+            after_sig = bytes(buf[before_sig:])
+            caret = after_sig.find(b"^C")
+            pre_sig = after_sig[:caret]
+            if b"\x1b[90m" in pre_sig or b"ha_ghost_line" in pre_sig:
+                failures.append(f"builtin-as-clear[sigint]: stale ghost left before ^C: {pre_sig!r}")
+            if b"\x1b[90m" in after_sig[caret:]:
+                failures.append(f"builtin-as-clear[sigint]: ghost leaked onto fresh prompt: {after_sig[caret:]!r}")
+
+        os.write(master, b"exit\r")
+    finally:
+        if master >= 0:
+            _close_pty(proc, master)
+        shutil.rmtree(d, ignore_errors=True)
+    return failures
+
+
 def test_autocd_dotdot(shell: str) -> list[str]:
     failures: list[str] = []
     root = tempfile.mkdtemp(prefix="osh-pty-autocd-")
@@ -423,6 +491,7 @@ def main() -> int:
         ("wrapped_widgets", test_wrapped_builtin_widgets),
         ("postdisplay_lifecycle", test_postdisplay_lifecycle),
         ("builtin_ghost_ctrl_e", test_builtin_ghost_ctrl_e),
+        ("builtin_autosuggest_preexec_clear", test_builtin_autosuggest_preexec_clear),
         ("autocd_dotdot", test_autocd_dotdot),
     ]
     for label, fn in suites:

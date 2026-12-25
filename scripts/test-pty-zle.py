@@ -215,7 +215,7 @@ def run_pty_zle_check(shell_path: str, mode: str, expect_ghost: bool = False) ->
                 if w:
                     off += os.write(master, payload[off:off + 16384])
             transcript.extend(read_until_quiet(master, timeout=0.6, quiet=0.15))
-            os.write(master, b"\recho PCAP_LEN=${#pcap}\r")
+            os.write(master, b'\recho "PCAP_""LEN=${#pcap}"\r')
             out8c = wait_for_bytes(master, b"PCAP_LEN=", timeout=3.0)
             transcript.extend(out8c)
             out8c_tail = read_until_quiet(master, timeout=0.4, quiet=0.1)
@@ -373,7 +373,7 @@ def run_default_bindkey_check(shell_path: str) -> tuple[bool, str]:
                 return False, f"bindkey prompt timeout: {p0!r}"
             os.write(
                 master,
-                b'bindkey "^E"; bindkey "^A"; bindkey "^R"; bindkey "^K"; bindkey "^U"; bindkey "^W"; echo __BK_DONE__\r',
+                b'bindkey "^E"; bindkey "^A"; bindkey "^R"; bindkey "^K"; bindkey "^U"; bindkey "^W"; bindkey "^O"; echo __BK_DONE__\r',
             )
             out = wait_for_bytes(master, b"__BK_DONE__\r\n", timeout=3.0)
             out += read_until_quiet(master, timeout=0.3, quiet=0.1)
@@ -391,9 +391,11 @@ def run_default_bindkey_check(shell_path: str) -> tuple[bool, str]:
             for key_label, widget in expected:
                 if widget not in text:
                     return False, f"missing default binding {key_label} -> {widget}: {text!r}"
+            if "accept-line-and-down-history" not in text and "operate-and-get-next" not in text:
+                return False, f'missing default binding "^O" -> accept-line-and-down-history: {text!r}'
             os.write(master, b"exit\r")
             proc.wait(timeout=2.0)
-            return True, "ok (default ^E/^A/^R/^K/^U/^W bindkey queries)"
+            return True, "ok (default ^E/^A/^R/^K/^U/^W/^O bindkey queries)"
         finally:
             try:
                 os.close(master)
