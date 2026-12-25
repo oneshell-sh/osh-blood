@@ -10,6 +10,7 @@ pub struct OsrStrVar {
 
 priv const MAX_STR_LIT_BYTES: u64 = 256u64
 
+@derive(Copy, Eq)
 priv enum StrTrimKind {
     Prefix
     Suffix
@@ -73,8 +74,8 @@ priv fn extract_literal_pat(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> Option<o
 }
 
 priv fn parse_plain_param_expand(pe: osh.hir.ParamExpand) -> Option<osh.core.ByteStr> {
-    if !(pe.op is .Plain) || pe.subscript is .Some(_) { return .None }
-    if !osh.core.is_valid_name(pe.name.as_slice()) { return .None }
+    if !(pe.op is .Plain) || pe.subscript is .Some(_) || pe.indirect { return .None }
+    if !osh.core.is_valid_name(pe.name.as_slice()) || is_osr_ineligible_var_name(pe.name) { return .None }
     .Some(pe.name.clone())
 }
 
@@ -96,7 +97,8 @@ priv fn parse_plain_param_word(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> Optio
 }
 
 priv fn parse_str_rhs_expand(u: osh.hir.HirUnit, pe: osh.hir.ParamExpand) -> Option<StrRhs> {
-    if pe.subscript is .Some(_) || !osh.core.is_valid_name(pe.name.as_slice()) { return .None }
+    if pe.subscript is .Some(_) || pe.indirect { return .None }
+    if !osh.core.is_valid_name(pe.name.as_slice()) || is_osr_ineligible_var_name(pe.name) { return .None }
     match pe.op {
         .Plain => .Some(.Copy(pe.name.clone())),
         .TrimPrefix { .. } => {
@@ -215,7 +217,7 @@ priv fn collect_str_vars_stmt(
         .Simple { assigns, words, .. } if words.len() == 0 => {
             for a in assigns {
                 if a.is_append || a.subscript is .Some(_) || a.array_items is .Some(_) { continue }
-                if !osh.core.is_valid_name(a.name.as_slice()) { continue }
+                if !osh.core.is_valid_name(a.name.as_slice()) || is_osr_ineligible_var_name(a.name) { continue }
                 match parse_str_rhs(u, a.value) {
                     .Some(.Trim { src, .. }) => {
                         str_set.insert(a.name.clone(), true)
@@ -262,6 +264,7 @@ pub fn prescan_str_vars(u: osh.hir.HirUnit, body: osh.hir.StmtId, mut ctx: Lower
 /// Allocates or fetches two consecutive `i64` slots (`ptr_slot`, `len_slot`) for a string variable.
 /// Returns `.None` if the variable is already interned as an integer slot or if slots exceed 64.
 pub fn intern_str_slot(mut ctx: LowerCtx, name: osh.core.ByteStr, is_write: bool) -> Option<(u16, u16)> {
+    if is_osr_ineligible_var_name(name) { return .None }
     if ctx.var_map.contains(name) { return .None }
     let (ptr_slot, len_slot): (u16, u16) = match ctx.str_var_map.get_view(name) {
         .Some(idx) => {
@@ -296,7 +299,7 @@ pub fn intern_str_slot(mut ctx: LowerCtx, name: osh.core.ByteStr, is_write: bool
 /// Lowers a string assignment (`a=$v`, `a=${v#lit}`, `a=${v##lit}`, `a=${v%lit}`, `a=${v%%lit}`).
 pub fn lower_str_assign(u: osh.hir.HirUnit, a: osh.hir.Assign, bb: BlockId, mut ctx: LowerCtx) -> bool {
     if a.is_append || a.subscript is .Some(_) || a.array_items is .Some(_) { return false }
-    if !osh.core.is_valid_name(a.name.as_slice()) { return false }
+    if !osh.core.is_valid_name(a.name.as_slice()) || is_osr_ineligible_var_name(a.name) { return false }
     let .Some(rhs) = parse_str_rhs(u, a.value) else { return false }
     match rhs {
         .Copy(src) => {
@@ -344,11 +347,13 @@ pub fn lower_case_stmt(
     let (sp, sl) = intern_str_slot(mut ctx, subj_name, false)?
 
     if arms.len() == 0u64 {
+        ctx.last_status_always_zero = true
         return .Some(.Some(bb))
     }
 
     let merge_bb = ctx.mir.new_block()
     let any_fall = false
+    let all_zero = true
     let hit_wildcard = false
     let cur_bb = bb
     let saved_cond = ctx.in_cond
@@ -357,6 +362,7 @@ pub fn lower_case_stmt(
     for aid in arms {
         if hit_wildcard { break }
         let arm = u.case_arms[aid.idx()]
+        if !(arm.term is .Break) { return .None }
         let parsed_pats: Vec<StrCasePat> = []
         let arm_has_wild = false
         for pwid in arm.patterns {
@@ -365,10 +371,12 @@ pub fn lower_case_stmt(
             parsed_pats.push(move p)
         }
         if arm_has_wild {
+            ctx.last_status_always_zero = true
             let after_body = lower_body_stmt(u, arm.body, cur_bb, mut ctx, funcs)?
             if after_body is .Some(ebb) {
                 ctx.mir.set_term(ebb, .Br { target: merge_bb })
                 any_fall = true
+                if !ctx.last_status_always_zero { all_zero = false }
             }
             hit_wildcard = true
         } else if parsed_pats.len() == 0u64 {
@@ -399,10 +407,12 @@ pub fn lower_case_stmt(
                     pat_bb = try_next
                 }
             }
+            ctx.last_status_always_zero = true
             let after_body = lower_body_stmt(u, arm.body, body_bb, mut ctx, funcs)?
             if after_body is .Some(ebb) {
                 ctx.mir.set_term(ebb, .Br { target: merge_bb })
                 any_fall = true
+                if !ctx.last_status_always_zero { all_zero = false }
             }
             cur_bb = next_arm_bb
         }
@@ -413,5 +423,6 @@ pub fn lower_case_stmt(
         ctx.mir.set_term(cur_bb, .Br { target: merge_bb })
         any_fall = true
     }
+    ctx.last_status_always_zero = all_zero
     if any_fall { .Some(.Some(merge_bb)) } else { .Some(.None) }
 }

@@ -394,25 +394,306 @@ impl verify.Named<OsrAct> for OsrModel {
     }
 }
 
-test "OsrDeoptBridge proved exhaustive" {
+@derive(Copy, Eq)
+pub enum OsrProp {
+    InEntryEpoch
+    InLoopHeader
+    InLoopBody
+    Terminal
+}
+
+@derive(Copy, Eq)
+pub enum OsrLaw {
+    PassEpoch
+    EnterBody
+    StepNoCond
+    FinishLoop
+}
+
+impl verify.Temporal<OsrState, OsrAct, OsrProp, OsrLaw> for OsrModel {
+    fn holds(_m: Self, p: OsrProp, s: OsrState) -> bool {
+        match p {
+            .InEntryEpoch => s.phase is .EntryEpoch,
+            .InLoopHeader => s.phase is .LoopHeader,
+            .InLoopBody => s.phase is .LoopBody,
+            .Terminal => s.phase is .Done | .Deopt,
+        }
+    }
+    fn law(_m: Self, a: OsrAct) -> Option<OsrLaw> {
+        match a {
+            .PassEpoch => .Some(.PassEpoch),
+            .EnterBody => .Some(.EnterBody),
+            .StepNoCond => .Some(.StepNoCond),
+            .FinishLoop => .Some(.FinishLoop),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: OsrLaw) -> u8 {
+        match law { .PassEpoch => 0u8, .EnterBody => 1u8, .StepNoCond => 2u8, .FinishLoop => 3u8 }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<OsrProp>>, mut fair: Vec<verify.Fairness<OsrLaw>>) {
+        props.push(.LeadsTo { trigger: .InEntryEpoch, response: .Terminal })
+        props.push(.LeadsTo { trigger: .InLoopHeader, response: .Terminal })
+        props.push(.LeadsTo { trigger: .InLoopBody, response: .InLoopHeader })
+        fair.push(.Weak { law: .PassEpoch })
+        fair.push(.Weak { law: .EnterBody })
+        fair.push(.Weak { law: .StepNoCond })
+        fair.push(.Weak { law: .FinishLoop })
+    }
+}
+
+priv fn ob_bs(s: str) -> osh.core.ByteStr { osh.core.ByteStr.from_str(s) }
+priv fn ob_lit(mut u: osh.hir.HirUnit, s: str) -> osh.hir.WordId { u.push_word(osh.hir.WordExpr.literal(ob_bs(s))) }
+priv fn ob_dq(mut u: osh.hir.HirUnit, name: str) -> osh.hir.WordId {
+    u.push_word(osh.hir.WordExpr { parts: [.DoubleQuoted([.Param(u.push_param(osh.hir.ParamExpand { name: ob_bs(name), op: .Plain, arg: .None }))])] })
+}
+priv fn ob_cmp(mut u: osh.hir.HirUnit, lhs: str, op: str, rhs: str) -> osh.hir.StmtId {
+    u.push_stmt(.Simple { assigns: [], words: [ob_lit(mut u, "["), ob_dq(mut u, lhs), ob_lit(mut u, op), ob_dq(mut u, rhs), ob_lit(mut u, "]")], redirs: [], line: 1u32 })
+}
+priv fn ob_inc(mut u: osh.hir.HirUnit, var: str) -> osh.hir.StmtId {
+    let sum = u.push_arith(.Binary { op: .Add, lhs: u.push_arith(.Var(ob_bs(var))), rhs: u.push_arith(.Num(1i64)) })
+    u.push_stmt(.Simple { assigns: [osh.hir.Assign { name: ob_bs(var), value: u.push_word(osh.hir.WordExpr { parts: [.Arith(sum)] }) }], words: [], redirs: [], line: 1u32 })
+}
+priv fn ob_slot(plan: OsrPlan, name: str) -> u64 {
+    for idx in 0..plan.var_names.len() { if plan.var_names[idx].eq_str(name) { return idx } }
+    0u64
+}
+
+pub struct OsrBridgeSut {
+    phase: OsrPhase, iter: u8, shell_cond_set: bool, dirty_cond: bool,
+    body_ran: bool, entry_deopt_wrote: bool, cond_ever_written: bool,
+    elig_u: osh.hir.HirUnit, elig_w: osh.hir.StmtId,
+    inelig_u: osh.hir.HirUnit, inelig_w: osh.hir.StmtId,
+    mir_opt: Option<MirFunc>, i_slot: u64, lim_slot: u64, flag_slot: u64, cond_slot: u64,
+    num_slots: u64, slots: Vec<i64>, entry_addr: u64, arena: Option<CodeArena>
+}
+
+priv fn ob_new_sut() -> OsrBridgeSut {
+    let eu = osh.hir.HirUnit.new()
+    let cond = ob_cmp(mut eu, "i", "-lt", "lim")
+    let fcond = u_lit_cmp_zero(mut eu, "flag")
+    let if_s = eu.push_stmt(.If { branches: [osh.hir.IfBranch { cond: fcond, body: ob_inc(mut eu, "cond_var") }], else_body: .None, redirs: [] })
+    let body = eu.push_stmt(.List { items: [osh.hir.ListItem { stmt: if_s, background: false }, osh.hir.ListItem { stmt: ob_inc(mut eu, "i"), background: false }] })
+    let ew = eu.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    eu.root = ew
+
+    let iu = osh.hir.HirUnit.new()
+    let ic = ob_cmp(mut iu, "i", "-lt", "lim")
+    let ib = iu.push_stmt(.Simple { assigns: [osh.hir.Assign { name: ob_bs("arr"), value: ob_lit(mut iu, "1"), subscript: .Some(ob_lit(mut iu, "0")) }], words: [], redirs: [], line: 1u32 })
+    let iw = iu.push_stmt(.While { cond: ic, body: ib, is_until: false, redirs: [] })
+    iu.root = iw
+
+    OsrBridgeSut {
+        phase: .Idle, iter: 0u8, shell_cond_set: false, dirty_cond: false, body_ran: false,
+        entry_deopt_wrote: false, cond_ever_written: false,
+        elig_u: move eu, elig_w: ew, inelig_u: move iu, inelig_w: iw,
+        mir_opt: .None, i_slot: 0u64, lim_slot: 1u64, flag_slot: 2u64, cond_slot: 3u64,
+        num_slots: 0u64, slots: [], entry_addr: 0u64, arena: .None,
+    }
+}
+
+priv fn u_lit_cmp_zero(mut u: osh.hir.HirUnit, name: str) -> osh.hir.StmtId {
+    u.push_stmt(.Simple { assigns: [], words: [ob_lit(mut u, "["), ob_dq(mut u, name), ob_lit(mut u, "-ne"), ob_lit(mut u, "0"), ob_lit(mut u, "]")], redirs: [], line: 1u32 })
+}
+
+priv fn ob_release_arena(mut sut: OsrBridgeSut) {
+    if std.mem.replace(mut sut.arena, .None) is .Some(ar) {
+        let local_ar = ar
+        provide { JitRuntime.Mock } { CodeArena.release_all(mut local_ar) }
+    }
+    sut.entry_addr = 0u64
+}
+
+priv fn ob_run_step(mut sut: OsrBridgeSut, sig_pending: bool) -> (JitExitCode, u64) fails { verify.Refused } {
+    if sig_pending { return (.DeoptSignal, 0u64) }
+    let .Some(mf) = sut.mir_opt else { fail verify.Refused {} }
+    let res = run_mir_ref(mf, sut.slots, 10_000u64)
+    sut.slots = res.slots
+    (res.exit, res.dirty_mask)
+}
+
+impl verify.Sut<OsrState, OsrAct> for OsrBridgeSut {
+    fn reset(mut sut: Self) {
+        ob_release_arena(mut sut)
+        sut.phase = .Idle; sut.iter = 0u8; sut.shell_cond_set = false
+        sut.dirty_cond = false; sut.body_ran = false; sut.entry_deopt_wrote = false
+        sut.cond_ever_written = false; sut.mir_opt = .None; sut.slots.clear()
+    }
+
+    fn apply(mut sut: Self, a: OsrAct) fails { verify.Refused } {
+        match a {
+            .Start => {
+                if !(sut.phase is .Idle) { fail verify.Refused {} }
+                sut.phase = .PreCheck; sut.dirty_cond = false; sut.body_ran = false
+            },
+            .Reject => {
+                if !(sut.phase is .PreCheck) || analyze_while_loop(sut.inelig_u, sut.inelig_w).is_some() { fail verify.Refused {} }
+                sut.phase = .Idle
+            },
+            .PassPre => {
+                if !(sut.phase is .PreCheck) { fail verify.Refused {} }
+                let .Some(plan) = analyze_while_loop(sut.elig_u, sut.elig_w) else { fail verify.Refused {} }
+                sut.i_slot = ob_slot(plan, "i"); sut.lim_slot = ob_slot(plan, "lim")
+                sut.flag_slot = ob_slot(plan, "flag"); sut.cond_slot = ob_slot(plan, "cond_var")
+                sut.num_slots = plan.var_names.len()
+                if (plan.cond_write_mask & (1u64 << sut.cond_slot)) == 0u64 { fail verify.Refused {} }
+                sut.slots.clear()
+                for _ in 0u64..sut.num_slots { sut.slots.push(0i64) }
+                sut.mir_opt = .Some(plan.mir.clone())
+                ob_release_arena(mut sut)
+                let code = compile_x64(plan.mir)
+                if code.len() == 0u64 || code.len() > MAX_FUNC_BYTES { fail verify.Refused {} }
+                provide { JitRuntime.Mock } {
+                    let ar = CodeArena.new(DEFAULT_BUDGET_BYTES)
+                    let addr = try { ar.publish(code.view_of())? } catch {
+                        JitError { .. } => { ar.release_all(); fail verify.Refused {} },
+                    }
+                    sut.entry_addr = addr; sut.arena = .Some(move ar)
+                }
+                sut.phase = .EntryEpoch
+            },
+            .FailEpoch | .PassEpoch => {
+                if !(sut.phase is .EntryEpoch) { fail verify.Refused {} }
+                sut.slots[sut.i_slot] = sut.iter.to_i64()
+                sut.slots[sut.lim_slot] = if a is .FailEpoch { (sut.iter + 1u8).to_i64() } else { sut.iter.to_i64() }
+                let (rc, dirty) = ob_run_step(mut sut, a is .FailEpoch)?
+                if a is .FailEpoch {
+                    if !(rc is .DeoptSignal) || dirty != 0u64 { fail verify.Refused {} }
+                    sut.phase = .Deopt
+                } else {
+                    if !(rc is .Ok) || dirty != 0u64 { fail verify.Refused {} }
+                    sut.phase = .LoopHeader
+                }
+            },
+            .SignalDeopt => {
+                if !(sut.phase is .LoopHeader) { fail verify.Refused {} }
+                sut.slots[sut.i_slot] = sut.iter.to_i64(); sut.slots[sut.lim_slot] = (sut.iter + 1u8).to_i64()
+                let (rc, dirty) = ob_run_step(mut sut, true)?
+                if !(rc is .DeoptSignal) || dirty != 0u64 { fail verify.Refused {} }
+                if sut.body_ran && sut.dirty_cond { sut.shell_cond_set = true }
+                sut.phase = .Deopt
+            },
+            .EnterBody => {
+                if !(sut.phase is .LoopHeader) || sut.iter >= 2u8 { fail verify.Refused {} }
+                sut.phase = .LoopBody
+            },
+            .StepNoCond | .StepWithCond => {
+                if !(sut.phase is .LoopBody) { fail verify.Refused {} }
+                let take = a is .StepWithCond
+                sut.slots[sut.i_slot] = sut.iter.to_i64(); sut.slots[sut.lim_slot] = (sut.iter + 1u8).to_i64()
+                sut.slots[sut.flag_slot] = if take { 1i64 } else { 0i64 }
+                let (rc, dirty) = ob_run_step(mut sut, false)?
+                if !(rc is .Ok) { fail verify.Refused {} }
+                let cbit = 1u64 << sut.cond_slot
+                if take {
+                    if (dirty & cbit) == 0u64 { fail verify.Refused {} }
+                    sut.dirty_cond = true; sut.cond_ever_written = true
+                } else if (dirty & cbit) != 0u64 { fail verify.Refused {} }
+                sut.iter += 1u8
+                if sut.slots[sut.i_slot] != sut.iter.to_i64() { fail verify.Refused {} }
+                sut.body_ran = true; sut.phase = .LoopHeader
+            },
+            .FinishLoop => {
+                if !(sut.phase is .LoopHeader) { fail verify.Refused {} }
+                sut.slots[sut.i_slot] = sut.iter.to_i64(); sut.slots[sut.lim_slot] = sut.iter.to_i64()
+                let (rc, dirty) = ob_run_step(mut sut, false)?
+                if !(rc is .Ok) || dirty != 0u64 { fail verify.Refused {} }
+                if sut.dirty_cond { sut.shell_cond_set = true }
+                sut.phase = .Done
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> OsrState {
+        let slot_uncond = if sut.slots.len() > sut.i_slot { sut.slots[sut.i_slot].to_u8() } else { 0u8 }
+        OsrState {
+            phase: sut.phase, iter: sut.iter, shell_cond_set: sut.shell_cond_set, slot_uncond,
+            dirty_cond: sut.dirty_cond, body_ran: sut.body_ran,
+            entry_deopt_wrote: sut.entry_deopt_wrote, cond_ever_written: sut.cond_ever_written,
+        }
+    }
+}
+
+test "OsrDeoptBridge proved exhaustive with liveness and conforms to real JIT" {
     let m = OsrModel { writeback_unwritten_cond: false, writeback_on_entry_deopt: false }
     let sp = verify.spec<OsrModel, OsrState, OsrAct>(m)
     let res = sp.try_explore(verify.ExploreOptions { name: "osr_bridge", deadlock: false })
     res.verdict.assert_proved()
+    sp.liveness(res.space, verify.LivenessOptions { name: "osr_bridge_liveness" })
+
+    let sut = ob_new_sut()
+    defer ob_release_arena(mut sut)
+    sp.conform(res.space, mut sut, verify.ConformOptions { name: "osr_bridge_conform", mode: .FirstFailure })
+}
+
+test "OsrDeoptBridge seeded fuzzing drives lowering and codegen" (seed: u64, mut random: std.Tape) {
+    // `seeded fuzzing` uses `std.Tape` directly; keep `test` signature clean.
+    let _ = seed
+    let lim = random.int_span(0i64, 10i64)
+    let mul_c = random.int_span(-10i64, 10i64)
+    let sig_on = random.pick(4u64) == 0u64
+    let div_zero = random.pick(4u64) == 0u64
+    let take_cond = random.bool()
+
+    let u = osh.hir.HirUnit.new()
+    let cond = ob_cmp(mut u, "i", "-lt", "lim")
+    let term = u.push_arith(.Binary { op: .Mul, lhs: u.push_arith(.Var(ob_bs("i"))), rhs: u.push_arith(.Num(mul_c)) })
+    let s_acc = u.push_stmt(.ArithCmd { expr: u.push_arith(.Assign { name: ob_bs("s"), op: .Some(.Add), rhs: term }), redirs: [], line: 1u32 })
+    let fcond = u_lit_cmp_zero(mut u, "flag")
+    let if_s = u.push_stmt(.If { branches: [osh.hir.IfBranch { cond: fcond, body: ob_inc(mut u, "c") }], else_body: .None, redirs: [] })
+    let d_rhs = if div_zero { u.push_arith(.Num(0i64)) } else { u.push_arith(.Num(3i64)) }
+    let s_div = u.push_stmt(.ArithCmd { expr: u.push_arith(.Binary { op: .Div, lhs: u.push_arith(.Num(42i64)), rhs: d_rhs }), redirs: [], line: 1u32 })
+    let body = u.push_stmt(.List { items: [
+        osh.hir.ListItem { stmt: s_acc, background: false },
+        osh.hir.ListItem { stmt: if_s, background: false },
+        osh.hir.ListItem { stmt: s_div, background: false },
+        osh.hir.ListItem { stmt: ob_inc(mut u, "i"), background: false },
+    ] })
+    let wsid = u.push_stmt(.While { cond, body, is_until: false, redirs: [] })
+    u.root = wsid
+
+    let .Some(plan) = analyze_while_loop(u, wsid) else { assert false; return }
+    assert plan.may_trigger_errexit
+    assert plan.last_status_always_zero
+
+    let init_slots: Vec<i64> = []
+    for _ in 0u64..plan.var_names.len() { init_slots.push(0i64) }
+    init_slots[ob_slot(plan, "lim")] = lim
+    init_slots[ob_slot(plan, "flag")] = if take_cond { 1i64 } else { 0i64 }
+    let mir_res = run_mir_ref(plan.mir, init_slots, 50_000u64)
+    if div_zero && lim > 0i64 {
+        assert mir_res.exit is .DeoptDivZero
+    } else {
+        assert mir_res.exit is .Ok
+    }
+    let code = compile_x64(plan.mir)
+    assert code.len() > 0u64 && code.len() <= MAX_FUNC_BYTES
+    provide { JitRuntime.Mock } {
+        let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+        defer arena.release_all()
+        let addr = try { arena.publish(code.view_of())? } catch {
+            JitError { .. } => { assert false; return },
+        }
+        assert addr != 0u64
+    }
+    if sig_on {
+        // Verify ineligible assignment & indirect forms are consistently rejected under fuzzing.
+        let iu = osh.hir.HirUnit.new()
+        let ic = ob_cmp(mut iu, "i", "-lt", "lim")
+        let ib = iu.push_stmt(.Simple { assigns: [osh.hir.Assign { name: ob_bs("x"), value: ob_lit(mut iu, "1"), is_append: true }], words: [], redirs: [], line: 1u32 })
+        let iw = iu.push_stmt(.While { cond: ic, body: ib, is_until: false, redirs: [] })
+        assert analyze_while_loop(iu, iw) is .None
+    }
 }
 
 test "OsrDeoptBridge mutants caught" {
     let m1 = OsrModel { writeback_unwritten_cond: true, writeback_on_entry_deopt: false }
     let sp1 = verify.spec<OsrModel, OsrState, OsrAct>(m1)
     let r1 = sp1.try_explore(verify.ExploreOptions { name: "mut_cond" })
-    verify.breaks("writeback_unwritten_cond", r1.verdict, verify.BreakOptions {
-        op: .Some("no_ghost_cond_write"),
-    }).assert_caught()
+    verify.breaks("writeback_unwritten_cond", r1.verdict, verify.BreakOptions { op: .Some("no_ghost_cond_write") }).assert_caught()
 
     let m2 = OsrModel { writeback_unwritten_cond: false, writeback_on_entry_deopt: true }
     let sp2 = verify.spec<OsrModel, OsrState, OsrAct>(m2)
     let r2 = sp2.try_explore(verify.ExploreOptions { name: "mut_entry" })
-    verify.breaks("writeback_on_entry_deopt", r2.verdict, verify.BreakOptions {
-        op: .Some("entry_deopt_pure"),
-    }).assert_caught()
+    verify.breaks("writeback_on_entry_deopt", r2.verdict, verify.BreakOptions { op: .Some("entry_deopt_pure") }).assert_caught()
 }

@@ -1,0 +1,447 @@
+namespace osh.jit
+
+@derive(Copy, Eq)
+pub struct SafepointStub {
+    pub check_lbl: Label
+    pub done_lbl: Label
+}
+
+pub struct BlockRegCache {
+    pub vreg_reg: Vec<Option<Reg64>>
+    pub vreg_spilled: Vec<bool>
+    pub local_uses_left: Vec<u32>
+    pub cross_block: Vec<bool>
+    pub imm32_const: Vec<Option<i32>>
+    pub unfolded_uses: Vec<u32>
+    pub reg_vreg: Vec<Option<u32>>
+    pub scratch_pool: Vec<Reg64>
+    pub active_vregs: Vec<VReg>
+}
+
+pub fn reg_is_scratch_pool(pool: Vec<Reg64>, r: Reg64) -> bool {
+    for pr in pool {
+        if pr == r { return true }
+    }
+    false
+}
+
+priv fn vreg_disp(v: VReg) -> i32 {
+    0i32 - ((v.idx() + 2u64) * 8u64).to_i32()
+}
+
+priv fn load_vreg(mut asm: X64Asm, dst: Reg64, v: VReg) {
+    asm.mov_rm(dst, .Rbp, vreg_disp(v))
+}
+
+priv fn store_vreg(mut asm: X64Asm, v: VReg, src: Reg64) {
+    asm.mov_mr(.Rbp, vreg_disp(v), src)
+}
+
+priv fn ensure_vreg_spilled(mut asm: X64Asm, mut rc: BlockRegCache, v: VReg) {
+    let vi = v.idx()
+    if rc.vreg_spilled[vi] { return }
+    if rc.vreg_reg[vi] is .Some(r) {
+        if rc.local_uses_left[vi] > 0u32 || rc.cross_block[vi] {
+            store_vreg(mut asm, v, r)
+            rc.vreg_spilled[vi] = true
+        }
+    }
+}
+
+pub fn evict_scratch_reg(mut asm: X64Asm, mut rc: BlockRegCache, r: Reg64) {
+    let rcode = r.code().to_u64()
+    if rc.reg_vreg[rcode] is .Some(vid) {
+        let v = VReg.new(vid)
+        ensure_vreg_spilled(mut asm, mut rc, v)
+        rc.vreg_reg[v.idx()] = .None
+        rc.reg_vreg[rcode] = .None
+    }
+}
+
+pub fn flush_promoted_aliases(mut asm: X64Asm, mut rc: BlockRegCache, pr: Reg64) {
+    for v in rc.active_vregs {
+        let vi = v.idx()
+        if rc.vreg_reg[vi] is .Some(cur) {
+            if cur == pr {
+                if rc.local_uses_left[vi] > 0u32 || rc.cross_block[vi] {
+                    let moved = for sr in rc.scratch_pool {
+                        if rc.reg_vreg[sr.code().to_u64()] is .None {
+                            asm.mov_rr(sr, pr)
+                            rc.vreg_reg[vi] = .Some(sr)
+                            rc.reg_vreg[sr.code().to_u64()] = .Some(v.id)
+                            break true
+                        }
+                    } else { false }
+                    if !moved {
+                        ensure_vreg_spilled(mut asm, mut rc, v)
+                        rc.vreg_reg[vi] = .None
+                    }
+                } else {
+                    rc.vreg_reg[vi] = .None
+                }
+            }
+        }
+    }
+}
+
+pub fn alloc_scratch_reg(mut asm: X64Asm, mut rc: BlockRegCache, avoid1: Reg64, avoid2: Reg64) -> Reg64 {
+    for sr in rc.scratch_pool {
+        if sr != avoid1 && sr != avoid2 {
+            if rc.reg_vreg[sr.code().to_u64()] is .None {
+                return sr
+            }
+        }
+    }
+    for sr in rc.scratch_pool {
+        if sr != avoid1 && sr != avoid2 {
+            if rc.reg_vreg[sr.code().to_u64()] is .Some(vid) {
+                let v = VReg.new(vid)
+                if rc.local_uses_left[v.idx()] == 0u32 {
+                    rc.vreg_reg[v.idx()] = .None
+                    rc.reg_vreg[sr.code().to_u64()] = .None
+                    return sr
+                }
+            }
+        }
+    }
+    for sr in rc.scratch_pool {
+        if sr != avoid1 && sr != avoid2 {
+            evict_scratch_reg(mut asm, mut rc, sr)
+            return sr
+        }
+    }
+    evict_scratch_reg(mut asm, mut rc, .Rax)
+    .Rax
+}
+
+pub fn read_vreg_in(mut asm: X64Asm, mut rc: BlockRegCache, v: VReg, fallback: Reg64) -> Reg64 {
+    let vi = v.idx()
+    if rc.vreg_reg[vi] is .Some(r) {
+        return r
+    }
+    evict_scratch_reg(mut asm, mut rc, fallback)
+    if rc.imm32_const[vi] is .Some(c) {
+        asm.mov_ri64(fallback, c.to_i64())
+    } else {
+        load_vreg(mut asm, fallback, v)
+    }
+    fallback
+}
+
+pub fn load_vreg_into(mut asm: X64Asm, mut rc: BlockRegCache, target: Reg64, v: VReg) {
+    let vi = v.idx()
+    if rc.vreg_reg[vi] is .Some(cur) {
+        if cur == target { return }
+        evict_scratch_reg(mut asm, mut rc, target)
+        asm.mov_rr(target, cur)
+        return
+    }
+    evict_scratch_reg(mut asm, mut rc, target)
+    if rc.imm32_const[vi] is .Some(c) {
+        asm.mov_ri64(target, c.to_i64())
+    } else {
+        load_vreg(mut asm, target, v)
+    }
+}
+
+pub fn consume_vreg(mut rc: BlockRegCache, v: VReg) {
+    let vi = v.idx()
+    if rc.local_uses_left[vi] > 0u32 {
+        rc.local_uses_left[vi] -= 1u32
+    }
+    if rc.local_uses_left[vi] == 0u32 {
+        if rc.vreg_reg[vi] is .Some(r) {
+            if reg_is_scratch_pool(rc.scratch_pool, r) {
+                let rcode = r.code().to_u64()
+                if rc.reg_vreg[rcode] is .Some(vid) {
+                    if vid == v.id {
+                        rc.reg_vreg[rcode] = .None
+                    }
+                }
+            }
+            rc.vreg_reg[vi] = .None
+        }
+    }
+}
+
+pub fn define_vreg(mut asm: X64Asm, mut rc: BlockRegCache, dst: VReg, reg: Reg64) {
+    let di = dst.idx()
+    if rc.cross_block[di] {
+        store_vreg(mut asm, dst, reg)
+        rc.vreg_spilled[di] = true
+    } else {
+        rc.vreg_spilled[di] = false
+    }
+    if rc.local_uses_left[di] > 0u32 {
+        rc.vreg_reg[di] = .Some(reg)
+        if reg_is_scratch_pool(rc.scratch_pool, reg) {
+            rc.reg_vreg[reg.code().to_u64()] = .Some(dst.id)
+        }
+        rc.active_vregs.push(dst)
+    }
+}
+
+/// Prepares `(arg_a, arg_b)` into `(Rax, Rcx)` while preserving any live VRegs in `Rax`/`Rcx`/`Rdx`/`R11`.
+pub fn prepare_rax_rcx_args(mut asm: X64Asm, mut rc: BlockRegCache, arg_a: VReg, arg_b: VReg) {
+    evict_scratch_reg(mut asm, mut rc, .Rdx)
+    evict_scratch_reg(mut asm, mut rc, .R11)
+    let ra = read_vreg_in(mut asm, mut rc, arg_a, .R11)
+    let rb = read_vreg_in(mut asm, mut rc, arg_b, .Rdx)
+    if rb == .Rax {
+        asm.mov_rr(.R11, ra)
+        consume_vreg(mut rc, arg_a)
+        consume_vreg(mut rc, arg_b)
+        evict_scratch_reg(mut asm, mut rc, .Rax)
+        evict_scratch_reg(mut asm, mut rc, .Rcx)
+        asm.mov_rr(.Rcx, .Rax)
+        asm.mov_rr(.Rax, .R11)
+    } else {
+        if rb != .Rdx { asm.mov_rr(.Rdx, rb) }
+        if ra != .Rax && ra != .R11 { asm.mov_rr(.R11, ra) }
+        consume_vreg(mut rc, arg_a)
+        consume_vreg(mut rc, arg_b)
+        evict_scratch_reg(mut asm, mut rc, .Rax)
+        evict_scratch_reg(mut asm, mut rc, .Rcx)
+        if ra != .Rax { asm.mov_rr(.Rax, .R11) }
+        asm.mov_rr(.Rcx, .Rdx)
+    }
+}
+
+pub fn flip_cmp_or_comm(op: MirBinOp) -> Option<MirBinOp> {
+    match op {
+        .Add => .Some(.Add),
+        .Mul => .Some(.Mul),
+        .BitAnd => .Some(.BitAnd),
+        .BitOr => .Some(.BitOr),
+        .BitXor => .Some(.BitXor),
+        .CmpEq => .Some(.CmpEq),
+        .CmpNe => .Some(.CmpNe),
+        .CmpLt => .Some(.CmpGt),
+        .CmpLe => .Some(.CmpGe),
+        .CmpGt => .Some(.CmpLt),
+        .CmpGe => .Some(.CmpLe),
+        _ => .None,
+    }
+}
+
+pub fn cmp_op_to_cond(op: MirBinOp) -> Option<Cond> {
+    match op {
+        .CmpEq => .Some(.E),
+        .CmpNe => .Some(.Ne),
+        .CmpLt => .Some(.L),
+        .CmpLe => .Some(.Le),
+        .CmpGt => .Some(.G),
+        .CmpGe => .Some(.Ge),
+        _ => .None,
+    }
+}
+
+priv fn mark_def_block(v: VReg, bi: u64, mut def_count: Vec<u32>, mut def_block: Vec<Option<u64>>, mut cross_block: Vec<bool>) {
+    def_count[v.idx()] += 1u32
+    if def_block[v.idx()] is .Some(prev_b) {
+        if prev_b != bi { cross_block[v.idx()] = true }
+    } else {
+        def_block[v.idx()] = .Some(bi)
+    }
+}
+
+priv fn mark_use_block(v: VReg, bi: u64, def_block: Vec<Option<u64>>, mut cross_block: Vec<bool>) {
+    if def_block[v.idx()] is .Some(db) {
+        if db != bi { cross_block[v.idx()] = true }
+    } else {
+        cross_block[v.idx()] = true
+    }
+}
+
+pub fn precompute_x64_info(f: MirFunc) -> (Vec<Option<i32>>, Vec<u32>, Vec<bool>, Vec<u32>) {
+    let nv = f.num_vregs.to_u64()
+    let def_count: Vec<u32> = Vec.with_capacity(nv)
+    let def_block: Vec<Option<u64>> = Vec.with_capacity(nv)
+    let const_vals: Vec<Option<i64>> = Vec.with_capacity(nv)
+    let unfolded: Vec<u32> = Vec.with_capacity(nv)
+    let total_uses: Vec<u32> = Vec.with_capacity(nv)
+    let cross_block: Vec<bool> = Vec.with_capacity(nv)
+    for _ in 0u64..nv {
+        def_count.push(0u32)
+        def_block.push(.None)
+        const_vals.push(.None)
+        unfolded.push(0u32)
+        total_uses.push(0u32)
+        cross_block.push(false)
+    }
+    for bi in 0..f.blocks.len() {
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .ConstI64 { dst, val } => {
+                    mark_def_block(dst, bi, mut def_count, mut def_block, mut cross_block)
+                    const_vals[dst.idx()] = .Some(val)
+                },
+                .Copy { dst, .. } | .LoadSlot { dst, .. } | .BinOp { dst, .. }
+                | .DivMod { dst, .. } | .UnaryOp { dst, .. } | .StrMatchLit { dst, .. } => {
+                    mark_def_block(dst, bi, mut def_count, mut def_block, mut cross_block)
+                },
+                .StrTrimPrefixLit { dst_ptr, dst_len, .. } | .StrTrimSuffixLit { dst_ptr, dst_len, .. } => {
+                    mark_def_block(dst_ptr, bi, mut def_count, mut def_block, mut cross_block)
+                    mark_def_block(dst_len, bi, mut def_count, mut def_block, mut cross_block)
+                },
+                _ => (),
+            }
+        }
+    }
+    let imm32_const: Vec<Option<i32>> = Vec.with_capacity(nv)
+    for i in 0u64..nv {
+        if def_count[i] == 1u32 {
+            if const_vals[i] is .Some(v) {
+                if v >= -2_147_483_648i64 && v <= 2_147_483_647i64 {
+                    imm32_const.push(.Some(v.to_i32()))
+                    continue
+                }
+            }
+        }
+        imm32_const.push(.None)
+    }
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        for inst in b.insts {
+            match inst {
+                .Copy { src, .. } | .UnaryOp { src, .. } => {
+                    unfolded[src.idx()] += 1u32
+                    total_uses[src.idx()] += 1u32
+                    mark_use_block(src, bi, def_block, mut cross_block)
+                },
+                .StoreSlot { src, .. } => {
+                    total_uses[src.idx()] += 1u32
+                    if imm32_const[src.idx()].is_none() { unfolded[src.idx()] += 1u32 }
+                    mark_use_block(src, bi, def_block, mut cross_block)
+                },
+                .DivMod { lhs, rhs, .. } => {
+                    unfolded[lhs.idx()] += 1u32
+                    unfolded[rhs.idx()] += 1u32
+                    total_uses[lhs.idx()] += 1u32
+                    total_uses[rhs.idx()] += 1u32
+                    mark_use_block(lhs, bi, def_block, mut cross_block)
+                    mark_use_block(rhs, bi, def_block, mut cross_block)
+                },
+                .StrTrimPrefixLit { src_ptr, src_len, .. }
+                | .StrTrimSuffixLit { src_ptr, src_len, .. }
+                | .StrMatchLit { src_ptr, src_len, .. } => {
+                    unfolded[src_ptr.idx()] += 1u32
+                    unfolded[src_len.idx()] += 1u32
+                    total_uses[src_ptr.idx()] += 1u32
+                    total_uses[src_len.idx()] += 1u32
+                    mark_use_block(src_ptr, bi, def_block, mut cross_block)
+                    mark_use_block(src_len, bi, def_block, mut cross_block)
+                },
+                .BinOp { op, lhs, rhs, .. } => {
+                    total_uses[lhs.idx()] += 1u32
+                    total_uses[rhs.idx()] += 1u32
+                    if imm32_const[rhs.idx()].is_some() {
+                        if imm32_const[lhs.idx()].is_none() { unfolded[lhs.idx()] += 1u32 }
+                    } else if imm32_const[lhs.idx()].is_some() && flip_cmp_or_comm(op).is_some() {
+                        unfolded[rhs.idx()] += 1u32
+                    } else {
+                        unfolded[lhs.idx()] += 1u32
+                        unfolded[rhs.idx()] += 1u32
+                    }
+                    mark_use_block(lhs, bi, def_block, mut cross_block)
+                    mark_use_block(rhs, bi, def_block, mut cross_block)
+                },
+                _ => (),
+            }
+        }
+        if b.term is .CondBr { cond, .. } {
+            unfolded[cond.idx()] += 1u32
+            total_uses[cond.idx()] += 1u32
+            mark_use_block(cond, bi, def_block, mut cross_block)
+        }
+    }
+    (move imm32_const, move unfolded, move cross_block, move total_uses)
+}
+
+pub fn emit_dirty_or(mut asm: X64Asm, mut rc: BlockRegCache, mask: u64) {
+    if mask == 0u64 { return }
+    if mask <= 0x7FFF_FFFFu64 {
+        asm.or_ri32(.Rbx, mask.to_i32())
+    } else {
+        evict_scratch_reg(mut asm, mut rc, .R11)
+        asm.mov_ri64(.R11, mask.to_i64())
+        asm.or_rr(.Rbx, .R11)
+    }
+}
+
+pub fn emit_binop_reg_imm32(mut asm: X64Asm, dst: Reg64, op: MirBinOp, imm: i32) {
+    match op {
+        .Add => if imm != 0i32 { asm.add_ri32(dst, imm) },
+        .Sub => if imm != 0i32 { asm.sub_ri32(dst, imm) },
+        .Mul => {
+            if imm == 0i32 { asm.mov_ri64(dst, 0i64) }
+            else if imm != 1i32 { asm.imul_rri32(dst, dst, imm) }
+        },
+        .BitOr => if imm != 0i32 { asm.or_ri32(dst, imm) },
+        .BitAnd => if imm != -1i32 { asm.and_ri32(dst, imm) },
+        .BitXor => if imm != 0i32 { asm.xor_ri32(dst, imm) },
+        .Shl => {
+            let sh = (imm.to_i64() & 63i64).to_u8()
+            if sh != 0u8 { asm.shl_ri8(dst, sh) }
+        },
+        .Shr => {
+            let sh = (imm.to_i64() & 63i64).to_u8()
+            if sh != 0u8 { asm.sar_ri8(dst, sh) }
+        },
+        .CmpEq => { asm.cmp_ri32(dst, imm); asm.setcc_r8(.E, dst); asm.movzx_r64_r8(dst, dst) },
+        .CmpNe => { asm.cmp_ri32(dst, imm); asm.setcc_r8(.Ne, dst); asm.movzx_r64_r8(dst, dst) },
+        .CmpLt => { asm.cmp_ri32(dst, imm); asm.setcc_r8(.L, dst); asm.movzx_r64_r8(dst, dst) },
+        .CmpLe => { asm.cmp_ri32(dst, imm); asm.setcc_r8(.Le, dst); asm.movzx_r64_r8(dst, dst) },
+        .CmpGt => { asm.cmp_ri32(dst, imm); asm.setcc_r8(.G, dst); asm.movzx_r64_r8(dst, dst) },
+        .CmpGe => { asm.cmp_ri32(dst, imm); asm.setcc_r8(.Ge, dst); asm.movzx_r64_r8(dst, dst) },
+    }
+}
+
+pub fn emit_cmp_set_reg(mut asm: X64Asm, dst: Reg64, rhs: Reg64, cc: Cond) {
+    asm.cmp_rr(dst, rhs)
+    asm.setcc_r8(cc, dst)
+    asm.movzx_r64_r8(dst, dst)
+}
+
+pub fn emit_fused_cmp_jcc(
+    mut asm: X64Asm,
+    mut rc: BlockRegCache,
+    op: MirBinOp,
+    lhs: VReg,
+    rhs: VReg,
+    invert: bool,
+    then_bb: BlockId,
+    else_bb: BlockId,
+    next_bi: u64,
+    bb_labels: Vec<Label>,
+) {
+    let .Some(base_cc) = cmp_op_to_cond(op) else { return }
+    let cc = if invert { base_cc.invert() } else { base_cc }
+    if rc.imm32_const[rhs.idx()] is .Some(rc_imm) {
+        let rl = read_vreg_in(mut asm, mut rc, lhs, .Rax)
+        asm.cmp_ri32(rl, rc_imm)
+        consume_vreg(mut rc, lhs)
+        consume_vreg(mut rc, rhs)
+    } else if rc.imm32_const[lhs.idx()] is .Some(lc_imm) && flip_cmp_or_comm(op) is .Some(fop) {
+        let .Some(fcc) = cmp_op_to_cond(fop) else { return }
+        cc = if invert { fcc.invert() } else { fcc }
+        let rr = read_vreg_in(mut asm, mut rc, rhs, .Rax)
+        asm.cmp_ri32(rr, lc_imm)
+        consume_vreg(mut rc, lhs)
+        consume_vreg(mut rc, rhs)
+    } else {
+        let rl = read_vreg_in(mut asm, mut rc, lhs, .Rax)
+        let rr = read_vreg_in(mut asm, mut rc, rhs, if rl == .Rcx { .R11 } else { .Rcx })
+        asm.cmp_rr(rl, rr)
+        consume_vreg(mut rc, lhs)
+        consume_vreg(mut rc, rhs)
+    }
+    if then_bb.idx() == next_bi {
+        asm.jcc(cc.invert(), bb_labels[else_bb.idx()])
+    } else if else_bb.idx() == next_bi {
+        asm.jcc(cc, bb_labels[then_bb.idx()])
+    } else {
+        asm.jcc(cc, bb_labels[then_bb.idx()])
+        asm.jmp(bb_labels[else_bb.idx()])
+    }
+}
