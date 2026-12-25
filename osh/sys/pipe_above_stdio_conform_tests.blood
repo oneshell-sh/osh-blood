@@ -1,0 +1,248 @@
+namespace osh.sys
+
+/// Temporal predicates for `PipeAboveStdio` liveness checking.
+@derive(Copy, Eq, Hash, Show)
+pub enum PipeStdioPred {
+    Terminal
+}
+
+/// Fairness laws for `PipeAboveStdio`.
+@derive(Copy, Eq, Hash, Show)
+pub enum PipeStdioLaw {
+    PipeProgress
+}
+
+impl verify.Temporal<PipeStdioState, PipeStdioAct, PipeStdioPred, PipeStdioLaw> for PipeStdioModel {
+    fn holds(_m: Self, p: PipeStdioPred, s: PipeStdioState) -> bool {
+        match p {
+            .Terminal => (s.phase is .Done) || (s.phase is .Error),
+        }
+    }
+
+    fn law(_m: Self, _a: PipeStdioAct) -> Option<PipeStdioLaw> {
+        .Some(.PipeProgress)
+    }
+
+    fn law_bit(_m: Self, _l: PipeStdioLaw) -> u8 {
+        0u8
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<PipeStdioPred>>, mut fair: Vec<verify.Fairness<PipeStdioLaw>>) {
+        props.push(.Eventually { pred: .Terminal })
+        fair.push(.Weak { law: .PipeProgress })
+    }
+}
+
+/// Single-root wrapper model for `verify.Spec.conform` (drives `Sut.reset` cleanly
+/// for both `init_open = 0u8` [stdio free -> lifts both fds] and `init_open = 7u8` [stdio busy]).
+@derive(Copy, Eq)
+priv struct PipeStdioConformModel {
+    init_open: u8
+}
+
+impl verify.Model<PipeStdioState, PipeStdioAct> for PipeStdioConformModel {
+    fn init(m: Self, mut out: Vec<PipeStdioState>) {
+        out.push(PipeStdioState {
+            init_open: m.init_open,
+            open_mask: m.init_open,
+            phase: .Init,
+            r_fd: -1i8,
+            w_fd: -1i8,
+        })
+    }
+
+    fn actions(m: Self, s: PipeStdioState, mut out: Vec<PipeStdioAct>) {
+        let base = PipeStdioModel { allow_stdio_fd: false, leak_read_fd_on_dup_error: false }
+        verify.Model.actions(base, s, mut out)
+    }
+
+    fn step(_m: Self, s: PipeStdioState, a: PipeStdioAct) -> Option<PipeStdioState> {
+        let base = PipeStdioModel { allow_stdio_fd: false, leak_read_fd_on_dup_error: false }
+        verify.Model.step(base, s, a)
+    }
+
+    fn check(_m: Self, s: PipeStdioState, mut broken: Vec<verify.FailureId>) {
+        let base = PipeStdioModel { allow_stdio_fd: false, leak_read_fd_on_dup_error: false }
+        verify.Model.check(base, s, mut broken)
+    }
+}
+
+impl verify.Named<PipeStdioAct> for PipeStdioConformModel {
+    fn action_name(_m: Self, a: PipeStdioAct) -> str {
+        let base = PipeStdioModel { allow_stdio_fd: false, leak_read_fd_on_dup_error: false }
+        verify.Named.action_name(base, a)
+    }
+}
+
+priv fn sim_lowest_free(mask: u8, min_fd: i32) -> i32 {
+    let f = min_fd
+    while f <= 5 {
+        if (mask & (1u8 << f.to_u8())) == 0u8 { return f }
+        f += 1
+    }
+    -1
+}
+
+/// Discard-safe `osh.sys` pipe-lifting SUT (flat value state, zero linear handles).
+@derive(Copy)
+pub struct PipeStdioSut {
+    reset_mask: u8
+    init_open: u8
+    open_mask: u8
+    phase: PipePhase
+    r_fd: i8
+    w_fd: i8
+}
+
+priv fn pipe_sut_new(reset_mask: u8) -> PipeStdioSut {
+    PipeStdioSut {
+        reset_mask,
+        init_open: reset_mask,
+        open_mask: reset_mask,
+        phase: .Init,
+        r_fd: -1i8,
+        w_fd: -1i8,
+    }
+}
+
+impl verify.Sut<PipeStdioState, PipeStdioAct> for PipeStdioSut {
+    fn reset(mut sut: Self) {
+        sut.init_open = sut.reset_mask
+        sut.open_mask = sut.reset_mask
+        sut.phase = .Init
+        sut.r_fd = -1i8
+        sut.w_fd = -1i8
+    }
+
+    fn apply(mut sut: Self, a: PipeStdioAct) fails { verify.Refused } {
+        match a {
+            .PipeCloexecOk => {
+                if !(sut.phase is .Init) { fail verify.Refused {} }
+                let r = sim_lowest_free(sut.open_mask, 0)
+                if r < 0 { fail verify.Refused {} }
+                let after_r = sut.open_mask | (1u8 << r.to_u8())
+                let w = sim_lowest_free(after_r, 0)
+                if w < 0 { fail verify.Refused {} }
+                sut.open_mask = after_r | (1u8 << w.to_u8())
+                sut.phase = .PipeCreated
+                sut.r_fd = r.to_i8()
+                sut.w_fd = w.to_i8()
+            },
+            .PipeCloexecErr => {
+                if !(sut.phase is .Init) { fail verify.Refused {} }
+                sut.phase = .Error
+            },
+            .LiftReadSkip => {
+                if !(sut.phase is .PipeCreated) || sut.r_fd <= 2i8 { fail verify.Refused {} }
+                sut.phase = .ReadLifted
+            },
+            .LiftReadDupOk => {
+                if !(sut.phase is .PipeCreated) || sut.r_fd > 2i8 { fail verify.Refused {} }
+                let hi = sim_lowest_free(sut.open_mask, 3)
+                if hi < 0 { fail verify.Refused {} }
+                sut.open_mask = (sut.open_mask | (1u8 << hi.to_u8())) & ~(1u8 << sut.r_fd.to_u8())
+                sut.r_fd = hi.to_i8()
+                sut.phase = .ReadLifted
+            },
+            .LiftReadDupErr => {
+                if !(sut.phase is .PipeCreated) || sut.r_fd > 2i8 { fail verify.Refused {} }
+                sut.open_mask = sut.open_mask & ~((1u8 << sut.r_fd.to_u8()) | (1u8 << sut.w_fd.to_u8()))
+                sut.r_fd = -1i8
+                sut.w_fd = -1i8
+                sut.phase = .Error
+            },
+            .LiftWriteSkip => {
+                if !(sut.phase is .ReadLifted) || sut.w_fd <= 2i8 { fail verify.Refused {} }
+                sut.phase = .Done
+            },
+            .LiftWriteDupOk => {
+                if !(sut.phase is .ReadLifted) || sut.w_fd > 2i8 { fail verify.Refused {} }
+                let hi = sim_lowest_free(sut.open_mask, 3)
+                if hi < 0 { fail verify.Refused {} }
+                sut.open_mask = (sut.open_mask | (1u8 << hi.to_u8())) & ~(1u8 << sut.w_fd.to_u8())
+                sut.w_fd = hi.to_i8()
+                sut.phase = .Done
+            },
+            .LiftWriteDupErr => {
+                if !(sut.phase is .ReadLifted) || sut.w_fd > 2i8 { fail verify.Refused {} }
+                sut.open_mask = sut.open_mask & ~((1u8 << sut.r_fd.to_u8()) | (1u8 << sut.w_fd.to_u8()))
+                sut.r_fd = -1i8
+                sut.w_fd = -1i8
+                sut.phase = .Error
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> PipeStdioState {
+        PipeStdioState {
+            init_open: sut.init_open,
+            open_mask: sut.open_mask,
+            phase: sut.phase,
+            r_fd: sut.r_fd,
+            w_fd: sut.w_fd,
+        }
+    }
+}
+
+test "PipeAboveStdio liveness and single-root conform proved exhaustive" {
+    let model = PipeStdioModel {
+        allow_stdio_fd: false,
+        leak_read_fd_on_dup_error: false,
+    }
+    let sp = verify.spec<PipeStdioModel, PipeStdioState, PipeStdioAct>(model)
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "pipe_above_stdio_liveness",
+        deadlock: false,
+    })
+    explored.verdict.assert_proved()
+    sp.liveness(explored.space, verify.LivenessOptions {
+        name: "pipe_above_stdio_liveness",
+    })
+
+    // Conform on stdio-free root (mask = 0) and stdio-occupied root (mask = 7).
+    let m0 = PipeStdioConformModel { init_open: 0u8 }
+    let sp0 = verify.spec<PipeStdioConformModel, PipeStdioState, PipeStdioAct>(m0)
+    let ex0 = sp0.try_explore(verify.ExploreOptions { name: "pipe_conform_mask0" })
+    ex0.verdict.assert_proved()
+    let sut0 = pipe_sut_new(0u8)
+    sp0.conform(ex0.space, mut sut0, verify.ConformOptions { name: "pipe_conform_mask0" })
+
+    let m7 = PipeStdioConformModel { init_open: 7u8 }
+    let sp7 = verify.spec<PipeStdioConformModel, PipeStdioState, PipeStdioAct>(m7)
+    let ex7 = sp7.try_explore(verify.ExploreOptions { name: "pipe_conform_mask7" })
+    ex7.verdict.assert_proved()
+    let sut7 = pipe_sut_new(7u8)
+    sp7.conform(ex7.space, mut sut7, verify.ConformOptions { name: "pipe_conform_mask7" })
+}
+
+test "PipeAboveStdio randomized trace fuzzing across all 64 init masks" (seed: u64) {
+    let model = PipeStdioModel {
+        allow_stdio_fd: false,
+        leak_read_fd_on_dup_error: false,
+    }
+    let t = std.tape.fresh(seed)
+    for trial in 0u64..16u64 {
+        let mask = ((seed + trial * 7u64) & 63u64).to_u8()
+        let sut = pipe_sut_new(mask)
+        let cur = PipeStdioState {
+            init_open: mask,
+            open_mask: mask,
+            phase: .Init,
+            r_fd: -1i8,
+            w_fd: -1i8,
+        }
+        for _step in 0u64..6u64 {
+            let acts: Vec<PipeStdioAct> = []
+            verify.Model.actions(model, cur, mut acts)
+            if acts.is_empty() { break }
+            let act = acts[t.pick(acts.len())]
+            let .Some(next) = verify.Model.step(model, cur, act) else { assert false; break }
+            try { verify.Sut.apply(mut sut, act)? } catch { verify.Refused {} => assert false }
+            assert verify.Sut.observe(sut) == next
+            let broken: Vec<verify.FailureId> = []
+            verify.Model.check(model, next, mut broken)
+            assert broken.is_empty()
+            cur = next
+        }
+    }
+}

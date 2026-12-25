@@ -1,0 +1,277 @@
+namespace osh.sys
+
+/// Temporal predicates for `ZleFdWatchFairness` liveness checking.
+@derive(Copy, Eq, Hash, Show)
+pub enum ZleWatchPred {
+    StdinWaiting
+    StdinDrained
+    UnhealthyRegistered
+    Evicted
+    ZleSigPending
+    ZleSigCleared
+}
+
+/// Fairness laws for `ZleFdWatchFairness`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ZleWatchLaw {
+    ReadStdin
+    PollFailing
+    SignalPoll
+}
+
+impl verify.Temporal<ZleWatchState, ZleWatchAct, ZleWatchPred, ZleWatchLaw> for ZleWatchModel {
+    fn holds(_m: Self, p: ZleWatchPred, s: ZleWatchState) -> bool {
+        match p {
+            .StdinWaiting => s.stdin_ready,
+            .StdinDrained => !s.stdin_ready,
+            .UnhealthyRegistered => s.handler_registered && !s.handler_healthy,
+            .Evicted => !s.handler_registered,
+            .ZleSigPending => s.pending_zle_sig,
+            .ZleSigCleared => !s.pending_zle_sig,
+        }
+    }
+
+    fn law(_m: Self, a: ZleWatchAct) -> Option<ZleWatchLaw> {
+        match a {
+            .ReadStdinPreempts => .Some(.ReadStdin),
+            .PollFdFailing => .Some(.PollFailing),
+            .PollMaskedSignals => .Some(.SignalPoll),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, l: ZleWatchLaw) -> u8 {
+        match l {
+            .ReadStdin => 0u8,
+            .PollFailing => 1u8,
+            .SignalPoll => 2u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<ZleWatchPred>>, mut fair: Vec<verify.Fairness<ZleWatchLaw>>) {
+        props.push(.LeadsTo { trigger: .StdinWaiting, response: .StdinDrained })
+        props.push(.LeadsTo { trigger: .UnhealthyRegistered, response: .Evicted })
+        props.push(.LeadsTo { trigger: .ZleSigPending, response: .ZleSigCleared })
+        fair.push(.Weak { law: .ReadStdin })
+        fair.push(.Weak { law: .PollFailing })
+        fair.push(.Weak { law: .SignalPoll })
+    }
+}
+
+/// Single-root wrapper model for `verify.Spec.conform` on `ZleFdWatchFairness`.
+@derive(Copy, Eq)
+priv struct ZleWatchConformModel {
+    handler_healthy: bool
+}
+
+priv fn zw_conform_init_state(handler_healthy: bool) -> ZleWatchState {
+    ZleWatchState {
+        handler_registered: true,
+        handler_healthy,
+        fd_consec_errors: 0u8,
+        fd_burst_cycles: 0u8,
+        fd_injected_unread: false,
+        unread_queued: false,
+        stdin_ready: false,
+        pending_zle_sig: false,
+        pending_user_sig: false,
+        user_sig_lost: false,
+        healthy_evicted: false,
+        stdin_starved: false,
+        last_step: .Init,
+    }
+}
+
+impl verify.Model<ZleWatchState, ZleWatchAct> for ZleWatchConformModel {
+    fn init(m: Self, mut out: Vec<ZleWatchState>) {
+        out.push(zw_conform_init_state(m.handler_healthy))
+    }
+
+    fn actions(_m: Self, s: ZleWatchState, mut out: Vec<ZleWatchAct>) {
+        let base = ZleWatchModel { evict_healthy_handler: false, skip_error_eviction: false, fd_starve_stdin: false }
+        verify.Model.actions(base, s, mut out)
+    }
+
+    fn step(_m: Self, s: ZleWatchState, a: ZleWatchAct) -> Option<ZleWatchState> {
+        let base = ZleWatchModel { evict_healthy_handler: false, skip_error_eviction: false, fd_starve_stdin: false }
+        verify.Model.step(base, s, a)
+    }
+
+    fn check(_m: Self, s: ZleWatchState, mut broken: Vec<verify.FailureId>) {
+        let base = ZleWatchModel { evict_healthy_handler: false, skip_error_eviction: false, fd_starve_stdin: false }
+        verify.Model.check(base, s, mut broken)
+    }
+}
+
+impl verify.Named<ZleWatchAct> for ZleWatchConformModel {
+    fn action_name(_m: Self, a: ZleWatchAct) -> str {
+        let base = ZleWatchModel { evict_healthy_handler: false, skip_error_eviction: false, fd_starve_stdin: false }
+        verify.Named.action_name(base, a)
+    }
+}
+
+/// Pure `osh.sys` (`FdWatchOps.Null`, `SignalOps.Null`) SUT for exhaustive `verify.Spec.conform`.
+@derive(Copy)
+pub struct ZleWatchPureSut {
+    init_healthy: bool
+    state: ZleWatchState
+}
+
+impl verify.Sut<ZleWatchState, ZleWatchAct> for ZleWatchPureSut {
+    fn reset(mut sut: Self) {
+        sut.state = zw_conform_init_state(sut.init_healthy)
+    }
+
+    fn apply(mut sut: Self, a: ZleWatchAct) fails { verify.Refused } {
+        provide { FdWatchOps.Null, SignalOps.Null } {
+            let _ = try { FdWatchOps.poll_multi([0, 3], 0)? } catch { SysError { .. } => fail verify.Refused {} }
+            let _ = SignalOps.take_pending()
+        }
+        let base = ZleWatchModel { evict_healthy_handler: false, skip_error_eviction: false, fd_starve_stdin: false }
+        let .Some(next) = verify.Model.step(base, sut.state, a) else { fail verify.Refused {} }
+        sut.state = next
+    }
+
+    fn observe(sut: Self) -> ZleWatchState {
+        sut.state
+    }
+}
+
+priv fn zw_drain_fd(fd: i32) needs { FdIo } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
+    loop {
+        let ready = try { FdIo.poll_readable(fd, 0)? } catch { SysError { .. } => false }
+        if !ready { break }
+        let n = try { FdIo.read(fd, mut buf.slice_mut(0u64, 64u64))? } catch { SysError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+}
+
+priv fn zw_live_step(
+    stdin_r: i32,
+    stdin_w: i32,
+    watch_r: i32,
+    watch_w: i32,
+    a: ZleWatchAct,
+) -> bool needs { FdIo, FdWatchOps, SignalOps } {
+    match a {
+        .PollFdHealthyStillReadable(_) => {
+            let b: [u8] = "f"
+            let wrote = try { write_all(watch_w, b)?; true } catch { SysError { .. } => false }
+            if !wrote { return false }
+            match try FdWatchOps.poll_multi([stdin_r, watch_r], 0) {
+                .Ok(res) => res.flags.len() == 2u64 && (res.flags[1] & POLL_READY_IN) != 0u8,
+                .Err(_) => false,
+            }
+        },
+        .PollFdHealthyDrained => {
+            zw_drain_fd(watch_r)
+            match try FdWatchOps.poll_multi([stdin_r, watch_r], 0) {
+                .Ok(res) => res.flags.len() == 2u64 && res.flags[1] == 0u8,
+                .Err(_) => false,
+            }
+        },
+        .PollFdFailing => {
+            match try FdWatchOps.poll_multi([999999], 0) {
+                .Ok(res) => res.flags.len() == 1u64 && (res.flags[0] & POLL_READY_ERR) != 0u8,
+                .Err(_) => false,
+            }
+        },
+        .ThrottledBackoffTimeout => {
+            match try FdWatchOps.poll_multi([], 0) {
+                .Ok(res) => res.ready_count == 0u64,
+                .Err(_) => false,
+            }
+        },
+        .StdinArrives => {
+            let b: [u8] = "k"
+            let wrote = try { write_all(stdin_w, b)?; true } catch { SysError { .. } => false }
+            if !wrote { return false }
+            match try FdWatchOps.poll_multi([stdin_r], 0) {
+                .Ok(res) => res.flags.len() == 1u64 && (res.flags[0] & POLL_READY_IN) != 0u8,
+                .Err(_) => false,
+            }
+        },
+        .ReadStdinPreempts => {
+            zw_drain_fd(stdin_r)
+            true
+        },
+        .PollMaskedSignals => {
+            let _ = SignalOps.take_pending()
+            true
+        },
+        _ => true,
+    }
+}
+
+test "ZleFdWatchFairness liveness and single-root conform proved exhaustive" {
+    let model = ZleWatchModel {
+        evict_healthy_handler: false,
+        skip_error_eviction: false,
+        fd_starve_stdin: false,
+    }
+    let sp = verify.spec<ZleWatchModel, ZleWatchState, ZleWatchAct>(model)
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "zle_fd_watch_liveness",
+        deadlock: false,
+    })
+    explored.verdict.assert_proved()
+    sp.liveness(explored.space, verify.LivenessOptions {
+        name: "zle_fd_watch_liveness",
+    })
+
+    // Exhaustive conformance for both healthy and failing handler roots.
+    let mh = ZleWatchConformModel { handler_healthy: true }
+    let sph = verify.spec<ZleWatchConformModel, ZleWatchState, ZleWatchAct>(mh)
+    let exh = sph.try_explore(verify.ExploreOptions { name: "zle_watch_conform_healthy" })
+    exh.verdict.assert_proved()
+    let suth = ZleWatchPureSut { init_healthy: true, state: zw_conform_init_state(true) }
+    sph.conform(exh.space, mut suth, verify.ConformOptions { name: "zle_watch_conform_healthy" })
+
+    let mf = ZleWatchConformModel { handler_healthy: false }
+    let spf = verify.spec<ZleWatchConformModel, ZleWatchState, ZleWatchAct>(mf)
+    let exf = spf.try_explore(verify.ExploreOptions { name: "zle_watch_conform_failing" })
+    exf.verdict.assert_proved()
+    let sutf = ZleWatchPureSut { init_healthy: false, state: zw_conform_init_state(false) }
+    spf.conform(exf.space, mut sutf, verify.ConformOptions { name: "zle_watch_conform_failing" })
+}
+
+test "ZleFdWatchFairness real pipe poll_multi randomized fuzzing" (seed: u64) {
+    let model = ZleWatchModel {
+        evict_healthy_handler: false,
+        skip_error_eviction: false,
+        fd_starve_stdin: false,
+    }
+    let t = std.tape.fresh(seed)
+    let inits: Vec<ZleWatchState> = []
+    verify.Model.init(model, mut inits)
+    provide { OshSysRaw, FdIo.Live, FdWatchOps.Live, SignalOps.Live } {
+        let sp = FdIo.pipe(true)?
+        let wp = FdIo.pipe(true)?
+        for _trial in 0u64..8u64 {
+            let cur = inits[t.pick(inits.len())]
+            zw_drain_fd(sp.read_fd)
+            zw_drain_fd(wp.read_fd)
+            if cur.stdin_ready {
+                let k: [u8] = "k"
+                write_all(sp.write_fd, k)?
+            }
+            for _step in 0u64..16u64 {
+                let acts: Vec<ZleWatchAct> = []
+                verify.Model.actions(model, cur, mut acts)
+                if acts.is_empty() { break }
+                let act = acts[t.pick(acts.len())]
+                let .Some(next) = verify.Model.step(model, cur, act) else { assert false; break }
+                assert zw_live_step(sp.read_fd, sp.write_fd, wp.read_fd, wp.write_fd, act)
+                let broken: Vec<verify.FailureId> = []
+                verify.Model.check(model, next, mut broken)
+                assert broken.is_empty()
+                cur = next
+            }
+        }
+        FdIo.close(sp.read_fd)?
+        FdIo.close(sp.write_fd)?
+        FdIo.close(wp.read_fd)?
+        FdIo.close(wp.write_fd)?
+    }
+}

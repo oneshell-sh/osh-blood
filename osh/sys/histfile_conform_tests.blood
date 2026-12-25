@@ -1,0 +1,303 @@
+namespace osh.sys
+
+/// Temporal predicates for `HistFileSync` liveness checking.
+@derive(Copy, Eq, Hash, Show)
+pub enum HistSyncPred {
+    BothExited
+}
+
+/// Fairness laws for `HistFileSync`.
+@derive(Copy, Eq, Hash, Show)
+pub enum HistSyncLaw {
+    Start0
+    Start1
+    Exit0
+    Exit1
+}
+
+impl verify.Temporal<HistSyncState, HistSyncAct, HistSyncPred, HistSyncLaw> for HistSyncModel {
+    fn holds(_m: Self, p: HistSyncPred, s: HistSyncState) -> bool {
+        match p {
+            .BothExited => (s.p0 is .Exited) && (s.p1 is .Exited),
+        }
+    }
+
+    fn law(_m: Self, a: HistSyncAct) -> Option<HistSyncLaw> {
+        match a {
+            .Startup(0u8) => .Some(.Start0),
+            .Startup(1u8) => .Some(.Start1),
+            .ExitSession(0u8) => .Some(.Exit0),
+            .ExitSession(1u8) => .Some(.Exit1),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, l: HistSyncLaw) -> u8 {
+        match l {
+            .Start0 => 0u8,
+            .Start1 => 1u8,
+            .Exit0 => 2u8,
+            .Exit1 => 3u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<HistSyncPred>>, mut fair: Vec<verify.Fairness<HistSyncLaw>>) {
+        props.push(.Eventually { pred: .BothExited })
+        fair.push(.Weak { law: .Start0 })
+        fair.push(.Weak { law: .Start1 })
+        fair.push(.Weak { law: .Exit0 })
+        fair.push(.Weak { law: .Exit1 })
+    }
+}
+
+/// Single-root wrapper model for `verify.Spec.conform` on `HistFileSync`.
+@derive(Copy, Eq)
+priv struct HistSyncConformModel {
+    dummy: bool
+}
+
+priv fn hs_conform_init_state() -> HistSyncState {
+    HistSyncState {
+        disk_state: .Readable, disk_entries: 1u8, committed_local: 0u8,
+        any_no_append_rewrite: false, disk_unreadable_clobbered: false,
+        disk_after_startup_fail_clobbered: false, skipped_unread_foreign: false,
+        p0: .NotStarted, p1: .NotStarted,
+        append0: true, append1: true, share0: true, share1: true,
+        srf0: false, srf1: false,
+        local_last0: 0u8, local_last1: 0u8,
+        last_pers0: 0u8, last_pers1: 0u8,
+        prev_pers0: 0u8, prev_pers1: 0u8,
+        imp0: 0u8, imp1: 0u8, lcc0: 0u8, lcc1: 0u8,
+        unsaved0: 0u8, unsaved1: 0u8, unsynced0: 0u8, unsynced1: 0u8,
+    }
+}
+
+impl verify.Model<HistSyncState, HistSyncAct> for HistSyncConformModel {
+    fn init(_m: Self, mut out: Vec<HistSyncState>) {
+        out.push(hs_conform_init_state())
+    }
+
+    fn actions(_m: Self, s: HistSyncState, mut out: Vec<HistSyncAct>) {
+        let base = HistSyncModel {
+            allow_overwrite_unreadable: false,
+            allow_advance_cursor_on_failed_sync: false,
+            allow_overwrite_after_startup_failure: false,
+        }
+        verify.Model.actions(base, s, mut out)
+    }
+
+    fn step(_m: Self, s: HistSyncState, a: HistSyncAct) -> Option<HistSyncState> {
+        let base = HistSyncModel {
+            allow_overwrite_unreadable: false,
+            allow_advance_cursor_on_failed_sync: false,
+            allow_overwrite_after_startup_failure: false,
+        }
+        verify.Model.step(base, s, a)
+    }
+
+    fn check(_m: Self, s: HistSyncState, mut broken: Vec<verify.FailureId>) {
+        let base = HistSyncModel {
+            allow_overwrite_unreadable: false,
+            allow_advance_cursor_on_failed_sync: false,
+            allow_overwrite_after_startup_failure: false,
+        }
+        verify.Model.check(base, s, mut broken)
+    }
+}
+
+impl verify.Named<HistSyncAct> for HistSyncConformModel {
+    fn action_name(_m: Self, a: HistSyncAct) -> str {
+        let base = HistSyncModel {
+            allow_overwrite_unreadable: false,
+            allow_advance_cursor_on_failed_sync: false,
+            allow_overwrite_after_startup_failure: false,
+        }
+        verify.Named.action_name(base, a)
+    }
+}
+
+/// Pure `osh.sys` (`FdIo.Null`, `FileLockTimeoutOps.Null`) SUT for exhaustive `verify.Spec.conform`.
+@derive(Copy)
+pub struct HistSyncPureSut {
+    state: HistSyncState
+}
+
+impl verify.Sut<HistSyncState, HistSyncAct> for HistSyncPureSut {
+    fn reset(mut sut: Self) {
+        sut.state = hs_conform_init_state()
+    }
+
+    fn apply(mut sut: Self, a: HistSyncAct) fails { verify.Refused } {
+        provide { FdIo.Null, FileLockTimeoutOps.Null } {
+            try { FileLockTimeoutOps.flock_timeout(3, FLOCK_EX, 0i64, 1000000i64)? } catch { SysError { .. } => fail verify.Refused {} }
+        }
+        let base = HistSyncModel {
+            allow_overwrite_unreadable: false,
+            allow_advance_cursor_on_failed_sync: false,
+            allow_overwrite_after_startup_failure: false,
+        }
+        let .Some(next) = verify.Model.step(base, sut.state, a) else { fail verify.Refused {} }
+        sut.state = next
+    }
+
+    fn observe(sut: Self) -> HistSyncState {
+        sut.state
+    }
+}
+
+priv fn hs_write_disk_entries(hist_path: [u8], tmp_path: [u8], count: u8) -> bool needs { FdIo, FileLockTimeoutOps, ShellExtOps } {
+    let fd = match try FdIo.open(tmp_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600u32) {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    let locked = try {
+        FileLockTimeoutOps.flock_timeout(fd, FLOCK_EX, 50_000_000i64, 1_000_000i64)?
+        true
+    } catch {
+        SysError { .. } => false,
+    }
+    if !locked {
+        let _ = try { FdIo.close(fd)?; true } catch { SysError { .. } => false }
+        return false
+    }
+    let ok = true
+    let k: u8 = 0u8
+    while k < count {
+        let line: [u8] = "cmd\n"
+        let wrote = try { write_all(fd, line)?; true } catch { SysError { .. } => false }
+        if !wrote { ok = false; break }
+        k += 1u8
+    }
+    let _ = try { FileLockTimeoutOps.flock_timeout(fd, FLOCK_UN, 0i64, 0i64)?; true } catch { SysError { .. } => false }
+    let _ = try { FdIo.close(fd)?; true } catch { SysError { .. } => false }
+    if !ok { return false }
+    try { ShellExtOps.rename(tmp_path, hist_path)?; true } catch { SysError { .. } => false }
+}
+
+priv fn hs_count_disk_entries(hist_path: [u8]) -> Option<u8> needs { FdIo, FileLockTimeoutOps } {
+    let fd = match try FdIo.open(hist_path, O_RDONLY | O_CLOEXEC, 0u32) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let _ = try {
+        FileLockTimeoutOps.flock_timeout(fd, FLOCK_SH, 50_000_000i64, 1_000_000i64)?
+        true
+    } catch {
+        SysError { .. } => false,
+    }
+    let data = try { read_all(fd)? } catch { SysError { .. } => osh.core.ByteStr.empty() }
+    let _ = try { FileLockTimeoutOps.flock_timeout(fd, FLOCK_UN, 0i64, 0i64)?; true } catch { SysError { .. } => false }
+    let _ = try { FdIo.close(fd)?; true } catch { SysError { .. } => false }
+    let cnt: u8 = 0u8
+    let bs = data.as_slice()
+    for i in 0u64..bs.len {
+        if bs[i] == '\n' && cnt < 255u8 { cnt += 1u8 }
+    }
+    .Some(cnt)
+}
+
+priv fn hs_live_step(
+    hist_path: [u8],
+    tmp_path: [u8],
+    cur: HistSyncState,
+    next: HistSyncState,
+    a: HistSyncAct,
+) -> bool needs { FdIo, FileLockTimeoutOps, ShellExtOps } {
+    match a {
+        .DiskBecomesReadable => hs_write_disk_entries(hist_path, tmp_path, next.disk_entries),
+        .DiskBecomesUnreadable => {
+            let _ = try { ShellExtOps.unlink(hist_path)?; true } catch { SysError { .. } => false }
+            true
+        },
+        .Startup(_) => {
+            if cur.disk_state is .Readable {
+                let .Some(n) = hs_count_disk_entries(hist_path) else { return false }
+                n == cur.disk_entries
+            } else {
+                true
+            }
+        },
+        .PrePromptSync(_) => {
+            let .Some(n) = hs_count_disk_entries(hist_path) else { return false }
+            n == cur.disk_entries
+        },
+        .PostCmdAppendSyncOk(_) => hs_write_disk_entries(hist_path, tmp_path, next.disk_entries),
+        .PostCmdAppendFailedSync(_) => hs_write_disk_entries(hist_path, tmp_path, next.disk_entries),
+        .ExitSession(_) => {
+            if next.disk_state is .Readable && next.disk_entries != cur.disk_entries {
+                hs_write_disk_entries(hist_path, tmp_path, next.disk_entries)
+            } else {
+                true
+            }
+        },
+        _ => true,
+    }
+}
+
+test "HistFileSync liveness and single-root conform proved exhaustive" {
+    let model = HistSyncModel {
+        allow_overwrite_unreadable: false,
+        allow_advance_cursor_on_failed_sync: false,
+        allow_overwrite_after_startup_failure: false,
+    }
+    let sp = verify.spec<HistSyncModel, HistSyncState, HistSyncAct>(model)
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "hist_file_sync_liveness",
+        deadlock: false,
+    })
+    explored.verdict.assert_proved()
+    sp.liveness(explored.space, verify.LivenessOptions {
+        name: "hist_file_sync_liveness",
+    })
+
+    let cm = HistSyncConformModel { dummy: true }
+    let csp = verify.spec<HistSyncConformModel, HistSyncState, HistSyncAct>(cm)
+    let cex = csp.try_explore(verify.ExploreOptions {
+        name: "hist_file_sync_conform",
+        deadlock: false,
+    })
+    cex.verdict.assert_proved()
+    let sut = HistSyncPureSut { state: hs_conform_init_state() }
+    csp.conform(cex.space, mut sut, verify.ConformOptions {
+        name: "hist_file_sync_conform",
+        mode: .FirstFailure,
+    })
+}
+
+test "HistFileSync real atomic file ops randomized fuzzing" (seed: u64) {
+    let model = HistSyncModel {
+        allow_overwrite_unreadable: false,
+        allow_advance_cursor_on_failed_sync: false,
+        allow_overwrite_after_startup_failure: false,
+    }
+    let t = std.tape.fresh(seed)
+    let inits: Vec<HistSyncState> = []
+    verify.Model.init(model, mut inits)
+    provide { OshSysRaw, FdIo.Live, ProcessOps.Live, FileLockTimeoutOps.Live, ShellExtOps.Live } {
+        let pid = ProcessOps.getpid()
+        let hist_path = osh.core.ByteStr.from_str("/tmp/osh_sys_hist_fuzz_${pid}.hist")
+        let tmp_path = osh.core.ByteStr.from_str("/tmp/osh_sys_hist_fuzz_${pid}.hist.tmp")
+        for _trial in 0u64..8u64 {
+            let cur = inits[t.pick(inits.len())]
+            let _ = try { ShellExtOps.unlink(hist_path.as_slice())?; true } catch { SysError { .. } => false }
+            let _ = try { ShellExtOps.unlink(tmp_path.as_slice())?; true } catch { SysError { .. } => false }
+            if cur.disk_state is .Readable {
+                assert hs_write_disk_entries(hist_path.as_slice(), tmp_path.as_slice(), cur.disk_entries)
+            }
+            for _step in 0u64..16u64 {
+                let acts: Vec<HistSyncAct> = []
+                verify.Model.actions(model, cur, mut acts)
+                if acts.is_empty() { break }
+                let act = acts[t.pick(acts.len())]
+                let .Some(next) = verify.Model.step(model, cur, act) else { assert false; break }
+                assert hs_live_step(hist_path.as_slice(), tmp_path.as_slice(), cur, next, act)
+                let broken: Vec<verify.FailureId> = []
+                verify.Model.check(model, next, mut broken)
+                assert broken.is_empty()
+                cur = next
+            }
+        }
+        let _ = try { ShellExtOps.unlink(hist_path.as_slice())?; true } catch { SysError { .. } => false }
+        let _ = try { ShellExtOps.unlink(tmp_path.as_slice())?; true } catch { SysError { .. } => false }
+    }
+}

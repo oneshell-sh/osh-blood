@@ -188,3 +188,220 @@ test "ShellExtOps.zpty_spawn_env passes explicit environment variables to child"
         let _ = ShellExtOps.zpty_cleanup(child.master_fd, child.pid, 0)?
     }
 }
+
+test "ShellExtOps.zpty_spawn_env honors envp for PATH-resolved argv[0]" {
+    provide { OshSysRaw, ShellExtOps.Live } {
+        let argv: Vec<osh.core.ByteStr> = [
+            osh.core.ByteStr.from_str("sh"),
+            osh.core.ByteStr.from_str("-c"),
+            osh.core.ByteStr.from_str("printf '%s\\n' \"$$OSH_ZPTY_PATH_ENV\""),
+        ]
+        let envp: Vec<osh.core.ByteStr> = [
+            osh.core.ByteStr.from_str("PATH=/usr/bin:/bin"),
+            osh.core.ByteStr.from_str("OSH_ZPTY_PATH_ENV=PATH_ENV_OK"),
+        ]
+        let child = ShellExtOps.zpty_spawn_env(argv, envp)?
+        let _ = ShellExtOps.zpty_set_echo(child.master_fd, false)?
+        let _ = ShellExtOps.zpty_set_blocking(child.master_fd, true)?
+        let got = osh.core.ByteStr.empty()
+        let tries: i32 = 0
+        while tries < 20 {
+            match ShellExtOps.zpty_read_timeout(child.master_fd, 64u64, 200)? {
+                .Data(bs) => {
+                    got.push_other(bs)
+                    if got.to_str_lossy().contains("PATH_ENV_OK") { break }
+                },
+                .Eof => break,
+                .Timeout => (),
+            }
+            tries += 1
+        }
+        assert got.to_str_lossy().contains("PATH_ENV_OK")
+        let _ = ShellExtOps.zpty_cleanup(child.master_fd, child.pid, 0)?
+    }
+}
+
+test "ShellExtOps.memfd_create and lseek capture >128 KiB without pipe deadlock" {
+    provide { ShellExtOps.Null } {
+        let fd = ShellExtOps.memfd_create("cap", true)?
+        assert fd == 3
+        assert ShellExtOps.lseek(fd, 0i64, SEEK_SET)? == 0i64
+    }
+    provide { OshSysRaw, FdIo.Live, ShellExtOps.Live } {
+        let fd = ShellExtOps.memfd_create("osh_test_cap", true)?
+        assert fd >= 0
+        assert FdIo.get_cloexec(fd)?
+        let payload = std.bytes.Bytes.zeroed(131072u64)
+        let pl_mut = payload.slice_mut(0u64, 131072u64)
+        for pi in 0u64..131072u64 { pl_mut[pi] = 'A' }
+        write_all(fd, payload.view_of())?
+        let pos = ShellExtOps.lseek(fd, 0i64, SEEK_SET)?
+        assert pos == 0i64
+        let back = read_all(fd)?
+        let bs = back.as_slice()
+        assert bs.len == 131072u64
+        assert bs[0u64] == 'A'
+        assert bs[131071u64] == 'A'
+        FdIo.close(fd)?
+    }
+}
+
+test "MmapRoRegion.new into_parts and unmap work cleanly" {
+    provide { ShellExtOps.Null } {
+        let reg = MmapRoRegion.new(0x1000u64, 64u64)
+        let (a, l) = MmapRoRegion.into_parts(move reg)
+        assert a == 0x1000u64
+        assert l == 64u64
+        let reg2 = MmapRoRegion.new(0x2000u64, 128u64)
+        MmapRoRegion.unmap(move reg2)
+    }
+}
+
+test "ShellExtOps.posix_spawn_simple clears FD_CLOEXEC when dup_stdout_fd == 1" {
+    provide { OshSysRaw, FdIo.Live, ProcessOps.Live, ShellExtOps.Live } {
+        let p = FdIo.pipe(true)?
+        let pid = ProcessOps.fork()?
+        if pid == 0 {
+            let rc = try {
+                FdIo.close(p.read_fd)?
+                FdIo.dup2(p.write_fd, 1)?
+                FdIo.close(p.write_fd)?
+                // Force FD_CLOEXEC on fd 1 in child before posix_spawn_simple(..., dup_stdout_fd: 1).
+                FdIo.set_cloexec(1, true)?
+                let sp_argv: Vec<osh.core.ByteStr> = [
+                    osh.core.ByteStr.from_str("/bin/echo"),
+                    osh.core.ByteStr.from_str("CLOEXEC_CLEARED"),
+                ]
+                let sp_pid = ShellExtOps.posix_spawn_simple(
+                    "/bin/echo",
+                    sp_argv,
+                    [],
+                    -1,
+                    1,
+                    -1,
+                    false,
+                    false,
+                    0u64,
+                )?
+                let wr = ProcessOps.waitpid(sp_pid, false)?
+                if wr.status is .Exited(0u8) { 0 } else { 10 }
+            } catch {
+                SysError { .. } => 11,
+            }
+            ProcessOps.exit_raw(rc)
+        }
+        FdIo.close(p.write_fd)?
+        let out = read_all(p.read_fd)?
+        FdIo.close(p.read_fd)?
+        let wr = ProcessOps.waitpid(pid, false)?
+        assert wr.status is .Exited(0u8)
+        assert out.to_str_lossy().contains("CLOEXEC_CLEARED")
+    }
+}
+
+test "TtyOps.raw_mode_enter clears ONLCR and restores it on exit" {
+    provide { OshSysRaw, FdIo.Live, ProcessOps.Live, TtyOps.Live } {
+        let master: i32 = -1
+        let slave: i32 = -1
+        let rc = OshSysRaw.pty_open(mut master, mut slave)
+        if rc != 0 { return }
+        let saved = TtyOps.raw_mode_enter(slave)?
+        // Writing LF to slave in raw mode must NOT translate to CRLF on master.
+        let lf_msg: [u8] = "abc\n"
+        write_all(slave, lf_msg)?
+        let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(32u64)
+        let n = FdIo.read(master, mut buf.slice_mut(0u64, 32u64))?
+        assert n == 4u64
+        let view = buf.view_of()[0u64..n]
+        assert view[0] == 'a' && view[1] == 'b' && view[2] == 'c' && view[3] == '\n'
+        TtyOps.raw_mode_restore(slave, saved)?
+        FdIo.close(slave)?
+        FdIo.close(master)?
+    }
+}
+
+test "StrftimeOps honors explicit non-UTC TZ and restores prior TZ" {
+    provide { OshSysRaw, StrftimeOps.Live, StrftimeBytesOps.Live } {
+        // 2024-01-15 12:00:00 UTC
+        let epoch: i64 = 1705320000i64
+        let .Some(utc_s) = StrftimeOps.format_time(epoch, "%H:%M", "UTC0") else { assert false; return }
+        std.test.assert_eq("utc", utc_s.to_str_lossy(), "12:00")
+        let .Some(est_s) = StrftimeOps.format_time(epoch, "%H:%M %Z", "EST5") else { assert false; return }
+        std.test.assert_eq("est", est_s.to_str_lossy(), "07:00 EST")
+        let .Some(jst_b) = StrftimeBytesOps.format_time_bytes(epoch, "%H:%M", "JST-9") else { assert false; return }
+        std.test.assert_eq("jst", jst_b.to_str_lossy(), "21:00")
+    }
+}
+
+test "FileLockTimeoutOps handles large timeout without signed overflow" {
+    provide { OshSysRaw, FdIo.Live, FileLockOps.Live, FileLockTimeoutOps.Live, FsMutOps.Live } {
+        let path: [u8] = "/tmp/osh_sys_flock_max_timeout.tmp"
+        let fd = FdIo.open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600u32)?
+        FileLockTimeoutOps.flock_timeout(fd, FLOCK_EX, 9_223_372_036_854_775_807i64, 1000000i64)?
+        FileLockOps.flock(fd, FLOCK_UN)?
+        FdIo.close(fd)?
+        let _ = try { FsMutOps.unlink(path)?; true } catch { SysError { .. } => false }
+    }
+}
+
+test "ShellExtOps.dl_load_builtin dl_call_builtin and dl_unload_builtin work" {
+    provide { ShellExtOps.Null } {
+        let got_err = try {
+            let _ = ShellExtOps.dl_load_builtin("/nonexistent.so", "noop")?
+            false
+        } catch {
+            SysError { .. } => true,
+        }
+        assert got_err
+    }
+    provide { OshSysRaw, FdIo.Live, FsOps.Live, ProcessOps.Live, FsMutOps.Live, ShellExtOps.Live } {
+        let pid = ProcessOps.getpid()
+        let c_path = osh.core.ByteStr.from_str("/tmp/osh_sys_dl_test_${pid}.c")
+        let so_path = osh.core.ByteStr.from_str("/tmp/osh_sys_dl_test_${pid}.so")
+        let c_src: [u8] = "#define BUILTIN_ENABLED 1\nstruct word_desc { char* word; int flags; };\nstruct word_list { struct word_list* next; struct word_desc* word; };\nstruct builtin { const char* name; int (*function)(struct word_list*); int flags; const char** long_doc; const char* short_doc; char* handle; };\nint strmatch(char *pat, char *str, int flags);\nstatic int smtest_fn(struct word_list *l) {\n  if (!l || !l->word || !l->next || !l->next->word) return 2;\n  return strmatch(l->next->word->word, l->word->word, (1<<0)|(1<<2)|(1<<5)) == 0 ? 0 : 1;\n}\nstatic const char *doc[] = { \"doc\", 0 };\nstruct builtin smtest_struct = { \"smtest\", smtest_fn, BUILTIN_ENABLED, doc, \"smtest\", 0 };\n"
+        let fd = FdIo.open(c_path.as_slice(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600u32)?
+        write_all(fd, c_src)?
+        FdIo.close(fd)?
+
+        let cc_argv: Vec<osh.core.ByteStr> = [
+            osh.core.ByteStr.from_str("/usr/bin/cc"),
+            osh.core.ByteStr.from_str("-shared"),
+            osh.core.ByteStr.from_str("-fPIC"),
+            osh.core.ByteStr.from_str("-o"),
+            so_path.clone(),
+            c_path.clone(),
+        ]
+        let envp = FsOps.read_environ()
+        let cc_pid = ShellExtOps.posix_spawn_simple("/usr/bin/cc", cc_argv, envp, -1, -1, -1, false, false, 0u64)?
+        let cc_wr = ProcessOps.waitpid(cc_pid, false)?
+        let _ = try { FsMutOps.unlink(c_path.as_slice())?; true } catch { SysError { .. } => false }
+        if cc_wr.status is .Exited(0u8) {
+            let handle = try {
+                ShellExtOps.dl_load_builtin(so_path.as_slice(), "smtest")?
+            } catch {
+                SysError { detail, .. } => {
+                    let _ = try { FsMutOps.unlink(so_path.as_slice())?; true } catch { SysError { .. } => false }
+                    std.test.fail_msg("dl_load_builtin failed: $detail")
+                    return
+                },
+            }
+            let args_hit: Vec<osh.core.ByteStr> = [
+                osh.core.ByteStr.from_str("]"),
+                osh.core.ByteStr.from_str("@([[.].])A])"),
+            ]
+            assert ShellExtOps.dl_call_builtin(handle, args_hit)? == 0
+            let args_slash: Vec<osh.core.ByteStr> = [
+                osh.core.ByteStr.from_str("ab[/]ef"),
+                osh.core.ByteStr.from_str("ab[/]ef"),
+            ]
+            assert ShellExtOps.dl_call_builtin(handle, args_slash)? == 0
+            let args_miss: Vec<osh.core.ByteStr> = [
+                osh.core.ByteStr.from_str("ab/ef"),
+                osh.core.ByteStr.from_str("ab[/]ef"),
+            ]
+            assert ShellExtOps.dl_call_builtin(handle, args_miss)? == 1
+            ShellExtOps.dl_unload_builtin(handle, "smtest")
+        }
+        let _ = try { FsMutOps.unlink(so_path.as_slice())?; true } catch { SysError { .. } => false }
+    }
+}

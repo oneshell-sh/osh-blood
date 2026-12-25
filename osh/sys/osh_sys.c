@@ -11,7 +11,9 @@
 #endif
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -1102,8 +1104,12 @@ int32_t osh_sys_tty_raw_enter(
 
     struct termios raw = orig;
     cfmakeraw(&raw);
-    /* Preserve output post-processing (OPOST/ONLCR) so \n translates to \r\n. */
+    /* Preserve OPOST while clearing ONLCR so explicit \r\n from ZLE never becomes \r\r\n;
+     * orig retains the prior ONLCR setting for osh_sys_tty_raw_restore. */
     raw.c_oflag = orig.c_oflag;
+#ifdef ONLCR
+    raw.c_oflag &= ~((tcflag_t)ONLCR);
+#endif
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
 
@@ -1314,8 +1320,42 @@ int32_t osh_sys_zpty_spawn_env(
                 sh_argv[2] = argv[0];
                 sh_argv[3] = NULL;
                 execve("/bin/sh", sh_argv, use_env);
-            } else if (envp != NULL && strchr(argv[0], '/') != NULL) {
-                execve(argv[0], argv, envp);
+            } else if (envp != NULL) {
+                if (strchr(argv[0], '/') != NULL) {
+                    execve(argv[0], argv, envp);
+                } else {
+                    const char *path_val = NULL;
+                    for (char **ep = envp; *ep != NULL; ++ep) {
+                        if (strncmp(*ep, "PATH=", 5) == 0) {
+                            path_val = *ep + 5;
+                            break;
+                        }
+                    }
+                    if (path_val == NULL) path_val = getenv("PATH");
+                    if (path_val == NULL || path_val[0] == '\0') path_val = "/bin:/usr/bin";
+                    size_t cmd_len = strlen(argv[0]);
+                    int saved_err = ENOENT;
+                    const char *p = path_val;
+                    for (;;) {
+                        const char *colon = strchr(p, ':');
+                        size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+                        char cand[PATH_MAX];
+                        const char *dir = (dlen == 0) ? "." : p;
+                        size_t use_dlen = (dlen == 0) ? 1 : dlen;
+                        if (use_dlen + 1 + cmd_len + 1 <= sizeof(cand)) {
+                            memcpy(cand, dir, use_dlen);
+                            cand[use_dlen] = '/';
+                            memcpy(cand + use_dlen + 1, argv[0], cmd_len + 1);
+                            execve(cand, argv, envp);
+                            if (errno != ENOENT && errno != ENOTDIR) {
+                                saved_err = errno;
+                            }
+                        }
+                        if (!colon) break;
+                        p = colon + 1;
+                    }
+                    errno = saved_err;
+                }
             } else {
                 execvp(argv[0], argv);
             }
@@ -2461,6 +2501,47 @@ static void refresh_time_locale(void) {
     (void)setlocale(LC_TIME, "");
 }
 
+typedef struct {
+    int active;
+    int had_prev;
+    char *prev_tz;
+} OshTzGuard;
+
+static void osh_tz_push(OshTzGuard *g, const uint8_t *tz, uint64_t tz_len) {
+    g->active = 0;
+    g->had_prev = 0;
+    g->prev_tz = NULL;
+    if (tz_len == 0 || tz == NULL || tz_len >= 256) return;
+    char tz_c[256];
+    memcpy(tz_c, tz, (size_t)tz_len);
+    tz_c[tz_len] = '\0';
+    const char *old = getenv("TZ");
+    if (old != NULL) {
+        size_t olen = strlen(old);
+        g->prev_tz = (char *)malloc(olen + 1);
+        if (g->prev_tz != NULL) {
+            memcpy(g->prev_tz, old, olen + 1);
+            g->had_prev = 1;
+        }
+    }
+    (void)setenv("TZ", tz_c, 1);
+    tzset();
+    g->active = 1;
+}
+
+static void osh_tz_pop(OshTzGuard *g) {
+    if (!g->active) return;
+    if (g->had_prev && g->prev_tz != NULL) {
+        (void)setenv("TZ", g->prev_tz, 1);
+    } else {
+        (void)unsetenv("TZ");
+    }
+    free(g->prev_tz);
+    g->prev_tz = NULL;
+    tzset();
+    g->active = 0;
+}
+
 int32_t osh_sys_strftime(
     int64_t epoch_sec,
     const uint8_t *fmt,
@@ -2489,13 +2570,24 @@ int32_t osh_sys_strftime(
 
     int is_utc = is_utc_tz(tz, tz_len);
     refresh_time_locale();
+    OshTzGuard tz_guard;
+    tz_guard.active = 0;
+    tz_guard.had_prev = 0;
+    tz_guard.prev_tz = NULL;
+    if (tz_len > 0 && !is_utc) {
+        osh_tz_push(&tz_guard, tz, tz_len);
+    }
     time_t t = (time_t)epoch_sec;
     struct tm tm_buf;
     struct tm *tp = is_utc ? gmtime_r(&t, &tm_buf) : localtime_r(&t, &tm_buf);
-    if (!tp) return EINVAL;
+    if (!tp) {
+        osh_tz_pop(&tz_guard);
+        return EINVAL;
+    }
 
     char tmp[4096];
     size_t n = strftime(tmp, sizeof(tmp), fmt_c, tp);
+    osh_tz_pop(&tz_guard);
     if (n > out_cap) return ERANGE;
     if (n > 0 && !out_buf) return EINVAL;
     if (n > 0) memcpy(out_buf, tmp, n);
@@ -2524,37 +2616,50 @@ int32_t osh_sys_strftime_bytes(
 
     int is_utc = is_utc_tz(tz, tz_len);
     refresh_time_locale();
+    OshTzGuard tz_guard;
+    tz_guard.active = 0;
+    tz_guard.had_prev = 0;
+    tz_guard.prev_tz = NULL;
+    if (tz_len > 0 && !is_utc) {
+        osh_tz_push(&tz_guard, tz, tz_len);
+    }
     time_t t = (time_t)epoch_sec;
     struct tm tm_buf;
     struct tm *tp = is_utc ? gmtime_r(&t, &tm_buf) : localtime_r(&t, &tm_buf);
-    if (!tp) return EINVAL;
+    if (!tp) {
+        osh_tz_pop(&tz_guard);
+        return EINVAL;
+    }
 
     char seg_fmt[1024];
     char seg_out[4096];
     uint64_t written = 0;
     uint64_t pos = 0;
+    int32_t err = 0;
     for (;;) {
         uint64_t end = pos;
         while (end < fmt_len && fmt[end] != 0) end++;
         uint64_t seg_len = end - pos;
         if (seg_len > 0) {
-            if (seg_len >= sizeof(seg_fmt)) return EINVAL;
+            if (seg_len >= sizeof(seg_fmt)) { err = EINVAL; break; }
             memcpy(seg_fmt, fmt + pos, (size_t)seg_len);
             seg_fmt[seg_len] = '\0';
             size_t n = strftime(seg_out, sizeof(seg_out), seg_fmt, tp);
-            if (written + (uint64_t)n > out_cap) return ERANGE;
+            if (written + (uint64_t)n > out_cap) { err = ERANGE; break; }
             if (n > 0) {
-                if (!out_buf) return EINVAL;
+                if (!out_buf) { err = EINVAL; break; }
                 memcpy(out_buf + written, seg_out, n);
                 written += (uint64_t)n;
             }
         }
         if (end >= fmt_len) break;
-        if (written + 1 > out_cap) return ERANGE;
-        if (!out_buf) return EINVAL;
+        if (written + 1 > out_cap) { err = ERANGE; break; }
+        if (!out_buf) { err = EINVAL; break; }
         out_buf[written++] = 0;
         pos = end + 1;
     }
+    osh_tz_pop(&tz_guard);
+    if (err != 0) return err;
     *out_len = written;
     return 0;
 }
@@ -2591,7 +2696,18 @@ int32_t osh_sys_flock_timeout(int32_t fd, int32_t op_mask, int64_t timeout_ns, i
     int64_t step_ns = interval_ns > 0 ? interval_ns : 1000000000LL;
     struct timespec start;
     if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return errno ? errno : EIO;
-    int64_t deadline_ns = (int64_t)start.tv_sec * 1000000000LL + (int64_t)start.tv_nsec + timeout_ns;
+    int64_t add_sec = timeout_ns / 1000000000LL;
+    int64_t add_nsec = timeout_ns % 1000000000LL;
+    int64_t dl_nsec = (int64_t)start.tv_nsec + add_nsec;
+    int64_t carry = dl_nsec / 1000000000LL;
+    dl_nsec %= 1000000000LL;
+    int64_t dl_sec;
+    if ((int64_t)start.tv_sec > INT64_MAX - add_sec - carry) {
+        dl_sec = INT64_MAX;
+        dl_nsec = 999999999LL;
+    } else {
+        dl_sec = (int64_t)start.tv_sec + add_sec + carry;
+    }
 
     for (;;) {
         int rc = flock(fd, op | LOCK_NB);
@@ -2603,8 +2719,20 @@ int32_t osh_sys_flock_timeout(int32_t fd, int32_t op_mask, int64_t timeout_ns, i
 
         struct timespec now;
         if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return errno ? errno : EIO;
-        int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
-        int64_t rem_ns = deadline_ns - now_ns;
+        int64_t now_sec = (int64_t)now.tv_sec;
+        int64_t now_nsec = (int64_t)now.tv_nsec;
+        if (now_sec > dl_sec || (now_sec == dl_sec && now_nsec >= dl_nsec)) {
+            return ETIMEDOUT;
+        }
+        int64_t d_sec = dl_sec - now_sec;
+        int64_t d_nsec = dl_nsec - now_nsec;
+        if (d_nsec < 0) {
+            --d_sec;
+            d_nsec += 1000000000LL;
+        }
+        int64_t rem_ns = (d_sec > (INT64_MAX - d_nsec) / 1000000000LL)
+            ? INT64_MAX
+            : (d_sec * 1000000000LL + d_nsec);
         if (rem_ns <= 0) return ETIMEDOUT;
         int64_t sleep_ns = rem_ns < step_ns ? rem_ns : step_ns;
         struct timespec req;
@@ -3061,6 +3189,7 @@ int32_t osh_sys_posix_spawn_simple(
         return err;
     }
 
+    int tmp_stdout_fd = -1;
     if (close_extra_fd >= 0) {
         (void)posix_spawn_file_actions_addclose(&fa, close_extra_fd);
     }
@@ -3072,6 +3201,23 @@ int32_t osh_sys_posix_spawn_simple(
         if (dup_stdout_fd != 1) {
             (void)posix_spawn_file_actions_adddup2(&fa, dup_stdout_fd, 1);
             (void)posix_spawn_file_actions_addclose(&fa, dup_stdout_fd);
+        } else {
+            int fl = fcntl(1, F_GETFD);
+            if (fl >= 0 && (fl & FD_CLOEXEC) != 0) {
+#ifdef F_DUPFD_CLOEXEC
+                tmp_stdout_fd = fcntl(1, F_DUPFD_CLOEXEC, 3);
+#else
+                tmp_stdout_fd = fcntl(1, F_DUPFD, 3);
+                if (tmp_stdout_fd >= 0) {
+                    int tfl = fcntl(tmp_stdout_fd, F_GETFD);
+                    if (tfl >= 0) (void)fcntl(tmp_stdout_fd, F_SETFD, tfl | FD_CLOEXEC);
+                }
+#endif
+                if (tmp_stdout_fd >= 0) {
+                    (void)posix_spawn_file_actions_adddup2(&fa, tmp_stdout_fd, 1);
+                    (void)posix_spawn_file_actions_addclose(&fa, tmp_stdout_fd);
+                }
+            }
         }
     } else if (stdout_devnull != 0) {
         (void)posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
@@ -3096,6 +3242,9 @@ int32_t osh_sys_posix_spawn_simple(
 
     pid_t pid = -1;
     int rc = posix_spawn(&pid, cpath, &fa, &attr, argv, envp);
+    if (tmp_stdout_fd >= 0) {
+        close(tmp_stdout_fd);
+    }
     (void)posix_spawnattr_destroy(&attr);
     (void)posix_spawn_file_actions_destroy(&fa);
     free(envp);
@@ -3139,4 +3288,866 @@ int32_t osh_sys_mmap_obc1_verify(
     csum = osh_obc1_mix(csum, base + (size_t)top_off, top_len);
     csum = osh_obc1_mix(csum, base + (size_t)dir_off, dir_len);
     return (csum == expected_csum) ? 0 : EINVAL;
+}
+
+int32_t osh_sys_memfd_create(const uint8_t *name, uint64_t name_len, int32_t cloexec, int32_t *out_fd) {
+    if (out_fd == NULL) return EINVAL;
+    *out_fd = -1;
+    char cname[128];
+    size_t copy_len = (name != NULL && name_len > 0) ? (size_t)(name_len < 120 ? name_len : 120) : 0;
+    if (copy_len > 0) {
+        memcpy(cname, name, copy_len);
+        for (size_t i = 0; i < copy_len; ++i) {
+            if (cname[i] == '\0') cname[i] = '_';
+        }
+        cname[copy_len] = '\0';
+    } else {
+        memcpy(cname, "osh_cap", 8);
+    }
+    int fd = -1;
+#if defined(__linux__)
+    unsigned int mflags = cloexec ? MFD_CLOEXEC : 0u;
+    fd = memfd_create(cname, mflags);
+    if (fd >= 0) {
+        *out_fd = (int32_t)fd;
+        return 0;
+    }
+    if (errno != ENOSYS && errno != EINVAL) {
+        return errno;
+    }
+#endif
+    const char *tmp = getenv("TMPDIR");
+    if (tmp == NULL || tmp[0] == '\0') tmp = "/tmp";
+    char path_buf[PATH_MAX];
+    int n = snprintf(path_buf, sizeof(path_buf), "%s/osh-cap-XXXXXX", tmp);
+    if (n < 0 || (size_t)n >= sizeof(path_buf)) {
+        n = snprintf(path_buf, sizeof(path_buf), "/tmp/osh-cap-XXXXXX");
+        if (n < 0 || (size_t)n >= sizeof(path_buf)) return ENAMETOOLONG;
+    }
+    fd = mkstemp(path_buf);
+    if (fd < 0) return errno;
+    (void)unlink(path_buf);
+    if (cloexec) {
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+    *out_fd = (int32_t)fd;
+    return 0;
+}
+
+int32_t osh_sys_lseek(int32_t fd, int64_t offset, int32_t whence, int64_t *out_off) {
+    if (out_off == NULL) return EINVAL;
+    int w = SEEK_SET;
+    if (whence == 0) w = SEEK_SET;
+    else if (whence == 1) w = SEEK_CUR;
+    else if (whence == 2) w = SEEK_END;
+    else return EINVAL;
+    off_t r = lseek(fd, (off_t)offset, w);
+    if (r == (off_t)-1) return errno;
+    *out_off = (int64_t)r;
+    return 0;
+}
+
+/* --- Bash loadable builtins (`enable -f` / `enable -d`) & exported `strmatch` ABI --- */
+
+#define OSH_FNM_PATHNAME (1 << 0)
+#define OSH_FNM_NOESCAPE (1 << 1)
+#define OSH_FNM_PERIOD   (1 << 2)
+#define OSH_FNM_CASEFOLD (1 << 4)
+#define OSH_FNM_EXTMATCH (1 << 5)
+
+static unsigned char sm_fold(unsigned char c, int flags) {
+    if ((flags & OSH_FNM_CASEFOLD) != 0) {
+        return (unsigned char)tolower(c);
+    }
+    return c;
+}
+
+static int sm_posix_class(const char *name, size_t nlen, unsigned char c) {
+    if (nlen == 5 && memcmp(name, "alnum", 5) == 0) return isalnum(c) != 0;
+    if (nlen == 5 && memcmp(name, "alpha", 5) == 0) return isalpha(c) != 0;
+    if (nlen == 5 && memcmp(name, "ascii", 5) == 0) return c < 128u;
+    if (nlen == 5 && memcmp(name, "blank", 5) == 0) return c == ' ' || c == '\t';
+    if (nlen == 5 && memcmp(name, "cntrl", 5) == 0) return iscntrl(c) != 0;
+    if (nlen == 5 && memcmp(name, "digit", 5) == 0) return isdigit(c) != 0;
+    if (nlen == 5 && memcmp(name, "graph", 5) == 0) return isgraph(c) != 0;
+    if (nlen == 5 && memcmp(name, "lower", 5) == 0) return islower(c) != 0;
+    if (nlen == 5 && memcmp(name, "print", 5) == 0) return isprint(c) != 0;
+    if (nlen == 5 && memcmp(name, "punct", 5) == 0) return ispunct(c) != 0;
+    if (nlen == 5 && memcmp(name, "space", 5) == 0) return isspace(c) != 0;
+    if (nlen == 5 && memcmp(name, "upper", 5) == 0) return isupper(c) != 0;
+    if (nlen == 6 && memcmp(name, "xdigit", 6) == 0) return isxdigit(c) != 0;
+    return -1;
+}
+
+static int sm_collsym(const char *sym, size_t slen, unsigned char *out) {
+    if (slen == 1) { *out = (unsigned char)sym[0]; return 1; }
+    if (slen == 0) return 0;
+    if (slen == 3 && memcmp(sym, "NUL", 3) == 0) { *out = 0; return 1; }
+    if (slen == 5 && memcmp(sym, "space", 5) == 0) { *out = ' '; return 1; }
+    if (slen == 3 && memcmp(sym, "tab", 3) == 0) { *out = '\t'; return 1; }
+    if (slen == 7 && memcmp(sym, "newline", 7) == 0) { *out = '\n'; return 1; }
+    if (slen == 6 && memcmp(sym, "hyphen", 6) == 0) { *out = '-'; return 1; }
+    if (slen == 6 && memcmp(sym, "period", 6) == 0) { *out = '.'; return 1; }
+    if (slen == 5 && memcmp(sym, "slash", 5) == 0) { *out = '/'; return 1; }
+    if (slen == 12 && memcmp(sym, "grave-accent", 12) == 0) { *out = '`'; return 1; }
+    if (slen == 10 && memcmp(sym, "underscore", 10) == 0) { *out = '_'; return 1; }
+    return 0;
+}
+
+static const char *sm_parse_delim(const char *p, const char *p_end, char delim, int flags, int *saw_slash) {
+    if (p_end - p < 2 || p[0] != '[' || p[1] != delim) return NULL;
+    const char *j = p + 2;
+    if (delim == '=' && j < p_end && *j == ']') return NULL;
+    while (p_end - j >= 2) {
+        if ((flags & OSH_FNM_PATHNAME) != 0 && *j == '/') *saw_slash = 1;
+        if (j[0] == delim && j[1] == ']') return j + 2;
+        j++;
+    }
+    return NULL;
+}
+
+/* Scans bracket `[...]` starting at `p[0] == '['`.
+ * If valid, returns pointer after closing `]` and sets `*matched` (when `test_c >= 0`).
+ * If invalid/unclosed or contains `/` under FNM_PATHNAME, returns NULL. */
+static const char *sm_bracket(const char *p, const char *p_end, int test_c, int flags, int *matched) {
+    const char *i = p + 1;
+    if (i >= p_end) return NULL;
+    int negated = 0;
+    if (*i == '!' || *i == '^') {
+        negated = 1;
+        i++;
+    }
+    int noesc = (flags & OSH_FNM_NOESCAPE) != 0;
+    int pathname = (flags & OSH_FNM_PATHNAME) != 0;
+    int first = 1;
+    int hit = 0;
+    unsigned char uc = (test_c >= 0) ? sm_fold((unsigned char)test_c, flags) : 0;
+
+    while (i < p_end) {
+        char b = *i;
+        if (!first && b == ']') {
+            if (matched != NULL) *matched = negated ? !hit : hit;
+            return i + 1;
+        }
+        first = 0;
+        if (pathname && b == '/') return NULL;
+
+        if (!noesc && b == '\\') {
+            if (i + 1 >= p_end) return NULL;
+            unsigned char eb = (unsigned char)i[1];
+            if (pathname && eb == '/') return NULL;
+            if (i + 2 < p_end && i[2] == '-' && i + 3 < p_end && i[3] != ']') {
+                const char *ri = i + 3;
+                unsigned char hi = 0;
+                int hi_ok = 1;
+                if (*ri == '[' && p_end - ri >= 2 && ri[1] == '.') {
+                    int ss = 0;
+                    const char *ni = sm_parse_delim(ri, p_end, '.', flags, &ss);
+                    if (ni != NULL) {
+                        if (ss) return NULL;
+                        hi_ok = sm_collsym(ri + 2, (size_t)(ni - ri - 4), &hi);
+                        ri = ni;
+                    } else {
+                        hi = (unsigned char)*ri++;
+                    }
+                } else if (!noesc && *ri == '\\' && ri + 1 < p_end) {
+                    hi = (unsigned char)ri[1];
+                    if (pathname && hi == '/') return NULL;
+                    ri += 2;
+                } else {
+                    hi = (unsigned char)*ri++;
+                    if (pathname && hi == '/') return NULL;
+                }
+                if (test_c >= 0 && hi_ok) {
+                    unsigned char flo = sm_fold(eb, flags);
+                    unsigned char fhi = sm_fold(hi, flags);
+                    if (uc >= flo && uc <= fhi) hit = 1;
+                }
+                i = ri;
+                continue;
+            }
+            if (test_c >= 0 && sm_fold(eb, flags) == uc) hit = 1;
+            i += 2;
+            continue;
+        }
+
+        if (b == '[' && p_end - i >= 2) {
+            char delim = i[1];
+            if (delim == ':' || delim == '.' || delim == '=') {
+                int saw_slash = 0;
+                const char *ni = sm_parse_delim(i, p_end, delim, flags, &saw_slash);
+                if (ni != NULL) {
+                    if (saw_slash) return NULL;
+                    size_t nlen = (size_t)(ni - i - 4);
+                    if (delim == ':') {
+                        if (test_c >= 0) {
+                            int r = sm_posix_class(i + 2, nlen, (unsigned char)test_c);
+                            if (r == 1) hit = 1;
+                            else if (r == 0 && (flags & OSH_FNM_CASEFOLD) != 0 && nlen == 5 &&
+                                     (memcmp(i + 2, "lower", 5) == 0 || memcmp(i + 2, "upper", 5) == 0)) {
+                                if (isalpha((unsigned char)test_c)) hit = 1;
+                            }
+                        }
+                        i = ni;
+                        continue;
+                    } else if (delim == '.') {
+                        unsigned char lo = 0;
+                        int lo_ok = sm_collsym(i + 2, nlen, &lo);
+                        if (ni < p_end && *ni == '-' && ni + 1 < p_end && ni[1] != ']') {
+                            const char *ri = ni + 1;
+                            unsigned char hi = 0;
+                            int hi_ok = 1;
+                            if (*ri == '[' && p_end - ri >= 2 && ri[1] == '.') {
+                                int ss = 0;
+                                const char *n2 = sm_parse_delim(ri, p_end, '.', flags, &ss);
+                                if (n2 != NULL) {
+                                    if (ss) return NULL;
+                                    hi_ok = sm_collsym(ri + 2, (size_t)(n2 - ri - 4), &hi);
+                                    ri = n2;
+                                } else {
+                                    hi = (unsigned char)*ri++;
+                                }
+                            } else if (!noesc && *ri == '\\' && ri + 1 < p_end) {
+                                hi = (unsigned char)ri[1];
+                                if (pathname && hi == '/') return NULL;
+                                ri += 2;
+                            } else {
+                                hi = (unsigned char)*ri++;
+                                if (pathname && hi == '/') return NULL;
+                            }
+                            if (test_c >= 0 && lo_ok && hi_ok) {
+                                if (uc >= sm_fold(lo, flags) && uc <= sm_fold(hi, flags)) hit = 1;
+                            }
+                            i = ri;
+                            continue;
+                        }
+                        if (test_c >= 0 && lo_ok && sm_fold(lo, flags) == uc) hit = 1;
+                        i = ni;
+                        continue;
+                    } else { /* '=' */
+                        unsigned char eq = 0;
+                        if (sm_collsym(i + 2, nlen, &eq) && test_c >= 0 && sm_fold(eq, flags) == uc) hit = 1;
+                        i = ni;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if (i + 1 < p_end && i[1] == '-' && i + 2 < p_end && i[2] != ']') {
+            const char *ri = i + 2;
+            unsigned char hi = 0;
+            int hi_ok = 1;
+            if (*ri == '[' && p_end - ri >= 2 && ri[1] == '.') {
+                int ss = 0;
+                const char *ni = sm_parse_delim(ri, p_end, '.', flags, &ss);
+                if (ni != NULL) {
+                    if (ss) return NULL;
+                    hi_ok = sm_collsym(ri + 2, (size_t)(ni - ri - 4), &hi);
+                    ri = ni;
+                } else {
+                    hi = (unsigned char)*ri++;
+                }
+            } else if (!noesc && *ri == '\\' && ri + 1 < p_end) {
+                hi = (unsigned char)ri[1];
+                if (pathname && hi == '/') return NULL;
+                ri += 2;
+            } else {
+                hi = (unsigned char)*ri++;
+                if (pathname && hi == '/') return NULL;
+            }
+            if (test_c >= 0 && hi_ok) {
+                unsigned char flo = sm_fold((unsigned char)b, flags);
+                unsigned char fhi = sm_fold(hi, flags);
+                if (uc >= flo && uc <= fhi) hit = 1;
+            }
+            i = ri;
+            continue;
+        }
+
+        if (test_c >= 0 && sm_fold((unsigned char)b, flags) == uc) hit = 1;
+        i++;
+    }
+    return NULL;
+}
+
+static int sm_is_extglob_op(char c) {
+    return c == '?' || c == '*' || c == '+' || c == '@' || c == '!';
+}
+
+/* Finds matching `)` for an extglob group whose `(` is at `open_paren`. */
+static const char *sm_find_extglob_end(const char *open_paren, const char *p_end, int flags) {
+    int noesc = (flags & OSH_FNM_NOESCAPE) != 0;
+    const char *i = open_paren + 1;
+    int depth = 1;
+    while (i < p_end) {
+        char c = *i;
+        if (!noesc && c == '\\') {
+            i += (i + 1 < p_end) ? 2 : 1;
+            continue;
+        }
+        if (c == '[') {
+            const char *bend = sm_bracket(i, p_end, -1, flags, NULL);
+            if (bend != NULL) {
+                i = bend;
+                continue;
+            }
+        }
+        if (c == '(') {
+            depth++;
+        } else if (c == ')') {
+            depth--;
+            if (depth == 0) return i;
+        }
+        i++;
+    }
+    return NULL;
+}
+
+static int sm_match_rec(
+    const char *p, const char *p_end,
+    const char *s, const char *s_end,
+    const char *s_orig,
+    int flags, int depth
+);
+
+static int sm_match_extglob(
+    char op,
+    const char *group_start, const char *group_end,
+    const char *rest_p, const char *p_end,
+    const char *s, const char *s_end,
+    const char *s_orig,
+    int flags, int depth
+) {
+    if (depth > 64) return 1;
+    int noesc = (flags & OSH_FNM_NOESCAPE) != 0;
+    int pathname = (flags & OSH_FNM_PATHNAME) != 0;
+
+    /* Determine max prefix length (cannot cross '/' under FNM_PATHNAME unless op matches? In extglob, '!' cannot match '/' unless explicit). */
+    size_t max_len = (size_t)(s_end - s);
+    if (op == '!' && pathname) {
+        const char *sl = (const char *)memchr(s, '/', max_len);
+        if (sl != NULL) max_len = (size_t)(sl - s);
+    }
+
+    if (op == '?') {
+        if (sm_match_rec(rest_p, p_end, s, s_end, s_orig, flags, depth + 1) == 0) return 0;
+        op = '@';
+    }
+
+    if (op == '*' || op == '+') {
+        if (op == '*') {
+            if (sm_match_rec(rest_p, p_end, s, s_end, s_orig, flags, depth + 1) == 0) return 0;
+        }
+        for (size_t k = 0; k <= (size_t)(s_end - s); ++k) {
+            if (op == '*' && k == 0) continue;
+            const char *seg_end = s + k;
+            int any_branch = 0;
+            const char *b = group_start;
+            while (b <= group_end) {
+                const char *cur = b;
+                int paren_d = 0;
+                while (cur < group_end) {
+                    if (!noesc && *cur == '\\') { cur += (cur + 1 < group_end) ? 2 : 1; continue; }
+                    if (*cur == '[') {
+                        const char *be = sm_bracket(cur, group_end, -1, flags, NULL);
+                        if (be != NULL) { cur = be; continue; }
+                    }
+                    if (*cur == '(') paren_d++;
+                    else if (*cur == ')' && paren_d > 0) paren_d--;
+                    else if (*cur == '|' && paren_d == 0) break;
+                    cur++;
+                }
+                if (sm_match_rec(b, cur, s, seg_end, s_orig, flags, depth + 1) == 0) {
+                    any_branch = 1;
+                    break;
+                }
+                if (cur >= group_end) break;
+                b = cur + 1;
+            }
+            if (any_branch) {
+                if (sm_match_rec(rest_p, p_end, seg_end, s_end, s_orig, flags, depth + 1) == 0) return 0;
+                if (k > 0) {
+                    if (sm_match_extglob('*', group_start, group_end, rest_p, p_end, seg_end, s_end, s_orig, flags, depth + 1) == 0) return 0;
+                }
+            }
+        }
+        return 1;
+    }
+
+    if (op == '@') {
+        for (size_t k = 0; k <= (size_t)(s_end - s); ++k) {
+            const char *seg_end = s + k;
+            const char *b = group_start;
+            while (b <= group_end) {
+                const char *cur = b;
+                int paren_d = 0;
+                while (cur < group_end) {
+                    if (!noesc && *cur == '\\') { cur += (cur + 1 < group_end) ? 2 : 1; continue; }
+                    if (*cur == '[') {
+                        const char *be = sm_bracket(cur, group_end, -1, flags, NULL);
+                        if (be != NULL) { cur = be; continue; }
+                    }
+                    if (*cur == '(') paren_d++;
+                    else if (*cur == ')' && paren_d > 0) paren_d--;
+                    else if (*cur == '|' && paren_d == 0) break;
+                    cur++;
+                }
+                if (sm_match_rec(b, cur, s, seg_end, s_orig, flags, depth + 1) == 0) {
+                    if (sm_match_rec(rest_p, p_end, seg_end, s_end, s_orig, flags, depth + 1) == 0) return 0;
+                    break;
+                }
+                if (cur >= group_end) break;
+                b = cur + 1;
+            }
+        }
+        return 1;
+    }
+
+    /* op == '!' */
+    for (size_t k = 0; k <= max_len; ++k) {
+        const char *seg_end = s + k;
+        int any_branch = 0;
+        const char *b = group_start;
+        while (b <= group_end) {
+            const char *cur = b;
+            int paren_d = 0;
+            while (cur < group_end) {
+                if (!noesc && *cur == '\\') { cur += (cur + 1 < group_end) ? 2 : 1; continue; }
+                if (*cur == '[') {
+                    const char *be = sm_bracket(cur, group_end, -1, flags, NULL);
+                    if (be != NULL) { cur = be; continue; }
+                }
+                if (*cur == '(') paren_d++;
+                else if (*cur == ')' && paren_d > 0) paren_d--;
+                else if (*cur == '|' && paren_d == 0) break;
+                cur++;
+            }
+            if (sm_match_rec(b, cur, s, seg_end, s_orig, flags, depth + 1) == 0) {
+                any_branch = 1;
+                break;
+            }
+            if (cur >= group_end) break;
+            b = cur + 1;
+        }
+        if (!any_branch) {
+            if (sm_match_rec(rest_p, p_end, seg_end, s_end, s_orig, flags, depth + 1) == 0) return 0;
+        }
+    }
+    return 1;
+}
+
+static int sm_is_leading_period(const char *s, const char *s_orig, int flags) {
+    if ((flags & OSH_FNM_PERIOD) == 0 || *s != '.') return 0;
+    if (s == s_orig) return 1;
+    if ((flags & OSH_FNM_PATHNAME) != 0 && s > s_orig && s[-1] == '/') return 1;
+    return 0;
+}
+
+static int sm_match_rec(
+    const char *p, const char *p_end,
+    const char *s, const char *s_end,
+    const char *s_orig,
+    int flags, int depth
+) {
+    if (depth > 64) return 1;
+    int noesc = (flags & OSH_FNM_NOESCAPE) != 0;
+    int pathname = (flags & OSH_FNM_PATHNAME) != 0;
+    int extmatch = (flags & OSH_FNM_EXTMATCH) != 0;
+
+    while (p < p_end) {
+        char pc = *p;
+        if (extmatch && sm_is_extglob_op(pc) && p + 1 < p_end && p[1] == '(') {
+            const char *gend = sm_find_extglob_end(p + 1, p_end, flags);
+            if (gend != NULL) {
+                return sm_match_extglob(pc, p + 2, gend, gend + 1, p_end, s, s_end, s_orig, flags, depth + 1);
+            }
+        }
+        if (pc == '*') {
+            while (p < p_end && *p == '*') p++;
+            if (s < s_end && sm_is_leading_period(s, s_orig, flags)) {
+                return sm_match_rec(p, p_end, s, s_end, s_orig, flags, depth + 1);
+            }
+            if (p == p_end) {
+                if (pathname && memchr(s, '/', (size_t)(s_end - s)) != NULL) return 1;
+                return 0;
+            }
+            for (const char *t = s; t <= s_end; ++t) {
+                if (sm_match_rec(p, p_end, t, s_end, s_orig, flags, depth + 1) == 0) return 0;
+                if (t < s_end && pathname && *t == '/') break;
+            }
+            return 1;
+        }
+        if (s >= s_end) return 1;
+        if (pc == '?') {
+            if (pathname && *s == '/') return 1;
+            if (sm_is_leading_period(s, s_orig, flags)) return 1;
+            p++;
+            s++;
+            continue;
+        }
+        if (pc == '[') {
+            int matched = 0;
+            const char *bend = sm_bracket(p, p_end, (unsigned char)*s, flags, &matched);
+            if (bend != NULL) {
+                if (pathname && *s == '/') return 1;
+                if (sm_is_leading_period(s, s_orig, flags)) return 1;
+                if (!matched) return 1;
+                p = bend;
+                s++;
+                continue;
+            }
+        }
+        if (!noesc && pc == '\\') {
+            if (p + 1 < p_end) {
+                p++;
+                pc = *p;
+            }
+        }
+        if (sm_fold((unsigned char)pc, flags) != sm_fold((unsigned char)*s, flags)) {
+            return 1;
+        }
+        p++;
+        s++;
+    }
+    return (s == s_end) ? 0 : 1;
+}
+
+int strmatch(const char *pattern, const char *string, int flags) {
+    if (pattern == NULL || string == NULL) return 1;
+    size_t plen = strlen(pattern);
+    size_t slen = strlen(string);
+    return sm_match_rec(pattern, pattern + plen, string, string + slen, string, flags, 0);
+}
+
+typedef struct {
+    char *word;
+    int flags;
+} OshBashWordDesc;
+
+typedef struct OshBashWordList {
+    struct OshBashWordList *next;
+    OshBashWordDesc *word;
+} OshBashWordList;
+
+typedef int (*OshBashBuiltinFn)(OshBashWordList *);
+typedef int (*OshBashLoadFn)(const char *);
+typedef void (*OshBashUnloadFn)(const char *);
+
+typedef struct {
+    const char *name;
+    OshBashBuiltinFn function;
+    int flags;
+    const char **long_doc;
+    const char *short_doc;
+    char *handle;
+} OshBashBuiltinStruct;
+
+typedef struct {
+    void *dl_handle;
+    OshBashBuiltinFn func;
+    OshBashUnloadFn unload_fn;
+} OshLoadedBuiltin;
+
+static void write_dl_err(uint8_t *out_err, uint64_t cap, uint64_t *out_len, const char *msg) {
+    if (out_len == NULL) return;
+    size_t len = (msg != NULL) ? strlen(msg) : 0;
+    if (out_err != NULL && cap > 0 && len > 0) {
+        size_t copy = len < (size_t)cap ? len : (size_t)cap;
+        memcpy(out_err, msg, copy);
+        *out_len = (uint64_t)copy;
+    } else {
+        *out_len = 0;
+    }
+}
+
+static int ensure_strmatch_exported_global(void) {
+    static _Atomic int bridge_state = 0; /* 0 = init, 1 = ready, -1 = unavailable */
+    int st = atomic_load_explicit(&bridge_state, memory_order_acquire);
+    if (st == 1) return 1;
+    if (st == -1) return 0;
+    if (dlsym(RTLD_DEFAULT, "strmatch") != NULL) {
+        atomic_store_explicit(&bridge_state, 1, memory_order_release);
+        return 1;
+    }
+    const char *tmp = getenv("TMPDIR");
+    if (tmp == NULL || tmp[0] == '\0') tmp = "/tmp";
+    char c_path[PATH_MAX];
+    char so_path[PATH_MAX];
+    pid_t me = getpid();
+    if (snprintf(c_path, sizeof(c_path), "%s/osh-sm-bridge-%ld.c", tmp, (long)me) >= (int)sizeof(c_path) ||
+        snprintf(so_path, sizeof(so_path), "%s/osh-sm-bridge-%ld.so", tmp, (long)me) >= (int)sizeof(so_path)) {
+        atomic_store_explicit(&bridge_state, -1, memory_order_release);
+        return 0;
+    }
+    FILE *fp = fopen(c_path, "w");
+    if (fp == NULL) {
+        atomic_store_explicit(&bridge_state, -1, memory_order_release);
+        return 0;
+    }
+    fputs("static int (*g_sm)(const char*, const char*, int) = 0;\n"
+          "void osh_bridge_set_strmatch(int (*fn)(const char*, const char*, int)) { g_sm = fn; }\n"
+          "int strmatch(const char *p, const char *s, int f) { return g_sm ? g_sm(p, s, f) : 1; }\n", fp);
+    fclose(fp);
+
+    const char *cc = getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    pid_t pid = fork();
+    int compiled = 0;
+    if (pid == 0) {
+        char *cc_argv[6];
+        cc_argv[0] = (char *)cc;
+        cc_argv[1] = (char *)"-shared";
+        cc_argv[2] = (char *)"-fPIC";
+        cc_argv[3] = (char *)"-o";
+        cc_argv[4] = so_path;
+        cc_argv[5] = c_path;
+        char *cc_args[7] = { cc_argv[0], cc_argv[1], cc_argv[2], cc_argv[3], cc_argv[4], cc_argv[5], NULL };
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        execvp(cc, cc_args);
+        _exit(127);
+    } else if (pid > 0) {
+        int wst = 0;
+        while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
+        if (WIFEXITED(wst) && WEXITSTATUS(wst) == 0) compiled = 1;
+    }
+    (void)unlink(c_path);
+    if (!compiled) {
+        (void)unlink(so_path);
+        atomic_store_explicit(&bridge_state, -1, memory_order_release);
+        return 0;
+    }
+    void *bh = dlopen(so_path, RTLD_NOW | RTLD_GLOBAL);
+    (void)unlink(so_path);
+    if (bh == NULL) {
+        atomic_store_explicit(&bridge_state, -1, memory_order_release);
+        return 0;
+    }
+    void *reg = dlsym(bh, "osh_bridge_set_strmatch");
+    if (reg == NULL) {
+        atomic_store_explicit(&bridge_state, -1, memory_order_release);
+        return 0;
+    }
+    typedef void (*SetSmFn)(int (*)(const char *, const char *, int));
+    SetSmFn set_fn = NULL;
+    memcpy(&set_fn, &reg, sizeof(set_fn));
+    set_fn(strmatch);
+    atomic_store_explicit(&bridge_state, 1, memory_order_release);
+    return 1;
+}
+
+int32_t osh_sys_dl_load_builtin(
+    const uint8_t *path, uint64_t path_len,
+    const uint8_t *name, uint64_t name_len,
+    uint64_t *out_handle,
+    uint8_t *out_err, uint64_t out_err_cap, uint64_t *out_err_len
+) {
+    if (out_handle == NULL || out_err_len == NULL) return EINVAL;
+    *out_handle = 0;
+    *out_err_len = 0;
+    if (path_len == 0 || name_len == 0) {
+        write_dl_err(out_err, out_err_cap, out_err_len, "invalid shared object or builtin name");
+        return EINVAL;
+    }
+    char *cpath = dup_cstr(path, path_len);
+    char *cname = dup_cstr(name, name_len);
+    if (cpath == NULL || cname == NULL) {
+        free(cpath);
+        free(cname);
+        write_dl_err(out_err, out_err_cap, out_err_len, "invalid shared object or builtin name");
+        return EINVAL;
+    }
+
+    size_t nlen = strlen(cname);
+    char *struct_sym = (char *)malloc(nlen + 8);
+    if (struct_sym == NULL) {
+        free(cpath);
+        free(cname);
+        return ENOMEM;
+    }
+    memcpy(struct_sym, cname, nlen);
+    memcpy(struct_sym + nlen, "_struct", 8);
+
+    (void)dlerror();
+    void *dl_h = dlopen(cpath, RTLD_NOW | RTLD_LOCAL);
+    if (dl_h == NULL) {
+        const char *dle = dlerror();
+        if (dle != NULL && strstr(dle, "strmatch") != NULL && ensure_strmatch_exported_global()) {
+            (void)dlerror();
+            dl_h = dlopen(cpath, RTLD_NOW | RTLD_LOCAL);
+            dle = (dl_h == NULL) ? dlerror() : NULL;
+        }
+        if (dl_h == NULL) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "cannot open shared object %s: %s",
+                     cpath, dle ? dle : "unknown dynamic linker error");
+            write_dl_err(out_err, out_err_cap, out_err_len, msg);
+            free(struct_sym);
+            free(cpath);
+            free(cname);
+            return ENOENT;
+        }
+    }
+
+    (void)dlerror();
+    void *sym = dlsym(dl_h, struct_sym);
+    free(struct_sym);
+    if (sym == NULL) {
+        const char *dle = dlerror();
+        char msg[512];
+        snprintf(msg, sizeof(msg), "cannot find %s in %s: %s",
+                 cname, cpath, dle ? dle : "missing symbol");
+        write_dl_err(out_err, out_err_cap, out_err_len, msg);
+        dlclose(dl_h);
+        free(cpath);
+        free(cname);
+        return ENOENT;
+    }
+
+    const OshBashBuiltinStruct *bs = (const OshBashBuiltinStruct *)sym;
+    if (bs->function == NULL) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "%s: missing builtin function", cname);
+        write_dl_err(out_err, out_err_cap, out_err_len, msg);
+        dlclose(dl_h);
+        free(cpath);
+        free(cname);
+        return EINVAL;
+    }
+
+    char *load_sym = (char *)malloc(nlen + 14);
+    OshBashLoadFn load_fn = NULL;
+    if (load_sym != NULL) {
+        memcpy(load_sym, cname, nlen);
+        memcpy(load_sym + nlen, "_builtin_load", 14);
+        void *lp = dlsym(dl_h, load_sym);
+        if (lp != NULL) memcpy(&load_fn, &lp, sizeof(load_fn));
+        free(load_sym);
+    }
+
+    char *unload_sym = (char *)malloc(nlen + 16);
+    OshBashUnloadFn unload_fn = NULL;
+    if (unload_sym != NULL) {
+        memcpy(unload_sym, cname, nlen);
+        memcpy(unload_sym + nlen, "_builtin_unload", 16);
+        void *up = dlsym(dl_h, unload_sym);
+        if (up != NULL) memcpy(&unload_fn, &up, sizeof(unload_fn));
+        free(unload_sym);
+    }
+
+    if (load_fn != NULL && load_fn(cname) == 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "%s: load failed", cname);
+        write_dl_err(out_err, out_err_cap, out_err_len, msg);
+        dlclose(dl_h);
+        free(cpath);
+        free(cname);
+        return EIO;
+    }
+
+    OshLoadedBuiltin *entry = (OshLoadedBuiltin *)malloc(sizeof(OshLoadedBuiltin));
+    if (entry == NULL) {
+        if (unload_fn != NULL) unload_fn(cname);
+        dlclose(dl_h);
+        free(cpath);
+        free(cname);
+        return ENOMEM;
+    }
+    entry->dl_handle = dl_h;
+    entry->func = bs->function;
+    entry->unload_fn = unload_fn;
+
+    free(cpath);
+    free(cname);
+    *out_handle = (uint64_t)(uintptr_t)entry;
+    return 0;
+}
+
+int32_t osh_sys_dl_unload_builtin(uint64_t handle, const uint8_t *name, uint64_t name_len) {
+    if (handle == 0) return EINVAL;
+    OshLoadedBuiltin *entry = (OshLoadedBuiltin *)(uintptr_t)handle;
+    if (entry->unload_fn != NULL && name != NULL && name_len > 0) {
+        char *cname = dup_cstr(name, name_len);
+        if (cname != NULL) {
+            entry->unload_fn(cname);
+            free(cname);
+        }
+    }
+    if (entry->dl_handle != NULL) {
+        (void)dlclose(entry->dl_handle);
+    }
+    free(entry);
+    return 0;
+}
+
+int32_t osh_sys_dl_call_builtin(
+    uint64_t handle,
+    const uint8_t *argv_nul, uint64_t argv_len,
+    int32_t *out_rc
+) {
+    if (handle == 0 || out_rc == NULL) return EINVAL;
+    *out_rc = 1;
+    OshLoadedBuiltin *entry = (OshLoadedBuiltin *)(uintptr_t)handle;
+    if (entry->func == NULL) return EINVAL;
+
+    char **argv = NULL;
+    int err = parse_nul_list(argv_nul, argv_len, &argv);
+    if (err != 0) return err;
+
+    size_t argc = 0;
+    while (argv[argc] != NULL) argc++;
+
+    OshBashWordList *head = NULL;
+    OshBashWordList *nodes = NULL;
+    OshBashWordDesc *descs = NULL;
+    char **word_bufs = NULL;
+
+    if (argc > 0) {
+        nodes = (OshBashWordList *)calloc(argc, sizeof(OshBashWordList));
+        descs = (OshBashWordDesc *)calloc(argc, sizeof(OshBashWordDesc));
+        word_bufs = (char **)calloc(argc, sizeof(char *));
+        if (nodes == NULL || descs == NULL || word_bufs == NULL) {
+            free(nodes);
+            free(descs);
+            free(word_bufs);
+            free(argv);
+            return ENOMEM;
+        }
+        for (size_t i = 0; i < argc; ++i) {
+            size_t len = strlen(argv[i]);
+            word_bufs[i] = (char *)malloc(len + 1);
+            if (word_bufs[i] == NULL) {
+                for (size_t k = 0; k < i; ++k) free(word_bufs[k]);
+                free(nodes);
+                free(descs);
+                free(word_bufs);
+                free(argv);
+                return ENOMEM;
+            }
+            memcpy(word_bufs[i], argv[i], len + 1);
+            descs[i].word = word_bufs[i];
+            descs[i].flags = 0;
+            nodes[i].word = &descs[i];
+            nodes[i].next = (i + 1 < argc) ? &nodes[i + 1] : NULL;
+        }
+        head = &nodes[0];
+    }
+
+    int rc = entry->func(head);
+    *out_rc = (int32_t)rc;
+
+    if (word_bufs != NULL) {
+        for (size_t i = 0; i < argc; ++i) free(word_bufs[i]);
+        free(word_bufs);
+    }
+    free(descs);
+    free(nodes);
+    free(argv);
+    return 0;
 }

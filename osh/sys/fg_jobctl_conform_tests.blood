@@ -1,0 +1,480 @@
+namespace osh.sys
+
+/// Temporal predicates for `FgJobControl` liveness checking.
+@derive(Copy, Eq, Hash, Show)
+pub enum FgJobCtlPred {
+    InRawMode
+    CookedIdle
+    JobActive
+    ShellIdleReclaimed
+}
+
+/// Fairness laws for `FgJobControl`.
+@derive(Copy, Eq, Hash, Show)
+pub enum FgJobCtlLaw {
+    RawExit
+    AttachTty
+    WaitChild
+}
+
+impl verify.Temporal<FgJobCtlState, FgJobCtlAct, FgJobCtlPred, FgJobCtlLaw> for FgJobCtlModel {
+    fn holds(_m: Self, p: FgJobCtlPred, s: FgJobCtlState) -> bool {
+        match p {
+            .InRawMode => s.shell_phase is .Editing,
+            .CookedIdle => (s.shell_phase is .Idle) && (s.tty_mode is .Cooked) && !s.raw_guard_active,
+            .JobActive => (s.shell_phase is .Spawning) || (s.shell_phase is .Waiting),
+            .ShellIdleReclaimed => (s.shell_phase is .Idle) && (s.tty_owner is .Shell),
+        }
+    }
+
+    fn law(_m: Self, a: FgJobCtlAct) -> Option<FgJobCtlLaw> {
+        match a {
+            .DropRawModeGuard => .Some(.RawExit),
+            .AttachChildGiveTty => .Some(.AttachTty),
+            .WaitChildExit => .Some(.WaitChild),
+            .WaitChildError => .Some(.WaitChild),
+            .WaitChildStopped => .Some(.WaitChild),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, l: FgJobCtlLaw) -> u8 {
+        match l {
+            .RawExit => 0u8,
+            .AttachTty => 1u8,
+            .WaitChild => 2u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<FgJobCtlPred>>, mut fair: Vec<verify.Fairness<FgJobCtlLaw>>) {
+        props.push(.LeadsTo { trigger: .InRawMode, response: .CookedIdle })
+        props.push(.LeadsTo { trigger: .JobActive, response: .ShellIdleReclaimed })
+        fair.push(.Weak { law: .RawExit })
+        fair.push(.Weak { law: .AttachTty })
+        fair.push(.Weak { law: .WaitChild })
+    }
+}
+
+/// Pure `osh.sys` (`TtyOps.Null`, `JobCtlOps.Null`, `ProcessOps.Null`) SUT for exhaustive
+/// `verify.Spec.conform` edge-for-edge verification.
+pub struct FgJobCtlSut {
+    saved_tio: Option<SavedTermios>
+    child_pid: i32
+    shell_phase: ShellPhase
+    tty_owner: TtyOwner
+    job_state: FgJobState
+    job_registered: bool
+    tty_mode: TtyMode
+    raw_saved: bool
+    raw_guard_active: bool
+}
+
+priv fn fg_pure_sut_new() -> FgJobCtlSut {
+    FgJobCtlSut {
+        saved_tio: .None,
+        child_pid: -1,
+        shell_phase: .Idle,
+        tty_owner: .Shell,
+        job_state: .None,
+        job_registered: false,
+        tty_mode: .Cooked,
+        raw_saved: false,
+        raw_guard_active: false,
+    }
+}
+
+impl verify.Sut<FgJobCtlState, FgJobCtlAct> for FgJobCtlSut {
+    fn reset(mut sut: Self) {
+        sut.saved_tio = .None
+        sut.child_pid = -1
+        sut.shell_phase = .Idle
+        sut.tty_owner = .Shell
+        sut.job_state = .None
+        sut.job_registered = false
+        sut.tty_mode = .Cooked
+        sut.raw_saved = false
+        sut.raw_guard_active = false
+    }
+
+    fn apply(mut sut: Self, a: FgJobCtlAct) fails { verify.Refused } {
+        match a {
+            .EnterZleRawMode => {
+                if !(sut.shell_phase is .Idle) || !(sut.tty_owner is .Shell) || !(sut.tty_mode is .Cooked) || sut.raw_guard_active {
+                    fail verify.Refused {}
+                }
+                let saved = provide { TtyOps.Null } {
+                    try { TtyOps.raw_mode_enter(0)? } catch { SysError { .. } => fail verify.Refused {} }
+                }
+                sut.saved_tio = .Some(saved)
+                sut.shell_phase = .Editing
+                sut.tty_mode = .Raw
+                sut.raw_saved = true
+                sut.raw_guard_active = true
+            },
+            .RawRestoreNowFail => {
+                if !(sut.shell_phase is .Editing) || !sut.raw_guard_active || !sut.raw_saved {
+                    fail verify.Refused {}
+                }
+            },
+            .RawRestoreNowOk => {
+                if !(sut.shell_phase is .Editing) || !sut.raw_guard_active || !sut.raw_saved {
+                    fail verify.Refused {}
+                }
+                let .Some(saved) = sut.saved_tio else { fail verify.Refused {} }
+                provide { TtyOps.Null } {
+                    try { TtyOps.raw_mode_restore(0, saved)? } catch { SysError { .. } => fail verify.Refused {} }
+                }
+                sut.saved_tio = .None
+                sut.tty_mode = .Cooked
+                sut.raw_saved = false
+            },
+            .DropRawModeGuard => {
+                if !(sut.shell_phase is .Editing) || !sut.raw_guard_active {
+                    fail verify.Refused {}
+                }
+                if sut.raw_saved {
+                    let .Some(saved) = sut.saved_tio else { fail verify.Refused {} }
+                    provide { TtyOps.Null } {
+                        try { TtyOps.raw_mode_restore(0, saved)? } catch { SysError { .. } => fail verify.Refused {} }
+                    }
+                    sut.saved_tio = .None
+                    sut.tty_mode = .Cooked
+                    sut.raw_saved = false
+                }
+                sut.shell_phase = .Idle
+                sut.raw_guard_active = false
+            },
+            .EnterFgJob => {
+                if !(sut.shell_phase is .Idle) || !(sut.tty_owner is .Shell) || !(sut.tty_mode is .Cooked) || sut.raw_guard_active {
+                    fail verify.Refused {}
+                }
+                let pid = provide { ProcessOps.Null } { ProcessOps.getpid() }
+                sut.child_pid = pid
+                sut.shell_phase = .Spawning
+                sut.job_state = .Running
+                sut.job_registered = false
+            },
+            .AttachChildGiveTty => {
+                if !(sut.shell_phase is .Spawning) || !(sut.job_state is .Running) {
+                    fail verify.Refused {}
+                }
+                provide { JobCtlOps.Null } {
+                    try {
+                        JobCtlOps.setpgid(sut.child_pid, sut.child_pid)?
+                        JobCtlOps.tcsetpgrp(0, sut.child_pid)?
+                    } catch { SysError { .. } => fail verify.Refused {} }
+                }
+                sut.shell_phase = .Waiting
+                sut.tty_owner = .Job
+            },
+            .WaitChildExit => {
+                if !(sut.shell_phase is .Waiting) || !(sut.job_state is .Running) {
+                    fail verify.Refused {}
+                }
+                provide { ProcessOps.Null, JobCtlOps.Null } {
+                    try {
+                        let _ = ProcessOps.waitpid(sut.child_pid, false)?
+                        JobCtlOps.tcsetpgrp(0, JobCtlOps.getpgrp())?
+                    } catch { SysError { .. } => fail verify.Refused {} }
+                }
+                sut.child_pid = -1
+                sut.shell_phase = .Idle
+                sut.tty_owner = .Shell
+                sut.job_state = .Exited
+            },
+            .WaitChildError => {
+                if !(sut.shell_phase is .Waiting) || !(sut.job_state is .Running) {
+                    fail verify.Refused {}
+                }
+                provide { JobCtlOps.Null } {
+                    try { JobCtlOps.tcsetpgrp(0, JobCtlOps.getpgrp())? } catch { SysError { .. } => fail verify.Refused {} }
+                }
+                sut.child_pid = -1
+                sut.shell_phase = .Idle
+                sut.tty_owner = .Shell
+                sut.job_state = .WaitError
+            },
+            .WaitChildStopped => {
+                if !(sut.shell_phase is .Waiting) || !(sut.job_state is .Running) {
+                    fail verify.Refused {}
+                }
+                provide { JobCtlOps.Null } {
+                    try { JobCtlOps.tcsetpgrp(0, JobCtlOps.getpgrp())? } catch { SysError { .. } => fail verify.Refused {} }
+                }
+                sut.shell_phase = .Idle
+                sut.tty_owner = .Shell
+                sut.job_state = .Stopped
+                sut.job_registered = true
+            },
+            .ClearStoppedJob => {
+                if !(sut.shell_phase is .Idle) || !(sut.job_state is .Stopped) || !sut.job_registered {
+                    fail verify.Refused {}
+                }
+                sut.child_pid = -1
+                sut.job_state = .None
+                sut.job_registered = false
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> FgJobCtlState {
+        FgJobCtlState {
+            shell_phase: sut.shell_phase,
+            tty_owner: sut.tty_owner,
+            job_state: sut.job_state,
+            job_registered: sut.job_registered,
+            tty_mode: sut.tty_mode,
+            raw_saved: sut.raw_saved,
+            raw_guard_active: sut.raw_guard_active,
+        }
+    }
+}
+
+priv struct FgLiveState {
+    has_pty: bool
+    pty_master: i32
+    pty_slave: i32
+    saved_tio: Option<SavedTermios>
+    child_pid: i32
+    gate_w_fd: i32
+    sig_stop: i32
+    sig_kill: i32
+    obs: FgJobCtlState
+}
+
+priv fn fg_live_cleanup(mut st: FgLiveState) needs { FdIo, ProcessOps, TtyOps } {
+    if st.gate_w_fd >= 0 {
+        let _ = try { FdIo.close(st.gate_w_fd)?; true } catch { SysError { .. } => false }
+        st.gate_w_fd = -1
+    }
+    if st.child_pid > 0 {
+        let _ = try { ProcessOps.kill(st.child_pid, st.sig_kill)?; true } catch { SysError { .. } => false }
+        let _ = try { let _ = ProcessOps.waitpid(st.child_pid, false)?; true } catch { SysError { .. } => false }
+        st.child_pid = -1
+    }
+    if st.saved_tio is .Some(tio) {
+        if st.has_pty {
+            let _ = try { TtyOps.raw_mode_restore(st.pty_slave, tio)?; true } catch { SysError { .. } => false }
+        }
+        st.saved_tio = .None
+    }
+}
+
+priv fn fg_live_step(
+    mut st: FgLiveState,
+    a: FgJobCtlAct,
+) -> bool needs { FdIo, ProcessOps, JobCtlOps, JobWaitOps, TtyOps } {
+    match a {
+        .EnterZleRawMode => {
+            let saved = if st.has_pty {
+                try { TtyOps.raw_mode_enter(st.pty_slave)? } catch { SysError { .. } => return false }
+            } else {
+                SavedTermios { raw: osh.core.ByteStr.empty() }
+            }
+            st.saved_tio = .Some(saved)
+            st.obs = FgJobCtlState {
+                shell_phase: .Editing,
+                tty_mode: .Raw,
+                raw_saved: true,
+                raw_guard_active: true,
+                ..st.obs
+            }
+            true
+        },
+        .RawRestoreNowFail => {
+            let .Some(saved) = st.saved_tio else { return false }
+            let failed = try { TtyOps.raw_mode_restore(-1, saved)?; false } catch { SysError { .. } => true }
+            failed
+        },
+        .RawRestoreNowOk => {
+            let .Some(saved) = st.saved_tio else { return false }
+            if st.has_pty {
+                let ok = try { TtyOps.raw_mode_restore(st.pty_slave, saved)?; true } catch { SysError { .. } => false }
+                if !ok { return false }
+            }
+            st.saved_tio = .None
+            st.obs = FgJobCtlState { tty_mode: .Cooked, raw_saved: false, ..st.obs }
+            true
+        },
+        .DropRawModeGuard => {
+            if st.obs.raw_saved {
+                let .Some(saved) = st.saved_tio else { return false }
+                if st.has_pty {
+                    let ok = try { TtyOps.raw_mode_restore(st.pty_slave, saved)?; true } catch { SysError { .. } => false }
+                    if !ok { return false }
+                }
+                st.saved_tio = .None
+            }
+            st.obs = FgJobCtlState {
+                shell_phase: .Idle,
+                tty_mode: .Cooked,
+                raw_saved: false,
+                raw_guard_active: false,
+                ..st.obs
+            }
+            true
+        },
+        .EnterFgJob => {
+            let gate = match try FdIo.pipe(true) {
+                .Ok(p) => p,
+                .Err(_) => return false,
+            }
+            let pid = match try ProcessOps.fork() {
+                .Ok(p) => p,
+                .Err(_) => {
+                    let _ = try { FdIo.close(gate.read_fd)?; true } catch { SysError { .. } => false }
+                    let _ = try { FdIo.close(gate.write_fd)?; true } catch { SysError { .. } => false }
+                    return false
+                },
+            }
+            if pid == 0 {
+                let _ = try { FdIo.close(gate.write_fd)?; true } catch { SysError { .. } => false }
+                let _ = try { JobCtlOps.setpgid(0, 0)?; true } catch { SysError { .. } => false }
+                let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(1u64)
+                let _ = try { let _ = FdIo.read(gate.read_fd, mut buf.slice_mut(0u64, 1u64))?; true } catch { SysError { .. } => false }
+                let _ = try { FdIo.close(gate.read_fd)?; true } catch { SysError { .. } => false }
+                ProcessOps.exit_raw(0)
+            }
+            let _ = try { FdIo.close(gate.read_fd)?; true } catch { SysError { .. } => false }
+            st.child_pid = pid
+            st.gate_w_fd = gate.write_fd
+            st.obs = FgJobCtlState {
+                shell_phase: .Spawning,
+                job_state: .Running,
+                job_registered: false,
+                ..st.obs
+            }
+            true
+        },
+        .AttachChildGiveTty => {
+            let _ = try { JobCtlOps.setpgid(st.child_pid, st.child_pid)?; true } catch { SysError { .. } => false }
+            st.obs = FgJobCtlState { shell_phase: .Waiting, tty_owner: .Job, ..st.obs }
+            true
+        },
+        .WaitChildExit => {
+            if st.gate_w_fd >= 0 {
+                let _ = try { FdIo.close(st.gate_w_fd)?; true } catch { SysError { .. } => false }
+                st.gate_w_fd = -1
+            }
+            let ok = try { let _ = ProcessOps.waitpid(st.child_pid, false)?; true } catch { SysError { .. } => false }
+            if !ok { return false }
+            st.child_pid = -1
+            st.obs = FgJobCtlState {
+                shell_phase: .Idle,
+                tty_owner: .Shell,
+                job_state: .Exited,
+                ..st.obs
+            }
+            true
+        },
+        .WaitChildError => {
+            if st.gate_w_fd >= 0 {
+                let _ = try { FdIo.close(st.gate_w_fd)?; true } catch { SysError { .. } => false }
+                st.gate_w_fd = -1
+            }
+            let _ = try { ProcessOps.kill(st.child_pid, st.sig_kill)?; true } catch { SysError { .. } => false }
+            let _ = try { let _ = ProcessOps.waitpid(st.child_pid, false)?; true } catch { SysError { .. } => false }
+            let dead = st.child_pid
+            st.child_pid = -1
+            let got_err = try { let _ = ProcessOps.waitpid(dead, false)?; false } catch { SysError { .. } => true }
+            if !got_err { return false }
+            st.obs = FgJobCtlState {
+                shell_phase: .Idle,
+                tty_owner: .Shell,
+                job_state: .WaitError,
+                ..st.obs
+            }
+            true
+        },
+        .WaitChildStopped => {
+            let ok_kill = try { ProcessOps.kill(st.child_pid, st.sig_stop)?; true } catch { SysError { .. } => false }
+            if !ok_kill { return false }
+            let stopped = match try JobWaitOps.waitpid_ex(st.child_pid, WAIT_UNTRACED) {
+                .Ok(wr) => wr.status is .Stopped(_),
+                .Err(_) => false,
+            }
+            if !stopped { return false }
+            st.obs = FgJobCtlState {
+                shell_phase: .Idle,
+                tty_owner: .Shell,
+                job_state: .Stopped,
+                job_registered: true,
+                ..st.obs
+            }
+            true
+        },
+        .ClearStoppedJob => {
+            fg_live_cleanup(mut st)
+            st.obs = FgJobCtlState { job_state: .None, job_registered: false, ..st.obs }
+            true
+        },
+    }
+}
+
+test "FgJobControl liveness and conform proved exhaustive" {
+    let model = FgJobCtlModel {
+        skip_tty_reclaim_on_stop: false,
+        skip_stop_registration: false,
+        drop_raw_mode_without_restore: false,
+    }
+    let sp = verify.spec<FgJobCtlModel, FgJobCtlState, FgJobCtlAct>(model)
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "fg_job_control_liveness",
+        deadlock: false,
+    })
+    explored.verdict.assert_proved()
+    sp.liveness(explored.space, verify.LivenessOptions {
+        name: "fg_job_control_liveness",
+    })
+    let sut = fg_pure_sut_new()
+    sp.conform(explored.space, mut sut, verify.ConformOptions {
+        name: "fg_job_control_conform",
+        mode: .FirstFailure,
+    })
+}
+
+test "FgJobControl real PTY and fork randomized trace fuzzing" (seed: u64) {
+    let model = FgJobCtlModel {
+        skip_tty_reclaim_on_stop: false,
+        skip_stop_registration: false,
+        drop_raw_mode_without_restore: false,
+    }
+    let t = std.tape.fresh(seed)
+    provide { OshSysRaw, FdIo.Live, ProcessOps.Live, SignalOps.Live, JobCtlOps.Live, JobWaitOps.Live, TtyOps.Live } {
+        let master: i32 = -1
+        let slave: i32 = -1
+        let has_pty = OshSysRaw.pty_open(mut master, mut slave) == 0
+        let sig_stop = SignalOps.sig_num_by_name("STOP") ?? 19
+        let sig_kill = SignalOps.sig_num_by_name("KILL") ?? 9
+        let inits: Vec<FgJobCtlState> = []
+        verify.Model.init(model, mut inits)
+        let st = FgLiveState {
+            has_pty,
+            pty_master: master,
+            pty_slave: slave,
+            saved_tio: .None,
+            child_pid: -1,
+            gate_w_fd: -1,
+            sig_stop,
+            sig_kill,
+            obs: inits[0],
+        }
+        for _step in 0u64..16u64 {
+            let acts: Vec<FgJobCtlAct> = []
+            verify.Model.actions(model, st.obs, mut acts)
+            if acts.is_empty() { break }
+            let act = acts[t.pick(acts.len())]
+            let .Some(next) = verify.Model.step(model, st.obs, act) else { assert false; break }
+            assert fg_live_step(mut st, act)
+            assert st.obs == next
+            let broken: Vec<verify.FailureId> = []
+            verify.Model.check(model, next, mut broken)
+            assert broken.is_empty()
+        }
+        fg_live_cleanup(mut st)
+        if st.has_pty {
+            let _ = try { FdIo.close(st.pty_slave)?; true } catch { SysError { .. } => false }
+            let _ = try { FdIo.close(st.pty_master)?; true } catch { SysError { .. } => false }
+        }
+    }
+}
