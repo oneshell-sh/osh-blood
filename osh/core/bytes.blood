@@ -5,12 +5,47 @@ priv const HEAP_TAG: u8 = 255u8
 
 /// Binary-safe mutable byte string with 23-byte inline small-string storage.
 /// Preserves arbitrary bytes including embedded NULs and non-UTF-8 sequences.
+/// Kept as a flat struct (not an enum) so Blood inlines retain/drop checks with
+/// zero call overhead for inline SSO values.
 pub struct ByteStr {
     priv inline_buf: [u8; 23]
     priv inline_len: u8
     priv heap: Vec<u8>
 }
 
+@overflow(wrap)
+@inline(always)
+priv fn short_copy_inline(mut dst: [u8], at: u64, src: [u8]) {
+    let n = src.len
+    if n >= 8u64 {
+        std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(src, 0u64))
+        if n > 16u64 {
+            std.bytes.store_u64_le_slice(mut dst, at + 8u64, std.bytes.load_u64_le(src, 8u64))
+        }
+        if n > 8u64 {
+            let tail = n - 8u64
+            std.bytes.store_u64_le_slice(mut dst, at + tail, std.bytes.load_u64_le(src, tail))
+        }
+    } else if n >= 4u64 {
+        std.bytes.store_u32_le_slice(mut dst, at, std.bytes.load_u32_le(src, 0u64))
+        if n > 4u64 {
+            let tail = n - 4u64
+            std.bytes.store_u32_le_slice(mut dst, at + tail, std.bytes.load_u32_le(src, tail))
+        }
+    } else if n > 0u64 {
+        dst[at] = src[0u64]
+        if n >= 2u64 { dst[at + 1u64] = src[1u64] }
+        if n == 3u64 { dst[at + 2u64] = src[2u64] }
+    }
+}
+
+priv fn from_bytes_heap(xs: [u8]) -> ByteStr {
+    let v: Vec<u8> = Vec.with_capacity_u8(xs.len)
+    v.push_bytes(xs)
+    ByteStr { inline_buf: [0u8; 23], inline_len: HEAP_TAG, heap: move v }
+}
+
+@inline(always)
 pub fn ByteStr.empty() -> ByteStr {
     ByteStr { inline_buf: [0u8; 23], inline_len: 0u8, heap: [] }
 }
@@ -19,9 +54,10 @@ pub fn ByteStr.with_capacity(cap: u64) -> ByteStr {
     if cap <= SSO_CAP {
         return ByteStr.empty()
     }
-    ByteStr { inline_buf: [0u8; 23], inline_len: HEAP_TAG, heap: Vec.with_capacity(cap) }
+    ByteStr { inline_buf: [0u8; 23], inline_len: HEAP_TAG, heap: Vec.with_capacity_u8(cap) }
 }
 
+@inline(always)
 pub fn ByteStr.from_str(s: str) -> ByteStr {
     let sb: [u8] = s
     ByteStr.from_bytes(sb)
@@ -30,28 +66,29 @@ pub fn ByteStr.from_str(s: str) -> ByteStr {
 pub fn ByteStr.from_bytes(xs: [u8]) -> ByteStr {
     if xs.len <= SSO_CAP {
         let buf: [u8; 23] = [0u8; 23]
-        for i in 0u64..xs.len {
-            buf[i] = xs[i]
+        if xs.len > 0u64 {
+            short_copy_inline(mut buf, 0u64, xs)
         }
         return ByteStr { inline_buf: buf, inline_len: xs.len.to_u8(), heap: [] }
     }
-    let v: Vec<u8> = Vec.zeroed_u8(xs.len)
-    v.copy_from_slice(0u64, xs, 0u64, xs.len)
-    ByteStr { inline_buf: [0u8; 23], inline_len: HEAP_TAG, heap: move v }
+    from_bytes_heap(xs)
 }
 
 pub fn ByteStr.from_std_bytes(move b: std.bytes.Bytes) -> ByteStr {
-    ByteStr.from_bytes(b.view_of())
+    if b.len() <= SSO_CAP {
+        return ByteStr.from_bytes(b.view_of())
+    }
+    ByteStr { inline_buf: [0u8; 23], inline_len: HEAP_TAG, heap: b.into_vec() }
 }
 
+@cold
 priv fn promote_to_heap(mut s: ByteStr, min_cap: u64) {
     if s.inline_len == HEAP_TAG { return }
     let n = s.inline_len.to_u64()
     let cap = if min_cap > n { min_cap } else { n }
-    let v: Vec<u8> = Vec.with_capacity(cap)
+    let v: Vec<u8> = Vec.with_capacity_u8(cap)
     if n > 0u64 {
-        v.resize_u8(n, 0u8)
-        v.copy_from_slice(0u64, s.inline_buf[0u64..n], 0u64, n)
+        v.push_bytes(s.inline_buf[0u64..n])
     }
     s.heap = move v
     s.inline_len = HEAP_TAG
@@ -94,7 +131,7 @@ pub fn ByteStr.truncate(mut s: ByteStr, n: u64) {
 }
 
 @overflow(wrap)
-@inline(always)
+@inline
 pub fn ByteStr.push_byte(mut s: ByteStr, b: u8) {
     if s.inline_len != HEAP_TAG {
         let cur = s.inline_len.to_u64()
@@ -113,54 +150,66 @@ pub fn ByteStr.push_slice(mut s: ByteStr, xs: [u8]) {
     if xs.len == 0u64 { return }
     if s.inline_len != HEAP_TAG {
         let cur = s.inline_len.to_u64()
-        if cur + xs.len <= SSO_CAP {
-            for i in 0u64..xs.len {
-                s.inline_buf[cur + i] = xs[i]
-            }
+        if xs.len <= SSO_CAP - cur {
+            short_copy_inline(mut s.inline_buf, cur, xs)
             s.inline_len = (cur + xs.len).to_u8()
             return
         }
         promote_to_heap(mut s, cur + xs.len)
     }
-    let cur = s.heap.len()
-    s.heap.resize_u8(cur + xs.len, 0u8)
-    s.heap.copy_from_slice(cur, xs, 0u64, xs.len)
+    s.heap.push_bytes(xs)
 }
 
 pub fn ByteStr.push_str(mut s: ByteStr, t: str) {
-    let tb: [u8] = t
-    s.push_slice(tb)
+    if s.inline_len == HEAP_TAG {
+        s.heap.push_str(t)
+    } else {
+        let tb: [u8] = t
+        s.push_slice(tb)
+    }
 }
 
 pub fn ByteStr.push_other(mut s: ByteStr, other: ByteStr) {
     s.push_slice(other.as_slice())
 }
 
+@overflow(wrap)
 pub fn ByteStr.push_u64(mut s: ByteStr, v: u64) {
-    let buf: [u8; 24] = [0u8; 24]
-    let pos: u64 = 24u64
-    let cur = v
-    if cur == 0u64 {
-        pos -= 1u64
-        buf[pos] = '0'
-    } else {
-        while cur > 0u64 {
-            pos -= 1u64
-            buf[pos] = (48u64 + (cur % 10u64)).to_u8()
-            cur = cur / 10u64
+    if s.inline_len != HEAP_TAG {
+        let cur = s.inline_len.to_u64()
+        if v < 10u64 && cur < SSO_CAP {
+            s.inline_buf[cur] = (48u64 + v).to_u8()
+            s.inline_len = (cur + 1u64).to_u8()
+            return
         }
+        let dlen = std.text.decimal_len(v)
+        if dlen <= SSO_CAP - cur {
+            let end = std.text.write_decimal(mut s.inline_buf, cur, v)
+            s.inline_len = end.to_u8()
+            return
+        }
+        promote_to_heap(mut s, cur + dlen)
     }
-    s.push_slice(buf[pos..24u64])
+    s.heap.push_u64(v)
 }
 
+@overflow(wrap)
 pub fn ByteStr.push_i64(mut s: ByteStr, v: i64) {
-    if v < 0i64 {
-        s.push_byte('-')
-        let mag = (-(v + 1i64)).to_u64() + 1u64
-        s.push_u64(mag)
-    } else {
+    if v >= 0i64 {
         s.push_u64(v.to_u64())
+        return
     }
+    if s.inline_len != HEAP_TAG {
+        let cur = s.inline_len.to_u64()
+        let dlen = std.text.i64_len(v)
+        if dlen <= SSO_CAP - cur {
+            let end = std.text.write_i64(mut s.inline_buf, cur, v)
+            s.inline_len = end.to_u8()
+            return
+        }
+        promote_to_heap(mut s, cur + dlen)
+    }
+    s.heap.push_i64(v)
 }
 
 pub fn ByteStr.slice(s: ByteStr, from: u64, to: u64) -> ByteStr {
@@ -189,10 +238,7 @@ pub fn ByteStr.eq_str(s: ByteStr, t: str) -> bool {
 pub fn ByteStr.starts_with_bytes(s: ByteStr, prefix: [u8]) -> bool {
     let a = s.as_slice()
     if prefix.len > a.len { return false }
-    for i in 0..prefix.len {
-        if a[i] != prefix[i] { return false }
-    }
-    true
+    bytes_eq(a[0u64..prefix.len], prefix)
 }
 
 pub fn ByteStr.contains_byte(s: ByteStr, needle: u8) -> bool {
@@ -272,22 +318,12 @@ pub fn fxhash_bytes(xs: [u8]) -> u64 {
     let h: u64 = n * FX_K
     let i: u64 = 0u64
     while i + 8u64 <= n {
-        let w = xs[i].to_u64()
-            | (xs[i + 1u64].to_u64() << 8u64)
-            | (xs[i + 2u64].to_u64() << 16u64)
-            | (xs[i + 3u64].to_u64() << 24u64)
-            | (xs[i + 4u64].to_u64() << 32u64)
-            | (xs[i + 5u64].to_u64() << 40u64)
-            | (xs[i + 6u64].to_u64() << 48u64)
-            | (xs[i + 7u64].to_u64() << 56u64)
+        let w = std.bytes.load_u64_le(xs, i)
         h = (((h << 5u64) | (h >> 59u64)) ^ w) * FX_K
         i += 8u64
     }
     if i + 4u64 <= n {
-        let w = xs[i].to_u64()
-            | (xs[i + 1u64].to_u64() << 8u64)
-            | (xs[i + 2u64].to_u64() << 16u64)
-            | (xs[i + 3u64].to_u64() << 24u64)
+        let w = std.bytes.load_u32_le(xs, i).to_u64()
         h = (((h << 5u64) | (h >> 59u64)) ^ w) * FX_K
         i += 4u64
     }
