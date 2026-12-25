@@ -345,8 +345,10 @@ priv fn eval_cond_expr(
         },
         .Binary { op, lhs, rhs } => {
             let lv = expand_cond_zsh_word(u, lhs, mut st)?
-            let os = op.to_str_lossy()
-            if os == "=" || os == "==" || os == "!=" {
+            let ob = op.as_slice()
+            let is_eq = (ob.len == 1u64 && ob[0] == '=') || (ob.len == 2u64 && ob[0] == '=' && ob[1] == '=')
+            let is_ne = ob.len == 2u64 && ob[0] == '!' && ob[1] == '='
+            if is_eq || is_ne {
                 let (pv, pq, all_quoted) = fast_cond_glob_masked(u, rhs, mut st)?
                 if emit_leaf_xt && st.core.options.xtrace {
                     let b = osh.core.ByteStr.from_str("[[ ")
@@ -375,38 +377,43 @@ priv fn eval_cond_expr(
                     let dis_atp = has_dis && st.session.zsh.disabled_patchars.contains(osh.core.ByteStr.from_str("@("))
                     let pbs = pv.as_slice()
                     let has_zflag = false
-                    if extglob {
-                        let fi: u64 = 0u64
-                        while fi + 1u64 < pbs.len {
-                            let fq = fi < pq.len() && pq[fi]
-                            if !fq && pbs[fi] == '\\' { fi += 2u64; continue }
-                            if !fq && pbs[fi] == '(' && pbs[fi + 1u64] == '#' { has_zflag = true; break }
-                            fi += 1u64
+                    let simple_ok = !has_dis && !shglob
+                    let has_star = false
+                    let has_qmark = false
+                    let si: u64 = 0u64
+                    while si < pbs.len {
+                        let sb = pbs[si]
+                        let sq = si < pq.len() && pq[si]
+                        if extglob && !sq && sb == '\\' && si + 1u64 < pbs.len {
+                            simple_ok = false
+                            si += 2u64
+                            continue
                         }
-                    }
-                    let simple_hit: Option<bool> = if !has_dis && !shglob {
-                        let simple_ok = true
-                        let has_qmark = false
-                        for si in 0u64..pbs.len {
-                            let sb = pbs[si]
-                            if sb >= 0x80u8 { simple_ok = false; break }
-                            let sq = si < pq.len() && pq[si]
-                            if !sq {
-                                if sb == '?' { has_qmark = true }
+                        if extglob && !sq && sb == '(' && si + 1u64 < pbs.len && pbs[si + 1u64] == '#' {
+                            has_zflag = true
+                        }
+                        if simple_ok {
+                            if sb >= 0x80u8 { simple_ok = false }
+                            else if !sq {
+                                if sb == '*' { has_star = true }
+                                else if sb == '?' { has_qmark = true }
                                 else if sb == '[' || sb == '(' || sb == '|' || sb == ')' || sb == '~'
                                     || sb == '^' || sb == '#' || sb == '<' || sb == '>' || sb == '@'
                                     || sb == '+' || sb == '!' || sb == '\\' {
                                     simple_ok = false
-                                    break
                                 }
                             }
                         }
-                        if simple_ok && has_qmark && is_utf8_locale(st) && st.session.zsh.opt_bit(osh.state.ZOPT_MULTIBYTE) {
-                            for lb in lv.as_slice() {
-                                if lb >= 0x80u8 { simple_ok = false; break }
-                            }
+                        si += 1u64
+                    }
+                    if simple_ok && has_qmark && is_utf8_locale(st) && st.session.zsh.opt_bit(osh.state.ZOPT_MULTIBYTE) {
+                        for lb in lv.as_slice() {
+                            if lb >= 0x80u8 { simple_ok = false; break }
                         }
-                        if simple_ok { .Some(osh.pattern.glob_match_masked(pbs, pq.view_of(), lv.as_slice())) } else { .None }
+                    }
+                    let simple_hit: Option<bool> = if simple_ok {
+                        if !has_star && !has_qmark { .Some(osh.core.bytes_eq(pbs, lv.as_slice())) }
+                        else { .Some(osh.pattern.glob_match_masked(pbs, pq.view_of(), lv.as_slice())) }
                     } else { .None }
                     if simple_hit is .Some(sh_ok) {
                         sh_ok
@@ -463,9 +470,9 @@ priv fn eval_cond_expr(
                 } else {
                     osh.pattern.extglob_match(pv.as_slice(), pq.view_of(), lv.as_slice(), st.core.shopt.nocasematch)
                 }
-                return .Some(if os == "!=" { !matched } else { matched })
+                return .Some(if is_ne { !matched } else { matched })
             }
-            if os == "=~" {
+            if ob.len == 2u64 && ob[0] == '=' && ob[1] == '~' {
                 let (rv, rq) = expand_word_masked(u, rhs, mut st)?
                 if emit_leaf_xt && st.core.options.xtrace {
                     let b = osh.core.ByteStr.from_str("[[ ")
@@ -534,29 +541,44 @@ priv fn eval_cond_expr(
                 b.push_str(" ]]")
                 emit_xtrace_line(b.as_slice(), st)
             }
-            eval_cond_binary_scalar(os, lv.as_slice(), rv.as_slice(), mut st)
+            eval_cond_binary_scalar(op.to_str_lossy(), lv.as_slice(), rv.as_slice(), mut st)
         },
     }
 }
 
 priv fn eval_cond_unary(op: [u8], arg: [u8], mut st: osh.state.ShellState) -> Option<bool> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    if op.len == 2u64 && op[0] == '-' {
+        match op[1] {
+            'n' => return .Some(arg.len > 0), 'z' => return .Some(arg.len == 0),
+            'e' => return .Some((try { let _ = osh.sys.FsOps.stat(arg)? }).is_ok()),
+            'f' => return .Some((try { osh.sys.FsOps.stat(arg)?.is_file() }).ok() ?? false),
+            'd' => return .Some((try { osh.sys.FsOps.stat(arg)?.is_dir() }).ok() ?? false),
+            's' => return .Some((try { osh.sys.FsOps.stat(arg)?.is_nonempty() }).ok() ?? false),
+            'L' | 'h' => return .Some((try { osh.sys.FsOps.lstat(arg)?.is_symlink() }).ok() ?? false),
+            'p' => return .Some((try { osh.sys.FsOps.stat(arg)?.is_fifo() }).ok() ?? false),
+            'c' => return .Some((try { osh.sys.FsOps.stat(arg)?.is_chr() }).ok() ?? false),
+            'b' => return .Some((try { osh.sys.FsOps.stat(arg)?.is_blk() }).ok() ?? false),
+            'S' => return .Some((try { osh.sys.FsOps.stat(arg)?.is_socket() }).ok() ?? false),
+            'r' => return .Some(osh.sys.FsOps.access(arg, osh.sys.R_OK)),
+            'w' => return .Some(osh.sys.FsOps.access(arg, osh.sys.W_OK)),
+            'x' => return .Some(osh.sys.FsOps.access(arg, osh.sys.X_OK)),
+            'v' if st.core.options.dialect is .Zsh => return .Some(eval_zsh_cond_v(arg, mut st)),
+            'G' => return .Some((try {
+                let s = osh.sys.FsOps.stat(arg)?
+                let want_gid = match st.core.scopes.get_str("EGID") {
+                    .Some(eg) => (try { std.num.parse_u64(eg.to_str_lossy())? }).ok().map { move x => x.to_u32() } ?? osh.sys.ProcessOps.geteuid(),
+                    .None => match lookup_groups_first() {
+                        .Some(gs) => (try { std.num.parse_u64(gs.to_str_lossy())? }).ok().map { move x => x.to_u32() } ?? osh.sys.ProcessOps.geteuid(),
+                        .None => osh.sys.ProcessOps.geteuid(),
+                    },
+                }
+                s.gid == want_gid
+            }).ok() ?? false),
+            _ => (),
+        }
+    }
     let s = std.text.from_utf8_lossy(op)
     match s {
-        "-n" => .Some(arg.len > 0),
-        "-z" => .Some(arg.len == 0),
-        "-e" => .Some((try { let _ = osh.sys.FsOps.stat(arg)? }).is_ok()),
-        "-f" => .Some((try { osh.sys.FsOps.stat(arg)?.is_file() }).ok() ?? false),
-        "-d" => .Some((try { osh.sys.FsOps.stat(arg)?.is_dir() }).ok() ?? false),
-        "-s" => .Some((try { osh.sys.FsOps.stat(arg)?.is_nonempty() }).ok() ?? false),
-        "-L" | "-h" => .Some((try { osh.sys.FsOps.lstat(arg)?.is_symlink() }).ok() ?? false),
-        "-p" => .Some((try { osh.sys.FsOps.stat(arg)?.is_fifo() }).ok() ?? false),
-        "-c" => .Some((try { osh.sys.FsOps.stat(arg)?.is_chr() }).ok() ?? false),
-        "-b" => .Some((try { osh.sys.FsOps.stat(arg)?.is_blk() }).ok() ?? false),
-        "-S" => .Some((try { osh.sys.FsOps.stat(arg)?.is_socket() }).ok() ?? false),
-        "-r" => .Some(osh.sys.FsOps.access(arg, osh.sys.R_OK)),
-        "-w" => .Some(osh.sys.FsOps.access(arg, osh.sys.W_OK)),
-        "-x" => .Some(osh.sys.FsOps.access(arg, osh.sys.X_OK)),
-        "-v" if st.core.options.dialect is .Zsh => .Some(eval_zsh_cond_v(arg, mut st)),
         "-len" if st.core.options.dialect is .Zsh => {
             if !ensure_zsh_module_cond_enabled("len", false, mut st) {
                 osh.sys.write_stderr("${diag_line_prefix(st)}unknown condition: -len\n")
@@ -564,17 +586,6 @@ priv fn eval_cond_unary(op: [u8], arg: [u8], mut st: osh.state.ShellState) -> Op
             }
             .Some(arg.len > 0u64)
         },
-        "-G" => .Some((try {
-            let s = osh.sys.FsOps.stat(arg)?
-            let want_gid = match st.core.scopes.get_str("EGID") {
-                .Some(eg) => (try { std.num.parse_u64(eg.to_str_lossy())? }).ok().map { move x => x.to_u32() } ?? osh.sys.ProcessOps.geteuid(),
-                .None => match lookup_groups_first() {
-                    .Some(gs) => (try { std.num.parse_u64(gs.to_str_lossy())? }).ok().map { move x => x.to_u32() } ?? osh.sys.ProcessOps.geteuid(),
-                    .None => osh.sys.ProcessOps.geteuid(),
-                },
-            }
-            s.gid == want_gid
-        }).ok() ?? false),
         _ => {
             let r = eval_cond_unary_ext(s, arg, mut st)
             if r.is_none() && (st.core.options.dialect is .Zsh) {
