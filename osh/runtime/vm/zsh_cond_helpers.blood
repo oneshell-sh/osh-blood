@@ -295,3 +295,98 @@ pub fn redir_compound_err_line(
     }
     first_stmt_line_pub(u, stmt)
 }
+
+priv fn bytes_has_non_ascii(bs: [u8]) -> bool {
+    for b in bs { if b >= 0x80u8 { return true } }
+    false
+}
+
+priv fn bytes_has_cond_glob_meta(bs: [u8]) -> bool {
+    for b in bs {
+        if b == '*' || b == '?' || b == '[' || b == ']' || b == '(' || b == ')' || b == '~'
+            || b == '^' || b == '#' || b == '<' || b == '>' || b == '\\' || b == '|'
+            || b == '@' || b == '+' || b == '!' || b == '-' { return true }
+    }
+    false
+}
+
+priv fn append_cond_quoted_part(b: osh.core.ByteStr, mut out: osh.core.ByteStr, mut pq: Vec<bool>, mut has_qmeta: bool) {
+    if !has_qmeta && bytes_has_cond_glob_meta(b.as_slice()) {
+        for _ in 0u64..out.len() { pq.push(false) }
+        has_qmeta = true
+    }
+    out.push_other(b)
+    if has_qmeta { for _ in 0u64..b.len() { pq.push(true) } }
+}
+
+/// Fast path for expanding static/semi-static `[[ lhs == rhs ]]` / `!=` glob patterns.
+pub fn fast_cond_glob_masked(
+    u: osh.hir.HirUnit,
+    wid: osh.hir.WordId,
+    mut st: osh.state.ShellState,
+) -> Option<(osh.core.ByteStr, Vec<bool>, bool)> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let is_zsh = st.core.options.dialect is .Zsh
+    let w = u.words[wid.idx()]
+    let pn = w.parts.len()
+    if pn == 0u64 { return .Some((osh.core.ByteStr.empty(), [], is_zsh)) }
+    if pn == 1u64 {
+        match w.parts[0] {
+            .Literal(b) if !b.contains_byte('\\') && (!is_zsh || !b.contains_byte('$')) => return .Some((b.clone(), [], false)),
+            .Quoted(b) if is_zsh && (!st.session.zsh.opt_bit(osh.state.ZOPT_POSIXSTRINGS) || !b.contains_byte(0u8)) && !b.contains_byte('[') => return .Some((b.clone(), [], true)),
+            .DoubleQuoted(inner) if is_zsh && !st.session.zsh.opt_bit(osh.state.ZOPT_POSIXSTRINGS) => {
+                if inner.len() == 0u64 { return .Some((osh.core.ByteStr.empty(), [], true)) }
+                if inner.len() == 1u64 {
+                    match inner[0] {
+                        .Literal(b) | .Quoted(b) if !b.contains_byte('[') => return .Some((b.clone(), [], true)),
+                        _ => (),
+                    }
+                } else {
+                    let out = osh.core.ByteStr.empty()
+                    let ok = true
+                    for ip in inner {
+                        match ip { .Literal(b) | .Quoted(b) => out.push_other(b), _ => { ok = false; break } }
+                    }
+                    if ok && !out.contains_byte('[') { return .Some((move out, [], true)) }
+                }
+            },
+            _ => (),
+        }
+    } else {
+        let posix_str = is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_POSIXSTRINGS)
+        let ok = true
+        let out = osh.core.ByteStr.empty()
+        let pq: Vec<bool> = []
+        let has_qmeta = false
+        for p in w.parts {
+            match p {
+                .Literal(b) => {
+                    if b.contains_byte('\\') || (is_zsh && b.contains_byte('$')) { ok = false; break }
+                    out.push_other(b)
+                    if has_qmeta { for _ in 0u64..b.len() { pq.push(false) } }
+                },
+                .Quoted(b) => {
+                    if (posix_str && b.contains_byte(0u8)) || (!is_zsh && bytes_has_non_ascii(b.as_slice())) { ok = false; break }
+                    append_cond_quoted_part(b, mut out, mut pq, mut has_qmeta)
+                },
+                .DoubleQuoted(inner) => {
+                    if posix_str { ok = false; break }
+                    for ip in inner {
+                        match ip {
+                            .Literal(b) => append_cond_quoted_part(b, mut out, mut pq, mut has_qmeta),
+                            .Quoted(b) => {
+                                if !is_zsh && bytes_has_non_ascii(b.as_slice()) { ok = false; break }
+                                append_cond_quoted_part(b, mut out, mut pq, mut has_qmeta)
+                            },
+                            _ => { ok = false; break },
+                        }
+                    }
+                    if !ok { break }
+                },
+                _ => { ok = false; break },
+            }
+        }
+        if ok { return .Some((move out, move pq, false)) }
+    }
+    let (pv, pq) = expand_cond_glob_masked(u, wid, mut st)?
+    .Some((move pv, move pq, false))
+}

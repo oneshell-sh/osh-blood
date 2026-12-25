@@ -199,6 +199,112 @@ pub fn emit_assoc_bad_sub_word(
     st.core.last_status = 1u8
 }
 
+priv fn has_static_brace_disallowed(bs: [u8]) -> bool {
+    for b in bs {
+        match b {
+            '*' | '?' | '[' | '(' | ')' | '~' | '^' | '#' | '<' | '>' | '\\' | '$' => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn push_static_brace_items(bs: [u8], is_zsh: bool, mut flat: Vec<osh.core.ByteStr>) -> bool {
+    if bs.len == 0u64 || bs[0] == '=' { return false }
+    let open_opt: Option<u64> = .None
+    let close_opt: Option<u64> = .None
+    let has_comma = false
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        match b {
+            '*' | '?' | '[' | '(' | ')' | '~' | '^' | '#' | '<' | '>' | '\\' | '$' => return false,
+            '.' => {
+                if i + 1u64 < bs.len && bs[i + 1u64] == '.' { return false }
+            },
+            '{' => {
+                if open_opt.is_some() { return false }
+                open_opt = .Some(i)
+            },
+            '}' => {
+                if open_opt.is_none() || close_opt.is_some() { return false }
+                close_opt = .Some(i)
+            },
+            ',' => {
+                if open_opt.is_some() && close_opt.is_none() { has_comma = true }
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+    let oi = open_opt ?? return false
+    let ci = close_opt ?? return false
+    if !has_comma { return false }
+    let pfx = bs[0..oi]
+    let sfx = bs[ci + 1u64..bs.len]
+    if is_zsh && oi == 0u64 {
+        let a_s = oi + 1u64
+        let k = a_s
+        while k <= ci {
+            if k == ci || bs[k] == ',' {
+                let alt_len = k - a_s
+                if alt_len + sfx.len > 1u64 {
+                    let first_b = if alt_len > 0u64 { bs[a_s] } else { sfx[0] }
+                    if first_b == '=' { return false }
+                }
+                a_s = k + 1u64
+            }
+            k += 1u64
+        }
+    }
+    let alt_start = oi + 1u64
+    let j = alt_start
+    while j <= ci {
+        if j == ci || bs[j] == ',' {
+            let item = osh.core.ByteStr.with_capacity(oi + (j - alt_start) + sfx.len)
+            item.push_slice(pfx)
+            item.push_slice(bs[alt_start..j])
+            item.push_slice(sfx)
+            flat.push(move item)
+            alt_start = j + 1u64
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn try_push_static_brace_literal(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    is_zsh: bool,
+    brace_enabled: bool,
+    mut flat: Vec<osh.core.ByteStr>,
+) -> bool {
+    let _ = u
+    if !brace_enabled || parts.len() == 0u64 { return false }
+    if parts.len() == 1u64 {
+        return match parts[0] {
+            .Literal(lb) => push_static_brace_items(lb.as_slice(), is_zsh, mut flat),
+            _ => false,
+        }
+    }
+    let total: u64 = 0u64
+    for p in parts {
+        match p {
+            .Literal(lb) => {
+                if has_static_brace_disallowed(lb.as_slice()) { return false }
+                total += lb.len()
+            },
+            _ => return false,
+        }
+    }
+    let joined = osh.core.ByteStr.with_capacity(total)
+    for p in parts {
+        if p is .Literal(lb) { joined.push_other(lb) }
+    }
+    push_static_brace_items(joined.as_slice(), is_zsh, mut flat)
+}
+
 /// Applies Bash 5.3 flat key/value compound assignment (`a=(k1 v1 k2 v2)`) to an associative array.
 pub fn apply_assoc_flat_pairs(
     u: osh.hir.HirUnit,
@@ -209,6 +315,7 @@ pub fn apply_assoc_flat_pairs(
 ) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     let flat: Vec<osh.core.ByteStr> = Vec.with_capacity(item_wids.len())
     let is_zsh = st.core.options.dialect is .Zsh
+    let brace_enabled = !(st.core.options.dialect is .Posix) && st.core.options.braceexpand && !(is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_IGNOREBRACES))
     for wid in item_wids {
         if is_zsh {
             let parts = u.words[wid.idx()].parts
@@ -218,7 +325,7 @@ pub fn apply_assoc_flat_pairs(
                         flat.push(qb.clone())
                         continue
                     },
-                    .Literal(lb) if is_plain_literal_word(lb.as_slice()) => {
+                    .Literal(lb) if is_plain_literal_eq_word(lb.as_slice(), false) => {
                         flat.push(lb.clone())
                         continue
                     },
@@ -231,13 +338,16 @@ pub fn apply_assoc_flat_pairs(
                     _ => (),
                 }
             }
+            if try_push_static_brace_literal(u, parts, is_zsh, brace_enabled, mut flat) {
+                continue
+            }
             if !expand_word_into(u, wid, mut st, mut flat) { return false }
             continue
         }
         let parts = u.words[wid.idx()].parts
         if parts.len() == 1u64 {
             if parts[0] is .Quoted(qb) { flat.push(qb.clone()); continue }
-            if parts[0] is .Literal(lb) && is_plain_literal_word(lb.as_slice()) {
+            if parts[0] is .Literal(lb) && is_plain_literal_eq_word(lb.as_slice(), true) {
                 flat.push(lb.clone())
                 continue
             }

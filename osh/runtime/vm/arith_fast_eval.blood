@@ -1,0 +1,296 @@
+namespace osh.vm
+
+priv fn skip_fast_ws(bs: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < bs.len && is_ascii_ws(bs[i]) { i += 1u64 }
+    i
+}
+
+priv fn precheck_fast_expr_rhs(bs: [u8], start: u64, forbid_bitwise_shift: bool) -> bool {
+    let i = start
+    let pdepth: u64 = 0u64
+    let prev: u8 = 0u8
+    while i < bs.len {
+        let b = bs[i]
+        if is_ascii_ws(b) { i += 1u64; continue }
+        if b == '(' {
+            if prev == 'a' || prev == '0' || prev == ')' { return false }
+            pdepth += 1u64
+            if pdepth > 128u64 { return false }
+            prev = '('; i += 1u64; continue
+        }
+        if b == ')' {
+            if pdepth == 0u64 || prev == '(' { return false }
+            pdepth -= 1u64; prev = ')'; i += 1u64; continue
+        }
+        if b >= '0' && b <= '9' {
+            if b == '0' && i + 1u64 < bs.len && (osh.core.is_name_cont(bs[i + 1u64]) || bs[i + 1u64] == '#' || bs[i + 1u64] == '.') {
+                return false
+            }
+            i += 1u64
+            while i < bs.len && bs[i] >= '0' && bs[i] <= '9' { i += 1u64 }
+            if i < bs.len && (osh.core.is_name_cont(bs[i]) || bs[i] == '#' || bs[i] == '.') { return false }
+            prev = '0'; continue
+        }
+        if osh.core.is_name_start(b) {
+            i += 1u64
+            while i < bs.len && osh.core.is_name_cont(bs[i]) { i += 1u64 }
+            prev = 'a'; continue
+        }
+        let nxt: u8 = if i + 1u64 < bs.len { bs[i + 1u64] } else { 0u8 }
+        match b {
+            '+' | '-' => { if nxt == b || nxt == '=' { return false }; prev = b; i += 1u64 },
+            '*' => { if nxt == '*' || nxt == '=' { return false }; prev = b; i += 1u64 },
+            '/' | '%' => { if nxt == '=' { return false }; prev = b; i += 1u64 },
+            '!' => { if nxt == '=' { prev = '='; i += 2u64 } else { prev = '!'; i += 1u64 } },
+            '~' => { prev = '~'; i += 1u64 },
+            '=' => {
+                if nxt != '=' || (i + 2u64 < bs.len && bs[i + 2u64] == '=') { return false }
+                prev = '='; i += 2u64
+            },
+            '<' | '>' => {
+                if nxt == b {
+                    if forbid_bitwise_shift || (i + 2u64 < bs.len && (bs[i + 2u64] == '=' || bs[i + 2u64] == b)) { return false }
+                    prev = b; i += 2u64
+                } else if nxt == '=' { prev = '='; i += 2u64 } else { prev = b; i += 1u64 }
+            },
+            '&' | '|' => {
+                if nxt == b { prev = b; i += 2u64 }
+                else if forbid_bitwise_shift || nxt == '=' { return false }
+                else { prev = b; i += 1u64 }
+            },
+            '^' => { if forbid_bitwise_shift || nxt == '^' || nxt == '=' { return false }; prev = '^'; i += 1u64 },
+            _ => return false,
+        }
+    }
+    pdepth == 0u64
+}
+
+priv fn peek_fast_binop(bs: [u8], p: u64) -> Option<(u8, u8, u64)> {
+    if p >= bs.len { return .None }
+    let b = bs[p]
+    let nxt: u8 = if p + 1u64 < bs.len { bs[p + 1u64] } else { 0u8 }
+    match b {
+        '|' => if nxt == '|' { .Some((1u8, 1u8, p + 2u64)) } else { .Some((3u8, 3u8, p + 1u64)) },
+        '&' => if nxt == '&' { .Some((2u8, 2u8, p + 2u64)) } else { .Some((5u8, 5u8, p + 1u64)) },
+        '^' => .Some((4u8, 4u8, p + 1u64)),
+        '=' => if nxt == '=' { .Some((6u8, 6u8, p + 2u64)) } else { .None },
+        '!' => if nxt == '=' { .Some((7u8, 6u8, p + 2u64)) } else { .None },
+        '<' => if nxt == '<' { .Some((12u8, 8u8, p + 2u64)) } else if nxt == '=' { .Some((9u8, 7u8, p + 2u64)) } else { .Some((8u8, 7u8, p + 1u64)) },
+        '>' => if nxt == '>' { .Some((13u8, 8u8, p + 2u64)) } else if nxt == '=' { .Some((11u8, 7u8, p + 2u64)) } else { .Some((10u8, 7u8, p + 1u64)) },
+        '+' => .Some((14u8, 9u8, p + 1u64)),
+        '-' => .Some((15u8, 9u8, p + 1u64)),
+        '*' => .Some((16u8, 10u8, p + 1u64)),
+        '/' => .Some((17u8, 10u8, p + 1u64)),
+        '%' => .Some((18u8, 10u8, p + 1u64)),
+        _ => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn eval_fast_binop(op: u8, a: i64, b: i64) -> i64 fails { ArithErr } {
+    match op {
+        3u8 => a | b,
+        4u8 => a ^ b,
+        5u8 => a & b,
+        6u8 => if a == b { 1i64 } else { 0i64 },
+        7u8 => if a != b { 1i64 } else { 0i64 },
+        8u8 => if a < b { 1i64 } else { 0i64 },
+        9u8 => if a <= b { 1i64 } else { 0i64 },
+        10u8 => if a > b { 1i64 } else { 0i64 },
+        11u8 => if a >= b { 1i64 } else { 0i64 },
+        12u8 => a << (b & 63i64),
+        13u8 => a >> (b & 63i64),
+        14u8 => a + b,
+        15u8 => a - b,
+        16u8 => a * b,
+        17u8 => {
+            if b == 0i64 { fail ArithErr { msg: "division by 0" } }
+            if a == std.i64.MIN && b == -1i64 { a } else { a / b }
+        },
+        18u8 => {
+            if b == 0i64 { fail ArithErr { msg: "division by 0" } }
+            if a == std.i64.MIN && b == -1i64 { 0i64 } else { a % b }
+        },
+        _ => 0i64,
+    }
+}
+
+@overflow(wrap)
+priv fn parse_fast_primary(
+    bs: [u8],
+    mut pos: u64,
+    eval: bool,
+    mut st: osh.state.ShellState,
+    depth: u32,
+    pdepth: u32,
+) -> Option<i64> fails { ArithErr } {
+    pos = skip_fast_ws(bs, pos)
+    if pos >= bs.len { return .None }
+    let b = bs[pos]
+    if b == '(' {
+        if pdepth >= 128u32 { return .None }
+        pos += 1u64
+        let v = (parse_fast_prec(bs, mut pos, 1u8, eval, mut st, depth, pdepth + 1u32)?) ?? return .None
+        pos = skip_fast_ws(bs, pos)
+        if pos >= bs.len || bs[pos] != ')' { return .None }
+        pos += 1u64
+        return .Some(v)
+    }
+    if osh.core.is_name_start(b) {
+        let start = pos
+        pos += 1u64
+        while pos < bs.len && osh.core.is_name_cont(bs[pos]) { pos += 1u64 }
+        if !eval { return .Some(0i64) }
+        return .Some(lookup_arith_var(mut st, osh.core.ByteStr.from_bytes(bs[start..pos]), depth)?)
+    }
+    if b >= '0' && b <= '9' {
+        if b == '0' {
+            pos += 1u64
+            if pos < bs.len && (osh.core.is_name_cont(bs[pos]) || bs[pos] == '#' || bs[pos] == '.') { return .None }
+            return .Some(0i64)
+        }
+        let acc: i64 = 0i64
+        while pos < bs.len {
+            let ch = bs[pos]
+            if ch < '0' || ch > '9' { break }
+            let d = (ch - '0').to_i64()
+            if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && d > 7i64) { return .None }
+            acc = acc * 10i64 + d
+            pos += 1u64
+        }
+        if pos < bs.len && (osh.core.is_name_cont(bs[pos]) || bs[pos] == '#' || bs[pos] == '.') { return .None }
+        return .Some(if eval { acc } else { 0i64 })
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn parse_fast_unary(
+    bs: [u8],
+    mut pos: u64,
+    eval: bool,
+    mut st: osh.state.ShellState,
+    depth: u32,
+    pdepth: u32,
+) -> Option<i64> fails { ArithErr } {
+    pos = skip_fast_ws(bs, pos)
+    if pos >= bs.len { return .None }
+    let b = bs[pos]
+    let nxt: u8 = if pos + 1u64 < bs.len { bs[pos + 1u64] } else { 0u8 }
+    if b == '+' {
+        if nxt == '+' || nxt == '=' { return .None }
+        pos += 1u64
+        return parse_fast_unary(bs, mut pos, eval, mut st, depth, pdepth)?
+    }
+    if b == '-' {
+        if nxt == '-' || nxt == '=' { return .None }
+        pos += 1u64
+        let v = (parse_fast_unary(bs, mut pos, eval, mut st, depth, pdepth)?) ?? return .None
+        return .Some(if eval { 0i64 - v } else { 0i64 })
+    }
+    if b == '!' {
+        if nxt == '=' { return .None }
+        pos += 1u64
+        let v = (parse_fast_unary(bs, mut pos, eval, mut st, depth, pdepth)?) ?? return .None
+        return .Some(if eval { if v == 0i64 { 1i64 } else { 0i64 } } else { 0i64 })
+    }
+    if b == '~' {
+        pos += 1u64
+        let v = (parse_fast_unary(bs, mut pos, eval, mut st, depth, pdepth)?) ?? return .None
+        return .Some(if eval { v ^ -1i64 } else { 0i64 })
+    }
+    parse_fast_primary(bs, mut pos, eval, mut st, depth, pdepth)?
+}
+
+@overflow(wrap)
+priv fn parse_fast_prec(
+    bs: [u8],
+    mut pos: u64,
+    min_prec: u8,
+    eval: bool,
+    mut st: osh.state.ShellState,
+    depth: u32,
+    pdepth: u32,
+) -> Option<i64> fails { ArithErr } {
+    let lhs = (parse_fast_unary(bs, mut pos, eval, mut st, depth, pdepth)?) ?? return .None
+    loop {
+        let p = skip_fast_ws(bs, pos)
+        let (op, prec, next_p) = peek_fast_binop(bs, p) ?? break
+        if prec < min_prec { break }
+        pos = next_p
+        if op == 1u8 {
+            if !eval || lhs != 0i64 {
+                let _ = (parse_fast_prec(bs, mut pos, prec + 1u8, false, mut st, depth, pdepth)?) ?? return .None
+                lhs = if eval { 1i64 } else { 0i64 }
+            } else {
+                let rhs = (parse_fast_prec(bs, mut pos, prec + 1u8, true, mut st, depth, pdepth)?) ?? return .None
+                lhs = if rhs != 0i64 { 1i64 } else { 0i64 }
+            }
+            continue
+        }
+        if op == 2u8 {
+            if !eval || lhs == 0i64 {
+                let _ = (parse_fast_prec(bs, mut pos, prec + 1u8, false, mut st, depth, pdepth)?) ?? return .None
+                lhs = 0i64
+            } else {
+                let rhs = (parse_fast_prec(bs, mut pos, prec + 1u8, true, mut st, depth, pdepth)?) ?? return .None
+                lhs = if rhs != 0i64 { 1i64 } else { 0i64 }
+            }
+            continue
+        }
+        let rhs = (parse_fast_prec(bs, mut pos, prec + 1u8, eval, mut st, depth, pdepth)?) ?? return .None
+        if eval {
+            lhs = eval_fast_binop(op, lhs, rhs)?
+        }
+    }
+    .Some(lhs)
+}
+
+/// Zero-allocation recursive-descent evaluator for pure integer arithmetic expressions.
+@overflow(wrap)
+pub fn try_eval_fast_expr_arith(
+    pbuf: [u8],
+    mut st: osh.state.ShellState,
+    depth: u32,
+) -> Option<i64> fails { ArithErr } {
+    if depth > 128u32 { fail ArithErr { msg: "expression recursion level exceeded" } }
+    let pos = skip_fast_ws(pbuf, 0u64)
+    if pos >= pbuf.len { return .None }
+    let lhs_s: u64 = 0u64
+    let lhs_e: u64 = 0u64
+    let has_assign = false
+    let assign_op: Option<osh.hir.ArithBinOp> = .None
+    if osh.core.is_name_start(pbuf[pos]) {
+        let ne = pos + 1u64
+        while ne < pbuf.len && osh.core.is_name_cont(pbuf[ne]) { ne += 1u64 }
+        let op_p = skip_fast_ws(pbuf, ne)
+        if op_p < pbuf.len {
+            let ob = pbuf[op_p]
+            let ob1: u8 = if op_p + 1u64 < pbuf.len { pbuf[op_p + 1u64] } else { 0u8 }
+            if ob == '=' && ob1 != '=' {
+                lhs_s = pos; lhs_e = ne; has_assign = true; assign_op = .None; pos = op_p + 1u64
+            } else if ob1 == '=' {
+                let matched: Option<osh.hir.ArithBinOp> = match ob {
+                    '+' => .Some(.Add), '-' => .Some(.Sub), '*' => .Some(.Mul),
+                    '/' => .Some(.Div), '%' => .Some(.Mod), _ => .None,
+                }
+                if matched is .Some(aop) {
+                    lhs_s = pos; lhs_e = ne; has_assign = true; assign_op = .Some(aop); pos = op_p + 2u64
+                }
+            }
+        }
+    }
+    let forbid_bs = (st.core.options.dialect is .Zsh) && !st.session.zsh.opt_bit(osh.state.ZOPT_CPRECEDENCES)
+    if !precheck_fast_expr_rhs(pbuf, pos, forbid_bs) { return .None }
+    let rhs_val = (parse_fast_prec(pbuf, mut pos, 1u8, true, mut st, depth, 0u32)?) ?? return .None
+    if skip_fast_ws(pbuf, pos) != pbuf.len { return .None }
+    if !has_assign { return .Some(rhs_val) }
+    let name = osh.core.ByteStr.from_bytes(pbuf[lhs_s..lhs_e])
+    let next = match assign_op {
+        .None => rhs_val,
+        .Some(aop) => eval_arith_bin(aop, lookup_arith_var(mut st, name, depth)?, rhs_val)?,
+    }
+    store_arith_var(mut st, name, next, depth)?
+    .Some(next)
+}
