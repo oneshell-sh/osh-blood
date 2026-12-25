@@ -216,90 +216,6 @@ priv fn has_unquoted_tilde(pbs: [u8], pq: [bool]) -> bool {
     false
 }
 
-priv fn eval_zsh_cond_glob_tail(
-    pbs: [u8],
-    pq: [bool],
-    pv: osh.core.ByteStr,
-    lv: osh.core.ByteStr,
-    extglob: bool,
-    mut st: osh.state.ShellState,
-) -> Option<bool> needs { osh.sys.FdIo } {
-    let lvs = lv.as_slice()
-    let pat_non_ascii = false
-    let pat_has_lbracket = false
-    let pat_has_qmark = false
-    let pat_has_lparen = false
-    let pat_has_unquoted_lparen = false
-    for pi in 0u64..pbs.len {
-        let pb = pbs[pi]
-        if pb >= 0x80u8 { pat_non_ascii = true }
-        else if pb == '[' { pat_has_lbracket = true }
-        else if pb == '?' { pat_has_qmark = true }
-        else if pb == '(' {
-            pat_has_lparen = true
-            if !(pi < pq.len && pq[pi]) { pat_has_unquoted_lparen = true }
-        }
-    }
-    let lhs_non_ascii = false
-    for lb in lvs {
-        if lb >= 0x80u8 { lhs_non_ascii = true; break }
-    }
-    let use_mb = is_utf8_locale(st) && st.session.zsh.opt_bit(osh.state.ZOPT_MULTIBYTE)
-    let mb_res: Option<bool> = if use_mb && (pat_has_lbracket || pat_non_ascii || (pat_has_qmark && pbs.len == 1u64)) {
-        if pat_has_lbracket && try_match_zsh_incomplete_invalid(pbs, lvs) is .Some(ii) {
-            .Some(ii)
-        } else if pat_has_lbracket && try_match_zsh_ident_class(pbs, lvs, st.session.zsh.opt_bit(osh.state.ZOPT_POSIXIDENTIFIERS)) is .Some(id_ok) {
-            .Some(id_ok)
-        } else if pat_has_lbracket && zsh_match_single_unicode_class(pbs, pq, lvs) is .Some(uc_ok) {
-            .Some(uc_ok)
-        } else if pat_has_lbracket && try_match_zsh_single_bracket_char(pbs, lvs) is .Some(sb_ok) {
-            .Some(sb_ok)
-        } else if pat_has_qmark && pbs.len == 1u64 && pbs[0] == '?' && (pq.len == 0u64 || !pq[0]) {
-            if !lhs_non_ascii {
-                .Some(lvs.len == 1u64)
-            } else {
-                let tl = valid_utf8_seq_len(lvs, 0u64)
-                .Some(tl > 0u64 && tl == lvs.len)
-            }
-        } else if pat_non_ascii && has_invalid_utf8_byte(pbs) && is_simple_star_q_pat(pbs, pq) {
-            .Some(zsh_utf8_boundary_glob_match(pbs, pq, lvs))
-        } else { .None }
-    } else { .None }
-    if mb_res is .Some(mr) {
-        return .Some(mr)
-    }
-    if extglob && pat_has_lparen && st.session.zsh.opt_bit(osh.state.ZOPT_BADPATTERN) && has_misplaced_zsh_c_flag(pbs, pq) {
-        osh.sys.write_stderr("${diag_line_prefix(st)}bad pattern: ${pv.to_str_lossy()}\n")
-        st.core.last_status = 2u8
-        return .None
-    }
-    if !pat_has_unquoted_lparen && !has_zsh_extglob_syntax(pbs, pq)
-        && ((!pat_has_qmark && !pat_has_lbracket && !pat_non_ascii) || (!pat_non_ascii && !lhs_non_ascii))
-    {
-        return .Some(osh.pattern.glob_match_masked(pbs, pq, lvs))
-    }
-    let (m, has_br, has_fm, caps) = if pat_has_lbracket && osh.parse.bytes_contains(pbs, "[:") {
-        let ifs = st.get_ifs()
-        let wc = st.core.scopes.get_str("WORDCHARS") ?? osh.core.ByteStr.from_str("*?_-.[]~=/&;!#$%^(){}<>")
-        zsh_glob_match_ext_cached(pbs, pq, lvs, extglob, ifs.as_slice(), wc.as_slice(), mut st)
-    } else {
-        zsh_glob_match_ext_cached(pbs, pq, lvs, extglob, " \t\n\x00", "*?_-.[]~=/&;!#$%^(){}<>", mut st)
-    }
-    if m && has_fm {
-        let mbs = osh.core.ByteStr.from_str("1")
-        let mes = osh.core.ByteStr.empty()
-        mes.push_u64(param_str_len(lv.as_slice(), st))
-        let _ = (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("MATCH"), lv.clone(), false)? }).ok()
-        let _ = (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("MBEGIN"), move mbs, false)? }).ok()
-        let _ = (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("MEND"), move mes, false)? }).ok()
-    }
-    if m && has_br {
-        let ec = if lhs_non_ascii && is_utf8_locale(st) { zsh_caps_to_utf8(lv.as_slice(), caps) } else { move caps }
-        store_zsh_match_caps(mut st, ec)
-    }
-    .Some(m)
-}
-
 priv fn eval_cond_expr(
     u: osh.hir.HirUnit,
     cid: osh.hir.CondId,
@@ -380,10 +296,18 @@ priv fn eval_cond_expr(
                     let simple_ok = !has_dis && !shglob
                     let has_star = false
                     let has_qmark = false
+                    let pat_flags: u8 = 0u8
                     let si: u64 = 0u64
                     while si < pbs.len {
                         let sb = pbs[si]
                         let sq = si < pq.len() && pq[si]
+                        if sb >= 0x80u8 { pat_flags = pat_flags | 1u8 }
+                        else if sb == '[' { pat_flags = pat_flags | 2u8 }
+                        else if sb == '?' { pat_flags = pat_flags | 4u8 }
+                        else if sb == '(' {
+                            pat_flags = pat_flags | 8u8
+                            if !sq { pat_flags = pat_flags | 16u8 }
+                        }
                         if extglob && !sq && sb == '\\' && si + 1u64 < pbs.len {
                             simple_ok = false
                             si += 2u64
@@ -423,7 +347,7 @@ priv fn eval_cond_expr(
                     } else {
                         let ksh_strip_at = st.session.zsh.opt_bit(osh.state.ZOPT_KSHGLOB) && !dis_atp && has_zflag
                         if !has_dis && !shglob && !ksh_strip_at && (extglob || !has_unquoted_tilde(pbs, pq.view_of())) {
-                            eval_zsh_cond_glob_tail(pbs, pq.view_of(), pv, lv, extglob, mut st)?
+                            eval_zsh_cond_glob_tail(pbs, pq.view_of(), pv, lv, extglob, pat_flags, mut st)?
                         } else {
                             let ksh_at_buf = osh.core.ByteStr.with_capacity(pbs.len)
                             let pq_eff: Vec<bool> = Vec.with_capacity(pbs.len)
@@ -464,7 +388,7 @@ priv fn eval_cond_expr(
                                     k += 1u64
                                 }
                             }
-                            eval_zsh_cond_glob_tail(pbs_eff, pq_eff.view_of(), pv, lv, extglob, mut st)?
+                            eval_zsh_cond_glob_tail(pbs_eff, pq_eff.view_of(), pv, lv, extglob, 0xFFu8, mut st)?
                         }
                     }
                 } else {

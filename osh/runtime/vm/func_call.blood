@@ -127,6 +127,52 @@ priv fn restore_in_flight_func(
     }
 }
 
+@cold
+priv fn save_func_optind_cold(mut st: osh.state.ShellState) -> (u64, Option<osh.core.ByteStr>) {
+    let optind_fidx = st.core.scopes.optind_frame_idx()
+    let saved_char_idx = st.core.scopes.frames[optind_fidx].getopts_char_idx
+    let prev = st.core.scopes.get_value_sym(osh.core.SYM_OPTIND)
+    let need_reset = match prev { .Some(pv) => !pv.eq_str("1"), .None => true }
+    if need_reset {
+        let _ = (try { st.core.scopes.set_var_sym(osh.core.SYM_OPTIND, osh.core.ByteStr.from_str("1"), false)? }).ok()
+    }
+    st.core.scopes.frames[optind_fidx].getopts_char_idx = 0u64
+    (saved_char_idx, prev)
+}
+
+@cold
+priv fn restore_func_optind_cold(
+    mut st: osh.state.ShellState,
+    move saved_optind: Option<osh.core.ByteStr>,
+    saved_optind_char_idx: u64,
+) {
+    let restore_oi = saved_optind ?? osh.core.ByteStr.from_str("1")
+    let need_restore = match st.core.scopes.get_value_sym(osh.core.SYM_OPTIND) {
+        .Some(cv) => !osh.core.bytes_eq(cv.as_slice(), restore_oi.as_slice()),
+        .None => true,
+    }
+    if need_restore {
+        let _ = (try { st.core.scopes.set_var_sym(osh.core.SYM_OPTIND, move restore_oi, false)? }).ok()
+    }
+    let rfidx = st.core.scopes.optind_frame_idx()
+    st.core.scopes.frames[rfidx].getopts_char_idx = saved_optind_char_idx
+}
+
+@cold
+priv fn run_func_return_trap_cold(
+    entry_unit: osh.hir.HirUnit,
+    entry_body: osh.hir.StmtId,
+    cf: Option<osh.builtins.ControlFlow>,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let is_explicit_ret = cf is .Some(.Return(_))
+    if cf is .Some(.Return(rc)) { st.core.last_status = rc }
+    let rline = calc_fn_return_line(entry_unit, entry_body, cf, st.core.cur_line)
+    let has_ret_trap = match st.core.traps.get_view(1003) { .Some(h) => !h.is_empty(), .None => false }
+    if !is_explicit_ret && !has_ret_trap { trace_at_line(mut st, rline) }
+    run_return_trap(mut st, rline)
+}
+
 priv fn exec_func_body(
     entry_unit: osh.hir.HirUnit,
     entry_chunk: osh.state.BytecodeChunk,
@@ -180,18 +226,10 @@ priv fn exec_func_body(
     let saved_eol = st.core.eval_origin_line
     if !st.core.in_debug_trap { st.core.eval_origin_line = 0u32 }
     let localize_optind = is_zsh && !st.session.zsh.opt_bit(osh.state.ZOPT_POSIXBUILTINS)
-    let optind_fidx = if localize_optind { st.core.scopes.optind_frame_idx() } else { 0u64 }
-    let saved_optind_char_idx = if localize_optind { st.core.scopes.frames[optind_fidx].getopts_char_idx } else { 0u64 }
-    let optind_checked = localize_optind && (st.core.scopes.optind_dirty || saved_optind_char_idx > 0u64)
-    let saved_optind: Option<osh.core.ByteStr> = if optind_checked {
-        let prev = st.core.scopes.get_value_sym(osh.core.SYM_OPTIND)
-        let need_reset = match prev { .Some(pv) => !pv.eq_str("1"), .None => true }
-        if need_reset {
-            let _ = (try { st.core.scopes.set_var_sym(osh.core.SYM_OPTIND, osh.core.ByteStr.from_str("1"), false)? }).ok()
-        }
-        st.core.scopes.frames[optind_fidx].getopts_char_idx = 0u64
-        prev
-    } else { .None }
+    let optind_checked = localize_optind && st.core.scopes.optind_dirty
+    let (saved_optind_char_idx, saved_optind): (u64, Option<osh.core.ByteStr>) = if optind_checked {
+        save_func_optind_cold(mut st)
+    } else { (0u64, .None) }
     let fn_arg0_on = ((st.session.zsh.opt_bits & (1u64 << 39u64)) == 0u64) && !st.session.zsh.opt_bit(osh.state.ZOPT_NOFUNCTIONARGZERO)
     let fn0 = argv[0].as_slice()
     let is_anon = fn0.len >= 11u64 && osh.core.bytes_eq(fn0[0u64..11u64], "__osh_anon_")
@@ -274,12 +312,7 @@ priv fn exec_func_body(
         st.core.last_status = trc
     }
     if st.core.options.functrace && st.core.traps.len() > 0u64 {
-        let is_explicit_ret = cf is .Some(.Return(_))
-        if cf is .Some(.Return(rc)) { st.core.last_status = rc }
-        let rline = calc_fn_return_line(entry_unit, entry_body, cf, st.core.cur_line)
-        let has_ret_trap = match st.core.traps.get_view(1003) { .Some(h) => !h.is_empty(), .None => false }
-        if !is_explicit_ret && !has_ret_trap { trace_at_line(mut st, rline) }
-        run_return_trap(mut st, rline)
+        run_func_return_trap_cold(entry_unit, entry_body, cf, mut st)
     }
     if (cf is .Some(.Exit(_))) && !is_zsh {
         if f2 is .Some(fr) {
@@ -321,16 +354,7 @@ priv fn exec_func_body(
     st.core.scopes.pop_frame()
     if saved_ext_argv is .Some(sa) { restore_extdebug_bash_argv(sa, mut st) }
     if localize_optind && (optind_checked || st.core.scopes.optind_dirty) {
-        let restore_oi = saved_optind ?? osh.core.ByteStr.from_str("1")
-        let need_restore = match st.core.scopes.get_value_sym(osh.core.SYM_OPTIND) {
-            .Some(cv) => !osh.core.bytes_eq(cv.as_slice(), restore_oi.as_slice()),
-            .None => true,
-        }
-        if need_restore {
-            let _ = (try { st.core.scopes.set_var_sym(osh.core.SYM_OPTIND, move restore_oi, false)? }).ok()
-        }
-        let rfidx = st.core.scopes.optind_frame_idx()
-        st.core.scopes.frames[rfidx].getopts_char_idx = saved_optind_char_idx
+        restore_func_optind_cold(mut st, move saved_optind, saved_optind_char_idx)
     }
     if has_extra { restore_temp_env_func(saved_env, mut st) }
     if f2 is .Some(fr) {

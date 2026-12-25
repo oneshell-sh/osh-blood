@@ -25,7 +25,15 @@ pub fn eval_arith_depth(
     let expr = u.ariths[id.idx()]
     match expr {
         .Num(v) => v,
-        .Var(name) => lookup_arith_var(mut st, name, depth)?,
+        .Var(name) => {
+            if !st.core.scopes.has_nameref && id.idx() < u.arith_syms.len() {
+                let raw_sym = u.arith_syms[id.idx()]
+                if raw_sym != UNBOUND_SYM {
+                    return lookup_arith_var_sym(mut st, osh.core.Symbol.from_raw(raw_sym), name, depth)?
+                }
+            }
+            lookup_arith_var(mut st, name, depth)?
+        },
         .Unary { op, operand } => {
             let v = eval_arith_depth(u, operand, mut st, depth)?
             match op {
@@ -66,6 +74,21 @@ pub fn eval_arith_depth(
         },
         .Assign { name, op, rhs } => {
             let rv = eval_arith_depth(u, rhs, mut st, depth)?
+            if !st.core.scopes.has_nameref && id.idx() < u.arith_syms.len() {
+                let raw_sym = u.arith_syms[id.idx()]
+                if raw_sym != UNBOUND_SYM {
+                    let sym = osh.core.Symbol.from_raw(raw_sym)
+                    let next = match op {
+                        .None => rv,
+                        .Some(bop) => {
+                            let cur = lookup_arith_var_sym(mut st, sym, name, depth)?
+                            eval_arith_bin(bop, cur, rv)?
+                        },
+                    }
+                    store_arith_var_sym(mut st, sym, name, next, depth)?
+                    return next
+                }
+            }
             if split_arith_subscript(name) is .Some((base, sub)) {
                 let is_assoc = match st.core.scopes.lookup_cell(base) {
                     .Some(c) => c.attrs.assoc,
@@ -100,6 +123,16 @@ pub fn eval_arith_depth(
             next
         },
         .PreInc { name, inc } => {
+            if !st.core.scopes.has_nameref && id.idx() < u.arith_syms.len() {
+                let raw_sym = u.arith_syms[id.idx()]
+                if raw_sym != UNBOUND_SYM {
+                    let sym = osh.core.Symbol.from_raw(raw_sym)
+                    let cur = lookup_arith_var_sym(mut st, sym, name, depth)?
+                    let next = if inc { cur + 1 } else { cur - 1 }
+                    store_arith_var_sym(mut st, sym, name, next, depth)?
+                    return next
+                }
+            }
             if split_arith_subscript(name) is .Some((base, sub)) {
                 let is_assoc = match st.core.scopes.lookup_cell(base) {
                     .Some(c) => c.attrs.assoc,
@@ -122,6 +155,16 @@ pub fn eval_arith_depth(
             next
         },
         .PostInc { name, inc } => {
+            if !st.core.scopes.has_nameref && id.idx() < u.arith_syms.len() {
+                let raw_sym = u.arith_syms[id.idx()]
+                if raw_sym != UNBOUND_SYM {
+                    let sym = osh.core.Symbol.from_raw(raw_sym)
+                    let cur = lookup_arith_var_sym(mut st, sym, name, depth)?
+                    let next = if inc { cur + 1 } else { cur - 1 }
+                    store_arith_var_sym(mut st, sym, name, next, depth)?
+                    return cur
+                }
+            }
             if split_arith_subscript(name) is .Some((base, sub)) {
                 let is_assoc = match st.core.scopes.lookup_cell(base) {
                     .Some(c) => c.attrs.assoc,
@@ -143,75 +186,7 @@ pub fn eval_arith_depth(
             store_arith_var(mut st, name, next, depth)?
             cur
         },
-        .Raw(raw) => {
-            if depth > 128u32 { fail ArithErr { msg: "expression recursion level exceeded" } }
-            check_bash_leading_squote_arith(raw.as_slice(), mut st)?
-            check_bash_escaped_dollar_sub(raw.as_slice(), st)?
-            check_bash_indexed_sub_bracket(raw.as_slice(), st)?
-            if try_eval_bash_assoc_meta_assign(raw.as_slice(), mut st, depth)? is .Some(mv) { return mv }
-            if st.core.options.dialect is .Zsh {
-                if raw_has_byte(raw.as_slice(), '(') && (osh.parse.bytes_contains(raw.as_slice(), "[(i)") || osh.parse.bytes_contains(raw.as_slice(), "[(I)") || osh.parse.bytes_contains(raw.as_slice(), "(P)")) {
-                    let pre = pre_eval_zsh_arith_flags(raw.as_slice(), st)
-                    if !osh.core.bytes_eq(pre.as_slice(), raw.as_slice()) {
-                        let tmp = osh.hir.HirUnit.new()
-                        let tid = tmp.push_arith(.Raw(move pre))
-                        return eval_arith_depth(tmp, tid, mut st, depth + 1u32)?
-                    }
-                }
-                if find_zsh_invalid_base(raw.as_slice()) is .Some(bad_b) {
-                    fail ArithErr { msg: "invalid base (must be 2 to 36 inclusive): ${bad_b}" }
-                }
-                if zsh_arith_needs_f64_or_hash_st(raw.as_slice(), st) { return eval_zsh_arith_int(raw.as_slice(), mut st)? }
-            }
-            let expanded = expand_arith_raw(raw.as_slice(), mut st, depth)?
-            let es = expanded.as_slice()
-            let start: u64 = 0
-            let end: u64 = es.len
-            while start < end && is_ascii_ws(es[start]) { start += 1 }
-            while end > start && is_ascii_ws(es[end - 1]) { end -= 1 }
-            if start == end { return 0 }
-            let trimmed = es[start..end]
-            if parse_fast_decimal_i64(trimmed) is .Some(n) { return n }
-            if try_eval_fast_raw_arith(trimmed, mut st, depth + 1u32)? is .Some(fv) { return fv }
-            let p_raw = if !(st.core.options.dialect is .Zsh) { es[start..es.len] } else { trimmed }
-            if st.core.options.dialect is .Bash {
-                if try_eval_bash_assoc_inc(p_raw, mut st, depth)? is .Some(av) { return av }
-            }
-            let p_eff = if st.core.options.dialect is .Zsh {
-                resolve_zsh_arith_flag_subs(p_raw, st) ?? osh.core.ByteStr.from_bytes(p_raw)
-            } else {
-                osh.core.ByteStr.from_bytes(p_raw)
-            }
-            let pbuf = if raw_has_byte(p_eff.as_slice(), '[') {
-                normalize_arith_quoted_subscripts(p_eff.as_slice()) ?? p_eff
-            } else {
-                p_eff
-            }
-            let tmp = osh.hir.HirUnit.new()
-            let aid = try {
-                if st.core.options.dialect is .Zsh {
-                    osh.parse.parse_arith_expr_for_dialect(mut tmp, pbuf.as_slice(), osh.core.Span.zero(), true)?
-                } else {
-                    osh.parse.parse_arith_expr_strict(mut tmp, pbuf.as_slice(), osh.core.Span.zero())?
-                }
-            } catch {
-                osh.parse.ParseError { diag, .. } => {
-                    let rw = rewrite_arith_bad_sub_msg(p_raw, diag.format())
-                    if !(st.core.options.dialect is .Zsh)
-                        && raw.len() > 0u64 && raw.byte_at(raw.len() - 1u64) == ' '
-                        && osh.parse.bytes_contains(raw.as_slice(), "$")
-                        && !osh.parse.bytes_contains(raw.as_slice(), "[")
-                    {
-                        let rwb = osh.core.ByteStr.from_str(rw)
-                        if rwb.len() == 0u64 || rwb.byte_at(0u64) != 1u8 {
-                            fail ArithErr { msg: "\x01${std.text.from_utf8_lossy(p_raw)}\x02${rw}" }
-                        }
-                    }
-                    fail ArithErr { msg: rw }
-                },
-            }
-            eval_arith_depth(tmp, aid, mut st, depth + 1u32)?
-        },
+        .Raw(raw) => eval_arith_raw_bytes(raw.as_slice(), mut st, depth, false)?,
     }
 }
 
@@ -430,7 +405,7 @@ priv fn eval_fast_arith_atom(
 ) -> i64 fails { ArithErr } {
     match atom {
         .Num(v) => v,
-        .Var(s, e) => lookup_arith_var(mut st, osh.core.ByteStr.from_bytes(bs[s..e]), depth)?,
+        .Var(s, e) => lookup_arith_var_bytes(mut st, bs[s..e], depth)?,
     }
 }
 
@@ -522,6 +497,20 @@ pub fn eval_var_expr(
     while start < end && is_ascii_ws(raw[start]) { start += 1 }
     while end > start && is_ascii_ws(raw[end - 1]) { end -= 1 }
     if start == end { return 0 }
+    if (st.core.options.dialect is .Zsh) && !is_zsh_posix_arith(st) {
+        let tr = raw[start..end]
+        if (tr.len >= 3u64 && tr.len <= 9u64 && zsh_arith_is_inf_or_nan(tr).is_some()) {
+            fail ArithErr { msg: "float value" }
+        }
+        let ti: u64 = 0u64
+        while ti < tr.len {
+            if tr[ti] == '.' { fail ArithErr { msg: "float value" } }
+            if (tr[ti] == 'e' || tr[ti] == 'E') && ti > 0u64 && tr[ti - 1u64] >= '0' && tr[ti - 1u64] <= '9' {
+                fail ArithErr { msg: "float value" }
+            }
+            ti += 1u64
+        }
+    }
     if try_eval_fast_raw_arith(raw[start..end], mut st, depth + 1u32)? is .Some(fv) { return fv }
     let trimmed = if !(st.core.options.dialect is .Zsh) { raw[start..raw.len] } else { raw[start..end] }
     let tmp = osh.hir.HirUnit.new()

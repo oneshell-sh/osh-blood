@@ -211,6 +211,7 @@ priv fn has_static_brace_disallowed(bs: [u8]) -> bool {
 
 priv fn push_static_brace_items(bs: [u8], is_zsh: bool, mut flat: Vec<osh.core.ByteStr>) -> bool {
     if bs.len == 0u64 || bs[0] == '=' { return false }
+    if std.bytes.find_byte(bs, 0u64, bs.len, '{') >= bs.len { return false }
     let open_opt: Option<u64> = .None
     let close_opt: Option<u64> = .None
     let has_comma = false
@@ -309,31 +310,44 @@ priv fn try_push_static_brace_literal(
 pub fn apply_assoc_flat_pairs(
     u: osh.hir.HirUnit,
     name: osh.core.ByteStr,
+    asym: u32,
     item_wids: Vec<osh.hir.WordId>,
     is_int: bool,
     mut st: osh.state.ShellState,
 ) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
-    let flat: Vec<osh.core.ByteStr> = Vec.with_capacity(item_wids.len())
+    let flat = take_argv_buf(mut st, item_wids.len())
     let is_zsh = st.core.options.dialect is .Zsh
     let brace_enabled = !(st.core.options.dialect is .Posix) && st.core.options.braceexpand && !(is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_IGNOREBRACES))
     for wid in item_wids {
         if is_zsh {
-            let parts = u.words[wid.idx()].parts
+            let w = u.words[wid.idx()]
+            let parts = w.parts
             if parts.len() == 1u64 {
                 match parts[0] {
                     .Quoted(qb) if !st.session.zsh.opt_bit(osh.state.ZOPT_POSIXSTRINGS) || !qb.contains_byte(0u8) => {
                         flat.push(qb.clone())
                         continue
                     },
-                    .Literal(lb) if is_plain_literal_eq_word(lb.as_slice(), false) => {
-                        flat.push(lb.clone())
-                        continue
+                    .Literal(lb) => {
+                        let plain_ok = if (w.flags & osh.hir.WORD_FLAG_BOUND) != 0u8 {
+                            (w.flags & osh.hir.WORD_FLAG_PLAIN_LIT_NO_EQ) != 0u8
+                        } else {
+                            is_plain_literal_eq_word(lb.as_slice(), false)
+                        }
+                        if plain_ok {
+                            flat.push(lb.clone())
+                            continue
+                        }
                     },
                     .DoubleQuoted(inner) if dq_parts_is_single_scalar(u, inner, st.core.scopes.has_nameref) => {
-                        let s = expand_word_scalar(u, wid, mut st) ?? return false
-                        if st.core.zsh_err_abort { return false }
-                        flat.push(move s)
-                        continue
+                        match expand_word_scalar(u, wid, mut st) {
+                            .Some(s) => {
+                                if st.core.zsh_err_abort { recycle_argv_buf(mut st, move flat); return false }
+                                flat.push(move s)
+                                continue
+                            },
+                            .None => { recycle_argv_buf(mut st, move flat); return false },
+                        }
                     },
                     _ => (),
                 }
@@ -341,7 +355,7 @@ pub fn apply_assoc_flat_pairs(
             if try_push_static_brace_literal(u, parts, is_zsh, brace_enabled, mut flat) {
                 continue
             }
-            if !expand_word_into(u, wid, mut st, mut flat) { return false }
+            if !expand_word_into(u, wid, mut st, mut flat) { recycle_argv_buf(mut st, move flat); return false }
             continue
         }
         let parts = u.words[wid.idx()].parts
@@ -352,10 +366,13 @@ pub fn apply_assoc_flat_pairs(
                 continue
             }
         }
-        let s = expand_word_scalar(u, wid, mut st) ?? return false
-        flat.push(move s)
+        match expand_word_scalar(u, wid, mut st) {
+            .Some(s) => flat.push(move s),
+            .None => { recycle_argv_buf(mut st, move flat); return false },
+        }
     }
     if is_zsh && (flat.len() % 2u64) != 0u64 {
+        recycle_argv_buf(mut st, move flat)
         osh.sys.write_stderr("${diag_line_prefix(st)}bad set of key/value pairs for associative array\n")
         st.core.last_status = 1u8
         return false
@@ -370,16 +387,39 @@ pub fn apply_assoc_flat_pairs(
             }
         }
         if all_valid {
-            if flat.len() == 0u64 { return true }
-            let _ = try { st.core.scopes.set_assoc_pairs(name.clone(), flat)? } catch {
+            if flat.len() == 0u64 { recycle_argv_buf(mut st, move flat); return true }
+            let ok = try {
+                if asym != UNBOUND_SYM && !st.core.scopes.has_nameref {
+                    st.core.scopes.set_assoc_pairs_sym_move(osh.core.Symbol.from_raw(asym), mut flat)?
+                } else {
+                    st.core.scopes.set_assoc_pairs(name.clone(), flat)?
+                }
+                true
+            } catch {
                 osh.state.VarError { name: en, msg } => {
+                    recycle_argv_buf(mut st, move flat)
                     osh.sys.write_stderr("${diag_line_prefix(st)}${en}: ${msg}\n")
                     st.core.last_status = 1u8
                     return false
                 },
             }
-            return true
+            recycle_argv_buf(mut st, move flat)
+            return ok
         }
+    }
+    let ok2 = apply_assoc_flat_pairs_slow(name, flat, is_int, mut st)
+    recycle_argv_buf(mut st, move flat)
+    ok2
+}
+
+@cold
+priv fn apply_assoc_flat_pairs_slow(
+    name: osh.core.ByteStr,
+    flat: Vec<osh.core.ByteStr>,
+    is_int: bool,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo } {
+    if !is_int {
         let clean: Vec<osh.core.ByteStr> = Vec.with_capacity(flat.len())
         let i: u64 = 0u64
         while i < flat.len() {

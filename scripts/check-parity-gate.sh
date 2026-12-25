@@ -144,7 +144,10 @@ for line in log.splitlines():
         hard_errors.append(line)
 
 print(f"blood lint: errors={sev['error']} warnings={sev['warning']} advice={sev['advice']} (rc={rc})")
-if hard_errors or sev["error"] > 0 or sev["warning"] > 0:
+if rc != 0 or hard_errors or sev["error"] > 0 or sev["warning"] > 0:
+    if rc != 0 and not hard_errors and sev["error"] == 0 and sev["warning"] == 0:
+        for line in log.splitlines()[:20]:
+            print("  LINT:", line)
     for e in hard_errors[:10]:
         print("  HARD ERROR:", e)
     for (s, k), n in cats.most_common():

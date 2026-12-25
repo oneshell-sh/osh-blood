@@ -303,3 +303,311 @@ pub fn expand_arith_raw(
     }
     out
 }
+
+priv fn raw_needs_arith_expand(rs: [u8]) -> bool {
+    for b in rs {
+        if b == '$' || b == '\'' || b == '"' || b == '\\' { return true }
+    }
+    false
+}
+
+/// Evaluates raw arithmetic text directly without creating a wrapper `HirUnit` or running
+/// `expand_arith_raw` when no `$`, quote, or backslash is present.
+@overflow(wrap)
+pub fn eval_arith_raw_bytes(
+    rs: [u8],
+    mut st: osh.state.ShellState,
+    depth: u32,
+    skip_zsh_float_check: bool,
+) -> i64 fails { ArithErr } {
+    if depth > 128u32 { fail ArithErr { msg: "expression recursion level exceeded" } }
+    check_bash_leading_squote_arith(rs, mut st)?
+    check_bash_escaped_dollar_sub(rs, st)?
+    check_bash_indexed_sub_bracket(rs, st)?
+    if try_eval_bash_assoc_meta_assign(rs, mut st, depth)? is .Some(mv) { return mv }
+    if st.core.options.dialect is .Zsh {
+        if raw_has_byte(rs, '(') && (osh.parse.bytes_contains(rs, "[(i)") || osh.parse.bytes_contains(rs, "[(I)") || osh.parse.bytes_contains(rs, "(P)")) {
+            let pre = pre_eval_zsh_arith_flags(rs, st)
+            if !osh.core.bytes_eq(pre.as_slice(), rs) {
+                return eval_arith_raw_bytes(pre.as_slice(), mut st, depth + 1u32, false)?
+            }
+        }
+        if find_zsh_invalid_base(rs) is .Some(bad_b) {
+            fail ArithErr { msg: "invalid base (must be 2 to 36 inclusive): ${bad_b}" }
+        }
+        if !skip_zsh_float_check && zsh_arith_needs_f64_or_hash_st(rs, st) {
+            return eval_zsh_arith_int(rs, mut st)?
+        }
+    }
+    let exp_buf = osh.core.ByteStr.empty()
+    let has_exp = raw_needs_arith_expand(rs)
+    if has_exp {
+        exp_buf = expand_arith_raw(rs, mut st, depth)?
+    }
+    let es: [u8] = if has_exp { exp_buf.as_slice() } else { rs }
+    let start: u64 = 0u64
+    let end: u64 = es.len
+    while start < end && is_ascii_ws(es[start]) { start += 1u64 }
+    while end > start && is_ascii_ws(es[end - 1u64]) { end -= 1u64 }
+    if start == end { return 0i64 }
+    let trimmed = es[start..end]
+    if parse_fast_decimal_i64(trimmed) is .Some(n) { return n }
+    if try_eval_fast_raw_arith(trimmed, mut st, depth + 1u32)? is .Some(fv) { return fv }
+    let p_raw = if !(st.core.options.dialect is .Zsh) { es[start..es.len] } else { trimmed }
+    if st.core.options.dialect is .Bash {
+        if try_eval_bash_assoc_inc(p_raw, mut st, depth)? is .Some(av) { return av }
+    }
+    let p_eff = if st.core.options.dialect is .Zsh {
+        resolve_zsh_arith_flag_subs(p_raw, st) ?? osh.core.ByteStr.from_bytes(p_raw)
+    } else {
+        osh.core.ByteStr.from_bytes(p_raw)
+    }
+    let pbuf = if raw_has_byte(p_eff.as_slice(), '[') {
+        normalize_arith_quoted_subscripts(p_eff.as_slice()) ?? p_eff
+    } else {
+        p_eff
+    }
+    let tmp = osh.hir.HirUnit.new()
+    let aid = try {
+        if st.core.options.dialect is .Zsh {
+            osh.parse.parse_arith_expr_for_dialect(mut tmp, pbuf.as_slice(), osh.core.Span.zero(), true)?
+        } else {
+            osh.parse.parse_arith_expr_strict(mut tmp, pbuf.as_slice(), osh.core.Span.zero())?
+        }
+    } catch {
+        osh.parse.ParseError { diag, .. } => {
+            let rw = rewrite_arith_bad_sub_msg(p_raw, diag.format())
+            if !(st.core.options.dialect is .Zsh)
+                && rs.len > 0u64 && rs[rs.len - 1u64] == ' '
+                && osh.parse.bytes_contains(rs, "$")
+                && !osh.parse.bytes_contains(rs, "[")
+            {
+                let rwb = osh.core.ByteStr.from_str(rw)
+                if rwb.len() == 0u64 || rwb.byte_at(0u64) != 1u8 {
+                    fail ArithErr { msg: "\x01${std.text.from_utf8_lossy(p_raw)}\x02${rw}" }
+                }
+            }
+            fail ArithErr { msg: rw }
+        },
+    }
+    eval_arith_depth(tmp, aid, mut st, depth + 1u32)?
+}
+
+/// Looks up an arithmetic variable using a pre-interned `Symbol` (requires `!has_nameref`).
+pub fn lookup_arith_var_sym(
+    mut st: osh.state.ShellState,
+    sym: osh.core.Symbol,
+    name: osh.core.ByteStr,
+    depth: u32,
+) -> i64 fails { ArithErr } {
+    if depth > 128u32 {
+        fail ArithErr { msg: "${name.to_str_lossy()}: expression recursion level exceeded" }
+    }
+    if st.core.scopes.lookup_cell_raw_sym(sym) is .Some(cell) {
+        if !cell.attrs.indexed && !cell.attrs.assoc {
+            if !cell.attrs.is_set { return 0i64 }
+            let s = cell.value.as_slice()
+            if parse_fast_decimal_i64(s) is .Some(n) { return n }
+            if s.len == 0u64 { return 0i64 }
+            let v = cell.value.clone()
+            return eval_var_expr(mut st, v.as_slice(), depth)?
+        }
+        return lookup_arith_var(mut st, name, depth)?
+    }
+    if name.len() >= 3u64 && name.byte_at(0u64) >= 'A' && name.byte_at(0u64) <= 'Z' {
+        if lookup_dyn_var_arith(mut st, name) is .Some(dv) { return dv }
+    }
+    if st.core.options.nounset {
+        let umsg = if st.core.options.dialect is .Zsh { "parameter not set" } else { "unbound variable" }
+        fail ArithErr { msg: "${name.to_str_lossy()}: ${umsg}" }
+    }
+    0i64
+}
+
+/// Looks up an arithmetic variable from a raw byte slice without allocating `ByteStr` on scalar hits.
+pub fn lookup_arith_var_bytes(
+    mut st: osh.state.ShellState,
+    bs: [u8],
+    depth: u32,
+) -> i64 fails { ArithErr } {
+    if depth > 128u32 {
+        fail ArithErr { msg: "${std.text.from_utf8_lossy(bs)}: expression recursion level exceeded" }
+    }
+    if !st.core.scopes.has_nameref && !(bs.len == 6u64 && bs[0] == 'R' && osh.core.bytes_eq(bs, "RANDOM")) {
+        if st.core.scopes.interner.lookup(bs) is .Some(sym) {
+            if st.core.scopes.lookup_cell_raw_sym(sym) is .Some(cell) {
+                if !cell.attrs.indexed && !cell.attrs.assoc {
+                    if !cell.attrs.is_set { return 0i64 }
+                    let s = cell.value.as_slice()
+                    if parse_fast_decimal_i64(s) is .Some(n) { return n }
+                    if s.len == 0u64 { return 0i64 }
+                    let v = cell.value.clone()
+                    return eval_var_expr(mut st, v.as_slice(), depth)?
+                }
+            }
+        }
+    }
+    lookup_arith_var(mut st, osh.core.ByteStr.from_bytes(bs), depth)?
+}
+
+/// Stores an integer into a pre-interned non-subscripted scalar variable (requires `!has_nameref`).
+pub fn store_arith_var_sym(
+    mut st: osh.state.ShellState,
+    sym: osh.core.Symbol,
+    name: osh.core.ByteStr,
+    v: i64,
+    depth: u32,
+) fails { ArithErr } {
+    let _ = depth
+    if (st.core.options.dialect is .Zsh) && (name.len() == 3u64 || name.len() == 8u64) && !is_zsh_posix_arith(st) && zsh_arith_is_inf_or_nan(name.as_slice()).is_some() {
+        fail ArithErr { msg: "bad math expression: lvalue required" }
+    }
+    let b = osh.core.ByteStr.empty()
+    b.push_i64(v)
+    try {
+        let exp_flag = st.core.options.allexport || ((st.core.options.dialect is .Zsh) && name.eq_str("SHLVL"))
+        if st.core.options.dialect is .Zsh {
+            let (was_arr, was_unset) = match st.core.scopes.lookup_cell_raw_sym(sym) {
+                .Some(c) => (c.attrs.indexed || c.attrs.assoc, false),
+                .None => (false, true),
+            }
+            if was_arr {
+                st.core.scopes.unset_var(name.clone())?
+                st.core.scopes.set_var_sym(sym, move b, exp_flag)?
+                set_cell_integer_attr(name, mut st)
+                return
+            }
+            if was_unset && !st.session.zsh.opt_bit(osh.state.ZOPT_POSIXIDENTIFIERS) {
+                st.core.scopes.set_var_sym(sym, move b, exp_flag)?
+                set_cell_integer_attr(name, mut st)
+                return
+            }
+        }
+        st.core.scopes.set_var_sym(sym, move b, exp_flag)?
+    } catch {
+        osh.state.VarError { name: n, msg } => {
+            let label = if !(st.core.options.dialect is .Zsh) && msg == "not a valid identifier" { "`${n}'" } else { n }
+            fail ArithErr { msg: "${label}: ${msg}" }
+        },
+    }
+}
+
+/// Returns `true` when raw Zsh arithmetic text contains an assignment or increment/decrement
+/// operator that could mutate shell state before a speculative integer evaluation fails.
+pub fn zsh_raw_has_arith_side_effect(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        if b == ',' { return true }
+        if b == '=' {
+            let prev_cmp = i > 0u64 && (raw[i - 1u64] == '=' || raw[i - 1u64] == '!' || raw[i - 1u64] == '<' || raw[i - 1u64] == '>')
+            let next_eq = i + 1u64 < raw.len && raw[i + 1u64] == '='
+            if !prev_cmp && !next_eq { return true }
+        }
+        if (b == '+' || b == '-') && i + 1u64 < raw.len && raw[i + 1u64] == b { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bytes_has_sci_exp(bs: [u8]) -> bool {
+    let i: u64 = 1u64
+    while i < bs.len {
+        if (bs[i] == 'e' || bs[i] == 'E') && bs[i - 1u64] >= '0' && bs[i - 1u64] <= '9' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when raw arithmetic text in Zsh mode uses float literals, `#name`, `##c`,
+/// or (when `!c_precedences`) bitwise/shift operators whose precedence differs from C,
+/// or (when `!octalzeroes`) leading-zero integer literals that must parse as decimal.
+pub fn zsh_arith_needs_f64_or_hash_st(raw: [u8], st: osh.state.ShellState) -> bool {
+    zsh_arith_needs_f64_or_hash_ex(raw, st, true)
+}
+
+pub fn zsh_arith_needs_f64_or_hash_ex(raw: [u8], st: osh.state.ShellState, check_var_vals: bool) -> bool {
+    if st.session.zsh.opt_bit(osh.state.ZOPT_FORCEFLOAT) { return true }
+    let no_octal = !st.session.zsh.opt_bit(osh.state.ZOPT_OCTALZEROES)
+    let no_cprec = !st.session.zsh.opt_bit(osh.state.ZOPT_CPRECEDENCES)
+    let has_nameref = st.core.scopes.has_nameref
+    let posix_arith = is_zsh_posix_arith(st)
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        if osh.core.is_name_start(b) {
+            let s = i
+            i += 1u64
+            while i < raw.len && osh.core.is_name_cont(raw[i]) { i += 1u64 }
+            let id_sl = raw[s..i]
+            if (id_sl.len == 3u64 || id_sl.len == 8u64) && !posix_arith && (s == 0u64 || raw[s - 1u64] != '$') && zsh_arith_is_inf_or_nan(id_sl).is_some() {
+                return true
+            }
+            let p = i
+            while p < raw.len && (raw[p] == ' ' || raw[p] == '\t') { p += 1u64 }
+            if p < raw.len && raw[p] == '(' { return true }
+            if check_var_vals {
+                let copt: Option<view osh.state.VarCell> = if !has_nameref {
+                    match st.core.scopes.interner.lookup(id_sl) {
+                        .Some(sym) => st.core.scopes.lookup_cell_raw_sym(sym),
+                        .None => .None,
+                    }
+                } else {
+                    st.core.scopes.lookup_cell(osh.core.ByteStr.from_bytes(id_sl))
+                }
+                if copt is .Some(c) {
+                    if c.attrs.float_fmt > 0u8 { return true }
+                    if !c.attrs.integer {
+                        let cv = c.value.as_slice()
+                        if c.value.contains_byte('.') || bytes_has_sci_exp(cv) { return true }
+                        let vl = c.value.len()
+                        if vl >= 3u64 && vl <= 9u64 && zsh_arith_is_inf_or_nan(cv).is_some() { return true }
+                    }
+                }
+            }
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            let j = i + 1u64
+            while j < raw.len && raw[j] >= '0' && raw[j] <= '9' { j += 1u64 }
+            if no_octal && b == '0' && j > i + 1u64 && (i == 0u64 || (!osh.core.is_name_cont(raw[i - 1u64]) && raw[i - 1u64] != '.' && raw[i - 1u64] != '#')) {
+                let k = j
+                while k < raw.len && ((raw[k] >= '0' && raw[k] <= '9') || raw[k] == '_') { k += 1u64 }
+                if k >= raw.len || (raw[k] != '.' && raw[k] != 'e' && raw[k] != 'E' && raw[k] != '#') { return true }
+            }
+            if j + 1u64 < raw.len && (raw[j] == 'e' || raw[j] == 'E') && (i == 0u64 || (raw[i - 1u64] != 'x' && raw[i - 1u64] != 'X')) {
+                let k = j + 1u64
+                if raw[k] == '+' || raw[k] == '-' { k += 1u64 }
+                if k < raw.len && raw[k] >= '0' && raw[k] <= '9' { return true }
+            }
+            i = j
+            continue
+        }
+        if b == '.' {
+            if (i > 0u64 && raw[i - 1u64] >= '0' && raw[i - 1u64] <= '9') || (i + 1u64 < raw.len && raw[i + 1u64] >= '0' && raw[i + 1u64] <= '9') {
+                return true
+            }
+        } else if b == '#' {
+            let is_radix = i > 0u64 && raw[i - 1u64] >= '0' && raw[i - 1u64] <= '9'
+            if !is_radix && i + 1u64 < raw.len && (osh.core.is_name_start(raw[i + 1u64]) || raw[i + 1u64] == '#' || (raw[i + 1u64] >= '0' && raw[i + 1u64] <= '9')) {
+                return true
+            }
+        } else if no_cprec && (b == '^' || b == '&' || b == '|' || b == '<' || b == '>') {
+            if b == '^' { return true }
+            if b == '&' { if i + 1u64 < raw.len && raw[i + 1u64] == '&' { i += 2u64; continue }; return true }
+            if b == '|' { if i + 1u64 < raw.len && raw[i + 1u64] == '|' { i += 2u64; continue }; return true }
+            if b == '<' && i + 1u64 < raw.len && raw[i + 1u64] == '<' { return true }
+            if b == '>' && i + 1u64 < raw.len && raw[i + 1u64] == '>' { return true }
+        } else if b == '$' && i + 1u64 < raw.len && raw[i + 1u64] >= '1' && raw[i + 1u64] <= '9' {
+            let idx = (raw[i + 1u64] - '0').to_u64()
+            let params = st.core.scopes.current_pos_params()
+            if idx <= params.len() && params[idx - 1u64].contains_byte('.') { return true }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    false
+}
