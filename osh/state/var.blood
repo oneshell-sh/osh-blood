@@ -106,7 +106,13 @@ pub fn ScopeStack.try_set_local_plain_decl_bytes(
     let sid = osh.core.Symbol.raw(sym)
     if sid <= 7u32 { mark_tracked_sym(mut st, sym) }
     let idx = st.frames.len() - 1u64
-    if st.frames[idx].slot_index_of(sym).is_some() {
+    if st.frames[idx].slot_index_of(sym) is .Some(slot) {
+        if zsh_auto_set {
+            let ca = st.frames[idx].slots[slot].cell.attrs
+            if !ca.is_set && (ca.readonly || ca.integer || ca.lower || ca.upper || ca.capcase || ca.indexed || ca.assoc) {
+                return false
+            }
+        }
         return true
     }
     if st.has_temp_vars { return false }
@@ -117,17 +123,62 @@ pub fn ScopeStack.try_set_local_plain_decl_bytes(
 }
 
 @overflow(wrap)
+@inline(always)
+priv fn frame_get_view_global_sym(f: ScopeFrame, sym: osh.core.Symbol) -> Option<view VarCell> {
+    let sid = osh.core.Symbol.raw(sym)
+    let su = sid.to_u64()
+    if su < f.dense_index.len() {
+        let idx = f.dense_index[su]
+        return if idx != SLOT_SENTINEL { .Some(f.slots[idx.to_u64()].cell) } else { .None }
+    }
+    if su < DENSE_INDEX_CAP { return .None }
+    f.get_view_sym(sym)
+}
+
+@overflow(wrap)
+@inline
+priv fn frame_get_view_local_sym(f: ScopeFrame, sym: osh.core.Symbol) -> Option<view VarCell> {
+    let sid = osh.core.Symbol.raw(sym)
+    if f.flat_active {
+        let cap = f.flat_index.len()
+        if cap == 0u64 { return .None }
+        let mask = cap - 1u64
+        let key_hi = (sid.to_u64() + 1u64) << 32u64
+        let pos = ((sid.to_u64() * 0x9E3779B185EBCA87u64) >> 32u64) & mask
+        let arr = f.flat_index.view_of()
+        while true {
+            let entry = arr[pos]
+            if entry == 0u64 { return .None }
+            if (entry & 0xFFFF_FFFF_0000_0000u64) == key_hi {
+                return .Some(f.slots[entry & 0xFFFF_FFFFu64].cell)
+            }
+            pos = (pos + 1u64) & mask
+        }
+        return .None
+    }
+    let syms = f.slot_syms.view_of()
+    let i: u64 = 0u64
+    while i < syms.len {
+        if syms[i] == sid {
+            return .Some(f.slots[i].cell)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@overflow(wrap)
 @inline
 pub fn ScopeStack.lookup_cell_raw_sym(st: ScopeStack, sym: osh.core.Symbol) -> Option<view VarCell> {
     let i = st.frames.len()
-    if i == 1u64 { return st.frames[0].get_view_sym(sym) }
+    if i == 1u64 { return frame_get_view_global_sym(st.frames[0], sym) }
     let (blo, bhi) = sym_bloom_pair(sym)
-    while i > 0u64 {
+    while i > 1u64 {
         i -= 1u64
-        if i > 0u64 && !st.frames[i].bloom_may_contain(blo, bhi) { continue }
-        if st.frames[i].get_view_sym(sym) is .Some(cell) { return .Some(cell) }
+        if !st.frames[i].bloom_may_contain(blo, bhi) { continue }
+        if frame_get_view_local_sym(st.frames[i], sym) is .Some(cell) { return .Some(cell) }
     }
-    .None
+    frame_get_view_global_sym(st.frames[0], sym)
 }
 
 @inline
@@ -228,6 +279,97 @@ priv fn is_valid_nameref_target(bs: [u8]) -> bool {
     split_array_ref(osh.core.ByteStr.from_bytes(bs)).is_some()
 }
 
+@cold
+priv fn set_var_typed_slot_cold(
+    mut st: ScopeStack,
+    frame_idx: u64,
+    slot: u64,
+    sym: osh.core.Symbol,
+    move value: osh.core.ByteStr,
+    allexport: bool,
+) fails { VarError } {
+    let sid = osh.core.Symbol.raw(sym)
+    let old_attrs = st.frames[frame_idx].slots[slot].cell.attrs
+    if old_attrs.nameref && !is_valid_nameref_target(value.as_slice()) {
+        fail VarError { name: value.to_str_lossy(), msg: "not a valid identifier" }
+    }
+    if sid == osh.core.Symbol.raw(osh.core.SYM_OPTIND) {
+        st.frames[frame_idx].getopts_char_idx = 0u64
+    }
+    let new_attrs = old_attrs
+    new_attrs.exported = old_attrs.exported || allexport
+    new_attrs.readonly = false
+    new_attrs.is_set = true
+    new_attrs.is_temp = false
+    let xformed = if !new_attrs.lazy_case && (new_attrs.lower || new_attrs.upper || new_attrs.capcase) {
+        apply_case_transform(move value, new_attrs)
+    } else {
+        move value
+    }
+    if new_attrs.integer && new_attrs.int_base != 0u8 && !new_attrs.indexed && !new_attrs.assoc {
+        if parse_int_any_base(xformed.as_slice()) is .Some(iv) {
+            xformed = format_int_base(iv, new_attrs.int_base)
+        }
+    }
+    if new_attrs.float_fmt == 1u8 && new_attrs.float_prec > 0u8 && !new_attrs.indexed && !new_attrs.assoc {
+        xformed = format_float_fixed(xformed.as_slice(), new_attrs.float_prec)
+    }
+    if !new_attrs.indexed && !new_attrs.assoc {
+        st.frames[frame_idx].slots[slot].cell.attrs = new_attrs
+        st.frames[frame_idx].slots[slot].cell.value = move xformed
+        if sid <= 6u32 && is_locale_var_sym(sym) { st.frames[frame_idx].has_locale_var = true; st.recompute_utf8_locale() }
+        return
+    }
+    if new_attrs.indexed {
+        if st.frames[frame_idx].slots[slot].cell.indexed_elems.len() == 0u64 {
+            st.frames[frame_idx].slots[slot].cell.set_indexed(Map.new())
+        }
+        st.frames[frame_idx].slots[slot].cell.indexed_elems[0].insert(0u64, xformed.clone())
+        st.frames[frame_idx].slots[slot].cell.value = move xformed
+        st.frames[frame_idx].slots[slot].cell.attrs = new_attrs
+        if !st.frames[frame_idx].slots[slot].cell.assoc_elems.is_empty() { st.frames[frame_idx].slots[slot].cell.assoc_elems.clear() }
+    } else {
+        if st.frames[frame_idx].slots[slot].cell.assoc_elems.len() == 0u64 {
+            st.frames[frame_idx].slots[slot].cell.set_assoc(Map.new())
+        }
+        st.frames[frame_idx].slots[slot].cell.assoc_elems[0].insert(osh.core.ByteStr.from_str("0"), xformed.clone())
+        st.frames[frame_idx].slots[slot].cell.value = move xformed
+        st.frames[frame_idx].slots[slot].cell.attrs = new_attrs
+        if !st.frames[frame_idx].slots[slot].cell.indexed_elems.is_empty() { st.frames[frame_idx].slots[slot].cell.indexed_elems.clear() }
+    }
+}
+
+priv fn set_var_plain_slot(
+    mut st: ScopeStack,
+    frame_idx: u64,
+    slot: u64,
+    sym: osh.core.Symbol,
+    move value: osh.core.ByteStr,
+    allexport: bool,
+) fails { VarError } {
+    let old_attrs = st.frames[frame_idx].slots[slot].cell.attrs
+    if old_attrs.readonly {
+        fail VarError { name: st.interner.resolve(sym).to_str_lossy(), msg: "readonly variable" }
+    }
+    if !old_attrs.nameref && !old_attrs.lazy_case && !old_attrs.lower && !old_attrs.upper && !old_attrs.capcase && !old_attrs.integer && old_attrs.float_fmt == 0u8 && !old_attrs.indexed && !old_attrs.assoc {
+        let sid = osh.core.Symbol.raw(sym)
+        if sid == osh.core.Symbol.raw(osh.core.SYM_OPTIND) {
+            st.frames[frame_idx].getopts_char_idx = 0u64
+        }
+        if !old_attrs.is_set || old_attrs.is_temp || (allexport && !old_attrs.exported) {
+            let new_attrs = old_attrs
+            new_attrs.exported = old_attrs.exported || allexport
+            new_attrs.is_set = true
+            new_attrs.is_temp = false
+            st.frames[frame_idx].slots[slot].cell.attrs = new_attrs
+        }
+        st.frames[frame_idx].slots[slot].cell.value = move value
+        if sid <= 6u32 && is_locale_var_sym(sym) { st.frames[frame_idx].has_locale_var = true; st.recompute_utf8_locale() }
+        return
+    }
+    set_var_typed_slot_cold(mut st, frame_idx, slot, sym, move value, allexport)?
+}
+
 priv fn set_var_raw_below_sym(
     mut st: ScopeStack,
     sym: osh.core.Symbol,
@@ -245,76 +387,17 @@ priv fn set_var_raw_below_sym(
     if sid <= 7u32 { mark_tracked_sym(mut st, sym) }
     let (blo, bhi) = sym_bloom_pair(sym)
     let i = if max_frame <= st.frames.len() { max_frame } else { st.frames.len() }
-    while i > 0u64 {
+    while i > 1u64 {
         i -= 1u64
-        if i > 0u64 && !st.frames[i].bloom_may_contain(blo, bhi) { continue }
+        if !st.frames[i].bloom_may_contain(blo, bhi) { continue }
         if st.frames[i].slot_index_of(sym) is .Some(slot) {
-            let old_attrs = st.frames[i].slots[slot].cell.attrs
-            if old_attrs.readonly {
-                fail VarError { name: st.interner.resolve(sym).to_str_lossy(), msg: "readonly variable" }
-            }
-            if !old_attrs.nameref && !old_attrs.lazy_case && !old_attrs.lower && !old_attrs.upper && !old_attrs.capcase && !old_attrs.integer && old_attrs.float_fmt == 0u8 && !old_attrs.indexed && !old_attrs.assoc {
-                if sid == osh.core.Symbol.raw(osh.core.SYM_OPTIND) {
-                    st.frames[i].getopts_char_idx = 0u64
-                }
-                if !old_attrs.is_set || old_attrs.is_temp || (allexport && !old_attrs.exported) {
-                    let new_attrs = old_attrs
-                    new_attrs.exported = old_attrs.exported || allexport
-                    new_attrs.is_set = true
-                    new_attrs.is_temp = false
-                    st.frames[i].slots[slot].cell.attrs = new_attrs
-                }
-                st.frames[i].slots[slot].cell.value = move value
-                if sid <= 6u32 && is_locale_var_sym(sym) { st.frames[i].has_locale_var = true; st.recompute_utf8_locale() }
-                return
-            }
-            if old_attrs.nameref && !is_valid_nameref_target(value.as_slice()) {
-                fail VarError { name: value.to_str_lossy(), msg: "not a valid identifier" }
-            }
-            if sid == osh.core.Symbol.raw(osh.core.SYM_OPTIND) {
-                st.frames[i].getopts_char_idx = 0u64
-            }
-            let new_attrs = old_attrs
-            new_attrs.exported = old_attrs.exported || allexport
-            new_attrs.readonly = false
-            new_attrs.is_set = true
-            new_attrs.is_temp = false
-            let xformed = if !new_attrs.lazy_case && (new_attrs.lower || new_attrs.upper || new_attrs.capcase) {
-                apply_case_transform(move value, new_attrs)
-            } else {
-                move value
-            }
-            if new_attrs.integer && new_attrs.int_base != 0u8 && !new_attrs.indexed && !new_attrs.assoc {
-                if parse_int_any_base(xformed.as_slice()) is .Some(iv) {
-                    xformed = format_int_base(iv, new_attrs.int_base)
-                }
-            }
-            if new_attrs.float_fmt == 1u8 && new_attrs.float_prec > 0u8 && !new_attrs.indexed && !new_attrs.assoc {
-                xformed = format_float_fixed(xformed.as_slice(), new_attrs.float_prec)
-            }
-            if !new_attrs.indexed && !new_attrs.assoc {
-                st.frames[i].slots[slot].cell.attrs = new_attrs
-                st.frames[i].slots[slot].cell.value = move xformed
-                if sid <= 6u32 && is_locale_var_sym(sym) { st.frames[i].has_locale_var = true; st.recompute_utf8_locale() }
-                return
-            }
-            if new_attrs.indexed {
-                if st.frames[i].slots[slot].cell.indexed_elems.len() == 0u64 {
-                    st.frames[i].slots[slot].cell.set_indexed(Map.new())
-                }
-                st.frames[i].slots[slot].cell.indexed_elems[0].insert(0u64, xformed.clone())
-                st.frames[i].slots[slot].cell.value = move xformed
-                st.frames[i].slots[slot].cell.attrs = new_attrs
-                if !st.frames[i].slots[slot].cell.assoc_elems.is_empty() { st.frames[i].slots[slot].cell.assoc_elems.clear() }
-            } else {
-                if st.frames[i].slots[slot].cell.assoc_elems.len() == 0u64 {
-                    st.frames[i].slots[slot].cell.set_assoc(Map.new())
-                }
-                st.frames[i].slots[slot].cell.assoc_elems[0].insert(osh.core.ByteStr.from_str("0"), xformed.clone())
-                st.frames[i].slots[slot].cell.value = move xformed
-                st.frames[i].slots[slot].cell.attrs = new_attrs
-                if !st.frames[i].slots[slot].cell.indexed_elems.is_empty() { st.frames[i].slots[slot].cell.indexed_elems.clear() }
-            }
+            set_var_plain_slot(mut st, i, slot, sym, move value, allexport)?
+            return
+        }
+    }
+    if max_frame > 0u64 {
+        if st.frames[0].slot_index_of(sym) is .Some(slot) {
+            set_var_plain_slot(mut st, 0u64, slot, sym, move value, allexport)?
             return
         }
     }

@@ -127,11 +127,13 @@ pub fn zsh_part_is_rc_expand(
         } else { raw }
         let has_at = false
         let after_f = body
-        if body.len > 2u64 && body[0] == '(' {
+        if body.len > 2u64 && body[0] == '(' && std.bytes.find_byte(body, 0u64, body.len, '^') < body.len {
             if parse_zsh_param_flags(body) is .Some((pf, used)) {
                 has_at = pf.keep_array
                 after_f = body[used..body.len]
             }
+        } else if std.bytes.find_byte(body, 0u64, body.len, '^') >= body.len {
+            return false
         }
         let has_caret = false
         let mi: u64 = 0u64
@@ -343,6 +345,7 @@ pub fn sort_map_keys_for_dialect(
 priv fn eval_zsh_raw_param_vals(
     eff_slice: [u8],
     body: [u8],
+    pre_flags: Option<(ZshParamFlags, u64)>,
     in_dquote: bool,
     has_colon: bool,
     mut st: osh.state.ShellState,
@@ -357,7 +360,83 @@ priv fn eval_zsh_raw_param_vals(
             return .Some(move v)
         }
     }
-    eval_zsh_raw_param(eff_slice, mut st)
+    eval_zsh_raw_param_preparsed(eff_slice, pre_flags, mut st)
+}
+
+@inline(never)
+priv fn try_eval_zsh_plus_to_segs(
+    body: [u8],
+    st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool {
+    if body.len < 2u64 || body[0] != '+' || st.core.scopes.has_nameref { return false }
+    if std.bytes.find_byte(body, 1u64, body.len, '`') < body.len
+        || std.bytes.find_byte(body, 1u64, body.len, ':') < body.len
+    {
+        return false
+    }
+    let rest = body[1u64..body.len]
+    if osh.core.is_valid_name(rest) {
+        if st.core.scopes.interner.lookup(rest) is .Some(sym) {
+            if st.core.scopes.lookup_cell_raw_sym(sym) is .Some(cell) {
+                if !cell.attrs.nameref && cell.attrs.is_set {
+                    segs.push(ExpSeg { bytes: osh.core.ByteStr.from_str("1"), quoted: true, split: false, field_break: false, star_break: false })
+                    return true
+                }
+                if cell.attrs.indexed || cell.attrs.assoc || cell.attrs.nameref {
+                    return false
+                }
+            }
+        }
+        let nm = osh.core.ByteStr.from_bytes(rest)
+        if is_plain_scalar_fast_name(nm) && !is_special_zsh_var_fast(st, nm) && dyn_array_values(st, nm).is_none() && st.session.zsh.zgdbm_bindings.is_empty() {
+            segs.push(ExpSeg { bytes: osh.core.ByteStr.from_str("0"), quoted: true, split: false, field_break: false, star_break: false })
+            return true
+        }
+        return false
+    }
+    let lb: u64 = 0u64
+    while lb < rest.len && rest[lb] != '[' { lb += 1u64 }
+    if lb == 0u64 || lb + 1u64 >= rest.len || rest[rest.len - 1u64] != ']' { return false }
+    let arr_sl = rest[0..lb]
+    if !osh.core.is_valid_name(arr_sl) { return false }
+    let key_bs = rest[lb + 1u64..rest.len - 1u64]
+    if std.bytes.find_byte(key_bs, 0u64, key_bs.len, '[') < key_bs.len { return false }
+    if !st.session.zsh.zgdbm_bindings.is_empty() { return false }
+    let (key, used_dollar) = try_expand_simple_arith_sub_key(key_bs, st) ?? return false
+    let lit_e = key_bs.len >= 3u64 && key_bs[0] == '(' && key_bs[1] == 'e' && key_bs[2] == ')'
+    if used_dollar && (key.eq_str("@") || key.eq_str("*") || (!lit_e && key.starts_with_bytes("(e)")) || key.contains_byte('$')) {
+        return false
+    }
+    if key.eq_str("@") || key.eq_str("*") { return false }
+    let copt: Option<view osh.state.VarCell> = match st.core.scopes.interner.lookup(arr_sl) {
+        .Some(sym) => st.core.scopes.lookup_cell_raw_sym(sym),
+        .None => .None,
+    }
+    if copt is .Some(cell) {
+        if cell.attrs.assoc && !cell.attrs.nameref {
+            let eff_key = if key.starts_with_bytes("(e)") { key.slice(3u64, key.len()) } else { key }
+            let hit = cell.assoc_view() is .Some(m) && m.get_view(eff_key).is_some()
+            segs.push(ExpSeg { bytes: osh.core.ByteStr.from_str(if hit { "1" } else { "0" }), quoted: true, split: false, field_break: false, star_break: false })
+            return true
+        }
+        if cell.attrs.indexed && !cell.attrs.nameref {
+            if parse_fast_decimal_i64(key.as_slice()) is .Some(raw_idx) && raw_idx > 0i64 && !st.session.zsh.opt_bit(osh.state.ZOPT_KSHARRAYS) {
+                let hit = cell.indexed_view() is .Some(m) && m.get_view((raw_idx - 1i64).to_u64()).is_some()
+                segs.push(ExpSeg { bytes: osh.core.ByteStr.from_str(if hit { "1" } else { "0" }), quoted: true, split: false, field_break: false, star_break: false })
+                return true
+            }
+        }
+        return false
+    }
+    let is_empty_alias = (arr_sl.len == 8u64 && arr_sl[0] == 'g' && osh.core.bytes_eq(arr_sl, "galiases") && st.session.zsh.global_aliases.is_empty())
+        || (arr_sl.len == 8u64 && arr_sl[0] == 's' && osh.core.bytes_eq(arr_sl, "saliases") && st.session.zsh.suffix_aliases.is_empty())
+        || (arr_sl.len == 7u64 && arr_sl[0] == 'a' && osh.core.bytes_eq(arr_sl, "aliases") && st.core.aliases.is_empty())
+    if is_empty_alias {
+        segs.push(ExpSeg { bytes: osh.core.ByteStr.from_str("0"), quoted: true, split: false, field_break: false, star_break: false })
+        return true
+    }
+    false
 }
 
 /// Evaluates a raw Zsh `${...}` body directly into `segs`, honoring `(=)` splitting and array element boundaries.
@@ -371,6 +450,9 @@ pub fn eval_zsh_raw_param_to_segs(
     let body = if raw_body.len > 4u64 && raw_body[0] == '$' && raw_body[1] == '{' && raw_body[raw_body.len - 1u64] == '}' {
         raw_body[2..raw_body.len - 1u64]
     } else { raw_body }
+    if body.len >= 2u64 && body[0] == '+' && try_eval_zsh_plus_to_segs(body, st, mut segs) {
+        return true
+    }
     let pf_opt: Option<(ZshParamFlags, u64)> = if body.len > 2u64 && body[0] == '(' {
         parse_zsh_param_flags(body)
     } else { .None }
@@ -518,9 +600,9 @@ pub fn eval_zsh_raw_param_to_segs(
                 nb.push_byte(body[rbi]); rbi += 1u64
             }
         }
-        eval_zsh_raw_param_vals(nb.as_slice(), body, in_dquote, has_colon, mut st)
+        eval_zsh_raw_param_vals(nb.as_slice(), body, .None, in_dquote, has_colon, mut st)
     } else {
-        eval_zsh_raw_param_vals(body, body, in_dquote, has_colon, mut st)
+        eval_zsh_raw_param_vals(body, body, pf_opt, in_dquote, has_colon, mut st)
     }
     let vals = vals_opt ?? return false
     if !in_dquote && (st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(osh.state.ZOPT_EQUALS)

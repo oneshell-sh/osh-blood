@@ -573,20 +573,29 @@ pub fn zm_new_scratch(num_caps: u64, need_dyn: bool, ifs: [u8], wordchars: [u8])
 }
 
 /// Zero-alloc fast path for unquoted `(alt1|alt2|...)` and `*(alt1|alt2|...)*`
-/// alternation globs without nested parens, flags, exclusions, brackets, escapes, `?`, or non-ASCII.
+/// alternation globs, allowing quoted ASCII literal characters inside alternatives.
 pub fn try_fast_zsh_alt_glob(pat: [u8], q: [bool], text: [u8]) -> Option<bool> {
     let wrapped_star = pat.len >= 5u64 && pat[0] == '*' && pat[1] == '('
         && pat[pat.len - 2u64] == ')' && pat[pat.len - 1u64] == '*'
     if !wrapped_star && (pat.len < 3u64 || pat[0] != '(' || pat[pat.len - 1u64] != ')') {
         return .None
     }
-    for qi in 0u64..q.len {
-        if qi < pat.len && q[qi] { return .None }
-    }
     let start: u64 = if wrapped_star { 2u64 } else { 1u64 }
     let end: u64 = if wrapped_star { pat.len - 2u64 } else { pat.len - 1u64 }
+    if (0u64 < q.len && q[0u64]) || (start - 1u64 < q.len && q[start - 1u64])
+        || (end < q.len && q[end]) || (pat.len - 1u64 < q.len && q[pat.len - 1u64])
+    {
+        return .None
+    }
+    let any_quoted = false
     for i in start..end {
         let b = pat[i]
+        let is_q = i < q.len && q[i]
+        if is_q {
+            if b >= 0x80u8 { return .None }
+            any_quoted = true
+            continue
+        }
         if b == '(' || b == ')' || b == '#' || b == '~' || b == '^'
             || b == '<' || b == '[' || b == '\\' || b == '?' || b >= 0x80u8
             || (wrapped_star && b == '*')
@@ -594,13 +603,22 @@ pub fn try_fast_zsh_alt_glob(pat: [u8], q: [bool], text: [u8]) -> Option<bool> {
             return .None
         }
     }
+    if any_quoted && !wrapped_star {
+        for i in start..end {
+            let is_q = i < q.len && q[i]
+            if !is_q && pat[i] == '*' { return .None }
+        }
+    }
     let seg_start = start
     let i = start
     while i <= end {
-        if i == end || pat[i] == '|' {
+        let is_sep = i == end || (pat[i] == '|' && !(i < q.len && q[i]))
+        if is_sep {
             let alt = pat[seg_start..i]
             if wrapped_star {
                 if alt.len == 0u64 || osh.parse.bytes_contains(text, alt) { return .Some(true) }
+            } else if any_quoted {
+                if osh.core.bytes_eq(alt, text) { return .Some(true) }
             } else if osh.pattern.glob_match_raw(alt, text) {
                 return .Some(true)
             }
@@ -611,7 +629,35 @@ pub fn try_fast_zsh_alt_glob(pat: [u8], q: [bool], text: [u8]) -> Option<bool> {
     .Some(false)
 }
 
-/// Evaluates a Zsh glob using `st.session.zsh.zpat_cache` to reuse compiled `ZPatProg` entries.
+priv fn qmask_eq(a: [bool], b: [bool]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn zpat_mru_store(mut mru: Vec<osh.pattern.ZPatMru>, pat: [u8], q: [bool], entry: osh.pattern.ZPatEntry) {
+    let qv: Vec<bool> = Vec.with_capacity(q.len)
+    for qi in 0u64..q.len { qv.push(q[qi]) }
+    let item = osh.pattern.ZPatMru {
+        pat: osh.core.ByteStr.from_bytes(pat),
+        q: move qv,
+        entry: entry.clone(),
+    }
+    if mru.len() < 4u64 {
+        mru.push(move item)
+        return
+    }
+    mru[0] = mru[1].clone()
+    mru[1] = mru[2].clone()
+    mru[2] = mru[3].clone()
+    mru[3] = move item
+}
+
+/// Evaluates a Zsh glob using a zero-alloc 4-slot MRU cache backed by `st.session.zsh.zpat_cache`.
 pub fn zsh_glob_match_ext_cached(
     pat: [u8],
     q: [bool],
@@ -628,15 +674,28 @@ pub fn zsh_glob_match_ext_cached(
         if zsh_glob_match_top_pipes(pat, q, text) is .Some(pm_res) { return (pm_res, false, false, []) }
         return (zsh_glob_match_ext(pat, q, text), false, false, [])
     }
+    let mru_len = st.session.zsh.zpat_mru.len()
+    let mi: u64 = 0u64
+    while mi < mru_len {
+        let slot = st.session.zsh.zpat_mru[mi]
+        if osh.core.bytes_eq(slot.pat.as_slice(), pat) && qmask_eq(slot.q.view_of(), q) {
+            let m = zm_new_scratch(slot.entry.prog.num_caps, slot.entry.need_dyn, ifs, wordchars)
+            return zm_run_matcher(slot.entry.prog, mut m, slot.entry.root_id, text)
+        }
+        mi += 1u64
+    }
     let key = zpat_cache_key(pat, q)
     if st.session.zsh.zpat_cache.get_view(key) is .Some(entry) {
         let m = zm_new_scratch(entry.prog.num_caps, entry.need_dyn, ifs, wordchars)
-        return zm_run_matcher(entry.prog, mut m, entry.root_id, text)
+        let res = zm_run_matcher(entry.prog, mut m, entry.root_id, text)
+        zpat_mru_store(mut st.session.zsh.zpat_mru, pat, q, entry)
+        return res
     }
     if st.session.zsh.zpat_cache.len() >= 256u64 { st.session.zsh.zpat_cache.clear() }
     let fresh = compile_zpat_entry(pat, q)
     let m = zm_new_scratch(fresh.prog.num_caps, fresh.need_dyn, ifs, wordchars)
     let res = zm_run_matcher(fresh.prog, mut m, fresh.root_id, text)
+    zpat_mru_store(mut st.session.zsh.zpat_mru, pat, q, fresh)
     st.session.zsh.zpat_cache.insert(move key, move fresh)
     res
 }
