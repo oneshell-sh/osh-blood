@@ -172,6 +172,7 @@ pub fn eval_arith_depth(
             if start == end { return 0 }
             let trimmed = es[start..end]
             if parse_fast_decimal_i64(trimmed) is .Some(n) { return n }
+            if try_eval_fast_raw_arith(trimmed, mut st, depth + 1u32)? is .Some(fv) { return fv }
             let p_raw = if !(st.core.options.dialect is .Zsh) { es[start..es.len] } else { trimmed }
             if st.core.options.dialect is .Bash {
                 if try_eval_bash_assoc_inc(p_raw, mut st, depth)? is .Some(av) { return av }
@@ -181,7 +182,11 @@ pub fn eval_arith_depth(
             } else {
                 osh.core.ByteStr.from_bytes(p_raw)
             }
-            let pbuf = normalize_arith_quoted_subscripts(p_eff.as_slice()) ?? p_eff
+            let pbuf = if raw_has_byte(p_eff.as_slice(), '[') {
+                normalize_arith_quoted_subscripts(p_eff.as_slice()) ?? p_eff
+            } else {
+                p_eff
+            }
             let tmp = osh.hir.HirUnit.new()
             let aid = try {
                 if st.core.options.dialect is .Zsh {
@@ -309,6 +314,191 @@ pub fn parse_fast_decimal_i64(bs: [u8]) -> Option<i64> {
     }
 }
 
+priv enum FastArithAtom {
+    Num(i64)
+    Var(u64, u64)
+}
+
+priv fn skip_arith_ws_from(bs: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < bs.len && is_ascii_ws(bs[i]) { i += 1u64 }
+    i
+}
+
+priv fn scan_fast_arith_atom(bs: [u8], start: u64) -> Option<(FastArithAtom, u64)> {
+    let i = skip_arith_ws_from(bs, start)
+    if i >= bs.len { return .None }
+    let b = bs[i]
+    if osh.core.is_name_start(b) {
+        let ne = i + 1u64
+        while ne < bs.len && osh.core.is_name_cont(bs[ne]) { ne += 1u64 }
+        return .Some((.Var(i, ne), ne))
+    }
+    let neg = false
+    let p = i
+    if b == '-' {
+        neg = true
+        p += 1u64
+    } else if b == '+' {
+        p += 1u64
+    }
+    if p >= bs.len { return .None }
+    let d0 = bs[p]
+    if d0 < '0' || d0 > '9' { return .None }
+    if d0 == '0' {
+        p += 1u64
+        if p < bs.len && (osh.core.is_name_cont(bs[p]) || bs[p] == '#' || bs[p] == '.') {
+            return .None
+        }
+        return .Some((.Num(0i64), p))
+    }
+    let acc: i64 = 0i64
+    while p < bs.len {
+        let ch = bs[p]
+        if ch < '0' || ch > '9' { break }
+        let d = (ch - '0').to_i64()
+        if acc < -922337203685477580i64 || (acc == -922337203685477580i64 && d > 8i64) {
+            return .None
+        }
+        acc = acc * 10i64 - d
+        p += 1u64
+    }
+    if p < bs.len && (osh.core.is_name_cont(bs[p]) || bs[p] == '#' || bs[p] == '.') {
+        return .None
+    }
+    let val = if neg {
+        acc
+    } else if acc == std.i64.MIN {
+        return .None
+    } else {
+        0i64 - acc
+    }
+    .Some((.Num(val), p))
+}
+
+priv fn scan_fast_arith_binop(bs: [u8], start: u64) -> Option<(osh.hir.ArithBinOp, u64)> {
+    let i = skip_arith_ws_from(bs, start)
+    if i >= bs.len { return .None }
+    let b = bs[i]
+    let nxt: u8 = if i + 1u64 < bs.len { bs[i + 1u64] } else { 0u8 }
+    if b == '+' {
+        if nxt == '+' || nxt == '=' { return .None }
+        return .Some((.Add, i + 1u64))
+    }
+    if b == '-' {
+        if nxt == '-' || nxt == '=' { return .None }
+        return .Some((.Sub, i + 1u64))
+    }
+    if b == '*' {
+        if nxt == '*' || nxt == '=' { return .None }
+        return .Some((.Mul, i + 1u64))
+    }
+    if b == '/' {
+        if nxt == '=' { return .None }
+        return .Some((.Div, i + 1u64))
+    }
+    if b == '%' {
+        if nxt == '=' { return .None }
+        return .Some((.Mod, i + 1u64))
+    }
+    if b == '=' {
+        if nxt == '=' { return .Some((.Eq, i + 2u64)) }
+        return .None
+    }
+    if b == '!' {
+        if nxt == '=' { return .Some((.Ne, i + 2u64)) }
+        return .None
+    }
+    if b == '<' {
+        if nxt == '=' { return .Some((.Le, i + 2u64)) }
+        if nxt == '<' { return .None }
+        return .Some((.Lt, i + 1u64))
+    }
+    if b == '>' {
+        if nxt == '=' { return .Some((.Ge, i + 2u64)) }
+        if nxt == '>' { return .None }
+        return .Some((.Gt, i + 1u64))
+    }
+    .None
+}
+
+priv fn eval_fast_arith_atom(
+    bs: [u8],
+    atom: FastArithAtom,
+    mut st: osh.state.ShellState,
+    depth: u32,
+) -> i64 fails { ArithErr } {
+    match atom {
+        .Num(v) => v,
+        .Var(s, e) => lookup_arith_var(mut st, osh.core.ByteStr.from_bytes(bs[s..e]), depth)?,
+    }
+}
+
+/// Fast direct evaluator for simple expanded integer arithmetic expressions without
+/// `HirUnit` allocation or full AST parsing (`[var (=|+=|-=)] atom1 [op atom2]`).
+pub fn try_eval_fast_raw_arith(
+    pbuf: [u8],
+    mut st: osh.state.ShellState,
+    depth: u32,
+) -> Option<i64> fails { ArithErr } {
+    let pos = skip_arith_ws_from(pbuf, 0u64)
+    if pos >= pbuf.len { return .None }
+    let lhs_s: u64 = 0u64
+    let lhs_e: u64 = 0u64
+    let has_assign = false
+    let assign_op: Option<osh.hir.ArithBinOp> = .None
+    if osh.core.is_name_start(pbuf[pos]) {
+        let ne = pos + 1u64
+        while ne < pbuf.len && osh.core.is_name_cont(pbuf[ne]) { ne += 1u64 }
+        let op_p = skip_arith_ws_from(pbuf, ne)
+        if op_p < pbuf.len {
+            let ob = pbuf[op_p]
+            let ob1: u8 = if op_p + 1u64 < pbuf.len { pbuf[op_p + 1u64] } else { 0u8 }
+            if ob == '=' && ob1 != '=' {
+                lhs_s = pos; lhs_e = ne; has_assign = true; assign_op = .None
+                pos = op_p + 1u64
+            } else if ob == '+' && ob1 == '=' {
+                lhs_s = pos; lhs_e = ne; has_assign = true; assign_op = .Some(.Add)
+                pos = op_p + 2u64
+            } else if ob == '-' && ob1 == '=' {
+                lhs_s = pos; lhs_e = ne; has_assign = true; assign_op = .Some(.Sub)
+                pos = op_p + 2u64
+            }
+        }
+    }
+    let (a1, p1) = scan_fast_arith_atom(pbuf, pos) ?? return .None
+    let end1 = skip_arith_ws_from(pbuf, p1)
+    let has_bin = false
+    let bin_op: osh.hir.ArithBinOp = .Add
+    let a2: FastArithAtom = .Num(0i64)
+    if end1 < pbuf.len {
+        let (bop, p_after_op) = scan_fast_arith_binop(pbuf, end1) ?? return .None
+        let (atom2, p2) = scan_fast_arith_atom(pbuf, p_after_op) ?? return .None
+        if skip_arith_ws_from(pbuf, p2) != pbuf.len { return .None }
+        has_bin = true
+        bin_op = bop
+        a2 = atom2
+    }
+    let rhs_val: i64 = if has_bin {
+        let v1 = eval_fast_arith_atom(pbuf, a1, mut st, depth)?
+        let v2 = eval_fast_arith_atom(pbuf, a2, mut st, depth)?
+        eval_arith_bin(bin_op, v1, v2)?
+    } else {
+        eval_fast_arith_atom(pbuf, a1, mut st, depth)?
+    }
+    if !has_assign { return .Some(rhs_val) }
+    let name = osh.core.ByteStr.from_bytes(pbuf[lhs_s..lhs_e])
+    let next = match assign_op {
+        .None => rhs_val,
+        .Some(aop) => {
+            let cur = lookup_arith_var(mut st, name, depth)?
+            eval_arith_bin(aop, cur, rhs_val)?
+        },
+    }
+    store_arith_var(mut st, name, next, depth)?
+    .Some(next)
+}
+
 pub fn eval_var_expr(
     mut st: osh.state.ShellState,
     raw: [u8],
@@ -320,6 +510,7 @@ pub fn eval_var_expr(
     while start < end && is_ascii_ws(raw[start]) { start += 1 }
     while end > start && is_ascii_ws(raw[end - 1]) { end -= 1 }
     if start == end { return 0 }
+    if try_eval_fast_raw_arith(raw[start..end], mut st, depth + 1u32)? is .Some(fv) { return fv }
     let trimmed = if !(st.core.options.dialect is .Zsh) { raw[start..raw.len] } else { raw[start..end] }
     let tmp = osh.hir.HirUnit.new()
     let aid = try {
