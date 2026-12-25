@@ -339,22 +339,182 @@ priv fn bytes_has_non_ascii(bs: [u8]) -> bool {
     false
 }
 
-priv fn bytes_has_cond_glob_meta(bs: [u8]) -> bool {
+priv fn bytes_has_cond_glob_meta(bs: [u8], has_lbracket: bool) -> bool {
     for b in bs {
         if b == '*' || b == '?' || b == '[' || b == ']' || b == '(' || b == ')' || b == '~'
             || b == '^' || b == '#' || b == '<' || b == '>' || b == '\\' || b == '|'
-            || b == '@' || b == '+' || b == '!' || b == '-' { return true }
+            || b == '@' || b == '+' || b == '!' || (b == '-' && has_lbracket) { return true }
     }
     false
 }
 
 priv fn append_cond_quoted_part(b: osh.core.ByteStr, mut out: osh.core.ByteStr, mut pq: Vec<bool>, mut has_qmeta: bool) {
-    if !has_qmeta && bytes_has_cond_glob_meta(b.as_slice()) {
+    if !has_qmeta && bytes_has_cond_glob_meta(b.as_slice(), out.contains_byte('[')) {
         for _ in 0u64..out.len() { pq.push(false) }
         has_qmeta = true
     }
     out.push_other(b)
     if has_qmeta { for _ in 0u64..b.len() { pq.push(true) } }
+}
+
+priv fn cond_plain_lit_byte(b: u8) -> bool {
+    b < 0x80u8
+        && b != '*' && b != '?' && b != '[' && b != ']' && b != '(' && b != ')'
+        && b != '|' && b != '~' && b != '^' && b != '#' && b != '<' && b != '>'
+        && b != '@' && b != '+' && b != '!' && b != '\\' && b != '$'
+}
+
+priv fn cond_plain_lit_bytes(bs: [u8]) -> bool {
+    for b in bs {
+        if !cond_plain_lit_byte(b) { return false }
+    }
+    true
+}
+
+priv fn cond_safe_quoted(b: osh.core.ByteStr, posix_str: bool) -> bool {
+    (!posix_str || !b.contains_byte(0u8)) && !b.contains_byte('[') && !bytes_has_non_ascii(b.as_slice())
+}
+
+priv fn cond_bytes_has_sub(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 { true }
+    else if needle.len == 1u64 { std.bytes.find_byte(hay, 0u64, hay.len, needle[0]) < hay.len }
+    else { osh.parse.bytes_contains(hay, needle) }
+}
+
+/// Zero-allocation fast matcher for common static Zsh `[[ lhs == rhs ]]` patterns
+/// (exact literals, `*lit*`, `lit*`, `*lit`, `?*=*`, `(a|b)`, and `*('a'|'b')*`).
+@inline(never)
+pub fn try_match_zsh_simple_cond_pat(
+    parts: Vec<osh.hir.WordPart>,
+    lvs: [u8],
+    posix_str: bool,
+    kshglob: bool,
+) -> Option<bool> {
+    let pn = parts.len()
+    if pn == 0u64 { return .Some(lvs.len == 0u64) }
+    if pn == 1u64 {
+        match parts[0] {
+            .Quoted(b) if (!posix_str || !b.contains_byte(0u8)) && !b.contains_byte('[') => {
+                return .Some(osh.core.bytes_eq(b.as_slice(), lvs))
+            },
+            .DoubleQuoted(inner) if !posix_str => {
+                if inner.len() == 0u64 { return .Some(lvs.len == 0u64) }
+                if inner.len() == 1u64 {
+                    match inner[0] {
+                        .Literal(b) | .Quoted(b) if !b.contains_byte('[') => {
+                            return .Some(osh.core.bytes_eq(b.as_slice(), lvs))
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            .Literal(b) => {
+                let bs = b.as_slice()
+                if bs.len == 0u64 { return .Some(lvs.len == 0u64) }
+                if bs.len == 1u64 && bs[0] == '*' { return .Some(true) }
+                let lead_star = bs[0] == '*'
+                let trail_star = bs[bs.len - 1u64] == '*'
+                let ms: u64 = if lead_star { 1u64 } else { 0u64 }
+                let me: u64 = if trail_star { bs.len - 1u64 } else { bs.len }
+                if ms <= me {
+                    let mid = bs[ms..me]
+                    if cond_plain_lit_bytes(mid) {
+                        if lead_star && trail_star { return .Some(cond_bytes_has_sub(lvs, mid)) }
+                        if trail_star {
+                            return .Some(lvs.len >= mid.len && osh.core.bytes_eq(lvs[0u64..mid.len], mid))
+                        }
+                        if lead_star {
+                            return .Some(lvs.len >= mid.len && osh.core.bytes_eq(lvs[lvs.len - mid.len..lvs.len], mid))
+                        }
+                        return .Some(osh.core.bytes_eq(lvs, mid))
+                    }
+                }
+                if bs.len == 4u64 && bs[0] == '?' && bs[1] == '*' && bs[3] == '*' && cond_plain_lit_byte(bs[2]) {
+                    if lvs.len == 0u64 { return .Some(false) }
+                    if lvs[0] < 0x80u8 {
+                        return .Some(lvs.len >= 2u64 && std.bytes.find_byte(lvs, 1u64, lvs.len, bs[2]) < lvs.len)
+                    }
+                    return .None
+                }
+                if bs.len >= 3u64 && bs[0] == '(' && bs[bs.len - 1u64] == ')' {
+                    let alts = bs[1u64..bs.len - 1u64]
+                    for ab in alts {
+                        if ab != '|' && !cond_plain_lit_byte(ab) { return .None }
+                    }
+                    let start: u64 = 0u64
+                    let i: u64 = 0u64
+                    while i <= alts.len {
+                        if i == alts.len || alts[i] == '|' {
+                            if osh.core.bytes_eq(lvs, alts[start..i]) { return .Some(true) }
+                            start = i + 1u64
+                        }
+                        i += 1u64
+                    }
+                    return .Some(false)
+                }
+            },
+            _ => (),
+        }
+        return .None
+    }
+    if pn == 2u64 {
+        match parts[0] {
+            .Quoted(q) if cond_safe_quoted(q, posix_str) => {
+                if parts[1] is .Literal(l) && l.len() == 1u64 && l.byte_at(0u64) == '*' {
+                    let qs = q.as_slice()
+                    return .Some(lvs.len >= qs.len && osh.core.bytes_eq(lvs[0u64..qs.len], qs))
+                }
+            },
+            .Literal(l) if l.len() == 1u64 && l.byte_at(0u64) == '*' => {
+                if parts[1] is .Quoted(q) && cond_safe_quoted(q, posix_str) {
+                    let qs = q.as_slice()
+                    return .Some(lvs.len >= qs.len && osh.core.bytes_eq(lvs[lvs.len - qs.len..lvs.len], qs))
+                }
+            },
+            _ => (),
+        }
+        return .None
+    }
+    if pn == 3u64 {
+        if (parts[0] is .Literal(l0) && l0.len() == 1u64 && l0.byte_at(0u64) == '*')
+            && (parts[2] is .Literal(l2) && l2.len() == 1u64 && l2.byte_at(0u64) == '*')
+            && (parts[1] is .Quoted(q) && cond_safe_quoted(q, posix_str))
+        {
+            return .Some(cond_bytes_has_sub(lvs, q.as_slice()))
+        }
+        return .None
+    }
+    if pn >= 5u64 && (pn & 1u64) == 1u64 {
+        let wrap_star = !kshglob
+            && (parts[0] is .Literal(l0) && l0.len() == 2u64 && l0.byte_at(0u64) == '*' && l0.byte_at(1u64) == '(')
+            && (parts[pn - 1u64] is .Literal(ll) && ll.len() == 2u64 && ll.byte_at(0u64) == ')' && ll.byte_at(1u64) == '*')
+        let wrap_exact = !wrap_star
+            && (parts[0] is .Literal(l0) && l0.len() == 1u64 && l0.byte_at(0u64) == '(')
+            && (parts[pn - 1u64] is .Literal(ll) && ll.len() == 1u64 && ll.byte_at(0u64) == ')')
+        if !wrap_star && !wrap_exact { return .None }
+        let matched = false
+        let idx: u64 = 1u64
+        while idx < pn - 1u64 {
+            if (idx & 1u64) == 1u64 {
+                match parts[idx] {
+                    .Quoted(q) if cond_safe_quoted(q, posix_str) => {
+                        if !matched {
+                            matched = if wrap_star { cond_bytes_has_sub(lvs, q.as_slice()) } else { osh.core.bytes_eq(lvs, q.as_slice()) }
+                        }
+                    },
+                    _ => return .None,
+                }
+            } else {
+                match parts[idx] {
+                    .Literal(sep) if sep.len() == 1u64 && sep.byte_at(0u64) == '|' => (),
+                    _ => return .None,
+                }
+            }
+            idx += 1u64
+        }
+        return .Some(matched)
+    }
+    .None
 }
 
 /// Fast path for expanding static/semi-static `[[ lhs == rhs ]]` / `!=` glob patterns.

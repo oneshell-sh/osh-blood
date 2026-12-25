@@ -321,10 +321,12 @@ pub fn eval_arith_raw_bytes(
     skip_zsh_float_check: bool,
 ) -> i64 fails { ArithErr } {
     if depth > 128u32 { fail ArithErr { msg: "expression recursion level exceeded" } }
-    check_bash_leading_squote_arith(rs, mut st)?
-    check_bash_escaped_dollar_sub(rs, st)?
-    check_bash_indexed_sub_bracket(rs, st)?
-    if try_eval_bash_assoc_meta_assign(rs, mut st, depth)? is .Some(mv) { return mv }
+    if st.core.options.dialect is .Bash {
+        check_bash_leading_squote_arith(rs, mut st)?
+        check_bash_escaped_dollar_sub(rs, st)?
+        check_bash_indexed_sub_bracket(rs, st)?
+        if try_eval_bash_assoc_meta_assign(rs, mut st, depth)? is .Some(mv) { return mv }
+    }
     if st.core.options.dialect is .Zsh {
         if raw_has_byte(rs, '(') && (osh.parse.bytes_contains(rs, "[(i)") || osh.parse.bytes_contains(rs, "[(I)") || osh.parse.bytes_contains(rs, "(P)")) {
             let pre = pre_eval_zsh_arith_flags(rs, st)
@@ -492,22 +494,49 @@ pub fn store_arith_var_sym(
     }
 }
 
-/// Returns `true` when raw Zsh arithmetic text contains an assignment or increment/decrement
-/// operator that could mutate shell state before a speculative integer evaluation fails.
+/// Evaluates raw Zsh integer arithmetic, falling back to the float/hash evaluator on failure.
+pub fn eval_zsh_arith_raw_with_fallback(
+    rs: [u8],
+    mut st: osh.state.ShellState,
+) -> i64 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } fails { ArithErr } {
+    match try { eval_arith_raw_bytes(rs, mut st, 0u32, true)? } {
+        .Ok(v) => v,
+        .Err(e) => {
+            if zsh_arith_needs_f64_or_hash_ex(rs, st, true) || zsh_arith_has_mod_or_auto_math(rs, st) {
+                return eval_zsh_arith_int(rs, mut st)?
+            }
+            fail e
+        },
+    }
+}
+
+/// Returns `true` when raw Zsh arithmetic text contains multiple mutations, indexing, calls,
+/// or an increment/decrement combined with another operator that could mutate before failing.
 pub fn zsh_raw_has_arith_side_effect(raw: [u8]) -> bool {
+    let mut_count: u32 = 0u32
+    let has_incdec = false
+    let has_other_op = false
     let i: u64 = 0u64
     while i < raw.len {
         let b = raw[i]
-        if b == ',' { return true }
+        if b == ',' || b == '(' || b == '[' { return true }
         if b == '=' {
             let prev_cmp = i > 0u64 && (raw[i - 1u64] == '=' || raw[i - 1u64] == '!' || raw[i - 1u64] == '<' || raw[i - 1u64] == '>')
             let next_eq = i + 1u64 < raw.len && raw[i + 1u64] == '='
-            if !prev_cmp && !next_eq { return true }
+            if !prev_cmp && !next_eq { mut_count += 1u32 }
+        } else if (b == '+' || b == '-') && i + 1u64 < raw.len && raw[i + 1u64] == b {
+            mut_count += 1u32
+            has_incdec = true
+            i += 2u64
+            continue
+        } else if b == '+' || b == '-' || b == '*' || b == '/' || b == '%' || b == '&'
+            || b == '|' || b == '^' || b == '?' || b == ':' || b == '<' || b == '>' || b == '!'
+        {
+            has_other_op = true
         }
-        if (b == '+' || b == '-') && i + 1u64 < raw.len && raw[i + 1u64] == b { return true }
         i += 1u64
     }
-    false
+    mut_count >= 2u32 || (has_incdec && has_other_op)
 }
 
 priv fn bytes_has_sci_exp(bs: [u8]) -> bool {
@@ -610,4 +639,74 @@ pub fn zsh_arith_needs_f64_or_hash_ex(raw: [u8], st: osh.state.ShellState, check
         i += 1u64
     }
     false
+}
+
+priv fn zsh_arith_ident_is_float_special(id: [u8], posix_arith: bool) -> bool {
+    (id.len == 13u64 && id[0] == 'E' && osh.core.bytes_eq(id, "EPOCHREALTIME"))
+        || (!posix_arith && (id.len == 3u64 || id.len == 8u64) && zsh_arith_is_inf_or_nan(id).is_some())
+}
+
+@overflow(wrap)
+priv fn try_eval_zsh_unary_incdec(id: [u8], is_inc: bool, is_prefix: bool, posix_arith: bool, mut st: osh.state.ShellState) -> Option<i64> fails { ArithErr } {
+    if !osh.core.is_valid_name(id) || zsh_arith_ident_is_float_special(id, posix_arith) { return .None }
+    if st.core.scopes.has_nameref || (id.len == 6u64 && id[0] == 'R' && osh.core.bytes_eq(id, "RANDOM")) { return .None }
+    let cur = lookup_arith_var_bytes(mut st, id, 1u32)?
+    let next = if is_inc { cur + 1i64 } else { cur - 1i64 }
+    let name = osh.core.ByteStr.from_bytes(id)
+    match st.core.scopes.interner.lookup(id) {
+        .Some(sym) => store_arith_var_sym(mut st, sym, name, next, 1u32)?,
+        .None => store_arith_var(mut st, name, next, 1u32)?,
+    }
+    .Some(if is_prefix { next } else { cur })
+}
+
+/// Fast single-pass evaluator for common plain-integer Zsh arithmetic expressions.
+pub fn try_eval_fast_zsh_int_arith(rs: [u8], mut st: osh.state.ShellState) -> Option<i64> fails { ArithErr } {
+    let s: u64 = 0u64; let e: u64 = rs.len
+    while s < e && is_ascii_ws(rs[s]) { s += 1u64 }
+    while e > s && is_ascii_ws(rs[e - 1u64]) { e -= 1u64 }
+    if s >= e { return .Some(0i64) }
+    let tr = rs[s..e]; let pa = is_zsh_posix_arith(st)
+    if tr[0] == '!' {
+        let k: u64 = 1u64; while k < tr.len && is_ascii_ws(tr[k]) { k += 1u64 }
+        let id = tr[k..tr.len]
+        if osh.core.is_valid_name(id) && !zsh_arith_ident_is_float_special(id, pa) {
+            return .Some(if lookup_arith_var_bytes(mut st, id, 1u32)? == 0i64 { 1i64 } else { 0i64 })
+        }
+    }
+    if tr.len >= 3u64 && (tr[0] == '+' || tr[0] == '-') && tr[1] == tr[0] {
+        let k: u64 = 2u64; while k < tr.len && is_ascii_ws(tr[k]) { k += 1u64 }
+        if try_eval_zsh_unary_incdec(tr[k..tr.len], tr[0] == '+', true, pa, mut st)? is .Some(v) { return .Some(v) }
+    }
+    if tr.len >= 3u64 && (tr[tr.len - 1u64] == '+' || tr[tr.len - 1u64] == '-') && tr[tr.len - 2u64] == tr[tr.len - 1u64] {
+        let k: u64 = tr.len - 2u64; while k > 0u64 && is_ascii_ws(tr[k - 1u64]) { k -= 1u64 }
+        if try_eval_zsh_unary_incdec(tr[0u64..k], tr[tr.len - 1u64] == '+', false, pa, mut st)? is .Some(v) { return .Some(v) }
+    }
+    let i: u64 = 0u64
+    while i < tr.len {
+        let b = tr[i]
+        if b == '$' || b == '\'' || b == '"' || b == '\\' || b == '`' || b == '(' || b == '[' || b == '#' || b == '.' || b == ',' { return .None }
+        if osh.core.is_name_start(b) {
+            let ns = i; i += 1u64
+            while i < tr.len && osh.core.is_name_cont(tr[i]) { i += 1u64 }
+            if (b == 'I' || b == 'i' || b == 'N' || b == 'n' || b == 'E') && zsh_arith_ident_is_float_special(tr[ns..i], pa) { return .None }
+            continue
+        }
+        i += 1u64
+    }
+    try_eval_fast_2atom_arith(tr, mut st, 1u32)?
+}
+
+/// Runs `try_eval_fast_zsh_int_arith`, falling back to `eval_zsh_arith_int` on float/hash errors.
+pub fn try_eval_fast_zsh_int_arith_with_fallback(
+    rs: [u8], mut st: osh.state.ShellState,
+) -> Option<i64> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } fails { ArithErr } {
+    if st.session.zsh.opt_bit(osh.state.ZOPT_FORCEFLOAT) || st.core.scopes.has_float_vars { return .None }
+    match try { try_eval_fast_zsh_int_arith(rs, mut st)? } {
+        .Ok(res) => res,
+        .Err(e) => {
+            if zsh_arith_needs_f64_or_hash_ex(rs, st, true) || zsh_arith_has_mod_or_auto_math(rs, st) { return .Some(eval_zsh_arith_int(rs, mut st)?) }
+            fail e
+        },
+    }
 }
