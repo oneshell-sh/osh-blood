@@ -269,6 +269,61 @@ pub fn exec_for_next_op(
     (.None, .None)
 }
 
+priv fn exec_case_traps(
+    mut loops: Vec<LoopFrame>,
+    mut fors: Vec<ForState>,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<CfAction> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let is_zsh = st.core.options.dialect is .Zsh
+    if st.core.traps.len() > 0u64 || (is_zsh && st.core.has_trap_chld_fn && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPCHLD"))) {
+        if dispatch_pending_traps_cf(mut st) is .Some(tcf) {
+            return .Some(handle_control_flow(tcf, mut loops, mut fors, mut redir_frames, mut st))
+        }
+    }
+    .None
+}
+
+priv fn exec_case_post_leaf(
+    mut loops: Vec<LoopFrame>,
+    mut fors: Vec<ForState>,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<CfAction> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let is_zsh = st.core.options.dialect is .Zsh
+    if st.core.zsh_err_abort {
+        st.core.last_status = 1u8
+        let ecf = if st.core.options.interactive && st.core.func_depth == 0u32 {
+            st.core.zsh_err_abort = false
+            osh.builtins.ControlFlow.Return(1u8)
+        } else if st.core.func_depth > 0u32 {
+            osh.builtins.ControlFlow.Return(1u8)
+        } else {
+            osh.builtins.ControlFlow.Exit(1u8)
+        }
+        return .Some(handle_control_flow(ecf, mut loops, mut fors, mut redir_frames, mut st))
+    }
+    if is_noexec_active(st) { st.core.last_status = 0u8; return .None }
+    if exec_case_traps(mut loops, mut fors, mut redir_frames, mut st) is .Some(act) { return .Some(act) }
+    if !st.core.suppress_errexit && st.core.last_status == 0u8 {
+        if is_zsh { st.core.err_trap_fired = false }
+    } else if !st.core.suppress_errexit && st.core.last_status != 0u8 {
+        if st.core.traps.len() > 0u64 || (is_zsh && st.core.has_trap_fns && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPZERR"))) {
+            if run_err_trap_cf(mut st) is .Some(tcf) {
+                return .Some(handle_control_flow(tcf, mut loops, mut fors, mut redir_frames, mut st))
+            }
+        }
+        if st.core.options.errexit {
+            return .Some(handle_control_flow(.Exit(st.core.last_status), mut loops, mut fors, mut redir_frames, mut st))
+        }
+        if is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_ERRRETURN) {
+            let rcf = if st.core.func_depth > 0u32 { osh.builtins.ControlFlow.Return(st.core.last_status) } else { osh.builtins.ControlFlow.Exit(st.core.last_status) }
+            return .Some(handle_control_flow(rcf, mut loops, mut fors, mut redir_frames, mut st))
+        }
+    }
+    .None
+}
+
 priv fn exec_case_simple_stmt(
     u: osh.hir.HirUnit,
     sid: osh.hir.StmtId,
@@ -278,20 +333,10 @@ priv fn exec_case_simple_stmt(
     mut st: osh.state.ShellState,
 ) -> Option<CfAction> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     let is_zsh = st.core.options.dialect is .Zsh
-    if is_noexec_active(st) {
-        st.core.last_status = 0u8
-        return .None
-    }
-    if st.core.traps.len() > 0u64 || (is_zsh && st.core.has_trap_chld_fn && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPCHLD"))) {
-        if dispatch_pending_traps_cf(mut st) is .Some(tcf) {
-            return .Some(handle_control_flow(tcf, mut loops, mut fors, mut redir_frames, mut st))
-        }
-    }
+    if exec_case_traps(mut loops, mut fors, mut redir_frames, mut st) is .Some(act) { return .Some(act) }
     if st.core.arith_abort_line > 0u32 {
         let sline = match u.stmts[sid.idx()] { .Simple { line, .. } => line, _ => 0u32 }
-        if sline > 0u32 && sline == st.core.arith_abort_line {
-            return .None
-        }
+        if sline > 0u32 && sline == st.core.arith_abort_line { return .None }
         st.core.arith_abort_line = 0u32
     }
     if exec_simple_dbg_tail(u, sid, mut st, false, false, false) is .Some(cf) {
@@ -311,42 +356,117 @@ priv fn exec_case_simple_stmt(
         st.core.exit_requested = .Some(ec)
         return .Some(handle_control_flow(.Exit(ec), mut loops, mut fors, mut redir_frames, mut st))
     }
-    if st.core.zsh_err_abort {
-        st.core.last_status = 1u8
-        let ecf = if st.core.options.interactive && st.core.func_depth == 0u32 {
-            st.core.zsh_err_abort = false
-            osh.builtins.ControlFlow.Return(1u8)
-        } else if st.core.func_depth > 0u32 {
-            osh.builtins.ControlFlow.Return(1u8)
-        } else {
-            osh.builtins.ControlFlow.Exit(1u8)
+    exec_case_post_leaf(mut loops, mut fors, mut redir_frames, mut st)
+}
+
+priv fn is_zsh_always_body(u: osh.hir.HirUnit, body: osh.hir.StmtId) -> bool {
+    let .List { items } = u.stmts[body.idx()] else { return false }
+    if items.len() != 4u64 || items[0].background || items[1].background || items[2].background || items[3].background { return false }
+    if !(u.stmts[items[0].stmt.idx()] is .BraceGroup { .. }) || !(u.stmts[items[2].stmt.idx()] is .BraceGroup { .. }) || !(u.stmts[items[3].stmt.idx()] is .Subshell { .. }) { return false }
+    if u.stmts[items[1].stmt.idx()] is .Simple { assigns, words, .. } && words.len() == 0u64 && assigns.len() == 1u64 {
+        let nm = assigns[0].name.as_slice()
+        return nm.len > 13u64 && osh.core.bytes_eq(nm[0u64..13u64], "__osh_try_rc_")
+    }
+    false
+}
+
+priv fn exec_case_if_stmt(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut loops: Vec<LoopFrame>,
+    mut fors: Vec<ForState>,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<CfAction> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let .If { branches, else_body, .. } = u.stmts[sid.idx()] else { return .None }
+    let is_zsh = st.core.options.dialect is .Zsh
+    let pps_base = st.session.zsh.prompt_parse_stack.len()
+    for bi in 0u64..branches.len() {
+        let br = branches[bi]
+        let saved_suppress = st.core.suppress_errexit
+        st.core.suppress_errexit = true
+        if is_zsh { st.session.zsh.prompt_parse_stack.push(if bi == 0u64 { "if" } else { "elif" }) }
+        let cond_act = exec_case_stmt(u, br.cond, mut loops, mut fors, mut redir_frames, mut st)
+        if is_zsh && st.session.zsh.prompt_parse_stack.len() > pps_base { let _ = try { st.session.zsh.prompt_parse_stack.pop()? } }
+        st.core.suppress_errexit = saved_suppress
+        if cond_act is .Some(act) { return .Some(act) }
+        if is_noexec_active(st) { st.core.last_status = 0u8; return .None }
+        if st.core.last_status == 0u8 {
+            if is_zsh { st.session.zsh.prompt_parse_stack.push("then") }
+            let body_act = exec_case_stmt(u, br.body, mut loops, mut fors, mut redir_frames, mut st)
+            if is_zsh && st.session.zsh.prompt_parse_stack.len() > pps_base { let _ = try { st.session.zsh.prompt_parse_stack.pop()? } }
+            return body_act
         }
-        return .Some(handle_control_flow(ecf, mut loops, mut fors, mut redir_frames, mut st))
     }
-    if is_noexec_active(st) {
-        st.core.last_status = 0u8
-        return .None
+    if else_body is .Some(eb) {
+        if is_zsh { st.session.zsh.prompt_parse_stack.push("else") }
+        let else_act = exec_case_stmt(u, eb, mut loops, mut fors, mut redir_frames, mut st)
+        if is_zsh && st.session.zsh.prompt_parse_stack.len() > pps_base { let _ = try { st.session.zsh.prompt_parse_stack.pop()? } }
+        return else_act
     }
-    if st.core.traps.len() > 0u64 || (is_zsh && st.core.has_trap_chld_fn && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPCHLD"))) {
-        if dispatch_pending_traps_cf(mut st) is .Some(tcf) {
-            return .Some(handle_control_flow(tcf, mut loops, mut fors, mut redir_frames, mut st))
-        }
-    }
-    if !st.core.suppress_errexit && st.core.last_status == 0u8 {
-        if is_zsh { st.core.err_trap_fired = false }
-    } else if !st.core.suppress_errexit && st.core.last_status != 0u8 {
-        if st.core.traps.len() > 0u64 || (is_zsh && st.core.has_trap_fns && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPZERR"))) {
-            if run_err_trap_cf(mut st) is .Some(tcf) {
-                return .Some(handle_control_flow(tcf, mut loops, mut fors, mut redir_frames, mut st))
+    st.core.last_status = 0u8
+    if is_zsh { st.session.zsh.last_signed_status = .None }
+    .None
+}
+
+priv fn exec_case_stmt(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut loops: Vec<LoopFrame>,
+    mut fors: Vec<ForState>,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<CfAction> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if is_noexec_active(st) { st.core.last_status = 0u8; return .None }
+    let is_zsh = st.core.options.dialect is .Zsh
+    match u.stmts[sid.idx()] {
+        .Empty => return exec_case_traps(mut loops, mut fors, mut redir_frames, mut st),
+        .Simple { .. } => return exec_case_simple_stmt(u, sid, mut loops, mut fors, mut redir_frames, mut st),
+        .CondCmd { expr, redirs, line } if redirs.len() == 0u64 => {
+            if exec_case_traps(mut loops, mut fors, mut redir_frames, mut st) is .Some(act) { return .Some(act) }
+            if line > 0u32 { st.core.cur_line = line }
+            if u.uses_bash_command || st.core.traps.len() > 0u64 { st.core.cur_command = format_cond_cmd_str(u, expr) }
+            let skipped = false
+            if st.core.traps.len() > 0u64 && !st.core.in_debug_trap && !is_zsh { skipped = run_debug_trap(mut st) }
+            if !skipped {
+                if exec_cond_cmd(u, sid, mut st) is .Some(cf) { return .Some(handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st)) }
             }
-        }
-        if st.core.options.errexit {
-            return .Some(handle_control_flow(.Exit(st.core.last_status), mut loops, mut fors, mut redir_frames, mut st))
-        }
-        if is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_ERRRETURN) {
-            let rcf = if st.core.func_depth > 0u32 { osh.builtins.ControlFlow.Return(st.core.last_status) } else { osh.builtins.ControlFlow.Exit(st.core.last_status) }
-            return .Some(handle_control_flow(rcf, mut loops, mut fors, mut redir_frames, mut st))
-        }
+            return exec_case_post_leaf(mut loops, mut fors, mut redir_frames, mut st)
+        },
+        .ArithCmd { expr, redirs, line } if redirs.len() == 0u64 => {
+            if exec_case_traps(mut loops, mut fors, mut redir_frames, mut st) is .Some(act) { return .Some(act) }
+            let skipped = false
+            if st.core.traps.len() > 0u64 && !st.core.in_debug_trap {
+                if line > 0u32 { st.core.cur_line = line }
+                skipped = run_debug_trap(mut st)
+            }
+            if !skipped {
+                if st.core.options.xtrace && !is_zsh {
+                    let xs = osh.core.ByteStr.from_str("((  ${expand_arith_xtrace_src(u, expr, st)}  ))")
+                    emit_xtrace_line(xs.as_slice(), st)
+                }
+                if exec_arith_cmd(u, sid, mut st) is .Some(cf) { return .Some(handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st)) }
+            }
+            return exec_case_post_leaf(mut loops, mut fors, mut redir_frames, mut st)
+        },
+        .If { redirs, .. } if redirs.len() == 0u64 => return exec_case_if_stmt(u, sid, mut loops, mut fors, mut redir_frames, mut st),
+        .BraceGroup { body, redirs } if redirs.len() == 0u64 && !is_zsh_always_body(u, body) => return exec_case_stmt(u, body, mut loops, mut fors, mut redir_frames, mut st),
+        .List { items } => {
+            let has_bg = false
+            for it in items { if it.background { has_bg = true; break } }
+            if !has_bg {
+                for it in items {
+                    if is_noexec_active(st) { st.core.last_status = 0u8; break }
+                    if exec_case_stmt(u, it.stmt, mut loops, mut fors, mut redir_frames, mut st) is .Some(act) { return .Some(act) }
+                }
+                return .None
+            }
+        },
+        _ => (),
+    }
+    let sub_chunk = compile_hir(u, sid)
+    if exec_bytecode_inner(u, sub_chunk, mut st, false) is .Some(cf) {
+        return .Some(handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st))
     }
     .None
 }
@@ -456,48 +576,8 @@ pub fn exec_case_match_op(
         if abort_case { break }
         if run_arm {
             matched = true
-            match u.stmts[arm.body.idx()] {
-                .Empty => {
-                    if is_noexec_active(st) { st.core.last_status = 0u8 }
-                    if st.core.traps.len() > 0u64 || ((st.core.options.dialect is .Zsh) && st.core.has_trap_chld_fn && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPCHLD"))) {
-                        if dispatch_pending_traps_cf(mut st) is .Some(tcf) {
-                            return .Some(handle_control_flow(tcf, mut loops, mut fors, mut redir_frames, mut st))
-                        }
-                    }
-                },
-                .Simple { .. } => {
-                    if exec_case_simple_stmt(u, arm.body, mut loops, mut fors, mut redir_frames, mut st) is .Some(act) {
-                        return .Some(act)
-                    }
-                },
-                .List { items } => {
-                    let all_simple = true
-                    for it in items {
-                        if it.background || !(u.stmts[it.stmt.idx()] is .Simple { .. }) {
-                            all_simple = false
-                            break
-                        }
-                    }
-                    if all_simple {
-                        for it in items {
-                            if exec_case_simple_stmt(u, it.stmt, mut loops, mut fors, mut redir_frames, mut st) is .Some(act) {
-                                return .Some(act)
-                            }
-                            if is_noexec_active(st) { break }
-                        }
-                    } else {
-                        let sub_chunk = compile_hir(u, arm.body)
-                        if exec_bytecode_inner(u, sub_chunk, mut st, false) is .Some(cf) {
-                            return .Some(handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st))
-                        }
-                    }
-                },
-                _ => {
-                    let sub_chunk = compile_hir(u, arm.body)
-                    if exec_bytecode_inner(u, sub_chunk, mut st, false) is .Some(cf) {
-                        return .Some(handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st))
-                    }
-                },
+            if exec_case_stmt(u, arm.body, mut loops, mut fors, mut redir_frames, mut st) is .Some(act) {
+                return .Some(act)
             }
             match arm.term {
                 .Break => break,
