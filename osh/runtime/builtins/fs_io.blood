@@ -103,7 +103,67 @@ priv fn take_opt_arg(
     .Some(args[idx].clone())
 }
 
+struct ReadCfg {
+    raw: bool
+    zsh_arr: bool
+    zsh_q: bool
+    zsh_echo: bool
+    zsh_no_assign: bool
+    zsh_buf_z: bool
+    zsh_k: bool
+    silent: bool
+    bash_readline: bool
+    initial_text: Option<osh.core.ByteStr>
+    delim: u8
+    delim_bytes: osh.core.ByteStr
+    has_n: bool
+    exact_n: bool
+    max_chars: u64
+    prompt: Option<osh.core.ByteStr>
+    fd: i32
+    array_var: Option<osh.core.ByteStr>
+    has_timeout: bool
+    timeout_ms: i32
+    idx: u64
+}
+
+priv enum ReadParseRes {
+    Ready(ReadCfg),
+    Done(u8),
+}
+
+/// Bash/Zsh `read` builtin (core `FdIo` signature preserved for unit-test callers).
 pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    match parse_read_cfg(args, mut st) {
+        .Ready(cfg) => exec_read_cfg(args, move cfg, mut st),
+        .Done(rc) => rc,
+    }
+}
+
+/// `read` entry point for `run_builtin`, disabling TTY echo via `ShellExtOps` when `-s` is active.
+pub fn builtin_read_ext(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+    match parse_read_cfg(args, mut st) {
+        .Ready(cfg) => {
+            let echo_fd = cfg.fd
+            let saved_echo: Option<bool> = if cfg.silent && osh.sys.FdIo.fd_valid(echo_fd) && osh.sys.FdIo.isatty(echo_fd) {
+                match try { osh.sys.ShellExtOps.zpty_set_echo(echo_fd, false)? } {
+                    .Ok(prev) => .Some(prev),
+                    .Err(_) => .None,
+                }
+            } else {
+                .None
+            }
+            let rc = exec_read_cfg(args, move cfg, mut st)
+            if saved_echo is .Some(true) {
+                let _ = (try { osh.sys.ShellExtOps.zpty_set_echo(echo_fd, true)? }).ok()
+            }
+            rc
+        },
+        .Done(rc) => rc,
+    }
+}
+
+priv fn parse_read_cfg(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> ReadParseRes needs { osh.sys.FdIo } {
     let raw = false; let zsh_arr = false; let zsh_q = false; let zsh_echo = false; let zsh_no_assign = false; let zsh_buf_z = false; let zsh_k = false; let silent = false; let bash_readline = false; let initial_text: Option<osh.core.ByteStr> = .None
     let delim: u8 = '\n'
     let delim_bytes = osh.core.ByteStr.from_str("\n")
@@ -136,21 +196,21 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                 'z' => {
                     if st.core.options.dialect != .Zsh {
                         osh.sys.write_stderr("${read_err_pfx(st)}read: -z: invalid option\n")
-                        return 2u8
+                        return .Done(2u8)
                     }
                     zsh_buf_z = true; j += 1
                 },
                 'q' => {
                     if st.core.options.dialect != .Zsh {
                         osh.sys.write_stderr("${read_err_pfx(st)}read: -q: invalid option\n")
-                        return 2u8
+                        return .Done(2u8)
                     }
                     zsh_q = true; has_n = true; exact_n = true; max_chars = 1u64; j += 1
                 },
                 'k' => {
                     if st.core.options.dialect != .Zsh {
                         osh.sys.write_stderr("${read_err_pfx(st)}read: -k: invalid option\n")
-                        return 2u8
+                        return .Done(2u8)
                     }
                     zsh_k = true; has_n = true; exact_n = true; max_chars = 1u64
                     if j + 1u64 < s.len {
@@ -165,11 +225,11 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                 'i' => {
                     if st.core.options.dialect != .Bash {
                         osh.sys.write_stderr("${read_err_pfx(st)}read: -i: invalid option\n")
-                        return 2u8
+                        return .Done(2u8)
                     }
                     match take_opt_arg(args, mut idx, j, ch) {
                         .Some(v) => initial_text = .Some(move v),
-                        .None => return 2u8,
+                        .None => return .Done(2u8),
                     }
                     break
                 },
@@ -184,14 +244,14 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                                 delim_bytes = v.clone()
                             }
                         },
-                        .None => return 2u8,
+                        .None => return .Done(2u8),
                     }
                     break
                 },
                 'n' | 'N' => {
                     let v = match take_opt_arg(args, mut idx, j, ch) {
                         .Some(x) => x,
-                        .None => return 2u8,
+                        .None => return .Done(2u8),
                     }
                     match parse_nonneg_int(v.as_slice()) {
                         .Some(n) => {
@@ -201,25 +261,25 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                         },
                         .None => {
                             osh.sys.write_stderr("${read_err_pfx(st)}read: ${v.to_str_lossy()}: invalid number\n")
-                            return 1u8
+                            return .Done(1u8)
                         },
                     }
                     break
                 },
                 'p' => {
                     if zsh_coproc_read_fd(st) is .Some(rfd) { fd = rfd; j += 1; continue }
-                    match take_opt_arg(args, mut idx, j, ch) { .Some(v) => prompt = .Some(move v), .None => return 2u8 }; break
+                    match take_opt_arg(args, mut idx, j, ch) { .Some(v) => prompt = .Some(move v), .None => return .Done(2u8) }; break
                 },
                 'u' => {
                     let v = match take_opt_arg(args, mut idx, j, ch) {
                         .Some(x) => x,
-                        .None => return 2u8,
+                        .None => return .Done(2u8),
                     }
                     match parse_nonneg_int(v.as_slice()) {
                         .Some(n) => fd = n.to_i32(),
                         .None => {
                             osh.sys.write_stderr("${read_err_pfx(st)}read: ${v.to_str_lossy()}: invalid file descriptor specification\n")
-                            return 1u8
+                            return .Done(1u8)
                         },
                     }
                     break
@@ -228,13 +288,13 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                     if ch == 'A' {
                         if st.core.options.dialect != .Zsh {
                             osh.sys.write_stderr("${read_err_pfx(st)}read: -A: invalid option\nread: usage: read [-Eers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]\n")
-                            return 2u8
+                            return .Done(2u8)
                         }
                         zsh_arr = true; j += 1; continue
                     }
                     match take_opt_arg(args, mut idx, j, ch) {
                         .Some(v) => array_var = .Some(move v),
-                        .None => return 2u8,
+                        .None => return .Done(2u8),
                     }
                     break
                 },
@@ -246,7 +306,7 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                                 .Ms(ms) => { has_timeout = true; timeout_ms = ms },
                                 .Negative | .Invalid => {
                                     osh.sys.write_stderr("${read_err_pfx(st)}read: ${std.text.from_utf8_lossy(tv)}: invalid timeout specification\n")
-                                    return 1u8
+                                    return .Done(1u8)
                                 },
                             }
                             break
@@ -263,7 +323,7 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                     }
                     let v = match take_opt_arg(args, mut idx, j, ch) {
                         .Some(x) => x,
-                        .None => return 2u8,
+                        .None => return .Done(2u8),
                     }
                     let tk = parse_read_timeout(v.as_slice())
                     match tk {
@@ -273,7 +333,7 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                         },
                         .Negative | .Invalid => {
                             osh.sys.write_stderr("${read_err_pfx(st)}read: ${v.to_str_lossy()}: invalid timeout specification\n")
-                            return 1u8
+                            return .Done(1u8)
                         },
                     }
                     break
@@ -282,7 +342,7 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                     let ch_bs = osh.core.ByteStr.empty()
                     ch_bs.push_byte(ch)
                     osh.sys.write_stderr("${read_err_pfx(st)}read: -${ch_bs.to_str_lossy()}: invalid option\nread: usage: read [-Eers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]\n")
-                    return 2u8
+                    return .Done(2u8)
                 },
             }
         }
@@ -306,9 +366,9 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
         match popped {
             .Some(v) => {
                 let target_nm = if idx < args.len() { args[idx].clone() } else { osh.core.ByteStr.from_str("REPLY") }
-                return assign_read_var(mut st, target_nm, move v)
+                return .Done(assign_read_var(mut st, target_nm, move v))
             },
-            .None => return 1u8,
+            .None => return .Done(1u8),
         }
     }
 
@@ -316,24 +376,39 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
         if st.core.options.dialect != .Zsh {
             osh.sys.write_stderr("${read_err_pfx(st)}read: ${fd}: invalid file descriptor: Bad file descriptor\n")
         }
-        return 1u8
+        return .Done(1u8)
     }
 
     if has_n && max_chars == 0 {
-        return 0u8
+        return .Done(0u8)
     }
 
     if has_timeout && timeout_ms == 0 {
-        let ready = try { osh.sys.FdIo.poll_readable(fd, 0)? } catch { osh.sys.SysError { .. } => return 1u8 }
-        if !ready { return 1u8 }
-        if !(st.core.options.dialect == .Zsh && zsh_echo) { return 0u8 }
+        let ready = try { osh.sys.FdIo.poll_readable(fd, 0)? } catch { osh.sys.SysError { .. } => return .Done(1u8) }
+        if !ready { return .Done(1u8) }
+        if !(st.core.options.dialect == .Zsh && zsh_echo) { return .Done(0u8) }
     }
+
+    .Ready(ReadCfg {
+        raw, zsh_arr, zsh_q, zsh_echo, zsh_no_assign, zsh_buf_z, zsh_k,
+        silent, bash_readline, initial_text, delim, delim_bytes,
+        has_n, exact_n, max_chars, prompt, fd, array_var,
+        has_timeout, timeout_ms, idx,
+    })
+}
+
+priv fn exec_read_cfg(args: Vec<osh.core.ByteStr>, move cfg: ReadCfg, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let ReadCfg {
+        raw, zsh_arr, zsh_q, zsh_echo, zsh_no_assign, zsh_buf_z: _, zsh_k,
+        silent, bash_readline, initial_text, delim, delim_bytes,
+        has_n, exact_n, max_chars, prompt, fd, array_var: array_var_in,
+        has_timeout, timeout_ms, idx: idx_in,
+    } = move cfg
+    let array_var = move array_var_in
+    let idx = idx_in
 
     if prompt is .Some(p) && osh.sys.FdIo.isatty(2) && osh.sys.FdIo.isatty(fd) {
         if !try { osh.sys.write_all(2, p.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
-    }
-    if bash_readline && !silent && initial_text is .Some(it) && osh.sys.FdIo.isatty(2) && osh.sys.FdIo.isatty(fd) {
-        if !try { osh.sys.write_all(2, it.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
     }
 
     let names_start = idx
@@ -368,6 +443,16 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
     let b1: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
     let got_eof = false
     let chars_read: u64 = 0
+    if bash_readline && !silent && initial_text is .Some(it) && osh.sys.FdIo.isatty(fd) {
+        if osh.sys.FdIo.isatty(2) {
+            if !try { osh.sys.write_all(2, it.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
+        }
+        for ib in it.as_slice() {
+            line.push_byte(ib)
+            escaped.push(false)
+            chars_read += 1u64
+        }
+    }
     let esc_enabled = !raw && !exact_n
     let dbcs_bs = esc_enabled && is_dbcs_backslash_locale(st)
     let pending_byte: Option<u8> = .None
