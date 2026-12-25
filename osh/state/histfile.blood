@@ -1,0 +1,336 @@
+namespace osh.state
+
+/// Filesystem metadata stamp `(dev, ino, mtime_sec, mtime_nsec)` for `$HISTFILE` change detection.
+@derive(Copy, Eq, Hash, Show)
+pub struct HistFileStamp {
+    pub dev: u64
+    pub ino: u64
+    pub mtime_sec: i64
+    pub mtime_nsec: i64
+}
+
+/// One in-memory or persisted history entry with optional Zsh `EXTENDED_HISTORY` timing metadata.
+pub struct HistEntryRecord {
+    pub id: u64
+    pub command: osh.core.ByteStr
+    pub timestamp: i64 = 0i64
+    pub duration_secs: u64 = 0u64
+    pub has_timestamp: bool = false
+}
+
+/// Pure-data `$HISTFILE` synchronization state (`SHARE_HISTORY`, `INC_APPEND_HISTORY*`,
+/// `EXTENDED_HISTORY`, unreadable-file write protection, and atomic sync cursors).
+pub struct HistSyncState {
+    pub last_persisted_id: u64 = 0u64
+    pub last_imported_id: u64 = 0u64
+    pub imported_ids: Set<u64> = Set.new()
+    pub imported_file_size: u64 = 0u64
+    pub imported_file_stamp: Option<HistFileStamp> = .None
+    pub unsynced_local_cmds: Vec<osh.core.ByteStr> = []
+    pub tracked_path: Option<osh.core.ByteStr> = .None
+    pub file_entry_count: u64 = 0u64
+    pub startup_read_failed: bool = false
+    pub startup_failed_inode: Option<(u64, u64)> = .None
+    pub interactive_enabled: bool = false
+    pub protected_unreadable_inodes: Set<(u64, u64)> = Set.new()
+    pub protected_unreadable_paths: Set<osh.core.ByteStr> = Set.new()
+    pub ephemeral_ids: Set<u64> = Set.new()
+}
+
+pub fn HistSyncState.new() -> HistSyncState {
+    HistSyncState {}
+}
+
+/// Marks `id` as ephemeral (in-memory only; skipped during `$HISTFILE` persistence).
+pub fn HistSyncState.mark_ephemeral(mut h: HistSyncState, id: u64) {
+    let _ = h.ephemeral_ids.insert(id)
+}
+
+/// Records an unreadable `(dev, ino)` or path so destructive rewrites never clobber it.
+pub fn HistSyncState.record_unreadable(mut h: HistSyncState, file_id: Option<(u64, u64)>, path: [u8]) {
+    match file_id {
+        .Some(id) => { let _ = h.protected_unreadable_inodes.insert(id) },
+        .None => { let _ = h.protected_unreadable_paths.insert(osh.core.ByteStr.from_bytes(path)) },
+    }
+}
+
+/// Clears unreadable protection for `file_id`/`path` once the file is read cleanly.
+pub fn HistSyncState.clear_unreadable(mut h: HistSyncState, file_id: Option<(u64, u64)>, path: [u8]) {
+    if file_id is .Some(id) {
+        let _ = h.protected_unreadable_inodes.remove(id)
+        if h.startup_read_failed && h.startup_failed_inode is .Some(fid) && fid.0 == id.0 && fid.1 == id.1 {
+            h.startup_read_failed = false
+            h.startup_failed_inode = .None
+        }
+    }
+    let pbs = osh.core.ByteStr.from_bytes(path)
+    let _ = h.protected_unreadable_paths.remove(pbs)
+    if h.startup_read_failed && h.startup_failed_inode.is_none() {
+        if h.tracked_path is .Some(tp) && osh.core.bytes_eq(tp.as_slice(), path) {
+            h.startup_read_failed = false
+        }
+    }
+}
+
+/// Returns `true` if `file_id`/`path` is write-protected due to an earlier unreadable failure.
+pub fn HistSyncState.is_write_protected(h: HistSyncState, file_id: Option<(u64, u64)>, path: [u8]) -> bool {
+    if file_id is .Some(id) && h.protected_unreadable_inodes.contains(id) {
+        return true
+    }
+    h.protected_unreadable_paths.contains(osh.core.ByteStr.from_bytes(path))
+}
+
+/// Updates `$HISTFILE` path tracking; returns `true` when switching to a different file.
+pub fn HistSyncState.set_tracked_path(mut h: HistSyncState, path: [u8]) -> bool {
+    match h.tracked_path {
+        .Some(prev) => {
+            if osh.core.bytes_eq(prev.as_slice(), path) { return false }
+        },
+        .None => (),
+    }
+    h.tracked_path = .Some(osh.core.ByteStr.from_bytes(path))
+    h.imported_file_size = 0u64
+    h.imported_file_stamp = .None
+    h.file_entry_count = 0u64
+    true
+}
+
+/// Records a clean startup `$HISTFILE` load.
+pub fn HistSyncState.on_startup_readable(
+    mut h: HistSyncState,
+    path: [u8],
+    stamp: HistFileStamp,
+    total_size: u64,
+    disk_entries: u64,
+    last_id: u64,
+) {
+    h.tracked_path = .Some(osh.core.ByteStr.from_bytes(path))
+    h.startup_read_failed = false
+    h.startup_failed_inode = .None
+    h.clear_unreadable(.Some((stamp.dev, stamp.ino)), path)
+    h.file_entry_count = disk_entries
+    h.last_persisted_id = last_id
+    h.last_imported_id = last_id
+    if !h.imported_ids.is_empty() { h.imported_ids.clear() }
+    h.imported_file_size = total_size
+    h.imported_file_stamp = .Some(stamp)
+}
+
+/// Records that `$HISTFILE` did not exist at startup.
+pub fn HistSyncState.on_startup_missing(mut h: HistSyncState, path: [u8]) {
+    h.tracked_path = .Some(osh.core.ByteStr.from_bytes(path))
+    h.startup_read_failed = false
+    h.startup_failed_inode = .None
+}
+
+/// Records that `$HISTFILE` existed at startup but could not be read.
+pub fn HistSyncState.on_startup_unreadable(mut h: HistSyncState, path: [u8], file_id: Option<(u64, u64)>) {
+    h.tracked_path = .Some(osh.core.ByteStr.from_bytes(path))
+    h.startup_read_failed = true
+    h.startup_failed_inode = file_id
+    h.record_unreadable(file_id, path)
+}
+
+/// Records foreign history entry IDs imported under `SHARE_HISTORY` without advancing
+/// `last_persisted_id` past unsaved local commands.
+pub fn HistSyncState.record_imported_entries(
+    mut h: HistSyncState,
+    new_ids: [u64],
+    new_last_id: u64,
+    new_file_size: u64,
+    new_stamp: Option<HistFileStamp>,
+    cutoff_active: bool,
+) {
+    if new_last_id > h.last_imported_id { h.last_imported_id = new_last_id }
+    if cutoff_active {
+        for i in 0u64..new_ids.len { let _ = h.imported_ids.insert(new_ids[i]) }
+    } else if new_last_id > h.last_persisted_id {
+        h.last_persisted_id = new_last_id
+    }
+    h.imported_file_size = new_file_size
+    h.imported_file_stamp = new_stamp
+}
+
+/// Commits cursors strictly after a successful incremental `$HISTFILE` append.
+pub fn HistSyncState.commit_append(
+    mut h: HistSyncState,
+    new_last_id: u64,
+    appended_count: u64,
+    new_file_size: Option<u64>,
+    new_stamp: Option<HistFileStamp>,
+    sync_ok: bool,
+    unsaved_cmds: [osh.core.ByteStr],
+) {
+    if new_last_id > h.last_persisted_id { h.last_persisted_id = new_last_id }
+    if !h.imported_ids.is_empty() { h.imported_ids.clear() }
+    h.file_entry_count += appended_count
+    if sync_ok {
+        if new_file_size is .Some(sz) { h.imported_file_size = sz }
+        if new_stamp is .Some(st) { h.imported_file_stamp = .Some(st) }
+    } else {
+        for i in 0u64..unsaved_cmds.len { h.unsynced_local_cmds.push(unsaved_cmds[i].clone()) }
+    }
+}
+
+/// Filters out commands previously written to disk during a failed-sync append so
+/// `SHARE_HISTORY` does not re-import this session's own commands.
+pub fn HistSyncState.filter_foreign_tail(
+    mut h: HistSyncState,
+    cmds: [osh.core.ByteStr],
+) -> Vec<osh.core.ByteStr> {
+    if h.unsynced_local_cmds.is_empty() {
+        let out: Vec<osh.core.ByteStr> = Vec.with_capacity(cmds.len)
+        for i in 0u64..cmds.len { out.push(cmds[i].clone()) }
+        return out
+    }
+    let out: Vec<osh.core.ByteStr> = []
+    for i in 0u64..cmds.len {
+        let c = cmds[i]
+        let matched = false
+        let j: u64 = 0u64
+        while j < h.unsynced_local_cmds.len() {
+            if osh.core.bytes_eq(h.unsynced_local_cmds[j].as_slice(), c.as_slice()) {
+                let last = h.unsynced_local_cmds.len() - 1u64
+                if j < last { h.unsynced_local_cmds[j] = h.unsynced_local_cmds[last].clone() }
+                let _ = (try { h.unsynced_local_cmds.pop()? }).ok()
+                matched = true
+                break
+            }
+            j += 1u64
+        }
+        if !matched { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Parses `: <timestamp>:<duration>;<command>` prefix from one line.
+pub fn parse_extended_hist_prefix(line: [u8]) -> (Option<(i64, u64)>, [u8]) {
+    if line.len < 4u64 || line[0u64] != ':' || line[1u64] != ' ' {
+        return (.None, line)
+    }
+    let i: u64 = 2u64
+    let ts_start = i
+    let ts: i64 = 0i64
+    while i < line.len && line[i] >= '0' && line[i] <= '9' {
+        ts = ts * 10i64 + (line[i] - '0').to_i64()
+        i += 1u64
+    }
+    if i == ts_start || i >= line.len || line[i] != ':' { return (.None, line) }
+    i += 1u64
+    let dur_start = i
+    let dur: u64 = 0u64
+    while i < line.len && line[i] >= '0' && line[i] <= '9' {
+        dur = dur * 10u64 + (line[i] - '0').to_u64()
+        i += 1u64
+    }
+    if i == dur_start || i >= line.len || line[i] != ';' { return (.None, line) }
+    (.Some((ts, dur)), line[(i + 1u64)..line.len])
+}
+
+priv fn ends_with_backslash_cont(line: [u8]) -> bool {
+    line.len > 0u64 && line[line.len - 1u64] == '\\'
+}
+
+/// Parses plain or Zsh `EXTENDED_HISTORY` bytes (preserving `\`-continued multiline commands).
+pub fn parse_hist_entries(data: [u8], start_id: u64) -> Vec<HistEntryRecord> {
+    let out: Vec<HistEntryRecord> = []
+    let next_id = start_id
+    let i: u64 = 0u64
+    while i < data.len {
+        let line_start = i
+        while i < data.len && data[i] != '\n' { i += 1u64 }
+        let line_end = i
+        if line_end > line_start && data[line_end - 1u64] == '\r' { line_end -= 1u64 }
+        if i < data.len { i += 1u64 }
+        if line_end == line_start { continue }
+        let (meta, head_cmd) = parse_extended_hist_prefix(data[line_start..line_end])
+        let cmd = osh.core.ByteStr.empty()
+        if ends_with_backslash_cont(head_cmd) && i < data.len {
+            cmd.push_slice(head_cmd[0u64..(head_cmd.len - 1u64)])
+            loop {
+                cmd.push_byte('\n')
+                let cs = i
+                while i < data.len && data[i] != '\n' { i += 1u64 }
+                let ce = i
+                if ce > cs && data[ce - 1u64] == '\r' { ce -= 1u64 }
+                if i < data.len { i += 1u64 }
+                let seg = data[cs..ce]
+                if ends_with_backslash_cont(seg) && i < data.len {
+                    cmd.push_slice(seg[0u64..(seg.len - 1u64)])
+                } else {
+                    cmd.push_slice(seg)
+                    break
+                }
+            }
+        } else {
+            cmd.push_slice(head_cmd)
+        }
+        if cmd.is_empty() { continue }
+        next_id += 1u64
+        match meta {
+            .Some((ts, dur)) => out.push(HistEntryRecord {
+                id: next_id, command: move cmd, timestamp: ts, duration_secs: dur, has_timestamp: true,
+            }),
+            .None => out.push(HistEntryRecord { id: next_id, command: move cmd }),
+        }
+    }
+    out
+}
+
+/// Formats history entries in plain or Zsh `EXTENDED_HISTORY` format (escaping embedded newlines).
+pub fn format_hist_entries(entries: [HistEntryRecord], extended: bool) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    for i in 0u64..entries.len {
+        let e = entries[i]
+        if extended {
+            out.push_str(": ")
+            out.push_i64(e.timestamp)
+            out.push_byte(':')
+            out.push_u64(e.duration_secs)
+            out.push_byte(';')
+        }
+        let cs = e.command.as_slice()
+        for k in 0u64..cs.len {
+            if cs[k] == '\n' { out.push_str("\\\n") }
+            else { out.push_byte(cs[k]) }
+        }
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Selects non-ephemeral entries truncated to the trailing `savehist` items.
+pub fn select_hist_entries_for_save(
+    entries: [HistEntryRecord],
+    savehist: u64,
+    ephemeral_ids: Set<u64>,
+) -> Vec<HistEntryRecord> {
+    if savehist == 0u64 { return [] }
+    let kept: Vec<HistEntryRecord> = []
+    for i in 0u64..entries.len {
+        let e = entries[i]
+        if !ephemeral_ids.contains(e.id) {
+            kept.push(HistEntryRecord {
+                id: e.id,
+                command: e.command.clone(),
+                timestamp: e.timestamp,
+                duration_secs: e.duration_secs,
+                has_timestamp: e.has_timestamp,
+            })
+        }
+    }
+    if kept.len() <= savehist { return kept }
+    let start = kept.len() - savehist
+    let tail: Vec<HistEntryRecord> = Vec.with_capacity(savehist)
+    for j in start..kept.len() {
+        let e = kept[j]
+        tail.push(HistEntryRecord {
+            id: e.id,
+            command: e.command.clone(),
+            timestamp: e.timestamp,
+            duration_secs: e.duration_secs,
+            has_timestamp: e.has_timestamp,
+        })
+    }
+    tail
+}

@@ -92,40 +92,28 @@ pub struct ZshState {
     pub zgdbm_bindings: Vec<ZgdbmBinding> = []
     pub module_deps: Map<osh.core.ByteStr, Vec<osh.core.ByteStr>> = Map.new()
     pub opt_bits: u64 = 0x30000007u64
+    pub opt_bits_hi: u64 = ZOPT_HI_DEFAULT
+    pub seeded: bool = false
     pub opt_undo_marks: Vec<u64> = []
     pub opt_undo_log: Vec<OptUndoEntry> = []
     pub emulate_clean_mode: u8 = 0u8
     pub zpat_cache: Map<osh.core.ByteStr, osh.pattern.ZPatEntry> = Map.new()
 }
 
-/// Creates a `ZshState` with `zsh/main` pre-loaded and the 9 default Zsh keymaps seeded.
-pub fn ZshState.new() -> ZshState {
-    let loaded_modules: Set<osh.core.ByteStr> = Set.new()
-    loaded_modules.insert(osh.core.ByteStr.from_str("zsh/main"))
-    let keymaps: Map<osh.core.ByteStr, Map<osh.core.ByteStr, osh.core.ByteStr>> = Map.new()
-    let def_kms = [".safe", "command", "emacs", "isearch", "main", "vicmd", "viins", "viopp", "visual"]
-    for km in def_kms {
-        keymaps.insert(osh.core.ByteStr.from_str(km), Map.new())
-    }
-    let module_deps: Map<osh.core.ByteStr, Vec<osh.core.ByteStr>> = Map.new()
-    module_deps.insert(osh.core.ByteStr.from_str("zsh/compctl"), [osh.core.ByteStr.from_str("zsh/complete"), osh.core.ByteStr.from_str("zsh/zle")])
-    module_deps.insert(osh.core.ByteStr.from_str("zsh/complete"), [osh.core.ByteStr.from_str("zsh/zle")])
-    module_deps.insert(osh.core.ByteStr.from_str("zsh/complist"), [osh.core.ByteStr.from_str("zsh/complete"), osh.core.ByteStr.from_str("zsh/zle")])
-    module_deps.insert(osh.core.ByteStr.from_str("zsh/computil"), [osh.core.ByteStr.from_str("zsh/complete"), osh.core.ByteStr.from_str("zsh/zle")])
-    module_deps.insert(osh.core.ByteStr.from_str("zsh/zftp"), [osh.core.ByteStr.from_str("zsh/net/tcp")])
-    module_deps.insert(osh.core.ByteStr.from_str("zsh/zleparameter"), [osh.core.ByteStr.from_str("zsh/zle")])
+/// Creates a zero-allocation `ZshState` for Bash/POSIX sessions (lazily seeded on Zsh emulate).
+pub fn ZshState.new_lazy() -> ZshState {
     ZshState {
         zsh_opts: Map.new(),
         fpath: [],
         autoloads: Set.new(),
         zstyles: [],
-        loaded_modules,
+        loaded_modules: Set.new(),
         named_dirs: Map.new(),
         hooks: Map.new(),
         global_aliases: Map.new(),
         suffix_aliases: Map.new(),
         math_funcs: Map.new(),
-        keymaps,
+        keymaps: Map.new(),
         widgets: Map.new(),
         compdefs: Map.new(),
         module_aliases: Map.new(),
@@ -144,8 +132,16 @@ pub fn ZshState.new() -> ZshState {
         last_signed_status: .None,
         flock_paths: [],
         flock_fds: [],
-        module_deps,
+        module_deps: Map.new(),
+        seeded: false,
     }
+}
+
+/// Creates a `ZshState` with `zsh/main` pre-loaded and the 9 default Zsh keymaps seeded.
+pub fn ZshState.new() -> ZshState {
+    let zs = ZshState.new_lazy()
+    zs.ensure_seeded()
+    zs
 }
 
 /// Records `name` as declared `private` in scope frame `frame_idx`.
@@ -267,6 +263,9 @@ priv fn ZshState.update_opt_bit_for(mut zs: ZshState, k: [u8], enabled: bool) {
         if !enabled { zs.opt_bits = zs.opt_bits | (1u64 << 39u64) } else { zs.opt_bits = zs.opt_bits & ~(1u64 << 39u64) }
     } else if osh.core.bytes_eq(k, "exec") {
         if !enabled { zs.opt_bits = zs.opt_bits | (1u64 << 41u64) } else { zs.opt_bits = zs.opt_bits & ~(1u64 << 41u64) }
+    } else if zsh_hi_opt_bit(k) is .Some(hbit) {
+        let mask = 1u64 << hbit
+        if enabled { zs.opt_bits_hi = zs.opt_bits_hi | mask } else { zs.opt_bits_hi = zs.opt_bits_hi & ~mask }
     }
 }
 
@@ -274,6 +273,7 @@ priv fn ZshState.update_opt_bit_for(mut zs: ZshState, k: [u8], enabled: bool) {
 pub fn ZshState.sync_opt_bits(mut zs: ZshState) {
     zs.emulate_clean_mode = 0u8
     let bits: u64 = 7u64 | (1u64 << ZOPT_SHORTLOOPS) | (1u64 << ZOPT_SHORTREPEAT)
+    let hi_bits: u64 = ZOPT_HI_DEFAULT
     let ks = zs.zsh_opts.keys_view()
     let vs = zs.zsh_opts.values_view()
     for i in 0u64..ks.len {
@@ -284,21 +284,28 @@ pub fn ZshState.sync_opt_bits(mut zs: ZshState) {
             if !on { bits = bits | (1u64 << 39u64) } else { bits = bits & ~(1u64 << 39u64) }
         } else if k.eq_str("exec") {
             if !on { bits = bits | (1u64 << 41u64) } else { bits = bits & ~(1u64 << 41u64) }
+        } else if zsh_hi_opt_bit(k.as_slice()) is .Some(hbit) {
+            let mask = 1u64 << hbit
+            if on { hi_bits = hi_bits | mask } else { hi_bits = hi_bits & ~mask }
         }
     }
     zs.opt_bits = bits
+    zs.opt_bits_hi = hi_bits
 }
 
 priv fn zsh_opt_default(k: [u8]) -> bool {
     if k.len == 0u64 { return false }
     match k[0] {
+        'a' => osh.core.bytes_eq(k, "appendhistory"),
+        'b' => osh.core.bytes_eq(k, "banghist"),
         'c' => osh.core.bytes_eq(k, "clobber"),
         'e' => osh.core.bytes_eq(k, "exec") || osh.core.bytes_eq(k, "evallineno"),
         'f' => osh.core.bytes_eq(k, "functionargzero"),
-        'g' => osh.core.bytes_eq(k, "glob") || osh.core.bytes_eq(k, "globalexport"),
+        'g' => osh.core.bytes_eq(k, "glob") || osh.core.bytes_eq(k, "globalexport") || osh.core.bytes_eq(k, "globalrcs"),
         'h' => osh.core.bytes_eq(k, "hashcmds"),
         'm' => osh.core.bytes_eq(k, "multibyte") || osh.core.bytes_eq(k, "multifuncdef") || osh.core.bytes_eq(k, "multios"),
-        'p' => osh.core.bytes_eq(k, "promptpercent"),
+        'p' => osh.core.bytes_eq(k, "promptpercent") || osh.core.bytes_eq(k, "promptcr"),
+        'r' => osh.core.bytes_eq(k, "rcs"),
         's' => osh.core.bytes_eq(k, "shortloops") || osh.core.bytes_eq(k, "shortrepeat"),
         'u' => osh.core.bytes_eq(k, "unset"),
         _ => false,
@@ -385,10 +392,35 @@ pub const ZOPT_EQUALS: u64 = 60u64
 pub const ZOPT_FORCEFLOAT: u64 = 61u64
 pub const ZOPT_PROMPTSUBST: u64 = 62u64
 
+pub const ZOPT_HI_GLOBALRCS: u64 = 0u64
+pub const ZOPT_HI_RCS: u64 = 1u64
+pub const ZOPT_HI_APPENDHISTORY: u64 = 2u64
+pub const ZOPT_HI_BANGHIST: u64 = 3u64
+pub const ZOPT_HI_PROMPTCR: u64 = 4u64
+pub const ZOPT_HI_AUTOCD: u64 = 5u64
+pub const ZOPT_HI_AUTONAMEDIRS: u64 = 6u64
+pub const ZOPT_HI_SHAREHISTORY: u64 = 7u64
+pub const ZOPT_HI_EXTENDEDHISTORY: u64 = 8u64
+pub const ZOPT_HI_INCAPPENDHISTORY: u64 = 9u64
+pub const ZOPT_HI_INCAPPENDHISTORYTIME: u64 = 10u64
+pub const ZOPT_HI_HISTIGNOREDUPS: u64 = 11u64
+pub const ZOPT_HI_HISTIGNORESPACE: u64 = 12u64
+pub const ZOPT_HI_RMSTARSILENT: u64 = 13u64
+pub const ZOPT_HI_SINGLECOMMAND: u64 = 14u64
+pub const ZOPT_HI_LOGIN: u64 = 15u64
+pub const ZOPT_HI_ZLE: u64 = 16u64
+pub const ZOPT_HI_DEFAULT: u64 = 0x1Fu64
+
 /// Returns whether a cached hot Zsh option bit (`ZOPT_*`) is enabled.
 @inline
 pub fn ZshState.opt_bit(zs: ZshState, bit: u64) -> bool {
     ((zs.opt_bits >> bit) & 1u64) != 0u64
+}
+
+/// Returns whether a cached secondary Zsh option bit (`ZOPT_HI_*`) is enabled.
+@inline
+pub fn ZshState.opt_hi(zs: ZshState, bit: u64) -> bool {
+    ((zs.opt_bits_hi >> bit) & 1u64) != 0u64
 }
 
 /// Pops one option undo scope; replays undo entries in reverse if `localoptions` is active.
@@ -427,6 +459,9 @@ pub fn ZshState.pop_opt_snap_restore(mut zs: ZshState) -> bool {
 pub fn ZshState.get_opt(zs: ZshState, raw_name: [u8]) -> bool {
     if zsh_hot_opt_bit(raw_name) is .Some((bit, _)) {
         return (zs.opt_bits & bit) != 0u64
+    }
+    if zsh_hi_opt_bit(raw_name) is .Some(hbit) {
+        return ((zs.opt_bits_hi >> hbit) & 1u64) != 0u64
     }
     let k = normalize_zsh_opt_name(raw_name)
     if zs.zsh_opts.len() == 0u64 {
@@ -552,7 +587,7 @@ pub fn ZshState.push_eval_context(mut zs: ZshState, ctx: str) {
 /// Pops the innermost Zsh `eval_context` tag (if any).
 pub fn ZshState.pop_eval_context(mut zs: ZshState) {
     if zs.eval_context.len() > 0u64 {
-        let _ = try { zs.eval_context.pop()? }
+        let _ = (try { zs.eval_context.pop()? }).ok()
     }
 }
 
@@ -635,10 +670,12 @@ pub fn ZshState.reset_for_emulate_zsh(mut zs: ZshState, local_opts: bool) {
 
 /// Resets Zsh options and sets baseline defaults for `emulate` (`zsh`, `sh`, `bash`, `ksh`).
 pub fn ZshState.reset_for_emulate(mut zs: ZshState, mode: str) {
+    zs.ensure_seeded()
     if mode == "zsh" { zs.reset_for_emulate_zsh(false); return }
     zs.snapshot_opts_if_needed()
     if !zs.zsh_opts.is_empty() { zs.zsh_opts.clear() }
     zs.opt_bits = 7u64 | (1u64 << ZOPT_SHORTLOOPS) | (1u64 << ZOPT_SHORTREPEAT)
+    zs.opt_bits_hi = ZOPT_HI_DEFAULT
     if mode == "sh" || mode == "bash" {
         zs.zsh_opts.insert(osh.core.ByteStr.from_str("shwordsplit"), true)
         zs.zsh_opts.insert(osh.core.ByteStr.from_str("ksharrays"), true)

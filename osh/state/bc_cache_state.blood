@@ -1,5 +1,12 @@
 namespace osh.state
 
+pub const CACHEDIR_TAG_FILE: str = "CACHEDIR.TAG"
+pub const CACHEDIR_TAG_CONTENT: str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by osh.\n# For information about cache directory tags, see:\n#       https://bford.info/cachedir/\n"
+
+pub const DEFAULT_OBC_MAX_FILES: u64 = 512u64
+pub const DEFAULT_OBC_MAX_BYTES: u64 = 67_108_864u64
+pub const DEFAULT_STALE_TMP_GRACE_SECS: i64 = 60i64
+
 /// Read-only `mmap` backing slab registered for the lifetime of a shell session.
 @derive(Copy, Eq, Show)
 pub struct CachedMmapBlob {
@@ -31,6 +38,170 @@ pub struct PendingLazyDef {
     pub slab_checksum: u32
 }
 
+/// Outcome of verifying directory ownership and mode for `TrustedDir` safety.
+@derive(Copy, Eq, Show)
+pub enum TrustedDirStatus {
+    Trusted
+    NotDir
+    Symlink
+    WrongOwner
+    GroupOrWorldWritable
+}
+
+/// Validates directory metadata against `TrustedDir` safety requirements:
+/// non-symlink directory owned by effective UID (or root) and not group/world-writable.
+pub fn check_trusted_dir_stat(
+    euid: u32,
+    mode: u32,
+    owner_uid: u32,
+    is_symlink: bool,
+) -> TrustedDirStatus {
+    if is_symlink { return .Symlink }
+    if (mode & 0o170000u32) != 0o040000u32 { return .NotDir }
+    if owner_uid != euid && owner_uid != 0u32 { return .WrongOwner }
+    if (mode & 0o022u32) != 0u32 { return .GroupOrWorldWritable }
+    .Trusted
+}
+
+/// One regular file entry inside a bytecode cache directory for eviction planning.
+pub struct BcCacheDirEntry {
+    pub name: osh.core.ByteStr
+    pub size: u64
+    pub mtime_sec: i64
+    pub mtime_nsec: i64
+    pub is_regular: bool
+}
+
+/// Bytecode disk cache directory trust, `CACHEDIR.TAG`, and eviction policy state.
+@derive(Copy, Eq, Show)
+pub struct BcCacheState {
+    pub max_files: u64 = DEFAULT_OBC_MAX_FILES
+    pub max_bytes: u64 = DEFAULT_OBC_MAX_BYTES
+    pub stale_tmp_grace_secs: i64 = DEFAULT_STALE_TMP_GRACE_SECS
+    pub cachedir_tag_verified: bool = false
+    pub trusted_dir_checked: bool = false
+    pub trusted_dir_ok: bool = false
+}
+
+pub fn BcCacheState.new() -> BcCacheState {
+    BcCacheState {}
+}
+
+priv fn all_ascii_digits(bs: [u8]) -> bool {
+    if bs.len == 0u64 { return false }
+    for i in 0u64..bs.len {
+        if bs[i] < '0' || bs[i] > '9' { return false }
+    }
+    true
+}
+
+/// Returns `true` if `name` matches `<artifact>.tmp.<pid>.<seq>`.
+pub fn is_cache_temp_file(name: [u8]) -> bool {
+    let i = name.len
+    while i >= 5u64 {
+        if name[i - 5u64] == '.' && name[i - 4u64] == 't' && name[i - 3u64] == 'm'
+            && name[i - 2u64] == 'p' && name[i - 1u64] == '.'
+        {
+            let rest = name[i..name.len]
+            let dot: Option<u64> = .None
+            for k in 0u64..rest.len {
+                if rest[k] == '.' { dot = .Some(k); break }
+            }
+            let .Some(di) = dot else { return false }
+            return all_ascii_digits(rest[0u64..di]) && all_ascii_digits(rest[(di + 1u64)..rest.len])
+        }
+        i -= 1u64
+    }
+    false
+}
+
+/// Returns `true` if `name` is an `OBC1` cache artifact (`.obc` or `.oshbc`).
+pub fn is_obc_cache_file(name: [u8]) -> bool {
+    (name.len >= 4u64 && osh.core.bytes_eq(name[(name.len - 4u64)..name.len], ".obc"))
+        || (name.len >= 6u64 && osh.core.bytes_eq(name[(name.len - 6u64)..name.len], ".oshbc"))
+}
+
+priv fn entry_older(a: BcCacheDirEntry, b: BcCacheDirEntry) -> bool {
+    if a.mtime_sec != b.mtime_sec { return a.mtime_sec < b.mtime_sec }
+    a.mtime_nsec < b.mtime_nsec
+}
+
+/// Computes the ordered list of filenames to unlink from a bytecode cache directory:
+/// stale `.tmp.<pid>.<seq>` files older than `stale_tmp_grace_secs`, followed by the
+/// oldest `.obc`/`.oshbc` artifacts exceeding `max_files` or `max_bytes` (preserving `keep_name`
+/// and `CACHEDIR.TAG`).
+pub fn plan_obc_eviction(
+    entries: [BcCacheDirEntry],
+    keep_name: [u8],
+    now_secs: i64,
+    max_files: u64,
+    max_bytes: u64,
+    stale_tmp_grace_secs: i64,
+) -> Vec<osh.core.ByteStr> {
+    let unlink_list: Vec<osh.core.ByteStr> = []
+    let candidates: Vec<BcCacheDirEntry> = []
+    let total_bytes: u64 = 0u64
+    for i in 0u64..entries.len {
+        let e = entries[i]
+        if !e.is_regular { continue }
+        let ns = e.name.as_slice()
+        if is_cache_temp_file(ns) {
+            if now_secs >= e.mtime_sec && (now_secs - e.mtime_sec) >= stale_tmp_grace_secs {
+                unlink_list.push(e.name.clone())
+            }
+            continue
+        }
+        if !is_obc_cache_file(ns) { continue }
+        total_bytes += e.size
+        candidates.push(BcCacheDirEntry {
+            name: e.name.clone(),
+            size: e.size,
+            mtime_sec: e.mtime_sec,
+            mtime_nsec: e.mtime_nsec,
+            is_regular: true,
+        })
+    }
+    let count = candidates.len()
+    if count <= max_files && total_bytes <= max_bytes {
+        return unlink_list
+    }
+    // Sort oldest-first by (mtime_sec, mtime_nsec).
+    let a: u64 = 1u64
+    while a < candidates.len() {
+        let cur = BcCacheDirEntry {
+            name: candidates[a].name.clone(),
+            size: candidates[a].size,
+            mtime_sec: candidates[a].mtime_sec,
+            mtime_nsec: candidates[a].mtime_nsec,
+            is_regular: candidates[a].is_regular,
+        }
+        let b = a
+        while b > 0u64 && entry_older(cur, candidates[b - 1u64]) {
+            candidates[b] = BcCacheDirEntry {
+                name: candidates[b - 1u64].name.clone(),
+                size: candidates[b - 1u64].size,
+                mtime_sec: candidates[b - 1u64].mtime_sec,
+                mtime_nsec: candidates[b - 1u64].mtime_nsec,
+                is_regular: candidates[b - 1u64].is_regular,
+            }
+            b -= 1u64
+        }
+        candidates[b] = move cur
+        a += 1u64
+    }
+    for ci in 0u64..candidates.len() {
+        if count <= max_files && total_bytes <= max_bytes { break }
+        let c = candidates[ci]
+        if keep_name.len > 0u64 && osh.core.bytes_eq(c.name.as_slice(), keep_name) {
+            continue
+        }
+        unlink_list.push(c.name.clone())
+        count -= 1u64
+        total_bytes = if total_bytes >= c.size { total_bytes - c.size } else { 0u64 }
+    }
+    unlink_list
+}
+
 /// Session-wide `OBC1` zero-copy bytecode disk cache state and counters (pure data, zero FFI).
 pub struct BcCacheSession {
     pub mmaps: Vec<CachedMmapBlob>
@@ -40,6 +211,7 @@ pub struct BcCacheSession {
     pub misses: u64
     pub writes: u64
     pub lazy_hydrations: u64
+    pub policy: BcCacheState = BcCacheState.new()
 }
 
 pub fn BcCacheSession.new() -> BcCacheSession {
@@ -51,5 +223,6 @@ pub fn BcCacheSession.new() -> BcCacheSession {
         misses: 0u64,
         writes: 0u64,
         lazy_hydrations: 0u64,
+        policy: BcCacheState.new(),
     }
 }

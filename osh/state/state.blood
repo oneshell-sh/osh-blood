@@ -91,11 +91,17 @@ pub struct CoreState {
     pub active_func_id: u64 = 0u64
     pub has_trap_fns: bool = false
     pub has_trap_chld_fn: bool = false
+    pub has_trap_debug_fn: bool = false
     pub has_trace_local_fn: bool = false
     pub func_bloom_lo: u64 = 0u64
     pub func_bloom_hi: u64 = 0u64
     pub func_bloom_count: u64 = 0u64
     pub func_bloom_epoch: u64 = 0u64
+    pub alias_fp: u64 = 0u64
+    pub alias_fp_count: u64 = 0u64
+    pub alias_fp_dirty: bool = false
+    pub mono_start_us: i64 = 0i64
+    pub bash_execution_string: Option<osh.core.ByteStr> = .None
 }
 
 /// Tracked Bash coprocess metadata for cleanup on replacement/reap and `-1` updates on close.
@@ -154,6 +160,8 @@ pub struct SessionState {
     pub rec_bc_cache: Map<u64, BytecodeChunk> = Map.new()
     pub rec_func_cache: Map<u64, (osh.hir.HirUnit, BytecodeChunk)> = Map.new()
     pub argv_pool: Vec<Vec<osh.core.ByteStr>> = []
+    pub histfile: HistSyncState = HistSyncState.new()
+    pub next_job_id: u32 = 1u32
 }
 
 /// Combined lifecycle-split shell runtime state.
@@ -164,10 +172,11 @@ pub struct ShellState {
 
 pub fn ShellState.new(dialect: osh.core.DialectId, move arg0: osh.core.ByteStr, shell_pid: i32, move cwd: osh.core.ByteStr) -> ShellState {
     let scopes = ScopeStack.new()
-    let _ = try { scopes.set_var_sym(osh.core.SYM_OPTIND, osh.core.ByteStr.from_str("1"), false)? } catch { VarError { .. } => () }
+    scopes.frames[0].put_sym(osh.core.SYM_OPTIND, VarCell.scalar(osh.core.ByteStr.from_str("1"), VarAttrs { is_set: true }))
     scopes.optind_dirty = false
-    let _ = try { scopes.set_var_sym(osh.core.SYM_OPTERR, osh.core.ByteStr.from_str("1"), false)? } catch { VarError { .. } => () }
-    let _ = try { scopes.set_var(osh.core.ByteStr.from_str("BASH_VERSION"), osh.core.ByteStr.from_str("5.3.0(1)-release"), false)? } catch { VarError { .. } => () }
+    scopes.frames[0].put_sym(osh.core.SYM_OPTERR, VarCell.scalar(osh.core.ByteStr.from_str("1"), VarAttrs { is_set: true }))
+    let bv_sym = scopes.interner.intern("BASH_VERSION")
+    scopes.frames[0].put_sym(bv_sym, VarCell.scalar(osh.core.ByteStr.from_str("5.3.0(1)-release"), VarAttrs { is_set: true }))
     let versinfo: Vec<osh.core.ByteStr> = [
         osh.core.ByteStr.from_str("5"),
         osh.core.ByteStr.from_str("3"),
@@ -176,12 +185,15 @@ pub fn ShellState.new(dialect: osh.core.DialectId, move arg0: osh.core.ByteStr, 
         osh.core.ByteStr.from_str("release"),
         osh.core.ByteStr.from_str("x86_64-pc-linux-gnu"),
     ]
-    let _ = try { scopes.set_indexed_array(osh.core.ByteStr.from_str("BASH_VERSINFO"), versinfo, false, false)? } catch { VarError { .. } => () }
-    let zsh = ZshState.new()
+    let vi_res = try { scopes.set_indexed_array(osh.core.ByteStr.from_str("BASH_VERSINFO"), versinfo, false, false)?; true } catch { VarError { .. } => false }
+    let _ = vi_res
+    let zsh = if dialect is .Zsh { ZshState.new() } else { ZshState.new_lazy() }
     if dialect is .Zsh {
         zsh.reset_for_emulate("zsh")
-        let _ = try { scopes.set_var(osh.core.ByteStr.from_str("HISTSIZE"), osh.core.ByteStr.from_str("30"), false)? } catch { VarError { .. } => () }
-        let _ = try { scopes.set_var(osh.core.ByteStr.from_str("SAVEHIST"), osh.core.ByteStr.from_str("0"), false)? } catch { VarError { .. } => () }
+        let hs_sym = scopes.interner.intern("HISTSIZE")
+        scopes.frames[0].put_sym(hs_sym, VarCell.scalar(osh.core.ByteStr.from_str("30"), VarAttrs { is_set: true }))
+        let sh_sym = scopes.interner.intern("SAVEHIST")
+        scopes.frames[0].put_sym(sh_sym, VarCell.scalar(osh.core.ByteStr.from_str("0"), VarAttrs { is_set: true }))
     }
     ShellState {
         core: CoreState {
@@ -249,13 +261,15 @@ pub fn ShellState.import_environ(mut st: ShellState, entries: Vec<osh.core.ByteS
                     st.session.cmd_hash_path = val.clone()
                     st.session.cmd_hash_path_set = true
                 }
-                let _ = try { st.core.scopes.set_var(key.clone(), move val, true)? } catch { VarError { .. } => () }
+                let ok = try { st.core.scopes.set_var(key, move val, true)?; true } catch { VarError { .. } => false }
+                let _ = ok
             } else {
                 st.session.extra_environ.push((move key, move val))
             }
         }
     }
-    let _ = try { st.core.scopes.set_var_sym(osh.core.SYM_IFS, osh.core.ByteStr.from_str(" \t\n"), false)? } catch { VarError { .. } => () }
+    let ifs_ok = try { st.core.scopes.set_var_sym(osh.core.SYM_IFS, osh.core.ByteStr.from_str(" \t\n"), false)?; true } catch { VarError { .. } => false }
+    let _ = ifs_ok
 }
 
 /// Reads `$IFS` or returns the POSIX default `" \t\n"`.
@@ -286,13 +300,15 @@ pub fn ShellState.bump_func_epoch(mut st: ShellState) {
     st.core.func_epoch = st.core.func_epoch + 1u64
 }
 
-/// Marks `core.has_trap_fns` (and `core.has_trap_chld_fn`) when `name` starts with `"TRAP"`.
+/// Marks `core.has_trap_fns` (plus `has_trap_chld_fn` / `has_trap_debug_fn`) for `TRAP*`.
 pub fn ShellState.mark_if_trap_fn(mut st: ShellState, name: osh.core.ByteStr) {
     let s = name.as_slice()
     if s.len >= 4u64 && s[0] == 'T' && s[1] == 'R' && s[2] == 'A' && s[3] == 'P' {
         st.core.has_trap_fns = true
         if s.len == 8u64 && osh.core.bytes_eq(s, "TRAPCHLD") {
             st.core.has_trap_chld_fn = true
+        } else if s.len == 9u64 && osh.core.bytes_eq(s, "TRAPDEBUG") {
+            st.core.has_trap_debug_fn = true
         }
     }
 }
@@ -364,4 +380,128 @@ pub fn SessionState.sync_cmd_hash_for_path(mut ss: SessionState, path_bytes: [u8
         if !ss.cmd_miss.is_empty() { ss.cmd_miss.clear() }
         ss.cmd_hash_path = osh.core.ByteStr.from_bytes(path_bytes)
     }
+}
+
+@overflow(wrap)
+priv fn state_fnv1a64(bs: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0u64..bs.len {
+        h = (h ^ bs[i].to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn alias_entry_mix(k: [u8], v: [u8], is_global: bool) -> u64 {
+    let kh = state_fnv1a64(k)
+    let vh = state_fnv1a64(v)
+    if is_global {
+        (kh << 3u64) ^ (kh >> 29u64) ^ vh ^ 1u64
+    } else {
+        kh ^ (vh << 7u64) ^ (vh >> 19u64)
+    }
+}
+
+/// Inserts or updates a command alias while updating `core.alias_fp` incrementally.
+pub fn ShellState.set_alias(mut st: ShellState, move name: osh.core.ByteStr, move val: osh.core.ByteStr) {
+    let next_mix = alias_entry_mix(name.as_slice(), val.as_slice(), false)
+    if st.core.aliases.get_view(name) is .Some(old) {
+        let old_mix = alias_entry_mix(name.as_slice(), old.as_slice(), false)
+        st.core.alias_fp = st.core.alias_fp ^ old_mix ^ next_mix
+    } else {
+        st.core.alias_fp = st.core.alias_fp ^ next_mix
+        st.core.alias_fp_count += 1u64
+    }
+    st.core.aliases.insert(move name, move val)
+}
+
+/// Removes a command alias while updating `core.alias_fp` incrementally.
+pub fn ShellState.remove_alias(mut st: ShellState, name: osh.core.ByteStr) -> bool {
+    match st.core.aliases.remove(name) {
+        .Some(old) => {
+            let old_mix = alias_entry_mix(name.as_slice(), old.as_slice(), false)
+            st.core.alias_fp = st.core.alias_fp ^ old_mix
+            if st.core.alias_fp_count > 0u64 { st.core.alias_fp_count -= 1u64 }
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Clears all command aliases while updating `core.alias_fp`.
+pub fn ShellState.clear_aliases(mut st: ShellState) {
+    if !st.core.aliases.is_empty() { st.core.aliases.clear() }
+    st.core.alias_fp_dirty = true
+}
+
+/// Inserts or updates a Zsh global alias while updating `core.alias_fp` incrementally.
+pub fn ShellState.set_global_alias(mut st: ShellState, move name: osh.core.ByteStr, move val: osh.core.ByteStr) {
+    let next_mix = alias_entry_mix(name.as_slice(), val.as_slice(), true)
+    if st.session.zsh.global_aliases.get_view(name) is .Some(old) {
+        let old_mix = alias_entry_mix(name.as_slice(), old.as_slice(), true)
+        st.core.alias_fp = st.core.alias_fp ^ old_mix ^ next_mix
+    } else {
+        st.core.alias_fp = st.core.alias_fp ^ next_mix
+        st.core.alias_fp_count += 1u64
+    }
+    st.session.zsh.global_aliases.insert(move name, move val)
+}
+
+/// Removes a Zsh global alias while updating `core.alias_fp` incrementally.
+pub fn ShellState.remove_global_alias(mut st: ShellState, name: osh.core.ByteStr) -> bool {
+    match st.session.zsh.global_aliases.remove(name) {
+        .Some(old) => {
+            let old_mix = alias_entry_mix(name.as_slice(), old.as_slice(), true)
+            st.core.alias_fp = st.core.alias_fp ^ old_mix
+            if st.core.alias_fp_count > 0u64 { st.core.alias_fp_count -= 1u64 }
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Clears all Zsh global aliases while marking `core.alias_fp` dirty.
+pub fn ShellState.clear_global_aliases(mut st: ShellState) {
+    if !st.session.zsh.global_aliases.is_empty() { st.session.zsh.global_aliases.clear() }
+    st.core.alias_fp_dirty = true
+}
+
+/// Recomputes `core.alias_fp` and `core.alias_fp_count` from `aliases` and `global_aliases`.
+pub fn ShellState.recompute_alias_fp(mut st: ShellState) {
+    let acc: u64 = 0u64
+    let cnt: u64 = 0u64
+    let ks = st.core.aliases.keys_view(); let vs = st.core.aliases.values_view()
+    for i in 0u64..ks.len {
+        acc = acc ^ alias_entry_mix(ks[i].as_slice(), vs[i].as_slice(), false)
+        cnt += 1u64
+    }
+    let gks = st.session.zsh.global_aliases.keys_view(); let gvs = st.session.zsh.global_aliases.values_view()
+    for i in 0u64..gks.len {
+        acc = acc ^ alias_entry_mix(gks[i].as_slice(), gvs[i].as_slice(), true)
+        cnt += 1u64
+    }
+    st.core.alias_fp = acc
+    st.core.alias_fp_count = cnt
+    st.core.alias_fp_dirty = false
+}
+
+/// Returns the active alias fingerprint (in O(1) when maintained incrementally).
+@overflow(wrap)
+pub fn ShellState.current_alias_fp(mut st: ShellState) -> u64 {
+    let active = st.core.options.interactive || st.core.shopt.expand_aliases
+        || ((st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(ZOPT_ALIASES))
+    if !active { return 0u64 }
+    let gcnt = if st.core.options.dialect is .Zsh { st.session.zsh.global_aliases.len() } else { 0u64 }
+    let real_cnt = st.core.aliases.len() + gcnt
+    if st.core.alias_fp_dirty || real_cnt != st.core.alias_fp_count {
+        st.recompute_alias_fp()
+    }
+    let cnt = st.core.alias_fp_count
+    if cnt == 0u64 { 0u64 } else { st.core.alias_fp ^ (cnt << 41u64) ^ cnt }
+}
+
+/// Returns elapsed whole seconds since `cs.mono_start_us` (`BASH_MONOSECONDS`).
+pub fn CoreState.bash_monoseconds(cs: CoreState, now_us: i64) -> i64 {
+    if cs.mono_start_us <= 0i64 || now_us <= cs.mono_start_us { return 0i64 }
+    (now_us - cs.mono_start_us) / 1_000_000i64
 }

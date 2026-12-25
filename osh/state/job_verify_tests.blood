@@ -46,6 +46,7 @@ pub struct JobTableModel {
     allow_double_reap: bool
     disown_keeps_entry: bool
     skip_capacity_guard: bool
+    stall_done_reap: bool
 }
 
 priv const MAX_JOB_SLOTS: u8 = 2u8
@@ -175,6 +176,10 @@ impl verify.Model<JobTableState, JobAct> for JobTableModel {
                 if slot >= MAX_JOB_SLOTS { return .None }
                 let ph = slot_phase(s, slot)
                 if !(ph is .Running | .Done) { return .None }
+                if m.stall_done_reap && ph is .Done {
+                    // Liveness mutant: Done slot stalls instead of freeing.
+                    return .Some(s)
+                }
                 let id = slot_id(s, slot)
                 let dbl = s.double_reap || has_id(s.reaped_mask, id)
                 let rdis = s.reaped_disowned || has_id(s.disowned_mask, id)
@@ -278,12 +283,180 @@ impl verify.Named<JobAct> for JobTableModel {
     }
 }
 
-test "JobTableLifecycle model proved exhaustive" {
+@derive(Copy, Eq, Hash, Show)
+pub enum JobPred {
+    AllEmpty
+    HasLive
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum JobLaw {
+    WaitReap
+    FgReap
+    Disown
+}
+
+impl verify.Temporal<JobTableState, JobAct, JobPred, JobLaw> for JobTableModel {
+    fn holds(_m: Self, p: JobPred, s: JobTableState) -> bool {
+        match p {
+            .AllEmpty => s.live_count == 0u8,
+            .HasLive => s.live_count > 0u8,
+        }
+    }
+
+    fn law(_m: Self, a: JobAct) -> Option<JobLaw> {
+        match a {
+            .WaitReap(_) => .Some(.WaitReap),
+            .FgReap(_) => .Some(.FgReap),
+            .Disown(_) => .Some(.Disown),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: JobLaw) -> u8 {
+        match law {
+            .WaitReap => 0u8,
+            .FgReap => 1u8,
+            .Disown => 2u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<JobPred>>, mut fair: Vec<verify.Fairness<JobLaw>>) {
+        props.push(.AlwaysEventually { pred: .AllEmpty })
+        props.push(.LeadsTo { trigger: .HasLive, response: .AllEmpty })
+        fair.push(.Weak { law: .WaitReap })
+    }
+}
+
+/// Real `SessionState` job table system under test driven by `verify.Spec.conform`.
+pub struct JobTableSut {
+    ss: SessionState
+    slot_id0: u32
+    slot_id1: u32
+    reaped_mask: u8
+    disowned_mask: u8
+}
+
+priv fn jts_new() -> JobTableSut {
+    let sh = ShellState.new(.Posix, osh.core.ByteStr.from_str("osh"), 100i32, osh.core.ByteStr.from_str("/"))
+    JobTableSut {
+        ss: move sh.session,
+        slot_id0: 0u32,
+        slot_id1: 0u32,
+        reaped_mask: 0u8,
+        disowned_mask: 0u8,
+    }
+}
+
+priv fn jts_slot_jid(sut: JobTableSut, slot: u8) -> u32 {
+    if slot == 0u8 { sut.slot_id0 } else { sut.slot_id1 }
+}
+
+priv fn jts_clear_slot(mut sut: JobTableSut, slot: u8) {
+    if slot == 0u8 { sut.slot_id0 = 0u32 } else { sut.slot_id1 = 0u32 }
+}
+
+priv fn jts_find_vec_idx(sut: JobTableSut, jid: u32) -> Option<u64> {
+    if jid == 0u32 { return .None }
+    for i in 0u64..sut.ss.jobs.len() {
+        if sut.ss.jobs[i].id == jid { return .Some(i) }
+    }
+    .None
+}
+
+impl verify.Sut<JobTableState, JobAct> for JobTableSut {
+    fn reset(mut sut: Self) {
+        let fresh = jts_new()
+        sut.ss = move fresh.ss
+        sut.slot_id0 = 0u32
+        sut.slot_id1 = 0u32
+        sut.reaped_mask = 0u8
+        sut.disowned_mask = 0u8
+    }
+
+    fn apply(mut sut: Self, a: JobAct) fails { verify.Refused } {
+        match a {
+            .Spawn => {
+                if sut.ss.next_job_id > MAX_JOB_ID.to_u32() { fail verify.Refused {} }
+                let slot: u8 = if sut.slot_id0 == 0u32 {
+                    0u8
+                } else if sut.slot_id1 == 0u32 {
+                    1u8
+                } else {
+                    fail verify.Refused {}
+                }
+                let pid = 100i32 + sut.ss.next_job_id.to_i32()
+                let .Some(id) = sut.ss.job_spawn(pid, osh.core.ByteStr.from_str("sleep 1"), true, MAX_JOB_SLOTS.to_u64()) else {
+                    fail verify.Refused {}
+                }
+                if slot == 0u8 { sut.slot_id0 = id } else { sut.slot_id1 = id }
+            },
+            .Stop(slot) => {
+                if slot >= MAX_JOB_SLOTS { fail verify.Refused {} }
+                let .Some(vi) = jts_find_vec_idx(sut, jts_slot_jid(sut, slot)) else { fail verify.Refused {} }
+                if !sut.ss.job_stop(vi) { fail verify.Refused {} }
+            },
+            .Kill(slot) => {
+                if slot >= MAX_JOB_SLOTS { fail verify.Refused {} }
+                let .Some(vi) = jts_find_vec_idx(sut, jts_slot_jid(sut, slot)) else { fail verify.Refused {} }
+                if !sut.ss.job_kill(vi, 137u8) { fail verify.Refused {} }
+            },
+            .WaitReap(slot) => {
+                if slot >= MAX_JOB_SLOTS { fail verify.Refused {} }
+                let .Some(vi) = jts_find_vec_idx(sut, jts_slot_jid(sut, slot)) else { fail verify.Refused {} }
+                let .Some(je) = sut.ss.job_wait_reap(vi) else { fail verify.Refused {} }
+                jts_clear_slot(mut sut, slot)
+                sut.reaped_mask = sut.reaped_mask | id_bit(je.id.to_u8())
+            },
+            .FgReap(slot) => {
+                if slot >= MAX_JOB_SLOTS { fail verify.Refused {} }
+                let .Some(vi) = jts_find_vec_idx(sut, jts_slot_jid(sut, slot)) else { fail verify.Refused {} }
+                let .Some(je) = sut.ss.job_fg_reap(vi) else { fail verify.Refused {} }
+                jts_clear_slot(mut sut, slot)
+                sut.reaped_mask = sut.reaped_mask | id_bit(je.id.to_u8())
+            },
+            .Disown(slot) => {
+                if slot >= MAX_JOB_SLOTS { fail verify.Refused {} }
+                let .Some(vi) = jts_find_vec_idx(sut, jts_slot_jid(sut, slot)) else { fail verify.Refused {} }
+                let .Some(je) = sut.ss.job_disown(vi) else { fail verify.Refused {} }
+                jts_clear_slot(mut sut, slot)
+                sut.disowned_mask = sut.disowned_mask | id_bit(je.id.to_u8())
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> JobTableState {
+        let p0 = match jts_find_vec_idx(sut, sut.slot_id0) {
+            .Some(vi) => if sut.ss.jobs[vi].done { JobPhase.Done } else if sut.ss.jobs[vi].stopped { JobPhase.Stopped } else { JobPhase.Running },
+            .None => JobPhase.Empty,
+        }
+        let p1 = match jts_find_vec_idx(sut, sut.slot_id1) {
+            .Some(vi) => if sut.ss.jobs[vi].done { JobPhase.Done } else if sut.ss.jobs[vi].stopped { JobPhase.Stopped } else { JobPhase.Running },
+            .None => JobPhase.Empty,
+        }
+        JobTableState {
+            p0,
+            id0: sut.slot_id0.to_u8(),
+            p1,
+            id1: sut.slot_id1.to_u8(),
+            next_id: sut.ss.next_job_id.to_u8(),
+            live_count: sut.ss.jobs.len().to_u8(),
+            reaped_mask: sut.reaped_mask,
+            disowned_mask: sut.disowned_mask,
+            double_reap: false,
+            reaped_disowned: false,
+            capacity_overflow: sut.ss.jobs.len() > MAX_JOB_SLOTS.to_u64(),
+        }
+    }
+}
+
+test "JobTableLifecycle model proved exhaustive, live, and conformed" {
     let model = JobTableModel {
         reuse_job_id: false,
         allow_double_reap: false,
         disown_keeps_entry: false,
         skip_capacity_guard: false,
+        stall_done_reap: false,
     }
     let sp = verify.spec<JobTableModel, JobTableState, JobAct>(model)
     let res = sp.try_explore(verify.ExploreOptions { name: "job_table_lifecycle", deadlock: false })
@@ -299,6 +472,14 @@ test "JobTableLifecycle model proved exhaustive" {
         },
         _ => assert false,
     }
+    let live = sp.try_liveness(res.space.clone(), verify.LivenessOptions { name: "job_table_liveness" })
+    live.assert_proved()
+
+    let sut = jts_new()
+    sp.conform(res.space, mut sut, verify.ConformOptions {
+        name: "job_table_conform",
+        mode: .FirstFailure,
+    })
 }
 
 test "JobTableLifecycle negative-control mutants are caught" {
@@ -307,6 +488,7 @@ test "JobTableLifecycle negative-control mutants are caught" {
         allow_double_reap: false,
         disown_keeps_entry: false,
         skip_capacity_guard: false,
+        stall_done_reap: false,
     }
     let r1 = verify.spec<JobTableModel, JobTableState, JobAct>(m1)
         .try_explore(verify.ExploreOptions { name: "mut_job_id_reuse" })
@@ -319,6 +501,7 @@ test "JobTableLifecycle negative-control mutants are caught" {
         allow_double_reap: true,
         disown_keeps_entry: false,
         skip_capacity_guard: false,
+        stall_done_reap: false,
     }
     let r2 = verify.spec<JobTableModel, JobTableState, JobAct>(m2)
         .try_explore(verify.ExploreOptions { name: "mut_double_reap" })
@@ -331,6 +514,7 @@ test "JobTableLifecycle negative-control mutants are caught" {
         allow_double_reap: false,
         disown_keeps_entry: true,
         skip_capacity_guard: false,
+        stall_done_reap: false,
     }
     let r3 = verify.spec<JobTableModel, JobTableState, JobAct>(m3)
         .try_explore(verify.ExploreOptions { name: "mut_disown_keeps_entry" })
@@ -343,10 +527,85 @@ test "JobTableLifecycle negative-control mutants are caught" {
         allow_double_reap: false,
         disown_keeps_entry: false,
         skip_capacity_guard: true,
+        stall_done_reap: false,
     }
     let r4 = verify.spec<JobTableModel, JobTableState, JobAct>(m4)
         .try_explore(verify.ExploreOptions { name: "mut_capacity_overflow" })
     verify.breaks("skip_capacity_guard", r4.verdict, verify.BreakOptions {
         op: .Some("bounded_live_count"),
     }).assert_caught()
+
+    let m5 = JobTableModel {
+        reuse_job_id: false,
+        allow_double_reap: false,
+        disown_keeps_entry: false,
+        skip_capacity_guard: false,
+        stall_done_reap: true,
+    }
+    let sp5 = verify.spec<JobTableModel, JobTableState, JobAct>(m5)
+    let r5 = sp5.try_explore(verify.ExploreOptions { name: "mut_stall_done_reap", deadlock: false })
+    r5.verdict.assert_proved()
+    let l5 = sp5.try_liveness(r5.space, verify.LivenessOptions { name: "mut_stall_done_reap_live" })
+    assert l5 is verify.Proof.Violated { .. }
+}
+
+test "JobTableLifecycle randomized seed conformance fuzzing" (seed: u64) {
+    let model = JobTableModel {
+        reuse_job_id: false,
+        allow_double_reap: false,
+        disown_keeps_entry: false,
+        skip_capacity_guard: false,
+        stall_done_reap: false,
+    }
+    let tape = std.tape.fresh(seed)
+    let trial: u64 = 0u64
+    while trial < 64u64 {
+        let sut = jts_new()
+        let starts: Vec<JobTableState> = []
+        verify.Model.init(model, mut starts)
+        let mstate = starts[0]
+        assert verify.Sut.observe(sut) == mstate
+
+        let step: u64 = 0u64
+        while step < 24u64 {
+            let pick = tape.pick(11u64)
+            let slot: u8 = tape.pick(2u64).to_u8()
+            let act: JobAct = match pick {
+                0u64 => .Spawn,
+                1u64 => .Spawn,
+                2u64 => .Stop(slot),
+                3u64 => .Kill(slot),
+                4u64 => .WaitReap(slot),
+                5u64 => .FgReap(slot),
+                6u64 => .Disown(slot),
+                7u64 => .Stop(slot),
+                8u64 => .WaitReap(slot),
+                9u64 => .FgReap(slot),
+                _ => .Disown(slot),
+            }
+            let expected = verify.Model.step(model, mstate, act)
+            let applied = try {
+                verify.Sut.apply(mut sut, act)?
+                true
+            } catch {
+                verify.Refused { .. } => false,
+            }
+            match expected {
+                .Some(next_s) => {
+                    assert applied
+                    mstate = next_s
+                    assert verify.Sut.observe(sut) == mstate
+                    let broken: Vec<verify.FailureId> = []
+                    verify.Model.check(model, mstate, mut broken)
+                    assert broken.is_empty()
+                },
+                .None => {
+                    assert !applied
+                    assert verify.Sut.observe(sut) == mstate
+                },
+            }
+            step += 1u64
+        }
+        trial += 1u64
+    }
 }
