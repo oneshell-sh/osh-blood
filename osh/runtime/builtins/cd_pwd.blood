@@ -11,7 +11,7 @@ pub fn normalize_logical_path(raw: [u8]) -> osh.core.ByteStr {
                 if bseg.eq_str(".") {
                     // skip
                 } else if bseg.eq_str("..") {
-                    if parts.len() > 0 { let _ = try { parts.pop()? } }
+                    if parts.len() > 0 { if (try { parts.pop()? }).is_err() {} }
                 } else {
                     parts.push(move bseg)
                 }
@@ -31,7 +31,7 @@ pub fn normalize_logical_path(raw: [u8]) -> osh.core.ByteStr {
     move out
 }
 
-pub fn builtin_cd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+pub fn builtin_cd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.ShellIoSys } {
     if st.core.options.restricted {
         let p = if st.core.options.dialect == .Zsh { zsh_cmd_err_pfx(st, "cd") } else { "${read_err_pfx(st)}cd: " }
         osh.sys.write_stderr("${p}restricted\n")
@@ -49,11 +49,14 @@ pub fn builtin_cd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> 
         else { break }
     }
     let pfx = read_err_pfx(st)
-    if idx + 1u64 < args.len() {
+    let rest_count = args.len() - idx
+    if rest_count > 2u64 || (rest_count == 2u64 && st.core.options.dialect != .Zsh) {
         osh.sys.write_stderr("${pfx}cd: too many arguments\n")
         return 1u8
     }
     let print_dir = false
+    let stack_pick: Option<u64> = .None
+    let stack_full: Vec<osh.core.ByteStr> = []
     let target = if idx >= args.len() {
         match st.core.scopes.get_str("HOME") {
             .Some(h) if !h.is_empty() => h,
@@ -75,12 +78,60 @@ pub fn builtin_cd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> 
                 return 1u8
             },
         }
+    } else if rest_count == 2u64 {
+        let old_sub = args[idx].as_slice()
+        let new_sub = args[idx + 1u64].as_slice()
+        let cur_s = st.session.logical_cwd.as_slice()
+        let match_pos: Option<u64> = if old_sub.len == 0u64 {
+            .Some(0u64)
+        } else {
+            let p: u64 = 0u64
+            let found_p: Option<u64> = .None
+            while p + old_sub.len <= cur_s.len {
+                if osh.core.bytes_eq(cur_s[p..p + old_sub.len], old_sub) {
+                    found_p = .Some(p)
+                    break
+                }
+                p += 1u64
+            }
+            found_p
+        }
+        match match_pos {
+            .Some(pos) => {
+                print_dir = true
+                let repl = osh.core.ByteStr.empty()
+                repl.push_slice(cur_s[0..pos])
+                repl.push_slice(new_sub)
+                repl.push_slice(cur_s[pos + old_sub.len..cur_s.len])
+                move repl
+            },
+            .None => {
+                osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "cd")}string not in pwd: ${args[idx].to_str_lossy()}\n")
+                return 1u8
+            },
+        }
     } else if args[idx].eq_str("-") {
         print_dir = true
         match st.core.scopes.get_str("OLDPWD") {
             .Some(p) if !p.is_empty() => p,
             _ => {
                 osh.sys.write_stderr("${pfx}cd: OLDPWD not set\n")
+                return 1u8
+            },
+        }
+    } else if st.core.options.dialect == .Zsh && parse_stack_spec(args[idx].as_slice()) is .Some(spec) {
+        pull_dirstack_var(mut st)
+        let full = build_full_dirstack(st.session.logical_cwd, st.core.dirstack)
+        match resolve_stack_spec_for(spec, full.len(), st) {
+            .Some(pos) => {
+                let picked = full[pos].clone()
+                stack_pick = .Some(pos)
+                stack_full = move full
+                print_dir = true
+                move picked
+            },
+            .None => {
+                osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "cd")}no such entry in dir stack\n")
                 return 1u8
             },
         }
@@ -115,7 +166,7 @@ pub fn builtin_cd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> 
         osh.sys.SysError { kind, .. } => {
             if st.core.options.dialect == .Zsh && !no_symlinks && kind == .NotFound && st.session.zsh.get_opt("cdablevars") {
                 if st.core.scopes.get_str(target.to_str_lossy()) is .Some(cv) && cv.len() > 0u64 && cv.byte_at(0) == '/' {
-                    let c_ok = try { osh.sys.FsOps.chdir(cv.as_slice())?; true } catch { _ => false }
+                    let c_ok = try { osh.sys.FsOps.chdir(cv.as_slice())?; true } catch { osh.sys.SysError { .. } => false }
                     if c_ok {
                         new_target = move cv
                         logical_target = normalize_logical_path(new_target.as_slice())
@@ -141,7 +192,7 @@ pub fn builtin_cd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> 
         },
     }
     let new_pwd = if physical {
-        try { osh.sys.FsOps.getcwd()? } catch { _ => logical_target }
+        try { osh.sys.FsOps.getcwd()? } catch { osh.sys.SysError { .. } => logical_target }
     } else {
         logical_target
     }
@@ -153,10 +204,25 @@ pub fn builtin_cd(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> 
     try { st.core.scopes.set_var(osh.core.ByteStr.from_str("PWD"), new_pwd.clone(), st.core.options.allexport)? } catch {
         osh.state.VarError { name, msg } => { osh.sys.write_stderr("${pfx}${name}: ${msg}\n"); cd_rc = 1u8 },
     }
-    if cd_rc == 0u8 && st.core.options.dialect == .Zsh && st.session.zsh.get_opt("autopushd") { zsh_autopushd_push(mut st, move prev_pwd_push) }
+    if cd_rc == 0u8 && st.core.options.dialect == .Zsh {
+        if stack_pick is .Some(pos) {
+            let next_full: Vec<osh.core.ByteStr> = [new_pwd.clone()]
+            let si: u64 = 0u64
+            while si < stack_full.len() {
+                if si != pos && (si != 0u64 || st.session.zsh.get_opt("autopushd")) {
+                    next_full.push(stack_full[si].clone())
+                }
+                si += 1u64
+            }
+            store_dirstack_from_full(mut st, next_full)
+            sync_dirstack_var(mut st)
+        } else if st.session.zsh.get_opt("autopushd") {
+            zsh_autopushd_push(mut st, move prev_pwd_push)
+        }
+    }
     if print_dir && cd_rc == 0u8 {
         new_pwd.push_byte('\n')
-        let _ = try { osh.sys.write_all(1, new_pwd.as_slice())? } catch { _ => () }
+        if !try { osh.sys.write_all(1, new_pwd.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
     }
     cd_rc
 }

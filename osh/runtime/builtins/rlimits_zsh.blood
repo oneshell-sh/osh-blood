@@ -1,0 +1,205 @@
+namespace osh.builtins
+
+priv fn zsh_limit_label(code: i32) -> str {
+    match code {
+        0 => "coredumpsize    ",
+        1 => "datasize        ",
+        2 => "filesize        ",
+        3 => "descriptors     ",
+        4 => "stacksize       ",
+        5 => "cputime         ",
+        6 => "maxproc         ",
+        _ => "memorysize      ",
+    }
+}
+
+priv fn zsh_limit_code(name: str) -> Option<i32> {
+    match name {
+        "cputime" => .Some(5),
+        "filesize" => .Some(2),
+        "datasize" => .Some(1),
+        "stacksize" => .Some(4),
+        "coredumpsize" => .Some(0),
+        "descriptors" => .Some(3),
+        "maxproc" => .Some(6),
+        "memoryuse" | "memorysize" | "addressspace" | "vmemorysize" => .Some(7),
+        _ => .None,
+    }
+}
+
+priv fn zsh_limit_is_known(name: str) -> bool {
+    if zsh_limit_code(name).is_some() { return true }
+    match name {
+        "memorylocked" | "maxfilelocks" | "sigpending" | "msgqueuesize"
+        | "maxnice" | "maxrtprio" | "maxrttime" => true,
+        _ => false,
+    }
+}
+
+priv fn zsh_rlimit_scale(code: i32) -> u64 {
+    match code {
+        0 | 1 | 2 | 4 | 7 => 1024u64,
+        _ => 1u64,
+    }
+}
+
+priv fn zsh_format_rlimit(raw: u64, code: i32) -> str {
+    if raw == osh.sys.RLIM_INFINITY_U64 { return "unlimited" }
+    let bs = osh.core.ByteStr.empty()
+    bs.push_u64(raw / zsh_rlimit_scale(code))
+    bs.to_str_lossy()
+}
+
+priv fn zsh_parse_limit_val(raw_s: str, code: i32, cur: osh.sys.RlimitPair) -> Option<u64> {
+    let s = raw_s.trim()
+    if s == "unlimited" { return .Some(osh.sys.RLIM_INFINITY_U64) }
+    if s == "soft" { return .Some(cur.soft) }
+    if s == "hard" { return .Some(cur.hard) }
+    let mult: u64 = zsh_rlimit_scale(code)
+    let bs: [u8] = s
+    if bs.len == 0u64 { return .None }
+    let end = bs.len
+    let last = bs[end - 1u64]
+    if last == 'k' || last == 'K' { mult = 1024u64; end -= 1u64 }
+    else if last == 'm' || last == 'M' { mult = 1024u64 * 1024u64; end -= 1u64 }
+    else if last == 'g' || last == 'G' { mult = 1024u64 * 1024u64 * 1024u64; end -= 1u64 }
+    if end == 0u64 { return .None }
+    let parsed: Option<u64> = try { std.num.parse_u64(std.text.from_utf8_lossy(bs[0..end]))? }
+    let n = parsed?
+    if mult > 1u64 && n > osh.sys.RLIM_INFINITY_U64 / mult { return .Some(osh.sys.RLIM_INFINITY_U64) }
+    .Some(n * mult)
+}
+
+/// Zsh `limit [-hs] [resource [limit]]` backed by `ProcessOps.getrlimit` / `setrlimit`.
+pub fn builtin_limit(
+    args: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let use_hard = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        if a.eq_str("-h") { use_hard = true; idx += 1u64; continue }
+        if a.eq_str("-s") { idx += 1u64; continue }
+        let s = a.as_slice()
+        if s.len >= 2u64 && s[0] == '-' {
+            osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "limit")}bad option: -${zsh_byte_str(s[1])}\n")
+            return 1u8
+        }
+        break
+    }
+    let order: [i32; 8] = [5, 2, 1, 4, 0, 3, 7, 6]
+    if idx >= args.len() {
+        let out = osh.core.ByteStr.empty()
+        for code in order {
+            if try { osh.sys.ProcessOps.getrlimit(code)? } is .Ok(pair) {
+                let val = if use_hard { pair.hard } else { pair.soft }
+                out.push_str(zsh_limit_label(code))
+                out.push_str(zsh_format_rlimit(val, code))
+                out.push_byte('\n')
+            }
+        }
+        if !out.is_empty() {
+            if !try { osh.sys.write_all(1, out.as_slice())?; true } catch { osh.sys.SysError { .. } => false } { return 1u8 }
+        }
+        return 0u8
+    }
+    let rname = args[idx].to_str_lossy()
+    let code = match zsh_limit_code(rname) {
+        .Some(c) => c,
+        .None => {
+            if zsh_limit_is_known(rname) { return 0u8 }
+            osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "limit")}no such resource: ${rname}\n")
+            return 1u8
+        },
+    }
+    let cur = match try { osh.sys.ProcessOps.getrlimit(code)? } {
+        .Ok(p) => p,
+        .Err(e) => {
+            osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "limit")}${e.kind.message()}\n")
+            return 1u8
+        },
+    }
+    if idx + 1u64 >= args.len() {
+        let val = if use_hard { cur.hard } else { cur.soft }
+        osh.sys.write_stdout("${zsh_limit_label(code)}${zsh_format_rlimit(val, code)}\n")
+        return 0u8
+    }
+    let val_str = args[idx + 1u64].to_str_lossy()
+    let new_v = match zsh_parse_limit_val(val_str, code, cur) {
+        .Some(v) => v,
+        .None => {
+            osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "limit")}invalid limit: ${val_str}\n")
+            return 1u8
+        },
+    }
+    let t_soft = if use_hard { cur.soft } else { new_v }
+    let t_hard = if use_hard { new_v } else { cur.hard }
+    match try { osh.sys.ProcessOps.setrlimit(code, t_soft, t_hard)?; true } {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "limit")}can't raise limit: ${e.kind.message()}\n")
+            1u8
+        },
+    }
+}
+
+/// Zsh `unlimit [-hs] [resource ...]` setting soft (or hard with `-h`) resource limits to max.
+pub fn builtin_unlimit(
+    args: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let use_hard = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            match s[j] {
+                'h' => use_hard = true,
+                's' => (),
+                _ => {
+                    osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "unlimit")}bad option: -${zsh_byte_str(s[j])}\n")
+                    return 1u8
+                },
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    if idx >= args.len() {
+        let codes: [i32; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+        for code in codes {
+            if try { osh.sys.ProcessOps.getrlimit(code)? } is .Ok(cur) {
+                let t_soft = if use_hard { osh.sys.RLIM_INFINITY_U64 } else { cur.hard }
+                let t_hard = if use_hard { osh.sys.RLIM_INFINITY_U64 } else { cur.hard }
+                if !try { osh.sys.ProcessOps.setrlimit(code, t_soft, t_hard)?; true } catch { osh.sys.SysError { .. } => false } {}
+            }
+        }
+        return 0u8
+    }
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let rname = args[idx].to_str_lossy()
+        if zsh_limit_code(rname) is .Some(code) {
+            if try { osh.sys.ProcessOps.getrlimit(code)? } is .Ok(cur) {
+                let t_soft = if use_hard { osh.sys.RLIM_INFINITY_U64 } else { cur.hard }
+                let t_hard = if use_hard { osh.sys.RLIM_INFINITY_U64 } else { cur.hard }
+                let ok = try { osh.sys.ProcessOps.setrlimit(code, t_soft, t_hard)?; true } catch { osh.sys.SysError { .. } => false }
+                if !ok {
+                    osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "unlimit")}can't remove limit for ${rname}\n")
+                    rc = 1u8
+                }
+            }
+        } else if !zsh_limit_is_known(rname) {
+            osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "unlimit")}no such resource: ${rname}\n")
+            rc = 1u8
+        }
+        idx += 1u64
+    }
+    rc
+}

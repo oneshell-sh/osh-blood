@@ -1,0 +1,432 @@
+namespace osh.builtins
+
+priv fn au_bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv fn au_state(arg0: str, line: u32) -> osh.state.ShellState {
+    let st = osh.state.ShellState.new(.Bash, au_bs(arg0), 999, au_bs("/tmp"))
+    st.core.options.posix = false
+    st.core.options.interactive = false
+    st.core.cur_line = line
+    st
+}
+
+struct AuCap {
+    out: osh.core.ByteStr
+    err: osh.core.ByteStr
+}
+
+priv fn AuCap.new() -> AuCap {
+    AuCap { out: osh.core.ByteStr.empty(), err: osh.core.ByteStr.empty() }
+}
+
+priv fn au_clear(inner: std.sync.Mutex<AuCap>) {
+    inner.with { mut b =>
+        b.out = osh.core.ByteStr.empty()
+        b.err = osh.core.ByteStr.empty()
+    }
+}
+
+priv fn au_out(inner: std.sync.Mutex<AuCap>) -> str {
+    let s = ""
+    inner.with { b => s = b.out.to_str_lossy() }
+    s
+}
+
+priv fn au_err(inner: std.sync.Mutex<AuCap>) -> str {
+    let s = ""
+    inner.with { b => s = b.err.to_str_lossy() }
+    s
+}
+
+priv fn au_write(inner: std.sync.Mutex<AuCap>, fd: i32, buf: [u8]) {
+    inner.with { mut b =>
+        if fd == 1 { b.out.push_slice(buf) }
+        else if fd == 2 { b.err.push_slice(buf) }
+    }
+}
+
+priv layer AuCapFdIo(state: Shared<std.sync.Mutex<AuCap>>): osh.sys.FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { 3 }
+    fn close(_fd: i32) fails { osh.sys.SysError } {}
+    fn read(_fd: i32, mut _buf: [u8]) -> u64 fails { osh.sys.SysError } { 0 }
+    fn write(fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        state.with { inner => au_write(inner, fd, buf) }
+        buf.len
+    }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 2 }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 3, write_fd: 4 } }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } { false }
+}
+
+test "local -p scoping, localvar_inherit, and global vs local readonly" {
+    let m = Shared.new(std.sync.Mutex.new(AuCap.new()))
+    provide { AuCapFdIo(m), osh.sys.FsOps.Null, osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.sys.ShellExtOps.Null } {
+        let st = au_state("./varenv.tests", 12u32)
+        let out = ""
+        let err = ""
+
+        // Global readonly blocks local assignment, enclosing local readonly does not.
+        assert builtin_readonly([au_bs("gvar=out")], mut st) == 0u8
+        st.core.scopes.push_frame([])
+        m.with { inner => au_clear(inner) }
+        assert builtin_local([au_bs("gvar=in")], mut st) == 1u8
+        m.with { inner => err = au_err(inner); au_clear(inner) }
+        assert err.contains("local: gvar: readonly variable")
+        assert builtin_local([au_bs("-r"), au_bs("lro=0")], mut st) == 0u8
+        assert builtin_local([au_bs("-p"), au_bs("lro")], mut st) == 0u8
+        m.with { inner => out = au_out(inner); au_clear(inner) }
+        assert out == "declare -r lro=\"0\"\n"
+
+        // Inner frame may shadow enclosing local readonly, and local -p only sees current frame.
+        st.core.scopes.push_frame([])
+        assert builtin_local([au_bs("lro=inner")], mut st) == 0u8
+        assert builtin_local([au_bs("-p"), au_bs("missing_local")], mut st) == 1u8
+        m.with { inner => err = au_err(inner); au_clear(inner) }
+        assert err.contains("local: missing_local: not found")
+        assert builtin_local([au_bs("-p"), au_bs("-")], mut st) == 1u8
+        st.core.scopes.frame_put(2u64, au_bs("-"), osh.state.VarCell.empty(osh.state.VarAttrs { is_set: false }))
+        m.with { inner => au_clear(inner) }
+        assert builtin_local([au_bs("-p"), au_bs("-")], mut st) == 0u8
+        m.with { inner => out = au_out(inner); au_clear(inner) }
+        assert out == "local -\n"
+        st.core.scopes.pop_frame()
+        st.core.scopes.pop_frame()
+
+        // shopt -s localvar_inherit copies outer scalar/array and promotes scalar on local -a.
+        assert builtin_shopt([au_bs("-s"), au_bs("localvar_inherit")], mut st) == 0u8
+        assert builtin_declare([au_bs("sc=hello")], mut st) == 0u8
+        assert builtin_declare([au_bs("-a"), au_bs("arr=(one two)")], mut st) == 0u8
+        st.core.scopes.push_frame([])
+        assert builtin_local([au_bs("-a"), au_bs("sc")], mut st) == 0u8
+        assert builtin_local([au_bs("-p"), au_bs("sc")], mut st) == 0u8
+        m.with { inner => out = au_out(inner); au_clear(inner) }
+        assert out == "declare -a sc=([0]=\"hello\")\n"
+        assert builtin_declare([au_bs("-A"), au_bs("arr")], mut st) == 1u8
+        m.with { inner => err = au_err(inner); au_clear(inner) }
+        assert err.contains("cannot convert indexed to associative array")
+        st.core.scopes.pop_frame()
+
+        // Same-frame unset in Bash preserves unset local placeholder without localvar_unset (varenv20.sub).
+        assert builtin_declare([au_bs("uv=g")], mut st) == 0u8
+        st.core.scopes.push_frame([])
+        assert builtin_local([au_bs("uv=x")], mut st) == 0u8
+        assert builtin_unset([au_bs("uv")], mut st) == 0u8
+        assert st.core.scopes.frame_get_view(1u64, au_bs("uv")) is .Some(uc) && !uc.attrs.is_set
+        st.core.scopes.pop_frame()
+        assert st.core.scopes.get_str("uv") is .Some(gv) && gv.eq_str("g")
+
+        // BASH_COMPAT=51 makes unset array[@] remove the entire indexed array (quotearray3.sub:96-98).
+        assert builtin_declare([au_bs("-a"), au_bs("bc_arr=(1 2 3)")], mut st) == 0u8
+        assert try { st.core.scopes.set_var(au_bs("BASH_COMPAT"), au_bs("51"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert builtin_unset([au_bs("bc_arr[@]")], mut st) == 0u8
+        assert st.core.scopes.lookup_cell_raw(au_bs("bc_arr")).is_none()
+
+        // Sticky cur_job_id keeps job 2 current after SIGCONT (jobs.tests:192-197).
+        let jrun: Vec<osh.state.JobEntry> = [
+            osh.state.JobEntry { id: 2u32, pid: 102, cmd: au_bs("sleep 350"), stopped: false, done: false, exit_code: 0u8, job_control: true },
+            osh.state.JobEntry { id: 3u32, pid: 103, cmd: au_bs("sleep 400"), stopped: false, done: false, exit_code: 0u8, job_control: true },
+        ]
+        let (sc, sp) = pick_current_and_prev_jobs(jrun, 2u32)
+        assert sc is .Some(0u64) && sp is .Some(1u64)
+        assert resolve_job_spec("%+", jrun, 2u32) is .Some(0u64)
+        assert resolve_job_spec("%-", jrun, 2u32) is .Some(1u64)
+
+        // Zsh unset on a private_vars entry in an inner frame leaves an unset tombstone (V10private #2).
+        let zst = osh.state.ShellState.new(.Zsh, au_bs("zsh"), 1i32, au_bs("/"))
+        assert try { zst.core.scopes.set_var(au_bs("pv_t"), au_bs("outer"), false)?; true } catch { osh.state.VarError { .. } => false }
+        zst.core.scopes.push_frame([])
+        zst.session.zsh.private_vars.insert(au_bs("pv_t"))
+        assert try { zst.core.scopes.set_local(au_bs("pv_t"), .Some(au_bs("inner")))?; true } catch { osh.state.VarError { .. } => false }
+        assert unset_builtin_impl([au_bs("pv_t")], mut zst) == 0u8
+        assert zst.core.scopes.frame_get_view(1u64, au_bs("pv_t")) is .Some(pc) && !pc.attrs.is_set
+        assert zst.core.scopes.get_value(au_bs("pv_t")).is_none()
+        zst.core.scopes.pop_frame()
+        assert zst.core.scopes.get_value(au_bs("pv_t")) is .Some(ov) && ov.eq_str("outer")
+
+        // set [-+]o ignoreeof reflects in IGNOREEOF and shopt -o <name> uses width 20 (varenv.tests:177, varenv21.sub).
+        assert set_set_o_option(mut st, "ignoreeof", true)
+        assert st.core.scopes.get_str("IGNOREEOF") is .Some(iv) && iv.eq_str("10")
+        m.with { inner => au_clear(inner) }
+        assert builtin_shopt([au_bs("-o"), au_bs("ignoreeof")], mut st) == 0u8
+        m.with { inner => out = au_out(inner); au_clear(inner) }
+        assert out == "ignoreeof           \ton\n"
+        assert set_set_o_option(mut st, "ignoreeof", false)
+        assert st.core.scopes.get_str("IGNOREEOF").is_none()
+
+        // Zsh unset clears tied special and normal pairs (D04parameter #99/#100).
+        assert try { zst.core.scopes.set_var(au_bs("MANPATH"), au_bs("/a:/b"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert try { zst.core.scopes.set_var(au_bs("manpath"), au_bs("/a"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert unset_builtin_impl([au_bs("MANPATH")], mut zst) == 0u8
+        assert zst.core.scopes.lookup_cell_raw(au_bs("manpath")).is_none()
+        zst.session.zsh.tied_vars.insert(au_bs("STR"), au_bs("str"))
+        assert try { zst.core.scopes.set_var(au_bs("STR"), au_bs("a:b"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert try { zst.core.scopes.set_var(au_bs("str"), au_bs("a"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert unset_builtin_impl([au_bs("str")], mut zst) == 0u8
+        assert zst.core.scopes.lookup_cell_raw(au_bs("STR")).is_none()
+        assert zst.session.zsh.tied_vars.get_view(au_bs("STR")).is_none()
+
+        // Zsh jobs, jobs -p, and jobs -d match W02jobs.ztst (#7-#9).
+        zst.core.subshell_depth = 1u32
+        zst.session.logical_cwd = au_bs("/work")
+        zst.session.jobs = [
+            osh.state.JobEntry { id: 1u32, pid: 101, cmd: au_bs("sleep 5"), stopped: false, done: false, exit_code: 0u8, job_control: true },
+            osh.state.JobEntry { id: 2u32, pid: 102, cmd: au_bs("sleep 4"), stopped: false, done: false, exit_code: 0u8, job_control: true },
+            osh.state.JobEntry { id: 3u32, pid: 103, cmd: au_bs("sleep 3"), stopped: false, done: false, exit_code: 0u8, job_control: true },
+        ]
+        m.with { inner => au_clear(inner) }
+        assert builtin_jobs([], mut zst) == 0u8
+        m.with { inner => out = au_out(inner); au_clear(inner) }
+        assert out == "[1]    running  sleep 5\n[2]  - running  sleep 4\n[3]  + running  sleep 3\n"
+        assert builtin_jobs([au_bs("-p"), au_bs("%3")], mut zst) == 0u8
+        m.with { inner => out = au_out(inner); au_clear(inner) }
+        assert out == "[3]  + 103 running  sleep 3\n"
+        assert builtin_jobs([au_bs("-d"), au_bs("%3")], mut zst) == 0u8
+        m.with { inner => out = au_out(inner); au_clear(inner) }
+        assert out == "[3]  + running  sleep 3\n(pwd : /work)\n"
+        zst.core.subshell_depth = 0u32
+
+        // Zsh unset options inserts an is_set=false tombstone (V01zmodload #35).
+        assert unset_builtin_impl([au_bs("options")], mut zst) == 0u8
+        assert zst.core.scopes.lookup_cell_raw(au_bs("options")) is .Some(oc) && !oc.attrs.is_set
+
+        // Zsh unset builtins fails with read-only variable when zsh/parameter is loaded (V01zmodload #36).
+        zst.session.zsh.loaded_modules.insert(au_bs("zsh/parameter"))
+        m.with { inner => au_clear(inner) }
+        assert unset_builtin_impl([au_bs("builtins")], mut zst) == 1u8
+        let zerr = ""; m.with { inner => zerr = au_err(inner); au_clear(inner) }
+        assert zerr == "zsh:1: read-only variable: builtins\n"
+
+        // Bash unset and test -v reject literal $(...) subscript on indexed array (array32.sub:29,65-66).
+        assert builtin_declare([au_bs("-a"), au_bs("a32=(hi)")], mut st) == 0u8
+        let bad_sub = au_bs("a32[$(echo INJECTION! >&2 ; echo 0)]")
+        m.with { inner => au_clear(inner) }
+        assert unset_builtin_impl([bad_sub.clone()], mut st) == 1u8
+        assert st.core.scopes.get_indexed_elem(au_bs("a32"), 0i64) is .Some(av) && av.eq_str("hi")
+        m.with { inner => zerr = au_err(inner); au_clear(inner) }
+        assert zerr.contains("arithmetic syntax error: operand expected")
+        assert builtin_test_state([au_bs("-v"), bad_sub], false, st) == 1u8
+        m.with { inner => zerr = au_err(inner); au_clear(inner) }
+        assert zerr.contains("arithmetic syntax error: operand expected")
+
+        // Non-interactive Zsh jobs -l silently reaps done jobs (A05execution.ztst #26).
+        zst.core.options.interactive = false
+        zst.core.subshell_depth = 1u32
+        zst.session.jobs = [
+            osh.state.JobEntry { id: 1u32, pid: 201, cmd: au_bs("sleep 1000"), stopped: false, done: true, exit_code: 143u8, job_control: true },
+            osh.state.JobEntry { id: 2u32, pid: 202, cmd: au_bs("job"), stopped: false, done: false, exit_code: 0u8, job_control: true, stage_pids: [202, 203] },
+        ]
+        m.with { inner => au_clear(inner) }
+        assert builtin_jobs([au_bs("-l")], mut zst) == 0u8
+        m.with { inner => out = au_out(inner); au_clear(inner) }
+        assert out == "[2] 202 203\n"
+        assert zst.session.jobs.len() == 1u64
+        zst.core.subshell_depth = 0u32
+
+        // Bash quoted unset on assoc with literal $(...) does not delete literal key (quotearray3.sub:41,51).
+        assert try { st.core.scopes.set_var(au_bs("qkey"), au_bs("$(echo foo)"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert builtin_declare([au_bs("-A"), au_bs("qa3=([\"$(echo foo)\"]=1)")], mut st) == 0u8
+        st.session.unset_quoted_mask = 1u64
+        assert unset_builtin_impl([au_bs("qa3[$(echo foo)]")], mut st) == 0u8
+        assert st.core.scopes.get_assoc_elem(au_bs("qa3"), au_bs("$(echo foo)")).is_some()
+        assert unset_builtin_impl([au_bs("qa3[$$qkey]")], mut st) == 0u8
+        assert st.core.scopes.get_assoc_elem(au_bs("qa3"), au_bs("$(echo foo)")).is_none()
+        st.session.unset_quoted_mask = 0u64
+
+        // Non-POSIX Bash unset on a top-level is_temp cell leaves a tombstone so restore_var_cell finds it (varenv24.sub:70).
+        assert try { st.core.scopes.set_var(au_bs("tv24"), au_bs("temp"), false)?; true } catch { osh.state.VarError { .. } => false }
+        st.core.scopes.set_temp_flag(au_bs("tv24"), true)
+        assert unset_builtin_impl([au_bs("tv24")], mut st) == 0u8
+        assert st.core.scopes.frame_get_view(0u64, au_bs("tv24")) is .Some(tc24) && !tc24.attrs.is_set
+
+        // Bash test -v on assoc rejects unbalanced brackets, any bracket under assoc_expand_once,
+        // and unexpanded $(...) when assoc_expand_once is off (quotearray1.sub:110).
+        assert builtin_declare([au_bs("-A"), au_bs("tv_qa=([\"k[0]\"]=4 [\"]\"]=5 [\"$(echo foo)\"]=42)")], mut st) == 0u8
+        assert builtin_test_state([au_bs("-v"), au_bs("tv_qa[k[0]]")], false, st) == 0u8
+        assert builtin_test_state([au_bs("-v"), au_bs("tv_qa[]]")], false, st) == 1u8
+        assert builtin_test_state([au_bs("-v"), au_bs("tv_qa[$(echo foo)]")], false, st) == 1u8
+        assert builtin_shopt([au_bs("-s"), au_bs("assoc_expand_once")], mut st) == 0u8
+        assert builtin_test_state([au_bs("-v"), au_bs("tv_qa[k[0]]")], false, st) == 1u8
+        assert builtin_test_state([au_bs("-v"), au_bs("tv_qa[$(echo foo)]")], false, st) == 0u8
+        assert builtin_shopt([au_bs("-u"), au_bs("assoc_expand_once")], mut st) == 0u8
+
+        // Zsh hash name=path stores entry normally and rejects slash path under restricted mode (E01options #69).
+        assert builtin_hash([au_bs("mytool=/bin/echo")], mut zst) == 0u8
+        assert zst.session.cmd_hash.get_view(au_bs("mytool")) is .Some(hp) && hp.eq_str("/bin/echo")
+        zst.core.options.restricted = true
+        zst.core.options.interactive = false
+        zst.core.cur_line = 4u32
+        m.with { inner => au_clear(inner) }
+        assert builtin_hash([au_bs("ls=/bin/ls")], mut zst) == 1u8
+        m.with { inner => zerr = au_err(inner); au_clear(inner) }
+        assert zerr == "zsh:hash:4: restricted: /bin/ls\n"
+        zst.core.options.restricted = false
+
+        // Bash getopts formats invalid nameref target with builtin prefix (nameref11.sub:31).
+        assert builtin_declare([au_bs("-n"), au_bs("nr_g")], mut st) == 0u8
+        m.with { inner => au_clear(inner) }
+        assert builtin_getopts([au_bs("x"), au_bs("nr_g"), au_bs("-h")], mut st) == 1u8
+        m.with { inner => zerr = au_err(inner); au_clear(inner) }
+        assert zerr.contains("getopts: `?': not a valid identifier\n")
+
+        // Bash mapfile warns on unset nameref and rejects invalid nameref target (nameref11.sub:32, nameref18.sub:15).
+        assert builtin_declare([au_bs("-n"), au_bs("nr_m_unset")], mut st) == 0u8
+        m.with { inner => au_clear(inner) }
+        assert builtin_mapfile([au_bs("nr_m_unset")], mut st) == 0u8
+        m.with { inner => zerr = au_err(inner); au_clear(inner) }
+        assert zerr.contains("warning: nr_m_unset: removing nameref attribute\n")
+
+        assert builtin_declare([au_bs("-n"), au_bs("nr_m_bad=XXX[0]")], mut st) == 0u8
+        m.with { inner => au_clear(inner) }
+        assert builtin_mapfile([au_bs("nr_m_bad")], mut st) == 1u8
+        m.with { inner => zerr = au_err(inner); au_clear(inner) }
+        assert zerr.contains("mapfile: `XXX[0]': not a valid identifier\n")
+
+        // Bash unset -n skips writable non-namerefs, removes namerefs, and errors on readonly (nameref11.sub:70).
+        assert builtin_declare([au_bs("nr_plain=2")], mut st) == 0u8
+        assert unset_builtin_impl([au_bs("-n"), au_bs("nr_plain")], mut st) == 0u8
+        assert st.core.scopes.lookup_cell_raw(au_bs("nr_plain")) is .Some(npc) && npc.attrs.is_set
+        assert builtin_declare([au_bs("-n"), au_bs("nr_real=nr_plain")], mut st) == 0u8
+        assert unset_builtin_impl([au_bs("-n"), au_bs("nr_real")], mut st) == 0u8
+        assert st.core.scopes.lookup_cell_raw(au_bs("nr_real")).is_none()
+        assert st.core.scopes.lookup_cell_raw(au_bs("nr_plain")) is .Some(npc2) && npc2.attrs.is_set
+        assert builtin_declare([au_bs("-r"), au_bs("nr_ro=1")], mut st) == 0u8
+        m.with { inner => au_clear(inner) }
+        assert unset_builtin_impl([au_bs("-n"), au_bs("nr_ro")], mut st) == 1u8
+        m.with { inner => zerr = au_err(inner); au_clear(inner) }
+        assert zerr.contains("unset: nr_ro: cannot unset: readonly variable\n")
+
+        // Bash unset on a nameref to base[idx] when base is scalar is a silent no-op (nameref4.sub:181).
+        assert builtin_declare([au_bs("-n"), au_bs("nr_sub=nr_sc[2]")], mut st) == 0u8
+        assert builtin_declare([au_bs("nr_sc=42")], mut st) == 0u8
+        m.with { inner => au_clear(inner) }
+        assert unset_builtin_impl([au_bs("nr_sub")], mut st) == 0u8
+        m.with { inner => zerr = au_err(inner); au_clear(inner) }
+        assert zerr == ""
+        assert st.core.scopes.lookup_cell_raw(au_bs("nr_sc")) is .Some(nsc) && nsc.attrs.is_set
+
+        // Zsh unset on a local tied variable tombstones both local sides without exposing outer global (D04parameter.ztst).
+        assert try { zst.core.scopes.set_indexed_array(au_bs("tarr"), [au_bs("OLD")], false, false)?; true } catch { osh.state.VarError { .. } => false }
+        zst.core.scopes.push_frame([])
+        assert builtin_local([au_bs("TSTR=a:b")], mut zst) == 0u8
+        assert builtin_local([au_bs("-a"), au_bs("tarr=(a b)")], mut zst) == 0u8
+        zst.session.zsh.tied_vars.insert(au_bs("TSTR"), au_bs("tarr"))
+        assert unset_builtin_impl([au_bs("tarr")], mut zst) == 0u8
+        assert zst.session.zsh.tied_vars.get_view(au_bs("TSTR")).is_none()
+        assert zst.core.scopes.lookup_cell_raw(au_bs("tarr")) is .Some(tc) && !tc.attrs.is_set
+        assert zst.core.scopes.lookup_cell_raw(au_bs("TSTR")) is .Some(sc) && !sc.attrs.is_set
+        zst.core.scopes.pop_frame()
+        assert zst.core.scopes.lookup_cell_raw(au_bs("tarr")) is .Some(og) && og.attrs.is_set
+
+        // Zsh zsh/computil foundation: compquote, compset, and inactive-context stubs.
+        assert builtin_local([au_bs("cq_s=a b*")], mut zst) == 0u8
+        assert builtin_compquote([au_bs("cq_s")], mut zst) == 0u8
+        assert zst.core.scopes.get_str("cq_s") is .Some(cqs) && cqs.eq_str("a\\ b\\*")
+        assert builtin_compquote([au_bs("-p"), au_bs("cq_s")], mut zst) == 0u8
+        assert zst.core.scopes.get_str("cq_s") is .Some(cqsp) && cqsp.eq_str("a\\\\\\ b\\\\\\*")
+
+        assert try { zst.core.scopes.set_var(au_bs("PREFIX"), au_bs("pre:rest"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert try { zst.core.scopes.set_var(au_bs("IPREFIX"), au_bs(""), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert builtin_compset([au_bs("-P"), au_bs("*:"), ], mut zst) == 0u8
+        assert zst.core.scopes.get_str("IPREFIX") is .Some(ip1) && ip1.eq_str("pre:")
+        assert zst.core.scopes.get_str("PREFIX") is .Some(p1) && p1.eq_str("rest")
+        assert builtin_compset([au_bs("-p"), au_bs("2")], mut zst) == 0u8
+        assert zst.core.scopes.get_str("IPREFIX") is .Some(ip2) && ip2.eq_str("pre:re")
+        assert zst.core.scopes.get_str("PREFIX") is .Some(p2) && p2.eq_str("st")
+
+        assert try { zst.core.scopes.set_var(au_bs("SUFFIX"), au_bs("ab.tx"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert try { zst.core.scopes.set_var(au_bs("ISUFFIX"), au_bs(""), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert builtin_compset([au_bs("-s"), au_bs("3")], mut zst) == 0u8
+        assert zst.core.scopes.get_str("SUFFIX") is .Some(sf1) && sf1.eq_str("ab")
+        assert zst.core.scopes.get_str("ISUFFIX") is .Some(isf1) && isf1.eq_str(".tx")
+
+        assert try { zst.core.scopes.set_indexed_array(au_bs("words"), [au_bs("cmd"), au_bs("sub"), au_bs("arg")], false, false)?; true } catch { osh.state.VarError { .. } => false }
+        assert try { zst.core.scopes.set_var(au_bs("CURRENT"), au_bs("3"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert builtin_compset([au_bs("-n"), au_bs("2")], mut zst) == 0u8
+        assert zst.core.scopes.array_values(au_bs("words")).len() == 2u64
+        assert zst.core.scopes.get_str("CURRENT") is .Some(cur1) && cur1.eq_str("2")
+
+        assert builtin_comptags([au_bs("-i")], mut zst) == 1u8
+        assert builtin_comptry([au_bs("files")], mut zst) == 1u8
+        assert builtin_compgroups([au_bs("-i")], mut zst) == 1u8
+        assert builtin_compdescribe([au_bs("-i")], mut zst) == 1u8
+        assert builtin_comparguments([au_bs("-i")], mut zst) == 1u8
+        assert builtin_compvalues([au_bs("-i")], mut zst) == 1u8
+
+        // Active completion session: comptags/comptry/compdescribe + zsh_compadd_exec (-a/-k/-P/-F/-O/-D/-X).
+        assert try { zst.core.scopes.set_var(au_bs("__osh_comp_active"), au_bs("1"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert builtin_comptags([au_bs("-i"), au_bs(":completion::"), au_bs("files"), au_bs("options")], mut zst) == 0u8
+        assert builtin_comptags([au_bs("-R"), au_bs("files")], mut zst) == 0u8
+        assert builtin_comptags([au_bs("-T")], mut zst) == 1u8
+        assert builtin_comptry([au_bs("files")], mut zst) == 0u8
+        assert builtin_comptags([au_bs("-T")], mut zst) == 0u8
+        assert builtin_comptags([au_bs("-N")], mut zst) == 0u8
+        assert builtin_comptags([au_bs("-N")], mut zst) == 1u8
+        assert builtin_compdescribe([au_bs("-i"), au_bs("-a:enable a")], mut zst) == 0u8
+        assert builtin_compdescribe([au_bs("-g"), au_bs("cd_csl"), au_bs("cd_args"), au_bs("cd_m"), au_bs("cd_d")], mut zst) == 0u8
+        let cdd_i = zst.core.scopes.array_values(au_bs("cd_d"))
+        assert cdd_i.len() == 1u64 && cdd_i[0].eq_str("-a")
+        assert builtin_compdescribe([au_bs("-I"), au_bs("-a:enable a")], mut zst) == 0u8
+        assert builtin_compdescribe([au_bs("-g"), au_bs("cd_csl"), au_bs("cd_args"), au_bs("cd_m"), au_bs("cd_d")], mut zst) == 0u8
+        let cdd = zst.core.scopes.array_values(au_bs("cd_d"))
+        assert cdd.len() == 1u64 && cdd[0].eq_str("-a  -- enable a")
+        assert builtin_compdescribe([au_bs("-g"), au_bs("cd_csl"), au_bs("cd_args"), au_bs("cd_m"), au_bs("cd_d")], mut zst) == 1u8
+
+        assert builtin_comparguments([au_bs("-i"), au_bs(""), au_bs(":"), au_bs(":desc1:(arg1)")], mut zst) == 0u8
+        assert builtin_comparguments([au_bs("-D"), au_bs("ca_desc"), au_bs("ca_act"), au_bs("ca_tag")], mut zst) == 0u8
+        let cad_v = zst.core.scopes.array_values(au_bs("ca_desc"))
+        let caa_v = zst.core.scopes.array_values(au_bs("ca_act"))
+        let cat_v = zst.core.scopes.array_values(au_bs("ca_tag"))
+        assert cad_v.len() == 1u64 && cad_v[0].eq_str("desc1")
+        assert caa_v.len() == 1u64 && caa_v[0].eq_str("(arg1)")
+        assert cat_v.len() == 1u64 && cat_v[0].eq_str("argument-1")
+        assert builtin_comparguments([au_bs("-M"), au_bs("ca_mat")], mut zst) == 0u8
+        assert builtin_comparguments([au_bs("-a")], mut zst) == 0u8
+
+        assert try { zst.core.scopes.set_var(au_bs("PREFIX"), au_bs("f"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert try { zst.core.scopes.set_var(au_bs("SUFFIX"), au_bs(""), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert try { zst.core.scopes.set_indexed_array(au_bs("ca_src"), [au_bs("foo"), au_bs("bar"), au_bs("frob")], false, false)?; true } catch { osh.state.VarError { .. } => false }
+        assert try { zst.core.scopes.set_indexed_array(au_bs("ca_ign"), [au_bs("frob")], false, false)?; true } catch { osh.state.VarError { .. } => false }
+        assert zsh_compadd_exec([au_bs("-a"), au_bs("-F"), au_bs("ca_ign"), au_bs("-O"), au_bs("ca_out"), au_bs("ca_src")], mut zst) == 0u8
+        let co = zst.core.scopes.array_values(au_bs("ca_out"))
+        assert co.len() == 1u64 && co[0].eq_str("foo")
+        m.with { inner => au_clear(inner) }
+        assert zsh_compadd_exec([au_bs("-M"), au_bs("z:"), au_bs("foo")], mut zst) == 1u8
+        m.with { inner => zerr = au_err(inner); au_clear(inner) }
+        assert zerr == "compadd: unknown match specification character `z'\n"
+        assert zsh_compadd_exec([au_bs("-M"), au_bs("m:"), au_bs("foo")], mut zst) == 1u8
+        m.with { inner => zerr = au_err(inner); au_clear(inner) }
+        assert zerr == "compadd: missing patterns\n"
+        assert zsh_compadd_exec([au_bs("-M"), au_bs("m:{a-z}={A-Z}"), au_bs("-O"), au_bs("ca_ci"), au_bs("Foo"), au_bs("bar")], mut zst) == 0u8
+        let cci = zst.core.scopes.array_values(au_bs("ca_ci"))
+        assert cci.len() == 1u64 && cci[0].eq_str("Foo")
+        assert zsh_compadd_exec([au_bs("-P"), au_bs("--"), au_bs("-X"), au_bs("flags"), au_bs("-U"), au_bs("help"), au_bs("ver")], mut zst) == 0u8
+        assert zst.core.scopes.get_str("__osh_comp_nmatches") is .Some(cnm) && cnm.eq_str("2")
+        assert zst.core.scopes.get_str("__osh_comp_desc") is .Some(cdsc) && cdsc.eq_str("flags")
+        let cm = zst.core.scopes.array_values(au_bs("__osh_comp_matches"))
+        assert cm.len() == 2u64 && cm[0].eq_str("--help") && cm[1].eq_str("--ver")
+
+        // Zsh `set -o glob` / `set +o glob` syncs both `glob` and `noglob` in zsh_opts (E01options.ztst GLOB_DOTS).
+        assert set_set_o_option(mut zst, "glob", false)
+        assert zst.core.options.noglob && !zst.session.zsh.get_opt("glob") && zst.session.zsh.get_opt("noglob")
+        assert set_set_o_option(mut zst, "glob", true)
+        assert !zst.core.options.noglob && zst.session.zsh.get_opt("glob") && !zst.session.zsh.get_opt("noglob")
+
+        // Zsh `zle` completion/line widget action bits (Y01-Y03 comptest).
+        zst.session.zsh.zle_pending_action = 0u8
+        assert builtin_zle([au_bs("complete-word")], mut zst) == 0u8
+        assert (zst.session.zsh.zle_pending_action & 16u8) != 0u8
+        assert builtin_zle([au_bs("list-choices")], mut zst) == 0u8
+        assert (zst.session.zsh.zle_pending_action & 32u8) != 0u8
+        assert builtin_zle([au_bs("kill-whole-line")], mut zst) == 0u8
+        assert (zst.session.zsh.zle_pending_action & 64u8) != 0u8
+        zst.session.zsh.zle_pending_action = 0u8
+    }
+    std.sync.Shared.release_mutex(move m)
+}

@@ -1,5 +1,6 @@
 namespace osh.builtins
 
+@cold
 fn read_err_pfx(st: osh.state.ShellState) -> str {
     zsh_cmd_err_pfx(st, "")
 }
@@ -69,7 +70,7 @@ priv fn clear_read_targets(
     if array_var is .Some(avar) {
         if osh.core.is_valid_name(avar.as_slice()) && check_read_array_nameref(avar, st) {
             let empty_elems: Vec<osh.core.ByteStr> = []
-            let _ = try { st.core.scopes.set_indexed_array(avar, empty_elems, false, false)? } catch { _ => () }
+            if !try { st.core.scopes.set_indexed_array(avar, empty_elems, false, false)?; true } catch { osh.state.VarError { .. } => false } {}
         }
         return
     }
@@ -103,7 +104,7 @@ priv fn take_opt_arg(
 }
 
 pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
-    let raw = false; let zsh_arr = false; let zsh_q = false; let zsh_echo = false; let zsh_no_assign = false; let zsh_buf_z = false; let zsh_k = false
+    let raw = false; let zsh_arr = false; let zsh_q = false; let zsh_echo = false; let zsh_no_assign = false; let zsh_buf_z = false; let zsh_k = false; let silent = false; let bash_readline = false; let initial_text: Option<osh.core.ByteStr> = .None
     let delim: u8 = '\n'
     let delim_bytes = osh.core.ByteStr.from_str("\n")
     let has_n = false
@@ -125,7 +126,12 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
             let ch = s[j]
             match ch {
                 'r' => { raw = true; j += 1 },
-                'e' => { if st.core.options.dialect == .Zsh { zsh_echo = true; zsh_no_assign = true }; j += 1 },
+                's' => { silent = true; j += 1 },
+                'e' => {
+                    if st.core.options.dialect == .Zsh { zsh_echo = true; zsh_no_assign = true }
+                    else if st.core.options.dialect == .Bash { bash_readline = true }
+                    j += 1
+                },
                 'E' => { if st.core.options.dialect == .Zsh { zsh_echo = true }; j += 1 },
                 'z' => {
                     if st.core.options.dialect != .Zsh {
@@ -157,8 +163,12 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                     break
                 },
                 'i' => {
+                    if st.core.options.dialect != .Bash {
+                        osh.sys.write_stderr("${read_err_pfx(st)}read: -i: invalid option\n")
+                        return 2u8
+                    }
                     match take_opt_arg(args, mut idx, j, ch) {
-                        .Some(_) => (),
+                        .Some(v) => initial_text = .Some(move v),
                         .None => return 2u8,
                     }
                     break
@@ -314,25 +324,39 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
     }
 
     if has_timeout && timeout_ms == 0 {
-        let ready = try { osh.sys.FdIo.poll_readable(fd, 0)? } catch { _ => return 1u8 }
+        let ready = try { osh.sys.FdIo.poll_readable(fd, 0)? } catch { osh.sys.SysError { .. } => return 1u8 }
         if !ready { return 1u8 }
         if !(st.core.options.dialect == .Zsh && zsh_echo) { return 0u8 }
     }
 
     if prompt is .Some(p) && osh.sys.FdIo.isatty(2) && osh.sys.FdIo.isatty(fd) {
-        let _ = try { osh.sys.write_all(2, p.as_slice())? } catch { _ => () }
+        if !try { osh.sys.write_all(2, p.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
+    }
+    if bash_readline && !silent && initial_text is .Some(it) && osh.sys.FdIo.isatty(2) && osh.sys.FdIo.isatty(fd) {
+        if !try { osh.sys.write_all(2, it.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
     }
 
     let names_start = idx
     let names: Vec<osh.core.ByteStr> = []
+    let pos_idx: u64 = 0u64
     while idx < args.len() {
-        names.push(args[idx].clone())
+        let nm = args[idx]
+        if pos_idx == 0u64 && nm.find_byte('?', 0u64) is .Some(qpos) {
+            if st.core.options.interactive && osh.sys.FdIo.isatty(fd) {
+                let qp = nm.as_slice()[qpos + 1u64..nm.len()]
+                if !try { osh.sys.write_all(2, qp)?; true } catch { osh.sys.SysError { .. } => false } {}
+            }
+            names.push(nm.slice(0u64, qpos))
+        } else {
+            names.push(nm.clone())
+        }
+        pos_idx += 1u64
         idx += 1
     }
     let default_reply = names.len() == 0 && array_var.is_none()
 
     if has_timeout {
-        let ready = try { osh.sys.FdIo.poll_readable(fd, timeout_ms)? } catch { _ => return 1u8 }
+        let ready = try { osh.sys.FdIo.poll_readable(fd, timeout_ms)? } catch { osh.sys.SysError { .. } => return 1u8 }
         if !ready {
             clear_read_targets(mut st, names, array_var)
             return 142u8
@@ -356,7 +380,7 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
         let ch: u8 = match pending_byte {
             .Some(pb) => { pending_byte = .None; pb },
             .None => {
-                let n = try { osh.sys.FdIo.read(fd, mut b1.slice_mut(0, 1))? } catch { _ => 0u64 }
+                let n = try { osh.sys.FdIo.read(fd, mut b1.slice_mut(0, 1))? } catch { osh.sys.SysError { .. } => 0u64 }
                 if n == 0 {
                     got_eof = true
                     break
@@ -369,7 +393,7 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
             escaped.push(false)
             chars_read += 1
             if has_n && chars_read >= max_chars { break }
-            let n2 = try { osh.sys.FdIo.read(fd, mut b1.slice_mut(0, 1))? } catch { _ => 0u64 }
+            let n2 = try { osh.sys.FdIo.read(fd, mut b1.slice_mut(0, 1))? } catch { osh.sys.SysError { .. } => 0u64 }
             if n2 == 0 {
                 got_eof = true
                 break
@@ -385,7 +409,7 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
             continue
         }
         if ch == '\\' && esc_enabled {
-            let n2 = try { osh.sys.FdIo.read(fd, mut b1.slice_mut(0, 1))? } catch { _ => 0u64 }
+            let n2 = try { osh.sys.FdIo.read(fd, mut b1.slice_mut(0, 1))? } catch { osh.sys.SysError { .. } => 0u64 }
             if n2 == 0 {
                 got_eof = true
                 break
@@ -405,14 +429,14 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
             let dlen = delim_bytes.len()
             line = osh.core.ByteStr.from_bytes(line.as_slice()[0..line.len() - dlen])
             let di: u64 = 0u64
-            while di < dlen { let _ = try { escaped.pop()? } catch { _ => false }; di += 1u64 }
+            while di < dlen { if (try { escaped.pop()? }).is_err() { break }; di += 1u64 }
             break
         }
         if utf8_chars && ch >= 0xC0u8 && ch <= 0xF7u8 {
             let cont: u64 = if ch <= 0xDFu8 { 1u64 } else if ch <= 0xEFu8 { 2u64 } else { 3u64 }
             let ci: u64 = 0u64
             while ci < cont {
-                let nc = try { osh.sys.FdIo.read(fd, mut b1.slice_mut(0, 1))? } catch { _ => 0u64 }
+                let nc = try { osh.sys.FdIo.read(fd, mut b1.slice_mut(0, 1))? } catch { osh.sys.SysError { .. } => 0u64 }
                 if nc == 0u64 {
                     got_eof = true
                     break
@@ -435,7 +459,7 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
         if zsh_echo {
             let eo = line.clone()
             if !got_eof && !exact_n { eo.push_byte('\n') }
-            let _ = try { osh.sys.write_all(1, eo.as_slice())? } catch { _ => () }
+            if !try { osh.sys.write_all(1, eo.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
         }
         let yes = line.len() > 0u64 && (line.byte_at(0) == 'y' || line.byte_at(0) == 'Y')
         let qv = osh.core.ByteStr.from_str(if yes { "y" } else { "n" })
@@ -461,7 +485,7 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                 eo.push_byte('\n')
                 fi += 1u64
             }
-            let _ = try { osh.sys.write_all(1, eo.as_slice())? } catch { _ => () }
+            if !try { osh.sys.write_all(1, eo.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
         }
         if zsh_no_assign { return rc }
         if array_var is .Some(avar) {
@@ -484,7 +508,7 @@ pub fn builtin_read(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
     if zsh_echo {
         let eo = line.clone()
         if !got_eof && !exact_n { eo.push_byte('\n') }
-        let _ = try { osh.sys.write_all(1, eo.as_slice())? } catch { _ => () }
+        if !try { osh.sys.write_all(1, eo.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
     }
     if zsh_no_assign { return rc }
 

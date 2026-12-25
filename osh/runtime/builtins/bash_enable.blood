@@ -1,0 +1,410 @@
+namespace osh.builtins
+
+priv const DL_PREFIX: str = "__osh_dl:"
+
+@cold
+priv fn enable_err_pfx(st: osh.state.ShellState) -> str {
+    if st.core.options.dialect == .Zsh {
+        "${st.core.arg0.to_str_lossy()}: "
+    } else if !st.core.options.interactive && st.core.cur_line > 0u32 {
+        "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: "
+    } else {
+        ""
+    }
+}
+
+priv fn dl_key_for(name: [u8]) -> osh.core.ByteStr {
+    let k = osh.core.ByteStr.from_str(DL_PREFIX)
+    k.push_slice(name)
+    move k
+}
+
+/// Returns `true` when `key` is an internal dynamic-builtin slot in `autoload_builtins`.
+pub fn is_dl_builtin_key(key: [u8]) -> bool {
+    key.len >= 9u64 && osh.core.bytes_eq(key[0..9], DL_PREFIX)
+}
+
+/// Looks up the opaque `ShellExtOps` handle for a dynamically loaded builtin (`enable -f`).
+pub fn lookup_loaded_builtin_handle(st: osh.state.ShellState, name: [u8]) -> Option<u64> {
+    let k = dl_key_for(name)
+    if st.session.zsh.autoload_builtins.get_view(k) is .Some(hv) {
+        let p: Option<u64> = try { std.num.parse_u64(hv.to_str_lossy())? }
+        return p
+    }
+    .None
+}
+
+/// Returns sorted names of dynamically loaded builtins (`enable -f`).
+pub fn loaded_builtin_names(st: osh.state.ShellState) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    for k in st.session.zsh.autoload_builtins.keys_view() {
+        let ks = k.as_slice()
+        if is_dl_builtin_key(ks) {
+            out.push(osh.core.ByteStr.from_bytes(ks[9..ks.len]))
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn is_builtin_known_for_state(name: [u8], st: osh.state.ShellState) -> bool {
+    if lookup_builtin_for_dialect(name, st.core.options.dialect).is_some() {
+        return st.core.options.dialect != .Zsh || is_zsh_module_builtin_enabled(name, st)
+    }
+    st.core.options.dialect == .Bash && lookup_loaded_builtin_handle(st, name).is_some()
+}
+
+/// Returns `true` when `name` is an enabled shell builtin in `st`'s dialect (or loaded via `enable -f`).
+pub fn is_builtin_for_state(name: [u8], st: osh.state.ShellState) -> bool {
+    let nb = osh.core.ByteStr.from_bytes(name)
+    if st.session.disabled_builtins.contains(nb) { return false }
+    is_builtin_known_for_state(name, st)
+}
+
+/// Invokes a dynamically loaded builtin handle (`enable -f`) via `ShellExtOps.dl_call_builtin`.
+pub fn run_loaded_builtin(
+    name: [u8],
+    handle: u64,
+    args: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+    let argv: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_bytes(name)]
+    for a in args {
+        argv.push(a.clone())
+    }
+    match try { osh.sys.ShellExtOps.dl_call_builtin(handle, argv)? } {
+        .Ok(rc) => rc.to_u8(),
+        .Err(e) => {
+            osh.sys.write_stderr("${enable_err_pfx(st)}${std.text.from_utf8_lossy(name)}: ${e.detail}\n")
+            1u8
+        },
+    }
+}
+
+/// Runs a dynamically loaded Bash builtin by `name` if loaded and enabled, returning `.None` otherwise.
+pub fn run_loaded_builtin_if_present(
+    name: [u8],
+    args: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> Option<u8> needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+    if st.core.options.dialect != .Bash { return .None }
+    let nb = osh.core.ByteStr.from_bytes(name)
+    if st.session.disabled_builtins.contains(nb) { return .None }
+    if lookup_loaded_builtin_handle(st, name) is .Some(h) {
+        return .Some(run_loaded_builtin(name, h, args, st))
+    }
+    .None
+}
+
+/// Bash `strmatch` helper (`FNM_PATHNAME=1, FNM_NOESCAPE=2, FNM_PERIOD=4, FNM_CASEFOLD=16, FNM_EXTMATCH=32`).
+pub fn bash_strmatch(pattern: [u8], text: [u8], flags: i32) -> i32 {
+    let no_esc = (flags & 2) != 0
+    let nocase = (flags & 16) != 0
+    let extglob = (flags & 32) != 0
+    let quoted: Vec<bool> = []
+    let i: u64 = 0u64
+    while i < pattern.len {
+        quoted.push(no_esc && pattern[i] == '\\')
+        i += 1u64
+    }
+    let matched = if extglob {
+        osh.pattern.extglob_match(pattern, quoted.view_of(), text, nocase)
+    } else if nocase {
+        osh.pattern.extglob_match(pattern, quoted.view_of(), text, true)
+    } else if no_esc {
+        osh.pattern.glob_match_masked(pattern, quoted.view_of(), text)
+    } else {
+        osh.pattern.glob_match_raw(pattern, text)
+    }
+    if matched { 0 } else { 1 }
+}
+
+priv fn resolve_loadable_so_path(filename: [u8], st: osh.state.ShellState) -> osh.core.ByteStr needs { osh.sys.FsOps } {
+    let raw = osh.core.ByteStr.from_bytes(filename)
+    if raw.contains_byte('/') { return move raw }
+    if st.core.scopes.get_str("BASH_LOADABLES_PATH") is .Some(lpath) {
+        let lp = lpath.as_slice()
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= lp.len {
+            if i == lp.len || lp[i] == ':' {
+                let dir = lp[start..i]
+                let cand = if dir.len == 0u64 {
+                    osh.core.ByteStr.from_str(".")
+                } else {
+                    osh.core.ByteStr.from_bytes(dir)
+                }
+                if cand.len() > 0u64 && cand.byte_at(cand.len() - 1u64) != '/' {
+                    cand.push_byte('/')
+                }
+                cand.push_slice(filename)
+                if osh.sys.FsOps.access(cand.as_slice(), osh.sys.F_OK) {
+                    return move cand
+                }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    move raw
+}
+
+priv fn enable_special_names() -> Vec<str> {
+    [
+        ".", ":", "break", "continue", "eval", "exec", "exit", "export",
+        "readonly", "return", "set", "shift", "source", "times", "trap", "unset",
+    ]
+}
+
+priv fn print_enable_list(
+    show_all: bool,
+    show_disabled: bool,
+    special_only: bool,
+    st: osh.state.ShellState,
+) needs { osh.sys.FdIo } {
+    let base = if special_only {
+        enable_special_names()
+    } else {
+        builtin_names_for_dialect(st.core.options.dialect)
+    }
+    let names: Vec<osh.core.ByteStr> = []
+    for n in base {
+        names.push(osh.core.ByteStr.from_str(n))
+    }
+    if !special_only && st.core.options.dialect == .Bash {
+        for dn in loaded_builtin_names(st) {
+            let dup = for existing in names {
+                if osh.core.bytes_eq(existing.as_slice(), dn.as_slice()) { break true }
+            } else { false }
+            if !dup { names.push(dn.clone()) }
+        }
+        names.sort()
+    }
+    let out = osh.core.ByteStr.empty()
+    for name in names {
+        let is_dis = st.session.disabled_builtins.contains(name)
+        if show_all || is_dis == show_disabled {
+            out.push_str(if is_dis { "enable -n " } else { "enable " })
+            out.push_other(name)
+            out.push_byte('\n')
+        }
+    }
+    if !out.is_empty() {
+        if !try { osh.sys.write_all(1, out.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
+    }
+}
+
+priv fn enable_parse_flags(
+    args: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+    mut show_all: bool,
+    mut show_disabled: bool,
+    mut special_only: bool,
+    mut delete_mode: bool,
+    mut resword_mode: bool,
+    mut load_file: Option<osh.core.ByteStr>,
+    mut out_idx: u64,
+) -> Option<u8> needs { osh.sys.FdIo } {
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a.eq_str("--") { idx += 1u64; break }
+        let s = a.as_slice()
+        if s.len < 2u64 || s[0] != '-' { break }
+        let j: u64 = 1u64
+        while j < s.len {
+            let ch = s[j]
+            match ch {
+                'a' => show_all = true,
+                'd' => delete_mode = true,
+                'p' => (),
+                's' => special_only = true,
+                'n' => show_disabled = true,
+                'r' => {
+                    if st.core.options.dialect != .Zsh {
+                        osh.sys.write_stderr("${enable_err_pfx(st)}enable: -r: invalid option\nenable: usage: enable [-a] [-dnps] [-f filename] [name ...]\n")
+                        return .Some(2u8)
+                    }
+                    resword_mode = true
+                },
+                'g' => {
+                    if st.core.options.dialect != .Zsh {
+                        let ch_bs = osh.core.ByteStr.empty()
+                        ch_bs.push_byte(ch)
+                        osh.sys.write_stderr("${enable_err_pfx(st)}enable: -${ch_bs.to_str_lossy()}: invalid option\nenable: usage: enable [-a] [-dnps] [-f filename] [name ...]\n")
+                        return .Some(2u8)
+                    }
+                    return .Some(0u8)
+                },
+                'f' => {
+                    if j + 1u64 < s.len {
+                        load_file = .Some(osh.core.ByteStr.from_bytes(s[j + 1u64..s.len]))
+                        j = s.len
+                        break
+                    }
+                    idx += 1u64
+                    if idx >= args.len() {
+                        osh.sys.write_stderr("${enable_err_pfx(st)}enable: -f: option requires an argument\nenable: usage: enable [-a] [-dnps] [-f filename] [name ...]\n")
+                        return .Some(2u8)
+                    }
+                    load_file = .Some(args[idx].clone())
+                    j = s.len
+                    break
+                },
+                _ => {
+                    let ch_bs = osh.core.ByteStr.empty()
+                    ch_bs.push_byte(ch)
+                    osh.sys.write_stderr("${enable_err_pfx(st)}enable: -${ch_bs.to_str_lossy()}: invalid option\nenable: usage: enable [-a] [-dnps] [-f filename] [name ...]\n")
+                    return .Some(2u8)
+                },
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    out_idx = idx
+    .None
+}
+
+/// Narrow `FdIo`-only `enable` entrypoint preserved for hermetic unit tests.
+pub fn builtin_enable(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let show_all = false
+    let show_disabled = false
+    let special_only = false
+    let delete_mode = false
+    let resword_mode = false
+    let load_file: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    if enable_parse_flags(args, st, mut show_all, mut show_disabled, mut special_only, mut delete_mode, mut resword_mode, mut load_file, mut idx) is .Some(err_rc) {
+        return err_rc
+    }
+    if resword_mode {
+        while idx < args.len() {
+            let _ = st.session.zsh.disabled_reswords.remove(args[idx])
+            idx += 1u64
+        }
+        return 0u8
+    }
+    if load_file.is_some() {
+        if st.core.options.restricted {
+            osh.sys.write_stderr("${enable_err_pfx(st)}enable: restricted\n")
+            return 1u8
+        }
+        osh.sys.write_stderr("${enable_err_pfx(st)}enable: cannot load dynamic builtin without ShellExtOps\n")
+        return 1u8
+    }
+    if idx >= args.len() {
+        print_enable_list(show_all, show_disabled, special_only, st)
+        return 0u8
+    }
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let name = args[idx]
+        if !is_builtin_known_for_state(name.as_slice(), st) {
+            osh.sys.write_stderr("${enable_err_pfx(st)}enable: ${name.to_str_lossy()}: not a shell builtin\n")
+            rc = 1u8
+        } else if delete_mode {
+            osh.sys.write_stderr("${enable_err_pfx(st)}enable: ${name.to_str_lossy()}: not dynamically loaded\n")
+            rc = 1u8
+        } else if show_disabled {
+            let _ = st.session.disabled_builtins.insert(name.clone())
+        } else {
+            let _ = st.session.disabled_builtins.remove(name)
+        }
+        idx += 1u64
+    }
+    rc
+}
+
+/// Full `enable [-adnps] [-f filename] [name ...]` entrypoint with dynamic `.so` loading.
+pub fn builtin_enable_sys(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> u8 needs { osh.sys.ShellIoSys, osh.sys.ShellExtOps } {
+    let show_all = false
+    let show_disabled = false
+    let special_only = false
+    let delete_mode = false
+    let resword_mode = false
+    let load_file: Option<osh.core.ByteStr> = .None
+    let idx: u64 = 0u64
+    if enable_parse_flags(args, st, mut show_all, mut show_disabled, mut special_only, mut delete_mode, mut resword_mode, mut load_file, mut idx) is .Some(err_rc) {
+        return err_rc
+    }
+    if resword_mode {
+        while idx < args.len() {
+            let _ = st.session.zsh.disabled_reswords.remove(args[idx])
+            idx += 1u64
+        }
+        return 0u8
+    }
+    if load_file is .Some(fname) {
+        if st.core.options.restricted {
+            osh.sys.write_stderr("${enable_err_pfx(st)}enable: restricted\n")
+            return 1u8
+        }
+        let so_path = resolve_loadable_so_path(fname.as_slice(), st)
+        let rc: u8 = 0u8
+        while idx < args.len() {
+            let name = args[idx]
+            match try { osh.sys.ShellExtOps.dl_load_builtin(so_path.as_slice(), name.as_slice())? } {
+                .Ok(handle) => {
+                    if lookup_loaded_builtin_handle(st, name.as_slice()) is .Some(old_h) {
+                        osh.sys.ShellExtOps.dl_unload_builtin(old_h, name.as_slice())
+                    }
+                    let h_str = osh.core.ByteStr.empty()
+                    h_str.push_u64(handle)
+                    st.session.zsh.autoload_builtins.insert(dl_key_for(name.as_slice()), move h_str)
+                    let _ = st.session.disabled_builtins.remove(name)
+                },
+                .Err(e) => {
+                    osh.sys.write_stderr("${enable_err_pfx(st)}enable: ${e.detail}\n")
+                    rc = 1u8
+                },
+            }
+            idx += 1u64
+        }
+        return rc
+    }
+    if delete_mode {
+        if st.core.options.restricted {
+            osh.sys.write_stderr("${enable_err_pfx(st)}enable: restricted\n")
+            return 1u8
+        }
+        let rc: u8 = 0u8
+        while idx < args.len() {
+            let name = args[idx]
+            if lookup_loaded_builtin_handle(st, name.as_slice()) is .Some(handle) {
+                osh.sys.ShellExtOps.dl_unload_builtin(handle, name.as_slice())
+                let _ = st.session.zsh.autoload_builtins.remove(dl_key_for(name.as_slice()))
+                let _ = st.session.disabled_builtins.remove(name)
+            } else if is_builtin_known_for_state(name.as_slice(), st) {
+                osh.sys.write_stderr("${enable_err_pfx(st)}enable: ${name.to_str_lossy()}: not dynamically loaded\n")
+                rc = 1u8
+            } else {
+                osh.sys.write_stderr("${enable_err_pfx(st)}enable: ${name.to_str_lossy()}: not a shell builtin\n")
+                rc = 1u8
+            }
+            idx += 1u64
+        }
+        return rc
+    }
+    if idx >= args.len() {
+        print_enable_list(show_all, show_disabled, special_only, st)
+        return 0u8
+    }
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let name = args[idx]
+        if !is_builtin_known_for_state(name.as_slice(), st) {
+            osh.sys.write_stderr("${enable_err_pfx(st)}enable: ${name.to_str_lossy()}: not a shell builtin\n")
+            rc = 1u8
+        } else if show_disabled {
+            let _ = st.session.disabled_builtins.insert(name.clone())
+        } else {
+            let _ = st.session.disabled_builtins.remove(name)
+        }
+        idx += 1u64
+    }
+    rc
+}

@@ -1,5 +1,6 @@
 namespace osh.builtins
 
+@cold
 fn zm_err_pfx(st: osh.state.ShellState) -> str {
     if st.core.options.dialect == .Zsh { "${st.core.arg0.to_str_lossy()}: " } else if !st.core.options.interactive && st.core.cur_line > 0u32 { "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: " } else { "" }
 }
@@ -16,7 +17,7 @@ fn zm_set_var(mut st: osh.state.ShellState, name: osh.core.ByteStr, move val: os
         st.core.scopes.set_var(name, move val, st.core.options.allexport)?
         0u8
     } catch {
-        _ => 1u8,
+        osh.state.VarError { .. } => 1u8,
     }
 }
 
@@ -123,6 +124,89 @@ fn zsh_expand_strftime_ext(fmt: [u8], epoch: i64, tz_str: str, nsec: u64) -> osh
     move out
 }
 
+priv fn parse_rev_uint(bs: [u8], mut i: u64, max_digits: u64) -> Option<i64> {
+    let start = i
+    let v: i64 = 0i64
+    while i < bs.len && (i - start) < max_digits && bs[i] >= '0' && bs[i] <= '9' {
+        v = v * 10i64 + (bs[i] - '0').to_i64()
+        i += 1u64
+    }
+    if i == start { .None } else { .Some(v) }
+}
+
+priv fn strftime_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn parse_strftime_reverse(fmt: [u8], inp: [u8], quiet: bool, arg0: str, st: osh.state.ShellState) -> Option<i64> needs { osh.sys.FdIo } {
+    let _ = arg0
+    let year: i64 = 1970i64
+    let mon: i64 = 1i64
+    let day: i64 = 1i64
+    let hour: i64 = 0i64
+    let min: i64 = 0i64
+    let sec: i64 = 0i64
+    let direct_epoch: Option<i64> = .None
+    let fi: u64 = 0u64
+    let ii: u64 = 0u64
+    let ok = true
+    while fi < fmt.len {
+        if fmt[fi] != '%' {
+            if ii >= inp.len || inp[ii] != fmt[fi] { ok = false; break }
+            fi += 1u64; ii += 1u64; continue
+        }
+        fi += 1u64
+        if fi >= fmt.len { ok = false; break }
+        let sp = fmt[fi]; fi += 1u64
+        match sp {
+            '%' => { if ii >= inp.len || inp[ii] != '%' { ok = false; break }; ii += 1u64 },
+            'Y' => match parse_rev_uint(inp, mut ii, 4u64) { .Some(v) => year = v, .None => { ok = false; break } },
+            'y' => match parse_rev_uint(inp, mut ii, 2u64) { .Some(v) => year = if v >= 69i64 { 1900i64 + v } else { 2000i64 + v }, .None => { ok = false; break } },
+            'm' => match parse_rev_uint(inp, mut ii, 2u64) { .Some(v) => mon = v, .None => { ok = false; break } },
+            'd' | 'e' => {
+                while ii < inp.len && inp[ii] == ' ' { ii += 1u64 }
+                match parse_rev_uint(inp, mut ii, 2u64) { .Some(v) => day = v, .None => { ok = false; break } }
+            },
+            'H' => match parse_rev_uint(inp, mut ii, 2u64) { .Some(v) => hour = v, .None => { ok = false; break } },
+            'M' => match parse_rev_uint(inp, mut ii, 2u64) { .Some(v) => min = v, .None => { ok = false; break } },
+            'S' => match parse_rev_uint(inp, mut ii, 2u64) { .Some(v) => sec = v, .None => { ok = false; break } },
+            's' => match parse_rev_uint(inp, mut ii, 20u64) { .Some(v) => direct_epoch = .Some(v), .None => { ok = false; break } },
+            'F' => {
+                match parse_rev_uint(inp, mut ii, 4u64) { .Some(v) => year = v, .None => { ok = false; break } }
+                if ii >= inp.len || inp[ii] != '-' { ok = false; break }
+                ii += 1u64
+                match parse_rev_uint(inp, mut ii, 2u64) { .Some(v) => mon = v, .None => { ok = false; break } }
+                if ii >= inp.len || inp[ii] != '-' { ok = false; break }
+                ii += 1u64
+                match parse_rev_uint(inp, mut ii, 2u64) { .Some(v) => day = v, .None => { ok = false; break } }
+            },
+            'T' | 'X' => {
+                match parse_rev_uint(inp, mut ii, 2u64) { .Some(v) => hour = v, .None => { ok = false; break } }
+                if ii >= inp.len || inp[ii] != ':' { ok = false; break }
+                ii += 1u64
+                match parse_rev_uint(inp, mut ii, 2u64) { .Some(v) => min = v, .None => { ok = false; break } }
+                if ii >= inp.len || inp[ii] != ':' { ok = false; break }
+                ii += 1u64
+                match parse_rev_uint(inp, mut ii, 2u64) { .Some(v) => sec = v, .None => { ok = false; break } }
+            },
+            _ => { ok = false; break },
+        }
+    }
+    if !ok || ii != inp.len {
+        if !quiet {
+            osh.sys.write_stderr("${zm_err_pfx(st)}strftime: input string didn't match format\n")
+        }
+        return .None
+    }
+    if direct_epoch is .Some(de) { return .Some(de) }
+    .Some(strftime_days_from_civil(year, mon, day) * 86400i64 + hour * 3600i64 + min * 60i64 + sec)
+}
+
 fn builtin_strftime_at(
     args: Vec<osh.core.ByteStr>,
     mut st: osh.state.ShellState,
@@ -131,6 +215,7 @@ fn builtin_strftime_at(
     let target_var: Option<osh.core.ByteStr> = .None
     let trailing_nl = true
     let is_rev = false
+    let is_quiet = false
     let idx: u64 = 0u64
     while idx < args.len() {
         let a = args[idx]
@@ -149,7 +234,7 @@ fn builtin_strftime_at(
         }
         if a.eq_str("-n") { trailing_nl = false; idx += 1u64; continue }
         if a.eq_str("-r") { is_rev = true; idx += 1u64; continue }
-        if a.eq_str("-q") { idx += 1u64; continue }
+        if a.eq_str("-q") { is_quiet = true; idx += 1u64; continue }
         osh.sys.write_stderr("${zm_err_pfx(st)}strftime: bad option: -${zm_byte_str(s[1])}\n")
         return 1u8
     }
@@ -158,6 +243,15 @@ fn builtin_strftime_at(
         return 1u8
     }
     let fmt = args[idx].as_slice()
+    if is_rev {
+        let ep_opt = parse_strftime_reverse(fmt, args[idx + 1u64].as_slice(), is_quiet, st.core.arg0.to_str_lossy(), st)
+        let ep = match ep_opt { .Some(v) => v, .None => return 1u8 }
+        let out_bs = zm_i64_bs(ep)
+        if target_var is .Some(vn) { return zm_set_var(mut st, vn, move out_bs) }
+        if trailing_nl { out_bs.push_byte('\n') }
+        if !try { osh.sys.write_all(1, out_bs.as_slice())?; true } catch { osh.sys.SysError { .. } => false } { return 1u8 }
+        return 0u8
+    }
     let epoch = if idx + 1u64 < args.len() {
         let es = args[idx + 1u64].as_slice()
         if es.len == 0u64 {
@@ -196,7 +290,7 @@ fn builtin_strftime_at(
         return zm_set_var(mut st, vn, move formatted)
     }
     if trailing_nl { formatted.push_byte('\n') }
-    let _ = try { osh.sys.write_all(1, formatted.as_slice())? } catch { _ => return 1u8 }
+    if !try { osh.sys.write_all(1, formatted.as_slice())?; true } catch { osh.sys.SysError { .. } => false } { return 1u8 }
     0u8
 }
 
@@ -379,7 +473,7 @@ pub fn builtin_zstat(
         return rc
     }
     if !out.is_empty() {
-        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        if !try { osh.sys.write_all(1, out.as_slice())?; true } catch { osh.sys.SysError { .. } => false } { return 1u8 }
     }
     rc
 }

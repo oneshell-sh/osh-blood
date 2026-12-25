@@ -1,5 +1,6 @@
 namespace osh.builtins
 
+@cold
 priv fn ms_err_pfx(st: osh.state.ShellState) -> str {
     if st.core.options.dialect == .Zsh { "${st.core.arg0.to_str_lossy()}: " } else if !st.core.options.interactive && st.core.cur_line > 0u32 { "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: " } else { "" }
 }
@@ -115,7 +116,7 @@ priv fn zwc_basename(path: [u8]) -> [u8] {
     path[start..path.len]
 }
 
-priv fn run_zcompile_test(args: Vec<osh.core.ByteStr>, start_idx: u64) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
+priv fn run_zcompile_test(args: Vec<osh.core.ByteStr>, start_idx: u64) -> u8 needs { osh.sys.ShellIoSys } {
     if start_idx >= args.len() { return 1u8 }
     let zwc_path = args[start_idx]
     let raw = osh.core.ByteStr.empty()
@@ -127,8 +128,8 @@ priv fn run_zcompile_test(args: Vec<osh.core.ByteStr>, start_idx: u64) -> u8 nee
             if n == 0u64 { break }
             raw.push_slice(buf.view_of()[0..n])
         }
-        let _ = osh.sys.FdIo.close(fd)?
-    } catch { _ => return 1u8 }
+        if !try { osh.sys.FdIo.close(fd)?; true } catch { osh.sys.SysError { .. } => false } {}
+    } catch { osh.sys.SysError { .. } => return 1u8 }
     let rs = raw.as_slice()
     if rs.len < 60u64 || is_malformed_zwc_header(rs, rs.len) { return 1u8 }
     let le = rs[0] == 7u8 && rs[1] == 6u8 && rs[2] == 5u8 && rs[3] == 4u8
@@ -153,16 +154,15 @@ priv fn run_zcompile_test(args: Vec<osh.core.ByteStr>, start_idx: u64) -> u8 nee
     if start_idx + 1u64 == args.len() {
         let out = osh.core.ByteStr.from_str(if mapped { "zwc file (mapped) for zsh-5.9.3\n" } else { "zwc file (read) for zsh-5.9.3\n" })
         for m in members { out.push_other(m); out.push_byte('\n') }
-        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        if !try { osh.sys.write_all(1, out.as_slice())?; true } catch { osh.sys.SysError { .. } => false } { return 1u8 }
         return 0u8
     }
     let wi = start_idx + 1u64
     while wi < args.len() {
         let wanted = zwc_basename(args[wi].as_slice())
-        let found = false
-        for m in members {
-            if osh.core.bytes_eq(zwc_basename(m.as_slice()), wanted) { found = true; break }
-        }
+        let found = for m in members {
+            if osh.core.bytes_eq(zwc_basename(m.as_slice()), wanted) { break true }
+        } else { false }
         if !found { return 1u8 }
         wi += 1u64
     }
@@ -171,7 +171,7 @@ priv fn run_zcompile_test(args: Vec<osh.core.ByteStr>, start_idx: u64) -> u8 nee
 
 /// Minimal Zsh `zcompile` builtin writing a valid 60-byte little-endian `.zwc` header
 /// (`0x04050607` magic, `npats = 0` at offset `56`) plus an `OSHM` manifest for `zcompile -t`.
-pub fn builtin_zcompile(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+pub fn builtin_zcompile(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.ShellIoSys, osh.sys.ShellExtOps } {
     let test_only = false
     let mapped = false
     let idx: u64 = 0u64
@@ -210,7 +210,7 @@ pub fn builtin_zcompile(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -
     payload.push_str("OSHM")
     payload.push_byte(if mapped { 1u8 } else { 0u8 })
     for src in srcs {
-        let ok = try { osh.sys.FsOps.stat(src.as_slice())?.is_file() } catch { _ => false }
+        let ok = try { osh.sys.FsOps.stat(src.as_slice())?.is_file() } catch { osh.sys.SysError { .. } => false }
         if !ok {
             osh.sys.write_stderr("${ms_err_pfx(st)}zcompile: can't read file: ${src.to_str_lossy()}\n")
             return 1u8
@@ -218,13 +218,13 @@ pub fn builtin_zcompile(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -
         payload.push_other(src)
         payload.push_byte('\n')
     }
-    let _ = try { osh.sys.ShellExtOps.unlink(zwc_path.as_slice())? } catch { _ => () }
+    if !try { osh.sys.ShellExtOps.unlink(zwc_path.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
     try {
         let fd = osh.sys.FdIo.open(zwc_path.as_slice(), osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC, 0o444u32)?
         let _ = osh.sys.write_all(fd, payload.as_slice())?
         let _ = osh.sys.FdIo.close(fd)?
     } catch {
-        _ => {
+        osh.sys.SysError { .. } => {
             osh.sys.write_stderr("${ms_err_pfx(st)}zcompile: can't write dump file: ${zwc_path.to_str_lossy()}\n")
             return 1u8
         },
@@ -249,20 +249,20 @@ pub fn is_malformed_zwc_header(buf: [u8], file_size: u64) -> bool {
 
 /// Checks if `<path>.zwc` exists and carries an implausible `FDHead.npats` count.
 /// Returns `Some(basename)` on malformed `.zwc` so `source` can warn and fall back to source.
-pub fn zsh_validate_zwc_sidecar(path: [u8]) -> Option<str> needs { osh.sys.FdIo, osh.sys.FsOps } {
+pub fn zsh_validate_zwc_sidecar(path: [u8]) -> Option<str> needs { osh.sys.ShellIoSys } {
     let zwc = osh.core.ByteStr.from_bytes(path)
     zwc.push_str(".zwc")
-    let st_info = try { osh.sys.FsOps.stat(zwc.as_slice())? } catch { _ => return .None }
+    let st_info = try { osh.sys.FsOps.stat(zwc.as_slice())? } catch { osh.sys.SysError { .. } => return .None }
     if !st_info.is_file() || st_info.size < 60i64 { return .None }
-    let fd = try { osh.sys.FdIo.open(zwc.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch { _ => return .None }
+    let fd = try { osh.sys.FdIo.open(zwc.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch { osh.sys.SysError { .. } => return .None }
     let b60: std.bytes.Bytes = std.bytes.Bytes.zeroed(60u64)
     let got: u64 = 0u64
     while got < 60u64 {
-        let n = try { osh.sys.FdIo.read(fd, mut b60.slice_mut(got, 60u64))? } catch { _ => 0u64 }
+        let n = try { osh.sys.FdIo.read(fd, mut b60.slice_mut(got, 60u64))? } catch { osh.sys.SysError { .. } => 0u64 }
         if n == 0u64 { break }
         got += n
     }
-    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+    if !try { osh.sys.FdIo.close(fd)?; true } catch { osh.sys.SysError { .. } => false } {}
     if !is_malformed_zwc_header(b60.view_of(), st_info.size.to_u64()) { return .None }
     let bs: u64 = 0u64
     let i: u64 = 0u64

@@ -14,7 +14,7 @@ fn zsh_find_in_path(path_val: [u8], name: [u8]) -> Option<osh.core.ByteStr> need
             let cand = if i == start { osh.core.ByteStr.from_str(".") } else { osh.core.ByteStr.from_bytes(path_val[start..i]) }
             if cand.len() > 0u64 && cand.byte_at(cand.len() - 1u64) != '/' { cand.push_byte('/') }
             cand.push_slice(name)
-            let is_dir = try { osh.sys.FsOps.stat(cand.as_slice()).is_dir()? } catch { _ => false }
+            let is_dir = try { osh.sys.FsOps.stat(cand.as_slice()).is_dir()? } catch { osh.sys.SysError { .. } => false }
             if !is_dir && osh.sys.FsOps.access(cand.as_slice(), osh.sys.X_OK) { return .Some(move cand) }
             start = i + 1u64
         }
@@ -50,7 +50,7 @@ priv fn zsh_norm_path(path: [u8]) -> osh.core.ByteStr {
         if osh.core.bytes_eq(seg, ".") { continue }
         if osh.core.bytes_eq(seg, "..") {
             if parts.len() > 0u64 && !parts[parts.len() - 1u64].eq_str("..") {
-                let _ = try { let _ = parts.pop()?; true } catch { _ => false }
+                if (try { let _ = parts.pop()?; true }).is_err() {}
             } else if !is_abs {
                 parts.push(osh.core.ByteStr.from_str(".."))
             }
@@ -92,7 +92,7 @@ priv fn zsh_resolve_symlinks(path: osh.core.ByteStr, full_chain: bool) -> Option
     let _ = seen.insert(cur.clone())
     let steps: u32 = 0u32
     while steps < 40u32 {
-        let target = try { osh.sys.ShellExtOps.readlink(cur.as_slice())? } catch { _ => break }
+        let target = try { osh.sys.ShellExtOps.readlink(cur.as_slice())? } catch { osh.sys.SysError { .. } => break }
         if target.is_empty() { break }
         let joined = if target.byte_at(0u64) == '/' {
             move target
@@ -127,7 +127,7 @@ priv fn zsh_resolve_symlinks(path: osh.core.ByteStr, full_chain: bool) -> Option
 }
 
 /// Zsh `whence` builtin (`whence [-vcwpfasSmx] name ...`).
-pub fn builtin_whence(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+pub fn builtin_whence(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.ShellIoSys, osh.sys.ShellExtOps } {
     let verbose = false
     let csh_fmt = false
     let word_only = false
@@ -135,6 +135,8 @@ pub fn builtin_whence(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState)
     let all_hits = false
     let resolve_short = false
     let resolve_chain = false
+    let show_func = false
+    let tab_width: Option<u64> = .None
     let idx: u64 = 0u64
     while idx < args.len() {
         let a = args[idx]
@@ -151,7 +153,29 @@ pub fn builtin_whence(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState)
                 'a' => all_hits = true,
                 's' => resolve_short = true,
                 'S' => resolve_chain = true,
-                'f' | 'm' | 'x' => (),
+                'f' => show_func = true,
+                'x' => {
+                    let num_bs = if j + 1u64 < s.len {
+                        osh.core.ByteStr.from_bytes(s[j + 1u64..s.len])
+                    } else if idx + 1u64 < args.len() {
+                        idx += 1u64
+                        args[idx].clone()
+                    } else {
+                        osh.sys.write_stderr("${zsh_err_pfx(st)}whence: number expected after -x\n")
+                        return 1u8
+                    }
+                    let parsed: Option<u64> = try { std.num.parse_u64(num_bs.to_str_lossy().trim())? }
+                    match parsed {
+                        .Some(w) => tab_width = .Some(w),
+                        .None => {
+                            osh.sys.write_stderr("${zsh_err_pfx(st)}whence: number expected after -x: ${num_bs.to_str_lossy()}\n")
+                            return 1u8
+                        },
+                    }
+                    j = s.len
+                    continue
+                },
+                'm' => (),
                 _ => {
                     osh.sys.write_stderr("${zsh_err_pfx(st)}whence: bad option: -${zsh_byte_str(s[j])}\n")
                     return 1u8
@@ -187,7 +211,28 @@ pub fn builtin_whence(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState)
         if !path_only && (!found || all_hits) && st.core.functions.get_view(name) is .Some(fe) {
             found = true
             if word_only { out.push_other(name); out.push_str(": function\n") }
-            else if csh_fmt { out.push_other(name); out.push_str(" () {\n}\n") }
+            else if csh_fmt || show_func || tab_width.is_some() {
+                out.push_other(which_quote_func_name(name, st))
+                out.push_str(" () ")
+                if !fe.body_src.is_empty() {
+                    let body = if fe.traced && fe.body_src.starts_with_bytes("{\n") {
+                        let b = osh.core.ByteStr.from_str("{\n\t# traced\n")
+                        b.push_other(fe.body_src.slice(2u64, fe.body_src.len()))
+                        move b
+                    } else if fe.traced && fe.body_src.starts_with_bytes("{ ") {
+                        let b = osh.core.ByteStr.from_str("{\n\t# traced\n\t")
+                        b.push_other(fe.body_src.slice(2u64, fe.body_src.len()))
+                        move b
+                    } else {
+                        fe.body_src.clone()
+                    }
+                    if tab_width is .Some(w) { out.push_other(which_expand_tabs(body.as_slice(), w)) }
+                    else { out.push_other(body) }
+                    if body.byte_at(body.len() - 1u64) != '\n' { out.push_byte('\n') }
+                } else {
+                    out.push_str("{\n}\n")
+                }
+            }
             else if verbose {
                 out.push_other(name)
                 out.push_str(" is a shell function")
@@ -208,7 +253,7 @@ pub fn builtin_whence(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState)
             else if verbose { out.push_other(name); out.push_str(" is a shell function (autoload)\n") }
             else { out.push_other(name); out.push_byte('\n') }
         }
-        if !path_only && (!found || all_hits) && lookup_builtin_for_dialect(name.as_slice(), st.core.options.dialect).is_some() {
+        if !path_only && (!found || all_hits) && is_builtin_for_state(name.as_slice(), st) {
             found = true
             if word_only { out.push_other(name); out.push_str(": builtin\n") }
             else if csh_fmt { out.push_other(name); out.push_str(": shell built-in command\n") }
@@ -271,7 +316,7 @@ pub fn builtin_whence(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState)
         idx += 1u64
     }
     if !out.is_empty() {
-        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+        if !try { osh.sys.write_all(1, out.as_slice())?; true } catch { osh.sys.SysError { .. } => false } { return 1u8 }
     }
     rc
 }
@@ -298,10 +343,9 @@ priv fn which_expand_tabs(src: [u8], width: u64) -> osh.core.ByteStr {
 priv fn which_quote_func_name(name: osh.core.ByteStr, st: osh.state.ShellState) -> osh.core.ByteStr {
     let utf8_ok = st.session.zsh.opt_bit(osh.state.ZOPT_MULTIBYTE) && (state_unicode_loc_mode(st) is .Utf8)
     let bs = name.as_slice()
-    let need_q = false
-    for b in bs {
-        if b < 0x20u8 || b == 0x7fu8 || (!utf8_ok && b >= 0x80u8) { need_q = true; break }
-    }
+    let need_q = for b in bs {
+        if b < 0x20u8 || b == 0x7fu8 || (!utf8_ok && b >= 0x80u8) { break true }
+    } else { false }
     if !need_q { return name.clone() }
     let out = osh.core.ByteStr.empty()
     out.push_str("$$'")
@@ -326,7 +370,7 @@ priv fn which_quote_func_name(name: osh.core.ByteStr, st: osh.state.ShellState) 
 }
 
 /// Zsh `which` builtin (`whence -c`, printing full function bodies with optional `-x N`).
-pub fn builtin_which(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+pub fn builtin_which(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.ShellIoSys, osh.sys.ShellExtOps } {
     let all_hits = false
     let path_only = false
     let tab_width: Option<u64> = .None
@@ -388,7 +432,7 @@ pub fn builtin_which(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) 
             } else {
                 out.push_str("{\n}\n")
             }
-            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+            if !try { osh.sys.write_all(1, out.as_slice())?; true } catch { osh.sys.SysError { .. } => false } { return 1u8 }
             if all_hits {
                 let wargs: Vec<osh.core.ByteStr> = [osh.core.ByteStr.from_str("-ca"), osh.core.ByteStr.from_str("--"), name.clone()]
                 let _ = builtin_whence(wargs, mut st)
