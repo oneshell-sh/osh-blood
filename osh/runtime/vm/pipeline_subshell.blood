@@ -1,0 +1,182 @@
+namespace osh.vm
+
+/// Runs a multi-stage pipeline with proper pipe FD closure and optional negation / pipefail.
+pub fn exec_pipeline(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let .Pipeline { stages, negated } = u.stmts[sid.idx()] else { return .None }
+    let n = stages.len()
+    if n == 0 { return .None }
+    let pline = first_stmt_line_pub(u, stages[0])
+    if pline > 0u32 { st.core.cur_line = pline }
+    if n == 1 {
+        if negated {
+            let old = st.core.suppress_errexit
+            st.core.suppress_errexit = true
+            let chunk = compile_hir(u, stages[0])
+            let cf = exec_bytecode(u, chunk, mut st)
+            st.core.suppress_errexit = old
+            st.core.last_status = if st.core.last_status == 0u8 { 1u8 } else { 0u8 }
+            return cf
+        }
+        return .None
+    }
+    let is_sh_emul = st.session.zsh.opt_bit(osh.state.ZOPT_SHWORDSPLIT) && !st.session.zsh.opt_bit(osh.state.ZOPT_BAREGLOBQUAL)
+    let use_lastpipe = (((st.core.options.dialect is .Zsh) && !is_sh_emul) || st.core.shopt.lastpipe) && !st.core.options.monitor
+    let fork_end = if use_lastpipe { n - 1 } else { n }
+    let pids: Vec<i32> = []
+    let pipe_pgid: i32 = 0
+    let took_tty = false
+    let prev_read: Option<i32> = .None
+    for i in 0..fork_end {
+        let is_last = i + 1 == n
+        let next_pipe: Option<osh.sys.PipeFds> = if !is_last {
+            try { .Some(osh.sys.FdIo.pipe(false)?) } catch { _ => .None }
+        } else {
+            .None
+        }
+        let fast_pid: Option<i32> = if !st.core.options.monitor {
+            try_spawn_external_pipe_stage(u, stages[i], prev_read, next_pipe, mut st)
+        } else {
+            .None
+        }
+        let pid = match fast_pid {
+            .Some(fp) => fp,
+            .None => {
+                let p = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
+                if p == 0 {
+                    prepare_child_jobctl(st, pipe_pgid)
+                    if prev_read is .Some(pr) && pr != 0 {
+                        let _ = try { osh.sys.FdIo.dup2(pr, 0)? } catch { _ => () }
+                        let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+                        st.core.pipe_stdin = true
+                    }
+                    if next_pipe is .Some(np) {
+                        let _ = try { osh.sys.FdIo.close(np.read_fd)? } catch { _ => () }
+                        let _ = try { osh.sys.FdIo.dup2(np.write_fd, 1)? } catch { _ => () }
+                        let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
+                    }
+                    if !(u.stmts[stages[i].idx()] is .Subshell) { st.core.subshell_depth += 1 }
+                    reset_os_traps_for_subshell(mut st)
+                    if st.core.traps.get_view(0) is .Some(a) { st.session.inherited_exit_trap = .Some(a.to_owned()) }
+                    let _ = st.core.traps.remove(0)
+                    if !st.core.options.errtrace { let _ = st.core.traps.remove(1002) }
+                    if negated { st.core.suppress_errexit = true }
+                    let (m_handled, m_cf) = try_exec_zsh_pipe_multio_stage(u, stages[i], i > 0, !is_last, mut st)
+                    let cf = if m_handled {
+                        m_cf
+                    } else {
+                        let chunk = compile_hir(u, stages[i])
+                        exec_bytecode(u, chunk, mut st)
+                    }
+                    let code = match cf {
+                        .Some(.Exit(c)) => c,
+                        .Some(.Return(c)) => c,
+                        _ => st.core.last_status,
+                    }
+                    osh.sys.ProcessOps.exit_raw(run_exit_trap(mut st, code).to_i32())
+                }
+                p
+            },
+        }
+        if prev_read is .Some(pr) {
+            let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+        }
+        prev_read = match next_pipe {
+            .Some(np) => {
+                let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
+                .Some(np.read_fd)
+            },
+            .None => .None,
+        }
+        if pid > 0 {
+            if register_pipeline_pgid(st, pid, pipe_pgid) { took_tty = true }
+            if pipe_pgid == 0 { pipe_pgid = pid }
+            pids.push(pid)
+        }
+    }
+    let lp_code: u8 = 0u8
+    let lp_cf: Option<osh.builtins.ControlFlow> = .None
+    if use_lastpipe {
+        let lp_frame = SavedFdFrame.new()
+        let lp_close_0 = false
+        let old_lp_pipe_stdin = st.core.pipe_stdin
+        if prev_read is .Some(pr) {
+            if pr != 0 {
+                let _ = try { save_target_fd(mut lp_frame, 0, mut st)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.dup2(pr, 0)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+            } else {
+                lp_close_0 = true
+            }
+            st.core.pipe_stdin = true
+        }
+        let old_lp_sup = st.core.suppress_errexit
+        if negated { st.core.suppress_errexit = true }
+        let (lp_handled, lp_mcf) = try_exec_zsh_pipe_multio_stage(u, stages[n - 1], true, false, mut st)
+        let cf = if lp_handled {
+            lp_mcf
+        } else {
+            let chunk = compile_hir(u, stages[n - 1])
+            exec_bytecode(u, chunk, mut st)
+        }
+        st.core.pipe_stdin = old_lp_pipe_stdin
+        st.core.suppress_errexit = old_lp_sup
+        lp_code = match cf {
+            .Some(.Exit(c)) => { st.core.exit_requested = .Some(c); c },
+            .Some(.Return(c)) => c,
+            _ => st.core.last_status,
+        }
+        lp_cf = cf
+        if lp_close_0 {
+            let _ = try { osh.sys.FdIo.close(0)? } catch { _ => () }
+        } else {
+            lp_frame.restore(mut st)
+        }
+    }
+    finish_pipeline(pids, use_lastpipe, lp_code, negated, mut st)
+    if took_tty { reclaim_fg_tty(st) }
+    lp_cf
+}
+
+pub fn exec_subshell(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let .Subshell { body, redirs, end_line } = u.stmts[sid.idx()] else { return }
+    if try_exec_pure_subshell(u, body, redirs, mut st) { return }
+    let pid = try { osh.sys.ProcessOps.fork()? } catch {
+        _ => { st.core.last_status = 1u8; return },
+    }
+    if pid == 0 {
+        prepare_child_jobctl(st, 0)
+        st.core.options.monitor = false
+        reset_os_traps_for_subshell(mut st)
+        if st.core.traps.get_view(0) is .Some(a) { st.session.inherited_exit_trap = .Some(a.to_owned()) }
+        let _ = st.core.traps.remove(0)
+        if !st.core.options.errtrace { let _ = st.core.traps.remove(1002) }
+        if end_line > 0u32 && st.core.subshell_end_line == 0u32 { st.core.subshell_end_line = end_line }
+        let sl = first_stmt_line_pub(u, body)
+        if sl > 0u32 { st.core.cur_line = sl }
+        let (rok, _) = apply_redirs(u, redirs, mut st, .None)
+        if !rok { osh.sys.ProcessOps.exit_raw(1) }
+        st.core.subshell_depth += 1
+        let chunk = compile_hir(u, body)
+        let cf = exec_bytecode(u, chunk, mut st)
+        let code = match cf {
+            .Some(.Exit(c)) => c,
+            .Some(.Return(c)) => c,
+            _ => st.core.last_status,
+        }
+        osh.sys.ProcessOps.exit_raw(run_exit_trap(mut st, code).to_i32())
+    }
+    let took_tty = handover_fg_tty(st, pid)
+    let wres = try { osh.sys.ProcessOps.waitpid(pid, false)? } catch {
+        _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
+    }
+    if took_tty { reclaim_fg_tty(st) }
+    st.core.last_status = wait_status_code(wres.status)
+}

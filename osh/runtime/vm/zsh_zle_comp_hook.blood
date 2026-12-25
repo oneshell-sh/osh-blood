@@ -1,410 +1,28 @@
 namespace osh.vm
 
-priv fn zch_has_bytes(hay: [u8], needle: [u8]) -> bool {
-    if needle.len == 0u64 { return true }
-    if needle.len > hay.len { return false }
-    let i: u64 = 0u64
-    while i + needle.len <= hay.len {
-        if osh.core.bytes_eq(hay[i..(i + needle.len)], needle) { return true }
-        i += 1u64
-    }
-    false
-}
-
-priv fn zch_set_var(mut st: osh.state.ShellState, name: str, move val: osh.core.ByteStr) {
-    let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str(name), move val, false)? } catch { _ => () }
-}
-
-priv fn zch_strip_lrbuf(move rep: osh.core.ByteStr) -> osh.core.ByteStr {
-    let s = rep.as_slice()
-    let tag: [u8] = "<LBUFFER>"
-    let i: u64 = 0u64
-    while i + tag.len <= s.len {
-        if osh.core.bytes_eq(s[i..(i + tag.len)], tag) {
-            return osh.core.ByteStr.from_bytes(s[0u64..i])
-        }
-        i += 1u64
-    }
-    move rep
-}
-
-priv fn zch_is_word_delim(ch: u8) -> bool {
-    ch == ' ' || ch == '\t' || ch == '\n' || ch == ';' || ch == '&' || ch == '|' || ch == ')' || ch == '}' || ch == '<' || ch == '>'
-}
-
-priv fn zch_has_cmd_sep_before(lbuf: [u8], ws: u64) -> bool {
-    if ws == 0u64 || ws > lbuf.len { return false }
-    let ch = lbuf[ws - 1u64]
-    ch == ';' || ch == '&' || ch == '|'
-}
-
-priv fn zch_is_array_value_ctx(lbuf: [u8], ws: u64) -> bool {
-    if lbuf.len >= 2u64 && lbuf[lbuf.len - 1u64] == '(' && lbuf[lbuf.len - 2u64] == '=' {
-        return true
-    }
-    if ws < 2u64 || ws > lbuf.len { return false }
-    let ch = lbuf[ws - 1u64]
-    if ch != '(' { return false }
-    let p = ws - 1u64
-    p > 0u64 && lbuf[p - 1u64] == '='
-}
-
-priv fn zch_init_comp_vars(mut st: osh.state.ShellState, ctx: osh.zle.CompContext, lbuf: [u8], rbuf: [u8], ws: u64, is_apply: bool) {
-    let sep_sfx = ctx.suffix.len() > 0u64 && zch_is_word_delim(ctx.suffix.byte_at(0u64))
-    let is_redir_pfx = ctx.prefix.len() > 0u64 && (ctx.prefix.byte_at(ctx.prefix.len() - 1u64) == '<' || ctx.prefix.byte_at(ctx.prefix.len() - 1u64) == '>')
-    let after_sep = zch_has_cmd_sep_before(lbuf, ws)
-    let is_arr_val = zch_is_array_value_ctx(lbuf, ws)
-    let raw_pfx = if after_sep {
-        osh.core.ByteStr.from_bytes(lbuf[ws..lbuf.len])
-    } else if is_arr_val {
-        osh.core.ByteStr.empty()
-    } else {
-        ctx.prefix.clone()
-    }
-    let is_param_ctx = !is_redir_pfx && !is_arr_val && raw_pfx.len() >= 1u64
-        && raw_pfx.byte_at(0u64) == '$'
-        && !zch_has_bytes(raw_pfx.as_slice(), "/")
-        && (raw_pfx.len() == 1u64 || (raw_pfx.byte_at(1u64) != '(' && raw_pfx.byte_at(1u64) != '{'))
-    zch_set_var(mut st, "__osh_comp_active", osh.core.ByteStr.from_str("1"))
-    let q_char: u8 = if !is_redir_pfx && !is_arr_val && !is_param_ctx && raw_pfx.len() >= 1u64
-        && (raw_pfx.byte_at(0u64) == '"' || raw_pfx.byte_at(0u64) == '\'')
-        && !zch_has_bytes(raw_pfx.as_slice()[1u64..raw_pfx.len()], [raw_pfx.byte_at(0u64)])
-    {
-        raw_pfx.byte_at(0u64)
-    } else {
-        0u8
-    }
-    let eff_pfx = if is_redir_pfx {
-        osh.core.ByteStr.empty()
-    } else if is_param_ctx || q_char != 0u8 {
-        raw_pfx.slice(1u64, raw_pfx.len())
-    } else {
-        raw_pfx.clone()
-    }
-    let eff_ipfx = if is_param_ctx {
-        let ip = ctx.iprefix.clone()
-        ip.push_byte('$')
-        move ip
-    } else {
-        ctx.iprefix.clone()
-    }
-    let eff_qipfx = osh.core.ByteStr.empty()
-    if q_char != 0u8 { eff_qipfx.push_byte(q_char) }
-    zch_set_var(mut st, "PREFIX", move eff_pfx)
-    zch_set_var(mut st, "SUFFIX", if sep_sfx { osh.core.ByteStr.empty() } else { ctx.suffix.clone() })
-    zch_set_var(mut st, "IPREFIX", move eff_ipfx)
-    zch_set_var(mut st, "ISUFFIX", ctx.isuffix.clone())
-    zch_set_var(mut st, "QIPREFIX", move eff_qipfx)
-    zch_set_var(mut st, "QISUFFIX", osh.core.ByteStr.empty())
-    let insert_empty_at_cur = !after_sep && !is_redir_pfx && !is_arr_val
-        && ctx.prefix.is_empty()
-        && lbuf.len > 0u64 && (lbuf[lbuf.len - 1u64] == ' ' || lbuf[lbuf.len - 1u64] == '\t')
-        && rbuf.len > 0u64 && (rbuf[0] == ' ' || rbuf[0] == '\t')
-    let cur_bs = osh.core.ByteStr.empty()
-    let words_before: u64 = 0u64
-    if insert_empty_at_cur {
-        let in_w = false
-        for b in lbuf {
-            let is_sp = b == ' ' || b == '\t' || b == '\n'
-            if is_sp { in_w = false }
-            else if !in_w { in_w = true; words_before += 1u64 }
-        }
-    }
-    let eff_cur = if after_sep { 1u64 } else if is_redir_pfx { ctx.current + 1u64 } else if insert_empty_at_cur { words_before + 1u64 } else { ctx.current }
-    cur_bs.push_u64(eff_cur)
-    zch_set_var(mut st, "CURRENT", move cur_bs)
-    let words: Vec<osh.core.ByteStr> = []
-    if after_sep {
-        words.push(raw_pfx)
-    } else if insert_empty_at_cur {
-        let wi: u64 = 0u64
-        while wi < ctx.words.len() {
-            if wi == words_before { words.push(osh.core.ByteStr.empty()) }
-            words.push(ctx.words[wi].clone())
-            wi += 1u64
-        }
-        if words_before >= ctx.words.len() { words.push(osh.core.ByteStr.empty()) }
-    } else {
-        let wi: u64 = 0u64
-        while wi < ctx.words.len() {
-            words.push(ctx.words[wi].clone())
-            if is_redir_pfx && wi + 1u64 == ctx.current {
-                words.push(osh.core.ByteStr.empty())
-            }
-            wi += 1u64
-        }
-        if eff_cur > words.len() { words.push(osh.core.ByteStr.empty()) }
-        if sep_sfx && !is_redir_pfx && ctx.current >= 1u64 && ctx.current <= words.len() {
-            words[ctx.current - 1u64] = osh.core.ByteStr.empty()
-        }
-    }
-    let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("words"), words, false, false)? } catch { _ => () }
-    let cs_name = osh.core.ByteStr.from_str("compstate")
-    // In Zsh, normal command-line arguments also start with compstate[context]=command
-    // so `_complete` dispatches through `_normal` (`$_comps[$cmd]`) instead of `$_comps[-default-]`.
-    let cs_ctx = osh.core.ByteStr.from_str(
-        if is_param_ctx { "parameter" }
-        else if is_arr_val { "array_value" }
-        else { "command" }
-    )
-    let _ = try { st.core.scopes.set_assoc_elem(cs_name.clone(), osh.core.ByteStr.from_str("context"), cs_ctx.clone(), false)? } catch { _ => () }
-    let _ = try { st.core.scopes.set_assoc_elem(cs_name.clone(), osh.core.ByteStr.from_str("nmatches"), osh.core.ByteStr.from_str("0"), false)? } catch { _ => () }
-    if is_apply {
-        let _ = try { st.core.scopes.set_assoc_elem(cs_name.clone(), osh.core.ByteStr.from_str("insert"), osh.core.ByteStr.from_str("automenu-unambiguous"), false)? } catch { _ => () }
-        let _ = try { st.core.scopes.set_assoc_elem(cs_name.clone(), osh.core.ByteStr.from_str("list"), osh.core.ByteStr.empty(), false)? } catch { _ => () }
-    } else {
-        let _ = try { st.core.scopes.set_assoc_elem(cs_name.clone(), osh.core.ByteStr.from_str("insert"), osh.core.ByteStr.empty(), false)? } catch { _ => () }
-        let _ = try { st.core.scopes.set_assoc_elem(cs_name.clone(), osh.core.ByteStr.from_str("list"), osh.core.ByteStr.from_str("list"), false)? } catch { _ => () }
-    }
-    let cs_quoting = if q_char == '"' { "double" } else if q_char == '\'' { "single" } else { "" }
-    let _ = try { st.core.scopes.set_assoc_elem(cs_name.clone(), osh.core.ByteStr.from_str("quoting"), osh.core.ByteStr.from_str(cs_quoting), false)? } catch { _ => () }
-    let _ = try { st.core.scopes.set_assoc_elem(cs_name, osh.core.ByteStr.from_str("list_lines"), osh.core.ByteStr.from_str("0"), false)? } catch { _ => () }
-    let _ = try { st.core.scopes.set_assoc_elem(osh.core.ByteStr.from_str("_lastcomp"), osh.core.ByteStr.from_str("context"), move cs_ctx, false)? } catch { _ => () }
-    let cols_cur = st.core.scopes.get_str("COLUMNS") ?? osh.core.ByteStr.empty()
-    if cols_cur.is_empty() {
-        zch_set_var(mut st, "__osh_comp_def_cols", osh.core.ByteStr.from_str("1"))
-        zch_set_var(mut st, "COLUMNS", osh.core.ByteStr.from_str("80"))
-    }
-    let lines_cur = st.core.scopes.get_str("LINES") ?? osh.core.ByteStr.empty()
-    if lines_cur.is_empty() {
-        zch_set_var(mut st, "__osh_comp_def_lines", osh.core.ByteStr.from_str("1"))
-        zch_set_var(mut st, "LINES", osh.core.ByteStr.from_str("24"))
-    }
-    let bl_cur = st.core.scopes.get_str("BUFFERLINES") ?? osh.core.ByteStr.empty()
-    if bl_cur.is_empty() {
-        zch_set_var(mut st, "__osh_comp_def_blines", osh.core.ByteStr.from_str("1"))
-        zch_set_var(mut st, "BUFFERLINES", osh.core.ByteStr.from_str("1"))
-    }
-}
-
-priv fn zch_expand_desc(raw: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
-    if !zch_has_bytes(raw, "%") { return osh.core.ByteStr.from_bytes(raw) }
-    zsh_expand_prompt_str(raw, st)
-}
-
-priv fn zch_clear_comp_vars(mut st: osh.state.ShellState) {
-    match st.core.scopes.get_str("__osh_comp_def_cols") {
-        .Some(dc) if dc.eq_str("1") => {
-            let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("COLUMNS"))? } catch { _ => () }
-        },
-        _ => (),
-    }
-    match st.core.scopes.get_str("__osh_comp_def_lines") {
-        .Some(dl) if dl.eq_str("1") => {
-            let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("LINES"))? } catch { _ => () }
-        },
-        _ => (),
-    }
-    match st.core.scopes.get_str("__osh_comp_def_blines") {
-        .Some(db) if db.eq_str("1") => {
-            let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("BUFFERLINES"))? } catch { _ => () }
-        },
-        _ => (),
-    }
-    let vars: Vec<str> = [
-        "__osh_comp_active", "__osh_comp_def_cols", "__osh_comp_def_lines", "__osh_comp_def_blines", "PREFIX", "SUFFIX", "IPREFIX", "ISUFFIX",
-        "QIPREFIX", "QISUFFIX", "CURRENT", "words", "compstate",
-        "__osh_comp_matches", "__osh_comp_display", "__osh_comp_group",
-        "__osh_comp_desc", "__osh_comp_msg_desc", "__osh_comp_nmatches",
-        "__osh_comp_unambig", "__osh_comp_unambig_rhs", "__osh_comp_isuffix", "__osh_comp_has_files", "__osh_comp_word_start",
-        "__osh_comp_grp_desc", "__osh_comp_grp_off", "__osh_comp_grp_files",
-        "__osh_comp_item_suffix", "__osh_comp_no_space",
-    ]
-    for vn in vars {
-        let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str(vn))? } catch { _ => () }
-    }
-}
-
-priv fn zch_clear_menu_vars(mut st: osh.state.ShellState) {
-    let vars: Vec<str> = [
-        "__osh_comp_menu_active", "__osh_comp_menu_idx", "__osh_comp_menu_pending_list",
-        "__osh_comp_menu_base_lbuf", "__osh_comp_menu_base_rbuf",
-        "__osh_comp_menu_last_lbuf", "__osh_comp_menu_last_rbuf",
-        "__osh_comp_menu_items", "__osh_comp_menu_comp_fn",
-        "__osh_comp_menu_orig_lbuf", "__osh_comp_menu_orig_rbuf",
-    ]
-    for vn in vars {
-        let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str(vn))? } catch { _ => () }
-    }
-}
-
-priv fn zch_is_dir_entry(cwd: [u8], name: [u8]) -> bool needs { osh.sys.ShellExtOps } {
-    if name.len == 0u64 { return false }
-    let full = if name[0] == '/' {
-        osh.core.ByteStr.from_bytes(name)
-    } else {
-        let p = osh.core.ByteStr.from_bytes(cwd)
-        if p.len() > 0u64 && p.byte_at(p.len() - 1u64) != '/' { p.push_byte('/') }
-        for b in name { p.push_byte(b) }
-        move p
-    }
-    match try { osh.sys.ShellExtOps.stat_meta(full.as_slice(), true)? } {
-        .Ok(meta) => (meta.mode & 0xF000u32) == 0x4000u32,
-        .Err(_) => false,
-    }
-}
-
-priv fn zch_opt_bool(st: osh.state.ShellState, pos_name: str, default_val: bool) -> bool {
-    let pk = osh.core.ByteStr.from_str(pos_name)
-    if st.session.zsh.zsh_opts.get_view(pk) is .Some(v) { return v.to_owned() }
-    let nk = osh.core.ByteStr.from_str("no")
-    nk.push_str(pos_name)
-    if st.session.zsh.zsh_opts.get_view(nk) is .Some(v) { return !v.to_owned() }
-    default_val
-}
-
-priv fn zch_try_menu_cycle(
-    lbuf: osh.core.ByteStr,
-    rbuf: osh.core.ByteStr,
-    mut st: osh.state.ShellState,
-) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    let act = st.core.scopes.get_str("__osh_comp_menu_active") ?? osh.core.ByteStr.empty()
-    if !act.eq_str("1") { return false }
-    let last_l = st.core.scopes.get_str("__osh_comp_menu_last_lbuf") ?? osh.core.ByteStr.empty()
-    let last_r = st.core.scopes.get_str("__osh_comp_menu_last_rbuf") ?? osh.core.ByteStr.empty()
-    if !osh.core.bytes_eq(lbuf.as_slice(), last_l.as_slice()) || !osh.core.bytes_eq(rbuf.as_slice(), last_r.as_slice()) {
-        zch_clear_menu_vars(mut st)
-        return false
-    }
-    let pend = st.core.scopes.get_str("__osh_comp_menu_pending_list") ?? osh.core.ByteStr.empty()
-    if pend.eq_str("1") {
-        zch_clear_menu_vars(mut st)
-        return false
-    }
-    if !zch_opt_bool(st, "automenu", true) {
-        return false
-    }
-    let mitems = st.core.scopes.array_values(osh.core.ByteStr.from_str("__osh_comp_menu_items"))
-    if mitems.len() <= 1u64 {
-        zch_clear_menu_vars(mut st)
-        return false
-    }
-    let idx_bs = st.core.scopes.get_str("__osh_comp_menu_idx") ?? osh.core.ByteStr.from_str("0")
-    let idx_opt: Option<u64> = try { std.num.parse_u64(idx_bs.to_str_lossy())? }
-    let idx = (idx_opt ?? 0u64) % mitems.len()
-    let base_l = st.core.scopes.get_str("__osh_comp_menu_base_lbuf") ?? osh.core.ByteStr.empty()
-    let base_r = st.core.scopes.get_str("__osh_comp_menu_base_rbuf") ?? osh.core.ByteStr.empty()
-    let next_l = base_l.clone()
-    next_l.push_other(mitems[idx])
-    let next_buf = next_l.clone()
-    next_buf.push_other(base_r)
-    let cur_bs = osh.core.ByteStr.empty()
-    cur_bs.push_u64(next_l.len())
-    let next_idx_bs = osh.core.ByteStr.empty()
-    next_idx_bs.push_u64((idx + 1u64) % mitems.len())
-    let replay_fn = st.core.scopes.get_str("__osh_comp_menu_comp_fn") ?? osh.core.ByteStr.empty()
-    if !replay_fn.is_empty() && st.core.functions.contains(replay_fn) {
-        let orig_l = st.core.scopes.get_str("__osh_comp_menu_orig_lbuf") ?? lbuf.clone()
-        let orig_r = st.core.scopes.get_str("__osh_comp_menu_orig_rbuf") ?? rbuf.clone()
-        let rctx = osh.zle.capture_comp_context_from_buffers(orig_l.as_slice(), orig_r.as_slice())
-        let (rws, _) = zch_word_bounds(orig_l.as_slice(), orig_r.as_slice())
-        zch_init_comp_vars(mut st, rctx, orig_l.as_slice(), orig_r.as_slice(), rws, true)
-        let rws_bs = osh.core.ByteStr.empty()
-        rws_bs.push_u64(rws)
-        zch_set_var(mut st, "__osh_comp_word_start", move rws_bs)
-        let _ = run_function_with_redirs(osh.hir.HirUnit.new(), [replay_fn], [], [], mut st)
-        zch_clear_comp_vars(mut st)
-    }
-    zch_set_var(mut st, "LBUFFER", next_l.clone())
-    zch_set_var(mut st, "RBUFFER", base_r.clone())
-    zch_set_var(mut st, "BUFFER", move next_buf)
-    zch_set_var(mut st, "CURSOR", move cur_bs)
-    zch_set_var(mut st, "__osh_comp_menu_last_lbuf", move next_l)
-    zch_set_var(mut st, "__osh_comp_menu_idx", move next_idx_bs)
-    st.core.last_status = 0u8
-    true
-}
-
-priv fn zch_lookup_comps_assoc(st: osh.state.ShellState, key: osh.core.ByteStr) -> Option<osh.core.ByteStr> {
-    if st.core.scopes.lookup_cell_raw(osh.core.ByteStr.from_str("_comps")) is .Some(cell) {
-        if cell.assoc_view() is .Some(m) {
-            if m.get_view(key) is .Some(v) && !v.is_empty() {
-                return .Some(v.to_owned())
-            }
-        }
-    }
-    .None
-}
-
-priv fn zch_lookup_cmd_comp_fn(st: osh.state.ShellState, cmd: osh.core.ByteStr) -> Option<osh.core.ByteStr> {
-    match st.session.zsh.compdefs.get_view(cmd) {
-        .Some(v) if st.core.functions.contains(v.to_owned()) => return .Some(v.to_owned()),
-        _ => (),
-    }
-    if zch_lookup_comps_assoc(st, cmd) is .Some(v) && st.core.functions.contains(v) {
-        return .Some(move v)
-    }
-    let def_k = osh.core.ByteStr.from_str("-default-")
-    match st.session.zsh.compdefs.get_view(def_k) {
-        .Some(v) if st.core.functions.contains(v.to_owned()) => return .Some(v.to_owned()),
-        _ => (),
-    }
-    if zch_lookup_comps_assoc(st, def_k) is .Some(dv) && st.core.functions.contains(dv) {
-        return .Some(move dv)
-    }
-    .None
-}
-
-priv fn zch_lookup_comp_fn(st: osh.state.ShellState, cmd: osh.core.ByteStr) -> Option<osh.core.ByteStr> {
-    let mc = osh.core.ByteStr.from_str("_main_complete")
-    if st.core.functions.contains(mc) || st.session.zsh.autoloads.contains(mc) {
-        return .Some(move mc)
-    }
-    zch_lookup_cmd_comp_fn(st, cmd)
-}
-
-priv fn zch_word_bounds(lbuf: [u8], rbuf: [u8]) -> (u64, u64) {
-    let q_state: u8 = 0u8
-    let ws: u64 = 0u64
-    let scan: u64 = 0u64
-    while scan < lbuf.len {
-        let ch = lbuf[scan]
-        if q_state == 0u8 {
-            if ch == '\'' || ch == '"' { q_state = ch }
-            else if ch == '\\' && scan + 1u64 < lbuf.len { scan += 1u64 }
-            else if zch_is_word_delim(ch) { ws = scan + 1u64 }
-        } else if q_state == '"' {
-            if ch == '\\' && scan + 1u64 < lbuf.len { scan += 1u64 }
-            else if ch == '"' { q_state = 0u8 }
-        } else if q_state == '\'' && ch == '\'' {
-            q_state = 0u8
-        }
-        scan += 1u64
-    }
-    let we = 0u64
-    while we < rbuf.len {
-        let ch = rbuf[we]
-        if zch_is_word_delim(ch) { break }
-        we += 1u64
-    }
-    (ws, lbuf.len + we)
-}
-
-/// Runs `zle kill-whole-line`, `complete-word`, `expand-or-complete`, `menu-complete`,
-/// or `list-choices` inline while a user ZLE widget is active so subsequent lines inside
-/// the widget see updated `LBUFFER`/`RBUFFER`/`BUFFER`/`CURSOR` immediately.
+/// Runs `zle` completion or widget calls inline while a user ZLE widget is active so
+/// subsequent lines inside the widget see updated `LBUFFER`/`RBUFFER`/`BUFFER`/`CURSOR` immediately.
 pub fn try_run_zle_inline(
     args: Vec<osh.core.ByteStr>,
     mut st: osh.state.ShellState,
-) -> Option<osh.builtins.BuiltinOutcome> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<osh.builtins.BuiltinOutcome> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if !(st.core.options.dialect is .Zsh) || !st.session.zsh.zle_widget_active || args.len() == 0u64 {
         return .None
     }
     let wn = args[0]
-    if wn.eq_str("kill-whole-line") {
-        zch_clear_menu_vars(mut st)
-        zch_set_var(mut st, "BUFFER", osh.core.ByteStr.empty())
-        zch_set_var(mut st, "LBUFFER", osh.core.ByteStr.empty())
-        zch_set_var(mut st, "RBUFFER", osh.core.ByteStr.empty())
-        zch_set_var(mut st, "CURSOR", osh.core.ByteStr.from_str("0"))
-        st.session.zsh.zle_pending_action |= 64u8
-        st.core.last_status = 0u8
-        return .Some(.Done(0u8))
-    }
     let is_apply = wn.eq_str("complete-word") || wn.eq_str("expand-or-complete") || wn.eq_str("menu-complete")
     let is_list = wn.eq_str("list-choices")
-    if !is_apply && !is_list { return try_run_zle_user_widget_inline(args, mut st) }
+    if !is_apply && !is_list {
+        return try_run_zle_user_widget_inline(args, mut st)
+    }
+    try_run_zle_comp_inline(is_apply, is_list, mut st)
+}
 
+pub fn try_run_zle_comp_inline(
+    is_apply: bool,
+    is_list: bool,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.BuiltinOutcome> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let lbuf = st.core.scopes.get_str("LBUFFER") ?? osh.core.ByteStr.empty()
     let rbuf = st.core.scopes.get_str("RBUFFER") ?? osh.core.ByteStr.empty()
     let pend_raw = st.core.scopes.get_str("__osh_comp_menu_pending_list") ?? osh.core.ByteStr.empty()
@@ -413,7 +31,7 @@ pub fn try_run_zle_inline(
     let was_pending_list = is_apply && pend_raw.eq_str("1")
         && osh.core.bytes_eq(lbuf.as_slice(), pend_l.as_slice())
         && osh.core.bytes_eq(rbuf.as_slice(), pend_r.as_slice())
-    if is_apply && zch_try_menu_cycle(lbuf.clone(), rbuf.clone(), mut st) {
+    if is_apply && zch_try_menu_cycle(lbuf, rbuf, mut st) {
         return .Some(.Done(0u8))
     }
     if is_list { zch_clear_menu_vars(mut st) }
@@ -443,8 +61,8 @@ pub fn try_run_zle_inline(
     }
     let _ = run_function_with_redirs(osh.hir.HirUnit.new(), [comp_fn], [], [], mut st)
     if saved_fd0 is .Some(sfd) {
-        let _ = try { osh.sys.FdIo.dup2(sfd, 0)? } catch { _ => () }
-        let _ = try { osh.sys.FdIo.close(sfd)? } catch { _ => () }
+        if (try { osh.sys.FdIo.dup2(sfd, 0)? }).is_err() {}
+        if (try { osh.sys.FdIo.close(sfd)? }).is_err() {}
     }
     let matches = st.core.scopes.array_values(osh.core.ByteStr.from_str("__osh_comp_matches"))
     let displays = st.core.scopes.array_values(osh.core.ByteStr.from_str("__osh_comp_display"))
@@ -511,13 +129,11 @@ pub fn try_run_zle_inline(
             ins.push_byte('/')
         }
         if dedup_single {
-            let dup = false
-            for ex in items {
+            let dup = for ex in items {
                 if osh.core.bytes_eq(ex.insertion.as_slice(), ins.as_slice()) && osh.core.bytes_eq(ex.display.as_slice(), raw_disp.as_slice()) {
-                    dup = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             if dup { continue }
         }
         let disp = if is_dir && raw_disp.len() > 1u64 && raw_disp.byte_at(raw_disp.len() - 1u64) == '/' {
@@ -621,10 +237,10 @@ pub fn try_run_zle_inline(
                     let gi: u64 = 0u64
                     let prev_nonempty_count: u64 = 0u64
                     while gi < grp_offs.len() {
-                        let s_opt: Option<u64> = try { std.num.parse_u64(grp_offs[gi].to_str_lossy())? }
+                        let s_opt: Option<u64> = (try { std.num.parse_u64(grp_offs[gi].to_str_lossy())? }).ok()
                         let g_start = s_opt ?? 0u64
                         let g_end = if gi + 1u64 < grp_offs.len() {
-                            let e_opt: Option<u64> = try { std.num.parse_u64(grp_offs[gi + 1u64].to_str_lossy())? }
+                            let e_opt: Option<u64> = (try { std.num.parse_u64(grp_offs[gi + 1u64].to_str_lossy())? }).ok()
                             e_opt ?? items.len()
                         } else { items.len() }
                         let g_items: Vec<osh.zle.CompMenuItem> = []
@@ -684,7 +300,7 @@ pub fn try_run_zle_inline(
                         zch_set_var(mut st, "__osh_comp_menu_orig_rbuf", rbuf.clone())
                     }
                 }
-                let _ = try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("__osh_comp_menu_items"), menu_ins, false, false)? } catch { _ => () }
+                if (try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("__osh_comp_menu_items"), menu_ins, false, false)? }).is_err() {}
             }
         }
     } else if !msg_desc.is_empty() {

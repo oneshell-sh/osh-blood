@@ -26,7 +26,7 @@ pub fn exec_braceless_inline_body(
     entry_unit: osh.hir.HirUnit,
     entry_body: osh.hir.StmtId,
     mut st: osh.state.ShellState,
-) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let zunit = zero_eval_stmt_lines(entry_unit)
     let zchunk = compile_hir(zunit, entry_body)
     exec_bytecode(zunit, zchunk, mut st)
@@ -126,18 +126,8 @@ priv fn zsh_push_func_exit_trap_cold(mut st: osh.state.ShellState) -> ZshSavedEx
             }
         }
     }
-    if !st.session.zsh.opt_bit(osh.state.ZOPT_LOCALTRAPS) {
-        let local_exit_only = !st.session.zsh.opt_bit(osh.state.ZOPT_POSIXTRAPS)
-        if !local_exit_only {
-            return ZshSavedExitTrap { active: false, has_opt_snap_slot: true, exit_only: false, data: [ZshSavedExitTrapData { trap0: .None, trap_fn: .None, saved_traps: [], saved_trap_fns: [], saved_private: move saved_private, keep_exit: false, saved_patchars: move saved_patchars, saved_hidden_private_env: move saved_hidden_env }] }
-        }
-        let t0: Option<osh.core.ByteStr> = if !st.core.traps.is_empty() { st.core.traps.remove(0) } else { .None }
-        let tf: Option<osh.state.FuncEntry> = if st.core.has_trap_fns { st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT")) } else { .None }
-        return ZshSavedExitTrap { active: true, has_opt_snap_slot: true, exit_only: true, data: [ZshSavedExitTrapData { trap0: move t0, trap_fn: move tf, saved_traps: [], saved_trap_fns: [], saved_private: move saved_private, keep_exit: false, saved_patchars: move saved_patchars, saved_hidden_private_env: move saved_hidden_env }] }
-    }
-    let keep_exit = st.session.zsh.opt_bit(osh.state.ZOPT_POSIXTRAPS)
-    let t0: Option<osh.core.ByteStr> = if keep_exit || st.core.traps.is_empty() { .None } else { st.core.traps.remove(0) }
-    let tf: Option<osh.state.FuncEntry> = if keep_exit || !st.core.has_trap_fns { .None } else { st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT")) }
+    let localtraps_entry = st.session.zsh.opt_bit(osh.state.ZOPT_LOCALTRAPS)
+    let posixtraps_entry = st.session.zsh.opt_bit(osh.state.ZOPT_POSIXTRAPS)
     let saved_traps: Vec<(i32, osh.core.ByteStr)> = []
     if !st.core.traps.is_empty() {
         for sig in st.core.traps.keys() {
@@ -158,7 +148,20 @@ priv fn zsh_push_func_exit_trap_cold(mut st: osh.state.ShellState) -> ZshSavedEx
             }
         }
     }
-    ZshSavedExitTrap { active: true, has_opt_snap_slot: true, exit_only: false, data: [ZshSavedExitTrapData { trap0: move t0, trap_fn: move tf, saved_traps: move saved_traps, saved_trap_fns: move saved_trap_fns, saved_private: move saved_private, keep_exit: keep_exit, saved_patchars: move saved_patchars, saved_hidden_private_env: move saved_hidden_env }] }
+    let keep_exit = if localtraps_entry { posixtraps_entry } else { false }
+    let t0: Option<osh.core.ByteStr> = if (localtraps_entry && keep_exit) || (!localtraps_entry && posixtraps_entry) || st.core.traps.is_empty() {
+        .None
+    } else {
+        st.core.traps.remove(0)
+    }
+    let tf: Option<osh.state.FuncEntry> = if (localtraps_entry && keep_exit) || (!localtraps_entry && posixtraps_entry) || !st.core.has_trap_fns {
+        .None
+    } else {
+        st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT"))
+    }
+    let active = if localtraps_entry { true } else { !posixtraps_entry }
+    let exit_only = !localtraps_entry
+    ZshSavedExitTrap { active, has_opt_snap_slot: true, exit_only, data: [ZshSavedExitTrapData { trap0: move t0, trap_fn: move tf, saved_traps: move saved_traps, saved_trap_fns: move saved_trap_fns, saved_private: move saved_private, keep_exit, saved_patchars: move saved_patchars, saved_hidden_private_env: move saved_hidden_env }] }
 }
 
 /// Runs any function-local `EXIT`/`TRAPEXIT` and restores traps, options, and caller `private` vars.
@@ -167,12 +170,32 @@ pub fn zsh_pop_func_exit_trap_cf(
     mut st: osh.state.ShellState,
     move saved: ZshSavedExitTrap,
     status: u8,
-) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if saved.data.len() == 0u64 {
-        let forced_cf: Option<osh.builtins.ControlFlow> = if saved.active && (!st.core.traps.is_empty() || st.core.has_trap_fns) {
+        let localtraps_now = saved.has_opt_snap_slot && st.session.zsh.opt_bit(osh.state.ZOPT_LOCALTRAPS)
+        let posixtraps_now = st.session.zsh.opt_bit(osh.state.ZOPT_POSIXTRAPS)
+        let run_exit = (saved.active || (localtraps_now && !posixtraps_now)) && (!st.core.traps.is_empty() || st.core.has_trap_fns)
+        let forced_cf: Option<osh.builtins.ControlFlow> = if run_exit {
             zsh_pop_local_exit_trap_cold(mut st, status)
         } else {
             .None
+        }
+        if localtraps_now {
+            if !st.core.traps.is_empty() {
+                let cur_sigs: Vec<i32> = st.core.traps.keys()
+                for sig in cur_sigs {
+                    if !posixtraps_now || sig != 0 { let _ = st.core.traps.remove(sig) }
+                }
+            }
+            if st.core.has_trap_fns {
+                let cur_fns: Vec<osh.core.ByteStr> = st.core.functions.keys()
+                for fk in cur_fns {
+                    if (!posixtraps_now && fk.eq_str("TRAPEXIT")) || is_zsh_trap_fn_name(fk) {
+                        let _ = st.core.functions.remove(fk)
+                    }
+                }
+                st.bump_func_epoch()
+            }
         }
         let restore_patchars = saved.has_opt_snap_slot
             && st.session.zsh.opt_bit(osh.state.ZOPT_LOCALOPTIONS)
@@ -198,7 +221,7 @@ pub fn zsh_pop_func_exit_trap_cf(
 priv fn zsh_pop_local_exit_trap_cold(
     mut st: osh.state.ShellState,
     status: u8,
-) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let forced_cf: Option<osh.builtins.ControlFlow> = .None
     let local_t0: Option<osh.core.ByteStr> = if !st.core.traps.is_empty() {
         match st.core.traps.remove(0) { .Some(a) if !a.is_empty() => .Some(move a), _ => .None }
@@ -236,13 +259,19 @@ priv fn zsh_pop_func_exit_trap_cold(
     mut st: osh.state.ShellState,
     move saved: ZshSavedExitTrap,
     status: u8,
-) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let forced_cf: Option<osh.builtins.ControlFlow> = .None
     let d = match (try { saved.data.pop()? }).ok() {
         .Some(v) => move v,
         .None => return .None,
     }
-    if saved.active {
+    let localtraps_now = saved.has_opt_snap_slot && st.session.zsh.opt_bit(osh.state.ZOPT_LOCALTRAPS)
+    let posixtraps_now = st.session.zsh.opt_bit(osh.state.ZOPT_POSIXTRAPS)
+    let eff_localtraps = !saved.exit_only || localtraps_now
+    let eff_exit_only = saved.exit_only && !localtraps_now
+    let eff_active = saved.active || localtraps_now
+    let eff_keep_exit = if localtraps_now { posixtraps_now } else { d.keep_exit }
+    if eff_active {
         let any_traps = !st.core.traps.is_empty()
             || st.core.has_trap_fns
             || d.trap0 is .Some(_)
@@ -250,7 +279,7 @@ priv fn zsh_pop_func_exit_trap_cold(
             || !d.saved_traps.is_empty()
             || !d.saved_trap_fns.is_empty()
         if any_traps {
-            let local_t0: Option<osh.core.ByteStr> = if d.keep_exit || st.core.traps.is_empty() {
+            let local_t0: Option<osh.core.ByteStr> = if eff_keep_exit || st.core.traps.is_empty() {
                 .None
             } else {
                 match st.core.traps.remove(0) {
@@ -258,7 +287,7 @@ priv fn zsh_pop_func_exit_trap_cold(
                     _ => .None,
                 }
             }
-            let local_tf: Option<osh.state.FuncEntry> = if d.keep_exit || !st.core.has_trap_fns {
+            let local_tf: Option<osh.state.FuncEntry> = if eff_keep_exit || !st.core.has_trap_fns {
                 .None
             } else {
                 st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT"))
@@ -283,7 +312,7 @@ priv fn zsh_pop_func_exit_trap_cold(
                 st.core.in_debug_trap = saved_in_dbg
             }
             st.core.last_status = saved_status
-            if saved.exit_only {
+            if eff_exit_only {
                 if !st.core.traps.is_empty() { let _ = st.core.traps.remove(0) }
                 if d.trap0 is .Some(prev0) { st.core.traps.insert(0, move prev0) }
                 if st.core.has_trap_fns { let _ = st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT")) }
@@ -292,24 +321,24 @@ priv fn zsh_pop_func_exit_trap_cold(
                     st.core.functions.insert(osh.core.ByteStr.from_str("TRAPEXIT"), move prev_fn)
                 }
                 st.bump_func_epoch()
-            } else {
+            } else if eff_localtraps {
                 if !st.core.traps.is_empty() {
                     let cur_sigs: Vec<i32> = st.core.traps.keys()
                     for sig in cur_sigs {
-                        if !d.keep_exit || sig != 0 { let _ = st.core.traps.remove(sig) }
+                        if !eff_keep_exit || sig != 0 { let _ = st.core.traps.remove(sig) }
                     }
                 }
-                if !d.keep_exit && d.trap0 is .Some(prev0) { st.core.traps.insert(0, move prev0) }
+                if !eff_keep_exit && d.trap0 is .Some(prev0) { st.core.traps.insert(0, move prev0) }
                 for pair in d.saved_traps { st.core.traps.insert(pair.0, pair.1.clone()) }
                 if st.core.has_trap_fns {
                     let cur_fns: Vec<osh.core.ByteStr> = st.core.functions.keys()
                     for fk in cur_fns {
-                        if (!d.keep_exit && fk.eq_str("TRAPEXIT")) || is_zsh_trap_fn_name(fk) {
+                        if (!eff_keep_exit && fk.eq_str("TRAPEXIT")) || is_zsh_trap_fn_name(fk) {
                             let _ = st.core.functions.remove(fk)
                         }
                     }
                 }
-                if !d.keep_exit && d.trap_fn is .Some(prev_fn) {
+                if !eff_keep_exit && d.trap_fn is .Some(prev_fn) {
                     st.core.has_trap_fns = true
                     st.core.functions.insert(osh.core.ByteStr.from_str("TRAPEXIT"), move prev_fn)
                 }
@@ -363,7 +392,7 @@ pub fn zsh_pop_func_exit_trap(
     mut st: osh.state.ShellState,
     move saved: ZshSavedExitTrap,
     status: u8,
-) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let _ = zsh_pop_func_exit_trap_cf(mut st, move saved, status)
 }
 

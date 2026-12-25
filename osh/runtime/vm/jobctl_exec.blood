@@ -5,12 +5,16 @@ namespace osh.vm
 /// or when stdin is not a terminal.
 pub fn init_interactive_jobctl(
     mut st: osh.state.ShellState,
-) needs { osh.sys.JobCtlOps, osh.sys.TtyOps } {
+) needs { osh.sys.JobCtlOps, osh.sys.SignalOps, osh.sys.TtyOps } {
     if !st.core.options.interactive || !osh.sys.TtyOps.isatty(0) { return }
-    let _ = try { osh.sys.JobCtlOps.sig_ignore_jobctl()? } catch { _ => () }
+    if (try { osh.sys.JobCtlOps.sig_ignore_jobctl()? }).is_err() {}
+    let int_ignored = st.core.traps.get_view(2) is .Some(a) && a.is_empty()
+    if !int_ignored {
+        if (try { osh.sys.SignalOps.set_action(2, osh.sys.SIG_ACTION_CATCH)? }).is_err() {}
+    }
     let shell_pid = st.core.shell_pid
-    let _ = try { osh.sys.JobCtlOps.setpgid(0, shell_pid)? } catch { _ => () }
-    let _ = try { osh.sys.JobCtlOps.tcsetpgrp(0, shell_pid)? } catch { _ => () }
+    if (try { osh.sys.JobCtlOps.setpgid(0, shell_pid)? }).is_err() {}
+    if (try { osh.sys.JobCtlOps.tcsetpgrp(0, shell_pid)? }).is_err() {}
     st.core.options.monitor = true
 }
 
@@ -28,11 +32,11 @@ pub fn prepare_child_jobctl(
 ) needs { osh.sys.FdIo, osh.sys.JobCtlOps, osh.sys.ProcessOps } {
     if !jobctl_active(st) { return }
     let target = if pgid > 0 { pgid } else { osh.sys.ProcessOps.getpid() }
-    let _ = try { osh.sys.JobCtlOps.setpgid(0, pgid)? } catch { _ => () }
+    if (try { osh.sys.JobCtlOps.setpgid(0, pgid)? }).is_err() {}
     if pgid == 0 {
-        let _ = try { osh.sys.JobCtlOps.tcsetpgrp(0, target)? } catch { _ => () }
+        if (try { osh.sys.JobCtlOps.tcsetpgrp(0, target)? }).is_err() {}
     }
-    let _ = try { osh.sys.JobCtlOps.sig_reset_child()? } catch { _ => () }
+    if (try { osh.sys.JobCtlOps.sig_reset_child()? }).is_err() {}
 }
 
 /// Parent-side race-free foreground process group and TTY handover after `fork()`.
@@ -42,8 +46,8 @@ pub fn handover_fg_tty(
     child_pid: i32,
 ) -> bool needs { osh.sys.FdIo, osh.sys.JobCtlOps } {
     if child_pid <= 0 || !jobctl_active(st) { return false }
-    let _ = try { osh.sys.JobCtlOps.setpgid(child_pid, child_pid)? } catch { _ => () }
-    let _ = try { osh.sys.JobCtlOps.tcsetpgrp(0, child_pid)? } catch { _ => () }
+    if (try { osh.sys.JobCtlOps.setpgid(child_pid, child_pid)? }).is_err() {}
+    if (try { osh.sys.JobCtlOps.tcsetpgrp(0, child_pid)? }).is_err() {}
     true
 }
 
@@ -55,16 +59,16 @@ pub fn register_pipeline_pgid(
 ) -> bool needs { osh.sys.FdIo, osh.sys.JobCtlOps } {
     if child_pid <= 0 || !jobctl_active(st) { return false }
     let leader = if pgid > 0 { pgid } else { child_pid }
-    let _ = try { osh.sys.JobCtlOps.setpgid(child_pid, leader)? } catch { _ => () }
+    if (try { osh.sys.JobCtlOps.setpgid(child_pid, leader)? }).is_err() {}
     if pgid <= 0 {
-        let _ = try { osh.sys.JobCtlOps.tcsetpgrp(0, leader)? } catch { _ => () }
+        if (try { osh.sys.JobCtlOps.tcsetpgrp(0, leader)? }).is_err() {}
     }
     true
 }
 
 /// Reclaims controlling TTY fd 0 back to the shell's own process group.
 pub fn reclaim_fg_tty(st: osh.state.ShellState) needs { osh.sys.JobCtlOps } {
-    let _ = try { osh.sys.JobCtlOps.tcsetpgrp(0, st.core.shell_pid)? } catch { _ => () }
+    if (try { osh.sys.JobCtlOps.tcsetpgrp(0, st.core.shell_pid)? }).is_err() {}
 }
 
 /// Computes the bitmask of trapped signals (`1..63`) that have non-empty handlers
@@ -141,16 +145,38 @@ priv fn classify_simple_devnull_redirs(
     .Some((out_null, err_null))
 }
 
-priv fn pipe_parts_are_pure(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>) -> bool {
+priv fn pipe_param_is_pure(u: osh.hir.HirUnit, pid: osh.hir.ParamId) -> bool {
+    let pe = u.params[pid.idx()]
+    (pe.op is .Plain) && pe.subscript.is_none() && !pe.indirect
+}
+
+priv fn pipe_param_may_unset_abort(pe: osh.hir.ParamExpand, st: osh.state.ShellState) -> bool {
+    if !st.core.options.nounset { return false }
+    let nm = pe.name.as_slice()
+    if nm.len == 0u64 { return true }
+    if nm.len == 1u64 {
+        let c = nm[0]
+        if c == '?' || c == '$' || c == '!' || c == '#' || c == '-' || c == '@' || c == '*' { return false }
+    }
+    if osh.core.is_valid_name(nm) {
+        if st.core.scopes.lookup_cell(pe.name) is .Some(c) && c.attrs.is_set {
+            return false
+        }
+        return true
+    }
+    true
+}
+
+priv fn pipe_parts_are_pure(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>, st: osh.state.ShellState) -> bool {
     for p in parts {
         match p {
             .Literal(_) | .Quoted(_) => (),
-            .Param(pid) if u.params[pid.idx()].op is .Plain => (),
+            .Param(pid) if pipe_param_is_pure(u, pid) && !pipe_param_may_unset_abort(u.params[pid.idx()], st) => (),
             .DoubleQuoted(inner) => {
                 for ip in inner {
                     match ip {
                         .Literal(_) | .Quoted(_) => (),
-                        .Param(pid) if u.params[pid.idx()].op is .Plain => (),
+                        .Param(pid) if pipe_param_is_pure(u, pid) && !pipe_param_may_unset_abort(u.params[pid.idx()], st) => (),
                         _ => return false,
                     }
                 }
@@ -161,9 +187,22 @@ priv fn pipe_parts_are_pure(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>) ->
     true
 }
 
-priv fn pipe_words_are_pure(u: osh.hir.HirUnit, words: Vec<osh.hir.WordId>) -> bool {
+priv fn pipe_words_are_pure(u: osh.hir.HirUnit, words: Vec<osh.hir.WordId>, st: osh.state.ShellState) -> bool {
+    let check_glob_fail = !st.core.options.noglob && (if st.core.options.dialect is .Zsh {
+        st.session.zsh.opt_bit(osh.state.ZOPT_NOMATCH) || st.session.zsh.opt_bit(osh.state.ZOPT_CSHNULLGLOB)
+    } else {
+        (st.core.shopt.extra_bits & (1u64 << 13u64)) != 0u64
+    })
     for wid in words {
-        if !pipe_parts_are_pure(u, u.words[wid.idx()].parts) { return false }
+        let ps = u.words[wid.idx()].parts
+        if !pipe_parts_are_pure(u, ps, st) { return false }
+        if check_glob_fail {
+            for p in ps {
+                if p is .Literal(lb) && (lb.contains_byte('*') || lb.contains_byte('?') || lb.contains_byte('[')) {
+                    return false
+                }
+            }
+        }
     }
     true
 }
@@ -175,14 +214,14 @@ pub fn try_spawn_external_pipe_stage(
     prev_read: Option<i32>,
     next_pipe: Option<osh.sys.PipeFds>,
     mut st: osh.state.ShellState,
-) -> Option<i32> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<i32> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if st.core.options.monitor || st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.options.restricted {
         return .None
     }
     if st.core.traps.len() > 0u64 { return .None }
     if (st.core.options.dialect is .Zsh) && st.session.zsh.hidden_private_env.len() > 0u64 { return .None }
     let .Simple { words, assigns, redirs, .. } = u.stmts[sid.idx()] else { return .None }
-    if assigns.len() > 0u64 || words.len() == 0u64 || !pipe_words_are_pure(u, words) { return .None }
+    if assigns.len() > 0u64 || words.len() == 0u64 || !pipe_words_are_pure(u, words, st) { return .None }
     let (out_null, err_null) = classify_simple_devnull_redirs(u, redirs)?
     let in_fd = match prev_read { .Some(pr) => pr, .None => -1 }
     let out_fd = match next_pipe { .Some(np) => np.write_fd, .None => -1 }
@@ -200,6 +239,7 @@ pub fn try_spawn_external_pipe_stage(
     }
     if argv.len() == 0u64 { return .None }
     if lookup_enabled_builtin(argv[0].to_str_lossy(), st) is .Some(_) { return .None }
+    if !(st.core.options.dialect is .Zsh) && osh.builtins.lookup_loaded_builtin_handle(st, argv[0].as_slice()).is_some() { return .None }
     if st.core.functions.contains(argv[0]) { return .None }
     if (st.core.options.dialect is .Zsh) && st.session.zsh.autoloads.contains(argv[0]) { return .None }
     let path = resolve_exec_path(argv[0], st, false)?
@@ -222,7 +262,7 @@ priv fn try_posix_spawn_fg_ext(
     redirs: Vec<osh.hir.RedirId>,
     use_default_path: bool,
     mut st: osh.state.ShellState,
-) -> Option<u8> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<u8> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if st.core.options.monitor || st.core.options.restricted || argv.len() == 0u64 {
         return .None
     }
@@ -269,7 +309,7 @@ pub fn spawn_and_wait_fg_ext(
     redirs: Vec<osh.hir.RedirId>,
     use_default_path: bool,
     mut st: osh.state.ShellState,
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> u8 needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if try_posix_spawn_fg_ext(u, argv, extra_env, redirs, use_default_path, mut st) is .Some(rc) {
         return rc
     }
@@ -315,7 +355,7 @@ pub fn exec_background(
     u: osh.hir.HirUnit,
     sid: osh.hir.StmtId,
     mut st: osh.state.ShellState,
-) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     exec_background_ex(u, sid, mut st, false)
 }
 
@@ -327,7 +367,7 @@ pub fn exec_background(
 pub fn reset_os_traps_for_subshell(mut st: osh.state.ShellState) needs { osh.sys.SignalOps, osh.sys.ShellExtOps } {
     let chld_sig = osh.sys.SignalOps.sig_num_by_name("CHLD")
     let to_reset: Vec<i32> = []
-    for sig in st.core.traps.keys() {
+    for sig in st.core.traps.keys_view() {
         if sig >= 1 && sig <= 63 {
             if st.core.traps.get_view(sig) is .Some(act) && !act.is_empty() {
                 to_reset.push(sig)
@@ -335,7 +375,7 @@ pub fn reset_os_traps_for_subshell(mut st: osh.state.ShellState) needs { osh.sys
         }
     }
     for sig in to_reset {
-        let _ = try { osh.sys.SignalOps.set_action(sig, osh.sys.SIG_ACTION_DEFAULT)? } catch { _ => () }
+        if (try { osh.sys.SignalOps.set_action(sig, osh.sys.SIG_ACTION_DEFAULT)? }).is_err() {}
         if chld_sig is .Some(cs) && sig == cs {
             let _ = st.core.traps.remove(sig)
         }
@@ -349,7 +389,7 @@ pub fn reset_os_traps_for_subshell(mut st: osh.state.ShellState) needs { osh.sys
 /// (`""`) traps intact per POSIX / Bash 5.3.
 pub fn reset_caught_traps_for_subshell(mut st: osh.state.ShellState) needs { osh.sys.SignalOps, osh.sys.ShellExtOps } {
     let to_reset: Vec<i32> = []
-    for sig in st.core.traps.keys() {
+    for sig in st.core.traps.keys_view() {
         if sig >= 1 && sig <= 63 {
             if st.core.traps.get_view(sig) is .Some(act) && !act.is_empty() {
                 to_reset.push(sig)
@@ -358,19 +398,20 @@ pub fn reset_caught_traps_for_subshell(mut st: osh.state.ShellState) needs { osh
     }
     for sig in to_reset {
         let _ = st.core.traps.remove(sig)
-        let _ = try { osh.sys.SignalOps.set_action(sig, osh.sys.SIG_ACTION_DEFAULT)? } catch { _ => () }
+        if (try { osh.sys.SignalOps.set_action(sig, osh.sys.SIG_ACTION_DEFAULT)? }).is_err() {}
     }
     osh.sys.SignalOps.clear_pending()
     osh.sys.ShellExtOps.clear_sigchld_count()
 }
 
+@cold
 priv fn exec_background_pipeline(
     u: osh.hir.HirUnit,
     sid: osh.hir.StmtId,
     stages: Vec<osh.hir.StmtId>,
     mut st: osh.state.ShellState,
     inherit_stdin: bool,
-) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let n = stages.len()
     let prev_read: Option<i32> = .None
     let stage_pids: Vec<i32> = []
@@ -384,25 +425,25 @@ priv fn exec_background_pipeline(
         } else {
             .None
         }
-        let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
+        let pid = (try { osh.sys.ProcessOps.fork()? }).ok() ?? -1
         if pid == 0 {
             reset_caught_traps_for_subshell(mut st)
             if prev_read is .Some(pr) && pr != 0 {
-                let _ = try { osh.sys.FdIo.dup2(pr, 0)? } catch { _ => () }
-                let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+                if (try { osh.sys.FdIo.dup2(pr, 0)? }).is_err() {}
+                if (try { osh.sys.FdIo.close(pr)? }).is_err() {}
             } else if !st.core.options.interactive && !inherit_stdin && !st.core.pipe_stdin && i == 0u64 {
-                let _ = open_and_dup(0, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_RDONLY)
+                if open_and_dup(0, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_RDONLY) {}
             }
             if !st.core.options.interactive {
-                let _ = try { osh.sys.SignalOps.set_action(2, osh.sys.SIG_ACTION_IGNORE)? } catch { _ => () }
-                let _ = try { osh.sys.SignalOps.set_action(3, osh.sys.SIG_ACTION_IGNORE)? } catch { _ => () }
+                if (try { osh.sys.SignalOps.set_action(2, osh.sys.SIG_ACTION_IGNORE)? }).is_err() {}
+                if (try { osh.sys.SignalOps.set_action(3, osh.sys.SIG_ACTION_IGNORE)? }).is_err() {}
             } else if st.core.options.monitor {
-                let _ = try { osh.sys.JobCtlOps.sig_reset_child()? } catch { _ => () }
+                if (try { osh.sys.JobCtlOps.sig_reset_child()? }).is_err() {}
             }
             if next_pipe is .Some(np) {
-                let _ = try { osh.sys.FdIo.close(np.read_fd)? } catch { _ => () }
-                let _ = try { osh.sys.FdIo.dup2(np.write_fd, 1)? } catch { _ => () }
-                let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
+                if (try { osh.sys.FdIo.close(np.read_fd)? }).is_err() {}
+                if (try { osh.sys.FdIo.dup2(np.write_fd, 1)? }).is_err() {}
+                if (try { osh.sys.FdIo.close(np.write_fd)? }).is_err() {}
             }
             st.core.subshell_depth += 1
             let _ = st.core.traps.remove(0)
@@ -416,11 +457,11 @@ priv fn exec_background_pipeline(
             osh.sys.ProcessOps.exit_raw(run_exit_trap(mut st, code).to_i32())
         }
         if prev_read is .Some(pr) {
-            let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+            if (try { osh.sys.FdIo.close(pr)? }).is_err() {}
         }
         prev_read = match next_pipe {
             .Some(np) => {
-                let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
+                if (try { osh.sys.FdIo.close(np.write_fd)? }).is_err() {}
                 .Some(np.read_fd)
             },
             .None => .None,
@@ -430,7 +471,7 @@ priv fn exec_background_pipeline(
         }
     }
     if prev_read is .Some(pr) {
-        let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+        if (try { osh.sys.FdIo.close(pr)? }).is_err() {}
     }
     if stage_pids.len() == 0u64 {
         st.core.last_status = 1u8
@@ -447,29 +488,30 @@ priv fn exec_background_pipeline(
     st.core.last_status = 0u8
 }
 
+@cold
 pub fn exec_background_ex(
     u: osh.hir.HirUnit,
     sid: osh.hir.StmtId,
     mut st: osh.state.ShellState,
     inherit_stdin: bool,
-) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if u.stmts[sid.idx()] is .Pipeline { stages, negated } && !negated && stages.len() >= 2u64 {
         exec_background_pipeline(u, sid, stages, mut st, inherit_stdin)
         return
     }
     let pid = try { osh.sys.ProcessOps.fork()? } catch {
-        _ => { st.core.last_status = 1u8; return },
+        osh.sys.SysError { .. } => { st.core.last_status = 1u8; return },
     }
     if pid == 0 {
         reset_caught_traps_for_subshell(mut st)
         if !st.core.options.interactive {
             if !inherit_stdin && !st.core.pipe_stdin {
-                let _ = open_and_dup(0, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_RDONLY)
+                if open_and_dup(0, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_RDONLY) {}
             }
-            let _ = try { osh.sys.SignalOps.set_action(2, osh.sys.SIG_ACTION_IGNORE)? } catch { _ => () }
-            let _ = try { osh.sys.SignalOps.set_action(3, osh.sys.SIG_ACTION_IGNORE)? } catch { _ => () }
+            if (try { osh.sys.SignalOps.set_action(2, osh.sys.SIG_ACTION_IGNORE)? }).is_err() {}
+            if (try { osh.sys.SignalOps.set_action(3, osh.sys.SIG_ACTION_IGNORE)? }).is_err() {}
         } else if st.core.options.monitor {
-            let _ = try { osh.sys.JobCtlOps.sig_reset_child()? } catch { _ => () }
+            if (try { osh.sys.JobCtlOps.sig_reset_child()? }).is_err() {}
         }
         st.core.subshell_depth += 1
         let _ = st.core.traps.remove(0)
@@ -500,11 +542,11 @@ pub fn exec_background_ex(
     st.core.last_status = 0u8
 }
 
-pub fn dispatch_pending_traps(mut st: osh.state.ShellState) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+pub fn dispatch_pending_traps(mut st: osh.state.ShellState) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let _ = dispatch_pending_traps_cf(mut st)
 }
 
-pub fn run_exit_trap(mut st: osh.state.ShellState, exit_code: u8) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+pub fn run_exit_trap(mut st: osh.state.ShellState, exit_code: u8) -> u8 needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let action_opt: Option<osh.core.ByteStr> = match st.core.traps.remove(0) {
         .Some(a) if !a.is_empty() => .Some(move a),
         _ => .None,
@@ -529,7 +571,7 @@ pub fn run_exit_trap(mut st: osh.state.ShellState, exit_code: u8) -> u8 needs { 
                 }
                 let te_key = osh.core.ByteStr.from_str("TRAPEXIT")
                 if !st.core.functions.contains(te_key) {
-                    let _ = try_load_zsh_autoload_checked(te_key.clone(), mut st)
+                    let _ = try_load_zsh_autoload_checked(te_key, mut st)
                 }
                 if st.core.functions.contains(te_key) {
                     st.core.last_status = exit_code
@@ -593,40 +635,6 @@ pub fn try_zsh_pos_assign(argv: Vec<osh.core.ByteStr>, mut st: osh.state.ShellSt
     true
 }
 
-/// Executes Zsh `type -w [--] name...` printing `<name>: alias|reserved|function|builtin|command|none`.
-pub fn exec_zsh_type_w(
-    targv: Vec<osh.core.ByteStr>,
-    start_idx: u64,
-    st: osh.state.ShellState,
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps } {
-    let idx = start_idx
-    if idx < targv.len() && targv[idx].eq_str("--") { idx += 1u64 }
-    if idx >= targv.len() { return 0u8 }
-    let alias_on = st.session.zsh.opt_bit(osh.state.ZOPT_ALIASES)
-    let all_ok = true
-    while idx < targv.len() {
-        let nm = targv[idx]
-        let ns = nm.to_str_lossy()
-        let kind: str = if alias_on && st.core.aliases.get_view(nm).is_some() {
-            "alias"
-        } else if is_shell_keyword(ns) {
-            "reserved"
-        } else if st.core.functions.contains(nm) {
-            "function"
-        } else if lookup_enabled_builtin(nm.as_slice(), st).is_some() {
-            "builtin"
-        } else if find_in_path(nm.as_slice(), st, false).is_some() {
-            "command"
-        } else {
-            all_ok = false
-            "none"
-        }
-        osh.sys.write_stdout("${ns}: ${kind}\n")
-        idx += 1u64
-    }
-    if all_ok { 0u8 } else { 1u8 }
-}
-
 priv fn zsh_opt_default_on(st: osh.state.ShellState, name: str) -> bool {
     match st.session.zsh.zsh_opts.get_view(osh.core.ByteStr.from_str(name)) {
         .Some(v) => v.to_owned(),
@@ -678,7 +686,7 @@ pub fn handle_zsh_exit_jobs(
     }
     if zsh_opt_default_on(st, "hup") && running_pids.len() > 0u64 {
         for p in running_pids {
-            let _ = try { osh.sys.ProcessOps.kill(p, 1)? } catch { _ => () }
+            if (try { osh.sys.ProcessOps.kill(p, 1)? }).is_err() {}
         }
         osh.sys.write_stderr("zsh: warning: ${running_pids.len()} jobs SIGHUPed\n")
     }

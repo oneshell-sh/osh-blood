@@ -107,7 +107,7 @@ priv fn publish_session_code(
 
 priv fn jit_env_disabled(st: osh.state.ShellState) -> bool {
     match st.core.scopes.get_str("OSH_NO_JIT") {
-        .Some(v) => v.eq_str("1"),
+        .Some(v) => !v.is_empty() && !v.eq_str("0"),
         .None => false,
     }
 }
@@ -171,7 +171,100 @@ priv fn collect_lazy_inline_funcs(
 
 priv fn cell_ineligible_for_osr(cell: osh.state.VarCell) -> bool {
     let a = cell.attrs
-    a.nameref || a.indexed || a.assoc || a.float_fmt != 0u8
+    a.nameref || a.indexed || a.assoc || a.float_fmt != 0u8 || a.upper || a.lower || a.capcase
+}
+
+priv fn osr_var_is_dynamic_or_special(name: osh.core.ByteStr, is_zsh: bool) -> bool {
+    if name.eq_str("RANDOM") || name.eq_str("SECONDS") || name.eq_str("EPOCHSECONDS")
+        || name.eq_str("EPOCHREALTIME") || name.eq_str("LINENO") || name.eq_str("BASHPID")
+        || name.eq_str("SRANDOM") || name.eq_str("ERRNO") || name.eq_str("HISTCMD")
+        || name.eq_str("FUNCNAME") || name.eq_str("BASH_LINENO") || name.eq_str("BASH_SOURCE")
+        || name.eq_str("GROUPS") || name.eq_str("PIPESTATUS") || name.eq_str("SHLVL")
+        || name.eq_str("OPTIND") || name.eq_str("OPTARG")
+    {
+        return true
+    }
+    if is_zsh && (
+        name.eq_str("path") || name.eq_str("fpath") || name.eq_str("cdpath")
+        || name.eq_str("status") || name.eq_str("pipestatus") || name.eq_str("ARGC")
+    ) {
+        return true
+    }
+    false
+}
+
+priv fn osr_stmt_flags(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    st: osh.state.ShellState,
+    depth: u32,
+) -> (bool, bool) {
+    if depth >= 6u32 { return (true, false) }
+    match u.stmts[sid.idx()] {
+        .ArithCmd { redirs, .. } => {
+            if redirs.len() > 0u64 { return (true, false) }
+            (true, false)
+        },
+        .Simple { assigns, words, redirs, .. } => {
+            if redirs.len() > 0u64 { return (true, false) }
+            if words.len() == 0u64 {
+                for a in assigns {
+                    for p in u.words[a.value.idx()].parts {
+                        if p is .CmdSubst(_) | .NoForkCmdSubst(_) | .ProcSubst(_) {
+                            return (true, false)
+                        }
+                    }
+                }
+                return (false, true)
+            }
+            if words.len() == 1u64 {
+                let ps = u.words[words[0].idx()].parts
+                if ps.len() == 1u64 && (ps[0] is .Literal(lb)) && (lb.eq_str(":") || lb.eq_str("true")) {
+                    if !st.core.functions.contains(lb) { return (false, true) }
+                }
+            }
+            (true, false)
+        },
+        .List { items } => {
+            let may_err = false
+            let all_zero = true
+            for it in items {
+                if it.background { return (true, false) }
+                let (e, z) = osr_stmt_flags(u, it.stmt, st, depth + 1u32)
+                if e { may_err = true }
+                all_zero = z
+            }
+            (may_err, all_zero)
+        },
+        .BraceGroup { body, redirs } => {
+            if redirs.len() > 0u64 { return (true, false) }
+            osr_stmt_flags(u, body, st, depth + 1u32)
+        },
+        .If { branches, else_body, redirs } => {
+            if redirs.len() > 0u64 { return (true, false) }
+            let may_err = false
+            let all_zero = true
+            for br in branches {
+                let (e, z) = osr_stmt_flags(u, br.body, st, depth + 1u32)
+                if e { may_err = true }
+                if !z { all_zero = false }
+            }
+            if else_body is .Some(eb) {
+                let (e, z) = osr_stmt_flags(u, eb, st, depth + 1u32)
+                if e { may_err = true }
+                if !z { all_zero = false }
+            }
+            (may_err, all_zero)
+        },
+        _ => (true, false),
+    }
+}
+
+priv fn osr_while_summary_flags(u: osh.hir.HirUnit, while_sid: osh.hir.StmtId, st: osh.state.ShellState) -> (bool, bool) {
+    match u.stmts[while_sid.idx()] {
+        .While { body, .. } => osr_stmt_flags(u, body, st, 0u32),
+        _ => (true, false),
+    }
 }
 
 /// Attempts to compile (once per session/epoch) and execute a hot `Stmt.While` via the Tier-2 x86-64 JIT.
@@ -180,15 +273,18 @@ pub fn try_osr_while(
     u: osh.hir.HirUnit,
     while_sid: osh.hir.StmtId,
     owner_id: u64,
+    status_observable: bool,
     mut st: osh.state.ShellState,
-) -> OsrOutcome needs { osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> OsrOutcome needs { osh.sys.SignalOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     if !osh.jit.JitRuntime.arch_supported() { return .NotRun }
     if st.core.options.no_jit || jit_env_disabled(st) { return .NotRun }
     if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.options.allexport {
         return .NotRun
     }
     if st.core.traps.len() > 0 { return .NotRun }
-    if (st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(osh.state.ZOPT_FORCEFLOAT) { return .NotRun }
+    let is_zsh = st.core.options.dialect is .Zsh
+    if is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_FORCEFLOAT) { return .NotRun }
+    let errexit_active = !st.core.suppress_errexit && (st.core.options.errexit || (is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_ERRRETURN)))
 
     let key = osh.state.OsrSessionCache.make_key(owner_id, while_sid.idx())
     let need_compile = false
@@ -204,8 +300,12 @@ pub fn try_osr_while(
             }
         },
     }
+    let may_errexit = true
+    let always_zero = false
+    let have_plan_flags = false
     if need_compile {
         let cur_epoch = st.core.func_epoch
+        let declined_dynamic = false
         let compiled_opt: Option<osh.state.CachedOsrLoop> = match collect_lazy_inline_funcs(u, while_sid, mut st) {
             .None => .None,
             .Some(funcs) => {
@@ -213,39 +313,57 @@ pub fn try_osr_while(
                 match osh.jit.analyze_while_loop_with_funcs(u, while_sid, funcs) {
                     .None => .None,
                     .Some(plan) => {
-                        let code = osh.jit.compile_x64(plan.mir)
-                        match publish_session_code(mut st.session.osr_cache, code.view_of()) {
-                            .Some(addr) => {
-                                let vnames: Vec<osh.core.ByteStr> = []
-                                for vn in plan.var_names { vnames.push(vn.clone()) }
-                                let svars: Vec<osh.state.CachedOsrStrVar> = []
-                                for sv in plan.str_vars {
-                                    svars.push(osh.state.CachedOsrStrVar {
-                                        name: sv.name.clone(),
-                                        ptr_slot: sv.ptr_slot,
-                                        len_slot: sv.len_slot,
+                        may_errexit = plan.may_trigger_errexit
+                        always_zero = plan.last_status_always_zero
+                        have_plan_flags = true
+                        if (errexit_active && plan.may_trigger_errexit) || (!plan.last_status_always_zero && status_observable) {
+                            declined_dynamic = true
+                            .None
+                        } else {
+                            let code = osh.jit.compile_x64(plan.mir)
+                            match publish_session_code(mut st.session.osr_cache, code.view_of()) {
+                                .Some(addr) => {
+                                    let vnames: Vec<osh.core.ByteStr> = []
+                                    for vn in plan.var_names { vnames.push(vn.clone()) }
+                                    let svars: Vec<osh.state.CachedOsrStrVar> = []
+                                    for sv in plan.str_vars {
+                                        svars.push(osh.state.CachedOsrStrVar {
+                                            name: sv.name.clone(),
+                                            ptr_slot: sv.ptr_slot,
+                                            len_slot: sv.len_slot,
+                                        })
+                                    }
+                                    st.session.osr_cache.compile_count += 1u64
+                                    .Some(osh.state.CachedOsrLoop {
+                                        entry_addr: addr,
+                                        var_names: move vnames,
+                                        str_vars: move svars,
+                                        read_mask: plan.read_mask,
+                                        write_mask: plan.write_mask,
+                                        func_epoch: cur_epoch,
+                                        has_inlined_calls: has_inlined,
                                     })
-                                }
-                                st.session.osr_cache.compile_count += 1u64
-                                .Some(osh.state.CachedOsrLoop {
-                                    entry_addr: addr,
-                                    var_names: move vnames,
-                                    str_vars: move svars,
-                                    read_mask: plan.read_mask,
-                                    write_mask: plan.write_mask,
-                                    func_epoch: cur_epoch,
-                                    has_inlined_calls: has_inlined,
-                                })
-                            },
-                            .None => .None,
+                                },
+                                .None => .None,
+                            }
                         }
                     },
                 }
             },
         }
+        if declined_dynamic { return .NotRun }
         st.session.osr_cache.entries.insert(key, move compiled_opt)
     } else if cache_hit {
         st.session.osr_cache.hit_count += 1u64
+    }
+
+    if !have_plan_flags && (errexit_active || status_observable) {
+        let (me, az) = osr_while_summary_flags(u, while_sid, st)
+        may_errexit = me
+        always_zero = az
+        if (errexit_active && may_errexit) || (!always_zero && status_observable) {
+            return .NotRun
+        }
     }
 
     // Read plan metadata without holding a long view into `st.session.osr_cache.entries`.
@@ -274,6 +392,10 @@ pub fn try_osr_while(
         _ => return .NotRun,
     }
 
+    if !is_zsh && st.core.shopt.nocasematch && str_vars.len() > 0u64 {
+        return .NotRun
+    }
+
     // Build bitmask of slots belonging to string variables.
     let str_slot_mask: u64 = 0u64
     for sv in str_vars {
@@ -295,10 +417,7 @@ pub fn try_osr_while(
         if st.core.scopes.lookup_cell(var_names[k]) is .Some(cell) {
             if cell_ineligible_for_osr(cell) { return .NotRun }
         }
-        if (st.core.options.dialect is .Zsh) && (
-            var_names[k].eq_str("path") || var_names[k].eq_str("fpath") || var_names[k].eq_str("cdpath")
-            || var_names[k].eq_str("RANDOM") || var_names[k].eq_str("SECONDS") || var_names[k].eq_str("EPOCHSECONDS")
-        ) {
+        if osr_var_is_dynamic_or_special(var_names[k], is_zsh) {
             return .NotRun
         }
         match st.core.scopes.get_value(var_names[k]) {
@@ -321,6 +440,12 @@ pub fn try_osr_while(
     for sv in str_vars {
         let smask = (1u64 << sv.ptr_slot.to_u64()) | (1u64 << sv.len_slot.to_u64())
         if (write_mask & smask) != 0u64 && st.core.scopes.is_readonly(sv.name) {
+            return .NotRun
+        }
+        if st.core.scopes.lookup_cell(sv.name) is .Some(scell) {
+            if cell_ineligible_for_osr(scell) { return .NotRun }
+        }
+        if osr_var_is_dynamic_or_special(sv.name, is_zsh) {
             return .NotRun
         }
         match st.core.scopes.get_value(sv.name) {
@@ -349,21 +474,17 @@ pub fn try_osr_while(
         osh.jit.JitRuntime.invoke_i64(entry_addr, mut dummy.slice_mut(0, 0), mut dirty_mask, sig_addr)
     }
 
-    // Commit ONLY integer slots marked dirty by the compiled code.
-    if dirty_mask != 0u64 {
+    // Commit completed iteration writes; discard all writes on `DeoptDivZero` so Tier-1 restarts cleanly.
+    if !(exit_rc is .DeoptDivZero) && dirty_mask != 0u64 {
         for k in 0..n {
             let bit = 1u64 << k
             if (str_slot_mask & bit) != 0u64 { continue }
             if (dirty_mask & bit) != 0u64 {
                 let bs = osh.core.ByteStr.empty()
                 bs.push_i64(slots[k])
-                let _ = try { st.core.scopes.set_var(var_names[k].clone(), move bs, false)? } catch { _ => () }
+                if (try { st.core.scopes.set_var(var_names[k].clone(), move bs, false)? }).is_err() {}
             }
         }
-    }
-
-    // Commit dirty string vars only when JIT completed cleanly (`exit_rc == .Ok`).
-    if exit_rc is .Ok && dirty_mask != 0u64 {
         for si in 0..str_vars.len() {
             let sv = str_vars[si]
             let smask = (1u64 << sv.ptr_slot.to_u64()) | (1u64 << sv.len_slot.to_u64())
@@ -378,13 +499,13 @@ pub fn try_osr_while(
                     osh.jit.JitRuntime.read_slice(ptr.to_u64(), ulen, mut buf.slice_mut(0, ulen))
                     osh.core.ByteStr.from_std_bytes(move buf)
                 }
-                let _ = try { st.core.scopes.set_var(sv.name.clone(), move out_bs, false)? } catch { _ => () }
+                if (try { st.core.scopes.set_var(sv.name, move out_bs, false)? }).is_err() {}
             }
         }
     }
     let _ = pinned.len()
 
-    if exit_rc is .Ok && (st.core.options.dialect is .Zsh) {
+    if exit_rc is .Ok && is_zsh {
         if u.stmts[while_sid.idx()] is .While { cond, .. } {
             if u.stmts[cond.idx()] is .ArithCmd { .. } {
                 st.session.zsh.last_math_val = .Some(0.0)

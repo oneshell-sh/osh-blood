@@ -1,5 +1,178 @@
 namespace osh.vm
 
+priv fn param_trim_use_utf8(st: osh.state.ShellState) -> bool {
+    is_utf8_locale(st) && (!(st.core.options.dialect is .Zsh) || st.session.zsh.opt_bit(osh.state.ZOPT_MULTIBYTE))
+}
+
+priv fn glob_match_byte_mode(pat: [u8], q: [bool], text: [u8]) -> bool {
+    let pn = pat.len
+    let tn = text.len
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let has_star = false
+    let star_pi: u64 = 0u64
+    let star_ti: u64 = 0u64
+    while ti < tn {
+        let pq = pi < pn && pi < q.len && q[pi]
+        if pi < pn && !pq && pat[pi] == '*' {
+            while pi < pn && !(pi < q.len && q[pi]) && pat[pi] == '*' { pi += 1u64 }
+            if pi == pn { return true }
+            has_star = true
+            star_pi = pi
+            star_ti = ti
+        } else if pi < pn && !pq && pat[pi] == '?' {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pn && pat[pi] == text[ti] {
+            pi += 1u64
+            ti += 1u64
+        } else if has_star && star_ti < tn {
+            star_ti += 1u64
+            ti = star_ti
+            pi = star_pi
+        } else {
+            return false
+        }
+    }
+    while pi < pn && !(pi < q.len && q[pi]) && pat[pi] == '*' { pi += 1u64 }
+    pi == pn
+}
+
+priv fn pat_has_unquoted_bracket(pat: [u8], q: [bool]) -> bool {
+    for i in 0u64..pat.len {
+        let iq = i < q.len && q[i]
+        if !iq && pat[i] == '[' { return true }
+    }
+    false
+}
+
+pub fn trim_masked_mode(
+    pat: [u8],
+    q: [bool],
+    text: [u8],
+    is_pfx: bool,
+    longest: bool,
+    use_utf8: bool,
+) -> Option<u64> {
+    if use_utf8 || pat_has_unquoted_bracket(pat, q) {
+        return if is_pfx {
+            osh.pattern.strip_prefix_masked(pat, q, text, longest)
+        } else {
+            osh.pattern.strip_suffix_masked(pat, q, text, longest)
+        }
+    }
+    if is_pfx {
+        if longest {
+            let end = text.len
+            loop {
+                if glob_match_byte_mode(pat, q, text[0u64..end]) { return .Some(end) }
+                if end == 0u64 { break }
+                end -= 1u64
+            }
+            return .None
+        }
+        for end in 0u64..=text.len {
+            if glob_match_byte_mode(pat, q, text[0u64..end]) { return .Some(end) }
+        }
+        return .None
+    }
+    if longest {
+        for start in 0u64..=text.len {
+            if glob_match_byte_mode(pat, q, text[start..text.len]) { return .Some(start) }
+        }
+        return .None
+    }
+    let start = text.len
+    loop {
+        if glob_match_byte_mode(pat, q, text[start..text.len]) { return .Some(start) }
+        if start == 0u64 { break }
+        start -= 1u64
+    }
+    .None
+}
+
+priv fn append_raw_param_arg_parts(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>, mut out: osh.core.ByteStr) -> bool {
+    for p in parts {
+        match p {
+            .Literal(b) => out.push_other(b),
+            .Quoted(b) => {
+                out.push_byte('\'')
+                for c in b.as_slice() {
+                    if c == '\'' { out.push_str("'\\''") } else { out.push_byte(c) }
+                }
+                out.push_byte('\'')
+            },
+            .DoubleQuoted(inner) => {
+                out.push_byte('"')
+                if !append_raw_param_arg_parts(u, inner, mut out) { return false }
+                out.push_byte('"')
+            },
+            .Param(pid) => {
+                let pe = u.params[pid.idx()]
+                if !(pe.op is .Plain) || pe.subscript.is_some() || pe.indirect { return false }
+                out.push_byte('$')
+                if pe.braced { out.push_byte('{') }
+                out.push_other(pe.name)
+                if pe.braced { out.push_byte('}') }
+            },
+            .CmdSubst(cs) => { out.push_str("$("); out.push_other(cs); out.push_byte(')') },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn try_expand_param_arg_proc_subst(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> Option<bool> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if in_dquote || parts.len() == 0u64 { return .None }
+    let first_lb = match parts[0] { .Literal(b) => b.as_slice(), _ => return .None }
+    if first_lb.len < 2u64 || ((first_lb[0] != '<' && first_lb[0] != '>') || first_lb[1] != '(') { return .None }
+    let raw = osh.core.ByteStr.empty()
+    if !append_raw_param_arg_parts(u, parts, mut raw) { return .None }
+    let rs = raw.as_slice()
+    if rs.len < 3u64 || rs[1] != '(' { return .None }
+    let is_write = rs[0] == '>'
+    let i: u64 = 2u64
+    let depth: u32 = 1u32
+    let in_sq = false
+    let in_dq = false
+    while i < rs.len && depth > 0u32 {
+        let ch = rs[i]
+        if in_sq {
+            if ch == '\'' { in_sq = false }
+        } else if in_dq {
+            if ch == '\\' && i + 1u64 < rs.len { i += 2u64; continue }
+            if ch == '"' { in_dq = false }
+        } else if ch == '\\' && i + 1u64 < rs.len {
+            i += 2u64; continue
+        } else if ch == '\'' {
+            in_sq = true
+        } else if ch == '"' {
+            in_dq = true
+        } else if ch == '(' {
+            depth += 1u32
+        } else if ch == ')' {
+            depth -= 1u32
+            if depth == 0u32 { break }
+        }
+        i += 1u64
+    }
+    if depth != 0u32 { return .None }
+    match expand_proc_subst(is_write, rs[2u64..i], mut st) {
+        .Some(path) => push_seg(mut segs, move path, true),
+        .None => return .Some(false),
+    }
+    if i + 1u64 < rs.len {
+        push_seg_exp(mut segs, osh.core.ByteStr.from_bytes(rs[i + 1u64..rs.len]), false)
+    }
+    .Some(true)
+}
+
 priv fn is_simple_trim_lit(bs: [u8], is_zsh: bool) -> bool {
     for b in bs {
         if b == '\\' || b == '[' { return false }
@@ -16,7 +189,7 @@ pub fn apply_param_op_with_val(
     in_dquote: bool,
     mut st: osh.state.ShellState,
     mut segs: Vec<ExpSeg>,
-) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     match pe.op {
         .Plain => {
             if (st.core.options.dialect is .Bash) && st.core.scopes.has_nameref && pe.subscript.is_none() && pe.name.len() > 0u64 && osh.core.is_valid_name(pe.name.as_slice()) {
@@ -81,6 +254,7 @@ pub fn apply_param_op_with_val(
             if pe.arg is .Some(aid) {
                 let w = u.words[aid.idx()]
                 if try_expand_default_at_rhs(u, w.parts, in_dquote, mut st, mut segs) { return true }
+                if try_expand_param_arg_proc_subst(u, w.parts, in_dquote, mut st, mut segs) is .Some(ps_ok) { return ps_ok }
                 return expand_parts_split(u, w.parts, in_dquote, !in_dquote, mut st, mut segs)
             }
         },
@@ -103,6 +277,9 @@ pub fn apply_param_op_with_val(
                     let w = u.words[aid.idx()]
                     if try_expand_default_at_rhs(u, w.parts, in_dquote, mut st, mut segs) {
                         return true
+                    }
+                    if try_expand_param_arg_proc_subst(u, w.parts, in_dquote, mut st, mut segs) is .Some(ps_ok) {
+                        return ps_ok
                     }
                     return expand_parts_split(u, w.parts, in_dquote, !in_dquote, mut st, mut segs)
                 }
@@ -133,7 +310,7 @@ pub fn apply_param_op_with_val(
                     if aw.parts.len() == 1u64 {
                         match aw.parts[0] {
                             .Literal(lb) if !lb.contains_byte('$') && is_simple_trim_lit(lb.as_slice(), true) => {
-                                match osh.pattern.strip_prefix_masked(lb.as_slice(), [], val.as_slice(), longest) {
+                                match trim_masked_mode(lb.as_slice(), [], val.as_slice(), true, longest, param_trim_use_utf8(st)) {
                                     .Some(idx) => push_seg_exp(mut segs, val.slice(idx, val.len()), in_dquote),
                                     .None => push_seg_exp(mut segs, move val, in_dquote),
                                 }
@@ -156,7 +333,7 @@ pub fn apply_param_op_with_val(
                 if pe.arg is .Some(aid) {
                     let aw = u.words[aid.idx()]
                     if aw.parts.len() == 1u64 && aw.parts[0] is .Literal(lb) && is_simple_trim_lit(lb.as_slice(), false) {
-                        match osh.pattern.strip_prefix_masked(lb.as_slice(), [], val.as_slice(), longest) {
+                        match trim_masked_mode(lb.as_slice(), [], val.as_slice(), true, longest, param_trim_use_utf8(st)) {
                             .Some(idx) => push_seg_exp(mut segs, val.slice(idx, val.len()), in_dquote),
                             .None => push_seg_exp(mut segs, move val, in_dquote),
                         }
@@ -183,7 +360,7 @@ pub fn apply_param_op_with_val(
                     if aw.parts.len() == 1u64 {
                         match aw.parts[0] {
                             .Literal(lb) if !lb.contains_byte('$') && is_simple_trim_lit(lb.as_slice(), true) => {
-                                match osh.pattern.strip_suffix_masked(lb.as_slice(), [], val.as_slice(), longest) {
+                                match trim_masked_mode(lb.as_slice(), [], val.as_slice(), false, longest, param_trim_use_utf8(st)) {
                                     .Some(idx) => push_seg_exp(mut segs, val.slice(0, idx), in_dquote),
                                     .None => push_seg_exp(mut segs, move val, in_dquote),
                                 }
@@ -207,7 +384,7 @@ pub fn apply_param_op_with_val(
                 if pe.arg is .Some(aid) {
                     let aw = u.words[aid.idx()]
                     if aw.parts.len() == 1u64 && aw.parts[0] is .Literal(lb) && is_simple_trim_lit(lb.as_slice(), false) {
-                        match osh.pattern.strip_suffix_masked(lb.as_slice(), [], val.as_slice(), longest) {
+                        match trim_masked_mode(lb.as_slice(), [], val.as_slice(), false, longest, param_trim_use_utf8(st)) {
                             .Some(idx) => push_seg_exp(mut segs, val.slice(0, idx), in_dquote),
                             .None => push_seg_exp(mut segs, move val, in_dquote),
                         }

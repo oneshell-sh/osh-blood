@@ -1,5 +1,6 @@
 namespace osh.vm
 
+@derive(Copy)
 priv struct OsrCacheMockState {
     allocs: u64
     publishes: u64
@@ -213,4 +214,104 @@ test "FuncEntry caches compiled BytecodeChunk after first invocation" {
         }
         assert after_cached
     }
+}
+
+priv fn osr_inv_bump(inner: std.sync.Mutex<u64>) {
+    inner.with { mut n => n += 1u64 }
+}
+
+priv fn osr_inv_read(inner: std.sync.Mutex<u64>) -> u64 {
+    let out = 0u64
+    inner.with { v => out = v }
+    out
+}
+
+priv layer OsrDeoptMockJit(div_zero: bool, invokes: Shared<std.sync.Mutex<u64>>): osh.jit.JitRuntime {
+    fn arch_supported() -> bool { true }
+    fn page_size() -> u64 { 4096u64 }
+    fn alloc_chunk(_size: u64) -> u64 fails { osh.jit.JitError } { 0x9000_0000u64 }
+    fn publish_page(_base: u64, _page_off: u64, _page_span: u64, _code: [u8]) fails { osh.jit.JitError } {}
+    fn unmap_chunk(_base: u64, _size: u64) {}
+    fn invoke_i64(_entry_addr: u64, mut slots: [i64], mut dirty_mask: u64, _pending_sig_addr: u64) -> osh.jit.JitExitCode {
+        invokes.with { inner => osr_inv_bump(inner) }
+        if slots.len > 0u64 {
+            slots[0] = if div_zero { 999i64 } else { 5i64 }
+            dirty_mask = 1u64
+        }
+        if div_zero { .DeoptDivZero } else { .DeoptSignal }
+    }
+    fn slice_ptr(_buf: [u8]) -> u64 { 0u64 }
+    fn read_slice(_ptr: u64, _len: u64, mut _dst: [u8]) {}
+}
+
+test "OSR bridge discards writes on DeoptDivZero and commits completed writes on DeoptSignal" {
+    let unit = try { osh.parse.parse_script_for_dialect("while (( i < 40 )); do (( i++ )); done", .Bash)? } catch { _ => { assert false; return } }
+    let inv0 = Shared.new(std.sync.Mutex.new(0u64))
+    provide {
+        osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null,
+        osh.sys.SignalOps.Null, osh.sys.JobCtlOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, osh.sys.ShellExtOps.Null,
+        OsrDeoptMockJit(true, inv0),
+    } {
+        let st = make_osr_cache_test_state()
+        if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("i"), osh.core.ByteStr.from_str("0"), false)? }).is_err() { assert false }
+        let out = try_osr_while(unit, unit.root, 1u64, false, mut st)
+        assert out is .Deopt
+        assert st.core.scopes.get_str("i") == .Some(osh.core.ByteStr.from_str("0"))
+        release_osr_session_cache(mut st)
+    }
+    std.sync.Shared.release_mutex(move inv0)
+
+    let inv1 = Shared.new(std.sync.Mutex.new(0u64))
+    provide {
+        osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null,
+        osh.sys.SignalOps.Null, osh.sys.JobCtlOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, osh.sys.ShellExtOps.Null,
+        OsrDeoptMockJit(false, inv1),
+    } {
+        let st = make_osr_cache_test_state()
+        if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("i"), osh.core.ByteStr.from_str("0"), false)? }).is_err() { assert false }
+        let out = try_osr_while(unit, unit.root, 1u64, false, mut st)
+        assert out is .Deopt
+        assert st.core.scopes.get_str("i") == .Some(osh.core.ByteStr.from_str("5"))
+        release_osr_session_cache(mut st)
+    }
+    std.sync.Shared.release_mutex(move inv1)
+}
+
+test "OSR bridge declines errexit, err_return, RANDOM/declare -u, and Bash nocasematch" {
+    let inv = Shared.new(std.sync.Mutex.new(0u64))
+    provide {
+        osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.ProcessOps.Null,
+        osh.sys.SignalOps.Null, osh.sys.JobCtlOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, osh.sys.ShellExtOps.Null,
+        OsrDeoptMockJit(false, inv),
+    } {
+        let u_err = try { osh.parse.parse_script_for_dialect("while (( i < 10 )); do false; (( i++ )); done", .Bash)? } catch { _ => { assert false; return } }
+        let st_ee = make_osr_cache_test_state()
+        st_ee.core.options.errexit = true
+        if (try { st_ee.core.scopes.set_var(osh.core.ByteStr.from_str("i"), osh.core.ByteStr.from_str("0"), false)? }).is_err() { assert false }
+        assert try_osr_while(u_err, u_err.root, 10u64, false, mut st_ee) is .NotRun
+
+        let st_er = make_osr_cache_test_state()
+        st_er.core.options.dialect = .Zsh
+        st_er.session.zsh.set_opt("errreturn", true)
+        if (try { st_er.core.scopes.set_var(osh.core.ByteStr.from_str("i"), osh.core.ByteStr.from_str("0"), false)? }).is_err() { assert false }
+        assert try_osr_while(u_err, u_err.root, 11u64, false, mut st_er) is .NotRun
+
+        let u_rnd = try { osh.parse.parse_script_for_dialect("while (( i < 10 )); do (( s += RANDOM )); (( i++ )); done", .Bash)? } catch { _ => { assert false; return } }
+        let st_r = make_osr_cache_test_state()
+        if (try { st_r.core.scopes.set_var(osh.core.ByteStr.from_str("i"), osh.core.ByteStr.from_str("0"), false)? }).is_err() { assert false }
+        assert try_osr_while(u_rnd, u_rnd.root, 12u64, false, mut st_r) is .NotRun
+
+        let u_str = try { osh.parse.parse_script_for_dialect("while [[ $$k != stop ]]; do k=stop; done", .Bash)? } catch { _ => { assert false; return } }
+        let st_nc = make_osr_cache_test_state()
+        st_nc.core.shopt.nocasematch = true
+        if (try { st_nc.core.scopes.set_var(osh.core.ByteStr.from_str("k"), osh.core.ByteStr.from_str("go"), false)? }).is_err() { assert false }
+        assert try_osr_while(u_str, u_str.root, 13u64, false, mut st_nc) is .NotRun
+
+        let n = inv.with { inner => osr_inv_read(inner) }
+        assert n == 0u64
+    }
+    std.sync.Shared.release_mutex(move inv)
 }

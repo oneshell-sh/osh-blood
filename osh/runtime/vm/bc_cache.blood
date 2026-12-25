@@ -35,36 +35,14 @@ pub fn alias_expansion_active(st: osh.state.ShellState) -> bool {
 }
 
 /// Computes an order-independent fingerprint over active command and Zsh global aliases.
-pub fn compute_alias_fp(st: osh.state.ShellState) -> u64 {
+pub fn compute_alias_fp(mut st: osh.state.ShellState) -> u64 {
     if !alias_expansion_active(st) { return 0u64 }
-    let acc: u64 = 0u64
-    let cnt: u64 = 0u64
-    for k in st.core.aliases.keys_view() {
-        let kh = obc_fnv1a64(k.as_slice())
-        let vh = match st.core.aliases.get_view(k) {
-            .Some(v) => obc_fnv1a64(v.as_slice()),
-            .None => 0u64,
-        }
-        acc = acc ^ kh ^ (vh << 7u64) ^ (vh >> 19u64)
-        cnt += 1u64
-    }
-    if st.core.options.dialect is .Zsh {
-        for k in st.session.zsh.global_aliases.keys_view() {
-            let kh = obc_fnv1a64(k.as_slice())
-            let vh = match st.session.zsh.global_aliases.get_view(k) {
-                .Some(v) => obc_fnv1a64(v.as_slice()),
-                .None => 0u64,
-            }
-            acc = acc ^ (kh << 3u64) ^ (kh >> 29u64) ^ vh ^ 1u64
-            cnt += 1u64
-        }
-    }
-    if cnt == 0u64 { 0u64 } else { acc ^ (cnt << 41u64) ^ cnt }
+    st.current_alias_fp()
 }
 
-/// Resolves the `OBC1` cache directory (`OSH_NO_CACHE=1` disables caching).
+/// Resolves the `OBC1` cache directory (any non-empty `OSH_NO_CACHE` != `"0"` disables caching).
 pub fn resolve_bc_cache_dir(st: osh.state.ShellState) -> Option<osh.core.ByteStr> {
-    if st.core.scopes.get_str("OSH_NO_CACHE") is .Some(v) && v.eq_str("1") {
+    if st.core.scopes.get_str("OSH_NO_CACHE") is .Some(v) && !v.is_empty() && !v.eq_str("0") {
         return .None
     }
     if st.core.scopes.get_str("XDG_CACHE_HOME") is .Some(xd) && !xd.is_empty() {
@@ -109,35 +87,6 @@ pub fn bc_cache_path_for(
     move out
 }
 
-priv fn write_obc_file_atomic(
-    cache_dir: osh.core.ByteStr,
-    cache_path: osh.core.ByteStr,
-    image: [u8],
-    pid: i32,
-    seq: u64,
-) needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
-    let _ = try { osh.sys.ShellExtOps.mkdir_p(cache_dir.as_slice(), 0o700u32)? }
-    let tmp = cache_path.clone()
-    tmp.push_str(".tmp.${pid}.${seq}")
-    let flags = osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_EXCL
-    let fd = match try { osh.sys.FdIo.open(tmp.as_slice(), flags, 0o600u32)? } {
-        .Ok(f) => f,
-        .Err(_) => return,
-    }
-    let write_ok = match try { osh.sys.write_all(fd, image)? } {
-        .Ok(_) => true,
-        .Err(_) => false,
-    }
-    let _ = try { osh.sys.FdIo.close(fd)? }
-    if !write_ok {
-        let _ = try { osh.sys.ShellExtOps.unlink(tmp.as_slice())? }
-        return
-    }
-    if (try { osh.sys.ShellExtOps.rename(tmp.as_slice(), cache_path.as_slice())? }).ok() is .None {
-        let _ = try { osh.sys.ShellExtOps.unlink(tmp.as_slice())? }
-    }
-}
-
 priv fn read_mmap_bytes(
     blob: osh.state.CachedMmapBlob,
     off: u64,
@@ -168,25 +117,24 @@ priv fn finish_mmap_load_obc1(
     tv: [u8],
     dv: [u8],
     func_dir_count: u32,
-    reg: osh.sys.MmapRoRegion,
-    blob: osh.state.CachedMmapBlob,
+    move reg: osh.sys.MmapRoRegion,
     mut st: osh.state.ShellState,
 ) -> Option<(osh.hir.HirUnit, osh.state.BytecodeChunk)> needs { osh.sys.ShellExtOps } {
     let blob_id = st.session.bc_cache.mmaps.len().to_u32()
     let dir_entries = match decode_func_dir(dv, func_dir_count, blob_id, reg.len) {
         .Some(v) => v,
-        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+        .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
     }
     let (skel_unit, skel_chunk) = match decode_unit_and_chunk(tv) {
         .Some(pair) => pair,
-        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+        .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
     }
     let lazy_dir: Vec<osh.state.PendingLazyDef> = Vec.with_capacity(dir_entries.len())
     for di in 0u64..dir_entries.len() {
         let (sidx, ld) = dir_entries[di]
         let su = sidx.to_u64()
         if su >= skel_unit.stmts.len() {
-            osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len)
+            osh.sys.MmapRoRegion.unmap(move reg)
             return .None
         }
         if skel_unit.stmts[su] is .FuncDef(fdb) {
@@ -198,13 +146,29 @@ priv fn finish_mmap_load_obc1(
             }))
             lazy_dir.push(ld)
         } else {
-            osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len)
+            osh.sys.MmapRoRegion.unmap(move reg)
             return .None
         }
     }
-    st.session.bc_cache.mmaps.push(blob)
+    let (addr, len) = osh.sys.MmapRoRegion.into_parts(move reg)
+    st.session.bc_cache.mmaps.push(osh.state.CachedMmapBlob { addr, len })
     st.session.bc_cache.lazy_dirs.push(move lazy_dir)
     .Some((move skel_unit, move skel_chunk))
+}
+
+priv fn obc1_header_matches(
+    hdr: Obc1Header,
+    dialect_flags: u64,
+    alias_fp: u64,
+    meta: osh.sys.FileMeta,
+) -> bool {
+    hdr.dialect_flags == dialect_flags
+        && hdr.alias_fp == alias_fp
+        && hdr.src_dev == meta.dev
+        && hdr.src_ino == meta.ino
+        && hdr.src_size == meta.size.to_u64()
+        && hdr.src_mtime_sec == meta.mtime_sec
+        && hdr.src_mtime_nsec == meta.mtime_nsec
 }
 
 priv fn try_mmap_load_obc1(
@@ -216,27 +180,44 @@ priv fn try_mmap_load_obc1(
 ) -> Option<(osh.hir.HirUnit, osh.state.BytecodeChunk)> needs { osh.sys.ShellExtOps } {
     let reg = (try { osh.sys.ShellExtOps.mmap_file_ro(cache_path.as_slice())? }).ok()?
     if reg.len < OBC1_HEADER_LEN {
-        osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len)
+        osh.sys.MmapRoRegion.unmap(move reg)
         return .None
     }
     let blob = osh.state.CachedMmapBlob { addr: reg.addr, len: reg.len }
+    if reg.len <= 4096u64 {
+        let all_buf = match read_mmap_bytes(blob, 0u64, reg.len) {
+            .Some(b) => b,
+            .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
+        }
+        let av = all_buf.view_of()
+        let hdr = match decode_obc1_header(av[0u64..OBC1_HEADER_LEN]) {
+            .Some(h) => h,
+            .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
+        }
+        if !obc1_header_matches(hdr, dialect_flags, alias_fp, meta) {
+            osh.sys.MmapRoRegion.unmap(move reg)
+            return .None
+        }
+        let top_off = hdr.top_blob_off.to_u64()
+        let top_len = hdr.top_blob_len.to_u64()
+        let dir_off = hdr.func_dir_off.to_u64()
+        let dir_bytes_len = hdr.func_dir_count.to_u64() * OBC1_FUNC_ENTRY_LEN
+        if !osh.sys.ShellExtOps.mmap_obc1_verify(reg.addr, reg.len, top_off, top_len, dir_off, dir_bytes_len, hdr.checksum) {
+            osh.sys.MmapRoRegion.unmap(move reg)
+            return .None
+        }
+        return finish_mmap_load_obc1(av[top_off..top_off + top_len], av[dir_off..dir_off + dir_bytes_len], hdr.func_dir_count, move reg, mut st)
+    }
     let hdr_buf = match read_mmap_bytes(blob, 0u64, OBC1_HEADER_LEN) {
         .Some(b) => b,
-        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+        .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
     }
     let hdr = match decode_obc1_header(hdr_buf.view_of()) {
         .Some(h) => h,
-        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+        .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
     }
-    if hdr.dialect_flags != dialect_flags
-        || hdr.alias_fp != alias_fp
-        || hdr.src_dev != meta.dev
-        || hdr.src_ino != meta.ino
-        || hdr.src_size != meta.size.to_u64()
-        || hdr.src_mtime_sec != meta.mtime_sec
-        || hdr.src_mtime_nsec != meta.mtime_nsec
-    {
-        osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len)
+    if !obc1_header_matches(hdr, dialect_flags, alias_fp, meta) {
+        osh.sys.MmapRoRegion.unmap(move reg)
         return .None
     }
     let top_off = hdr.top_blob_off.to_u64()
@@ -244,33 +225,33 @@ priv fn try_mmap_load_obc1(
     let dir_off = hdr.func_dir_off.to_u64()
     let dir_bytes_len = hdr.func_dir_count.to_u64() * OBC1_FUNC_ENTRY_LEN
     if !osh.sys.ShellExtOps.mmap_obc1_verify(reg.addr, reg.len, top_off, top_len, dir_off, dir_bytes_len, hdr.checksum) {
-        osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len)
+        osh.sys.MmapRoRegion.unmap(move reg)
         return .None
     }
     if dir_off == top_off + top_len {
         let cb = match read_mmap_bytes(blob, top_off, top_len + dir_bytes_len) {
             .Some(b) => b,
-            .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+            .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
         }
         let cv = cb.view_of()
-        return finish_mmap_load_obc1(cv[0u64..top_len], cv[top_len..top_len + dir_bytes_len], hdr.func_dir_count, reg, blob, mut st)
+        return finish_mmap_load_obc1(cv[0u64..top_len], cv[top_len..top_len + dir_bytes_len], hdr.func_dir_count, move reg, mut st)
     }
     let tb = match read_mmap_bytes(blob, top_off, top_len) {
         .Some(b) => b,
-        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+        .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
     }
     let db = match read_mmap_bytes(blob, dir_off, dir_bytes_len) {
         .Some(b) => b,
-        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+        .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
     }
-    finish_mmap_load_obc1(tb.view_of(), db.view_of(), hdr.func_dir_count, reg, blob, mut st)
+    finish_mmap_load_obc1(tb.view_of(), db.view_of(), hdr.func_dir_count, move reg, mut st)
 }
 
 priv fn exec_loaded_obc1(
     skel_unit: osh.hir.HirUnit,
     skel_chunk: osh.state.BytecodeChunk,
     mut st: osh.state.ShellState,
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> u8 needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     match exec_bytecode(skel_unit, skel_chunk, mut st) {
         .Some(.Exit(code)) => {
             st.core.exit_requested = .Some(code)
@@ -292,18 +273,28 @@ pub fn try_exec_cached_file(
     mut st: osh.state.ShellState,
     path: osh.core.ByteStr,
     content: [u8],
-) -> Option<u8> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<u8> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if content.len < MIN_BC_CACHE_LEN || path.is_empty() || is_noexec_active(st) {
         return .None
     }
-    if alias_expansion_active(st) && file_has_self_used_alias(content) {
+    if !(st.core.options.dialect is .Zsh) {
+        if has_alias_def_cmd(content)
+            || (alias_expansion_active(st) && st.core.aliases.len() > 0u64)
+            || osh.parse.bytes_contains(content, "shopt")
+        {
+            return .None
+        }
+    } else if alias_expansion_active(st) && file_has_self_used_alias(content) {
         return .None
     }
     let cache_dir = resolve_bc_cache_dir(st)?
+    if !ensure_trusted_cache_dir(cache_dir, mut st) {
+        return .None
+    }
     let meta = (try { osh.sys.ShellExtOps.stat_meta(path.as_slice(), true)? }).ok()?
     if (meta.mode & 0o170000u32) != 0o100000u32 { return .None }
     let dflags = compute_dialect_flags(st)
-    let afp = compute_alias_fp(st)
+    let afp = compute_alias_fp(mut st)
     let cache_path = bc_cache_path_for(cache_dir, path, dflags, afp)
 
     if try_mmap_load_obc1(cache_path, dflags, afp, meta, mut st) is .Some((su, sc)) {
@@ -322,7 +313,7 @@ pub fn try_exec_cached_file(
         meta.dev, meta.ino, meta.size.to_u64(), meta.mtime_sec, meta.mtime_nsec,
     )
     st.session.bc_cache.writes += 1u64
-    write_obc_file_atomic(cache_dir, cache_path, image.view_of(), st.core.shell_pid, st.session.bc_cache.writes)
+    write_obc_file_atomic(cache_dir, cache_path, image.view_of(), st.core.shell_pid, st.session.bc_cache.writes, mut st)
     let chunk = compile_hir(unit, unit.root)
     let rc = match exec_bytecode(unit, chunk, mut st) {
         .Some(.Exit(code)) => {
@@ -488,11 +479,14 @@ pub fn release_bc_cache_mmaps(mut st: osh.state.ShellState) needs { osh.sys.Shel
 pub fn try_prepare_cached_path_only(
     mut st: osh.state.ShellState,
     path: osh.core.ByteStr,
-) -> Option<(osh.hir.HirUnit, osh.state.BytecodeChunk)> needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+) -> Option<(osh.hir.HirUnit, osh.state.BytecodeChunk)> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
     if path.is_empty() || is_noexec_active(st) {
         return .None
     }
     let cache_dir = resolve_bc_cache_dir(st)?
+    if !ensure_trusted_cache_dir(cache_dir, mut st) {
+        return .None
+    }
     let meta = (try { osh.sys.ShellExtOps.stat_meta(path.as_slice(), true)? }).ok()?
     if (meta.mode & 0o170000u32) != 0o100000u32 || meta.size.to_u64() < MIN_BC_CACHE_LEN {
         return .None
@@ -501,7 +495,7 @@ pub fn try_prepare_cached_path_only(
         return .None
     }
     let dflags = compute_dialect_flags(st)
-    let afp = compute_alias_fp(st)
+    let afp = compute_alias_fp(mut st)
     let cache_path = bc_cache_path_for(cache_dir, path, dflags, afp)
     let pair = try_mmap_load_obc1(cache_path, dflags, afp, meta, mut st)?
     st.session.bc_cache.hits += 1u64
@@ -515,7 +509,7 @@ pub fn exec_sourced_preloaded_at(
     skel_unit: osh.hir.HirUnit,
     skel_chunk: osh.state.BytecodeChunk,
     sargs: Vec<osh.core.ByteStr>,
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> u8 needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let saved_params: Vec<osh.core.ByteStr> = []
     if sargs.len() > 0 {
         let cur = st.core.scopes.current_pos_params()
@@ -537,9 +531,9 @@ pub fn exec_sourced_preloaded_at(
     let rc = exec_loaded_obc1(skel_unit, skel_chunk, mut st)
     st.core.func_depth -= 1
     st.core.func_start_line = saved_fsl
-    if pushed_src && st.core.source_stack.len() > 0 { let _ = try { st.core.source_stack.pop()? } }
-    if st.core.func_stack.len() > 0 { let _ = try { st.core.func_stack.pop()? } }
-    if st.core.call_lines.len() > 0 { let _ = try { st.core.call_lines.pop()? } }
+    if pushed_src && st.core.source_stack.len() > 0 { if (try { st.core.source_stack.pop()? }).is_err() {} }
+    if st.core.func_stack.len() > 0 { if (try { st.core.func_stack.pop()? }).is_err() {} }
+    if st.core.call_lines.len() > 0 { if (try { st.core.call_lines.pop()? }).is_err() {} }
     st.core.cur_line = caller_line
     st.core.arg0 = move saved_arg0
     if saved_params.len() > 0 && should_restore_sourced_pos_params(st, sargs) {
@@ -559,8 +553,11 @@ pub fn try_load_cached_autoload_func(
     name: osh.core.ByteStr,
     src_path: osh.core.ByteStr,
     autoload_dflags: u64,
-) -> Option<osh.state.FuncEntry> needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+) -> Option<osh.state.FuncEntry> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
     let cache_dir = resolve_bc_cache_dir(st)?
+    if !ensure_trusted_cache_dir(cache_dir, mut st) {
+        return .None
+    }
     let meta = (try { osh.sys.ShellExtOps.stat_meta(src_path.as_slice(), true)? }).ok()?
     if (meta.mode & 0o170000u32) != 0o100000u32 || meta.size.to_u64() < MIN_BC_CACHE_LEN {
         return .None
@@ -571,43 +568,42 @@ pub fn try_load_cached_autoload_func(
     let cache_path = bc_cache_path_for(cache_dir, src_path, autoload_dflags, 0u64)
     let reg = (try { osh.sys.ShellExtOps.mmap_file_ro(cache_path.as_slice())? }).ok()?
     if reg.len < OBC1_HEADER_LEN {
-        osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len)
+        osh.sys.MmapRoRegion.unmap(move reg)
         return .None
     }
     let blob = osh.state.CachedMmapBlob { addr: reg.addr, len: reg.len }
     let hdr_buf = match read_mmap_bytes(blob, 0u64, OBC1_HEADER_LEN) {
         .Some(b) => b,
-        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+        .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
     }
     let hdr = match decode_obc1_header(hdr_buf.view_of()) {
         .Some(h) => h,
-        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+        .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
     }
     if hdr.dialect_flags != autoload_dflags || hdr.alias_fp != 0u64 || hdr.func_dir_count != 1u32
-        || hdr.src_dev != meta.dev || hdr.src_ino != meta.ino || hdr.src_size != meta.size.to_u64()
-        || hdr.src_mtime_sec != meta.mtime_sec || hdr.src_mtime_nsec != meta.mtime_nsec
+        || !obc1_header_matches(hdr, autoload_dflags, 0u64, meta)
     {
-        osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len)
+        osh.sys.MmapRoRegion.unmap(move reg)
         return .None
     }
     let dir_buf = match read_mmap_bytes(blob, hdr.func_dir_off.to_u64(), OBC1_FUNC_ENTRY_LEN) {
         .Some(b) => b,
-        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+        .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
     }
     let dir_entries = match decode_func_dir(dir_buf.view_of(), 1u32, 0u32, reg.len) {
         .Some(v) if v.len() == 1u64 => v,
-        _ => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+        _ => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
     }
     let ld = dir_entries[0].1
     let src_buf = match read_mmap_bytes(blob, ld.src_off.to_u64(), ld.src_len.to_u64()) {
         .Some(b) => b,
-        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+        .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
     }
     let slab_buf = match read_mmap_bytes(blob, ld.blob_off.to_u64(), ld.blob_len.to_u64()) {
         .Some(b) => b,
-        .None => { osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len); return .None },
+        .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
     }
-    osh.sys.ShellExtOps.munmap_ro(reg.addr, reg.len)
+    osh.sys.MmapRoRegion.unmap(move reg)
     if obc_fnv1a32_pair(src_buf.view_of(), slab_buf.view_of()) != ld.slab_checksum {
         return .None
     }
@@ -642,7 +638,7 @@ pub fn store_cached_autoload_func(
     fn_body: osh.hir.StmtId,
     fn_src: osh.core.ByteStr,
     is_ml: bool,
-) needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
     let cache_dir = match resolve_bc_cache_dir(st) { .Some(d) => d, .None => return }
     let meta = match (try { osh.sys.ShellExtOps.stat_meta(src_path.as_slice(), true)? }).ok() {
         .Some(m) => m,
@@ -671,5 +667,5 @@ pub fn store_cached_autoload_func(
     )
     let cache_path = bc_cache_path_for(cache_dir, src_path, autoload_dflags, 0u64)
     st.session.bc_cache.writes += 1u64
-    write_obc_file_atomic(cache_dir, cache_path, image.view_of(), st.core.shell_pid, st.session.bc_cache.writes)
+    write_obc_file_atomic(cache_dir, cache_path, image.view_of(), st.core.shell_pid, st.session.bc_cache.writes, mut st)
 }

@@ -1,0 +1,581 @@
+namespace osh.vm
+
+priv fn copy_single_quoted(src: [u8], start: u64, mut out: osh.core.ByteStr) -> u64 {
+    let i = start; out.push_byte('\''); i += 1
+    while i < src.len { let b = src[i]; out.push_byte(b); i += 1; if b == '\'' { break } }
+    i
+}
+
+priv fn copy_ansi_c_quoted(src: [u8], start: u64, mut out: osh.core.ByteStr) -> u64 {
+    let i = start; out.push_byte('$'); out.push_byte('\''); i += 2
+    while i < src.len {
+        let b = src[i]; out.push_byte(b); i += 1
+        if b == '\\' && i < src.len { out.push_byte(src[i]); i += 1 }
+        else if b == '\'' { break }
+    }
+    i
+}
+
+priv fn copy_double_quoted_raw(src: [u8], start: u64, mut out: osh.core.ByteStr) -> u64 {
+    let i = start; out.push_byte('"'); i += 1
+    while i < src.len {
+        let b = src[i]; out.push_byte(b); i += 1
+        if b == '\\' && i < src.len { out.push_byte(src[i]); i += 1 }
+        else if b == '"' { break }
+    }
+    i
+}
+
+priv fn copy_double_quoted(
+    src: [u8], start: u64, st: osh.state.ShellState, mut active: Set<osh.core.ByteStr>,
+    mut pending: Vec<HeredocSpec>, mut out: osh.core.ByteStr, depth: u32, cmdsub_depth: u32,
+    defer_cmdsub: bool,
+) -> u64 {
+    let n = src.len; let i = start; out.push_byte('"'); i += 1
+    while i < n {
+        let b = src[i]
+        if b == '\\' && i + 1 < n { out.push_byte(b); out.push_byte(src[i + 1]); i += 2 }
+        else if b == '$' && i + 2 < n && src[i + 1] == '(' && src[i + 2] == '(' { i = copy_arith_subst(src, i, mut out) }
+        else if b == '$' && i + 1 < n && src[i + 1] == '(' { i = expand_cmdsub_at(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, defer_cmdsub) }
+        else { out.push_byte(b); i += 1; if b == '"' { break } }
+    }
+    i
+}
+
+priv fn expand_cmdsub_at(
+    src: [u8], start: u64, st: osh.state.ShellState, mut active: Set<osh.core.ByteStr>,
+    mut pending: Vec<HeredocSpec>, mut out: osh.core.ByteStr, depth: u32, cmdsub_depth: u32,
+    defer_cmdsub: bool,
+) -> u64 {
+    out.push_byte('$'); out.push_byte('(')
+    let sub_ctx = CmdSubCtx {
+        stop_on_zero: true,
+        pdepth: 1u32,
+        hit_close: false,
+        defer_cmdsub,
+        after_lparen: false,
+        expect_func_brace: false,
+        func_brace_depth: 0u32,
+    }
+    let sub_case: Vec<CaseState> = []
+    let (_, consumed) = scan_expand(src[start + 2..src.len], st, mut active, mut pending, mut sub_case, mut sub_ctx, mut out, true, depth, cmdsub_depth + 1u32)
+    start + 2 + consumed
+}
+
+priv fn copy_arith_subst(src: [u8], start: u64, mut out: osh.core.ByteStr) -> u64 {
+    let n = src.len; let i = start; out.push_str("$(("); i += 3
+    let depth: u64 = 2
+    while i < n && depth > 0 {
+        let b = src[i]
+        if b == '\'' { i = copy_single_quoted(src, i, mut out) }
+        else if b == '"' { i = copy_double_quoted_raw(src, i, mut out) }
+        else if b == '\\' && i + 1 < n { out.push_byte(b); out.push_byte(src[i + 1]); i += 2 }
+        else if b == '(' { depth += 1; out.push_byte(b); i += 1 }
+        else if b == ')' { depth -= 1; out.push_byte(b); i += 1 }
+        else { out.push_byte(b); i += 1 }
+    }
+    i
+}
+
+priv fn copy_word_verbatim(
+    src: [u8], start: u64, st: osh.state.ShellState, mut active: Set<osh.core.ByteStr>,
+    mut pending: Vec<HeredocSpec>, mut out: osh.core.ByteStr, depth: u32, cmdsub_depth: u32,
+    defer_cmdsub: bool,
+) -> u64 {
+    let icb = (st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(osh.state.ZOPT_IGNORECLOSEBRACES)
+    let n = src.len; let i = start
+    while i < n && !is_alias_word_break(src[i], icb) {
+        let b = src[i]
+        if b == '\'' { i = copy_single_quoted(src, i, mut out) }
+        else if b == '$' && i + 1 < n && src[i + 1] == '\'' { i = copy_ansi_c_quoted(src, i, mut out) }
+        else if b == '$' && i + 2 < n && src[i + 1] == '(' && src[i + 2] == '(' { i = copy_arith_subst(src, i, mut out) }
+        else if b == '$' && i + 1 < n && src[i + 1] == '(' { i = expand_cmdsub_at(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, defer_cmdsub) }
+        else if b == '"' { i = copy_double_quoted(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, defer_cmdsub) }
+        else if b == '\\' && i + 1 < n { out.push_byte(b); out.push_byte(src[i + 1]); i += 2 }
+        else { out.push_byte(b); i += 1 }
+    }
+    i
+}
+
+pub fn scan_expand(
+    src: [u8],
+    st: osh.state.ShellState,
+    mut active: Set<osh.core.ByteStr>,
+    mut pending: Vec<HeredocSpec>,
+    mut case_stack: Vec<CaseState>,
+    mut cmd_ctx: CmdSubCtx,
+    mut out: osh.core.ByteStr,
+    start_cmd_pos: bool,
+    depth: u32,
+    cmdsub_depth: u32,
+) -> (bool, u64) {
+    let n = src.len
+    let i: u64 = 0
+    let cmd_pos = start_cmd_pos
+    while i < n {
+        if cmd_ctx.hit_close { return (cmd_pos, i) }
+        let b = src[i]
+        if b == ' ' || b == '\t' || b == '\r' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '\n' {
+            out.push_byte('\n')
+            i += 1
+            if pending.len() > 0 {
+                i = consume_heredocs(src, i, mut pending, mut out)
+            }
+            cmd_pos = match top_case_state(case_stack) {
+                .Some(.ExpectWord | .ExpectIn | .Pattern) => false,
+                _ => true,
+            }
+            continue
+        }
+        if b == '#' {
+            while i < n && src[i] != '\n' {
+                out.push_byte(src[i])
+                i += 1
+            }
+            continue
+        }
+        if b == ';' || b == '&' || b == '|' || b == '(' || b == ')' {
+            let is_case_term = false
+            let op_start = i
+            i += 1
+            if (b == '&' || b == '|' || b == ';') && i < n && src[i] == b {
+                i += 1
+                if b == ';' { is_case_term = true }
+                if b == ';' && i < n && src[i] == '&' {
+                    i += 1
+                }
+            } else if b == '|' && i < n && src[i] == '&' {
+                i += 1
+            } else if b == ';' && i < n && src[i] == '&' {
+                i += 1
+                is_case_term = true
+            }
+            let op_slice = src[op_start..i]
+            if (st.core.options.dialect is .Zsh) && st.session.zsh.global_aliases.len() > 0u64 && depth < 64u32 && !cmd_ctx.defer_cmdsub {
+                let op_key = osh.core.ByteStr.from_bytes(op_slice)
+                if !active.contains(op_key) {
+                    let g_repl: Option<osh.core.ByteStr> = match st.session.zsh.global_aliases.get_view(op_key) {
+                        .Some(v) => .Some(osh.core.ByteStr.from_bytes(v.as_slice())),
+                        .None => .None,
+                    }
+                    if g_repl is .Some(repl) {
+                        let trailing_blank = ends_with_blank(repl.as_slice())
+                        let _ = active.insert(op_key.clone())
+                        let (sub_cmd_pos, _) = scan_expand(
+                            repl.as_slice(),
+                            st,
+                            mut active,
+                            mut pending,
+                            mut case_stack,
+                            mut cmd_ctx,
+                            mut out,
+                            true,
+                            depth + 1u32,
+                            cmdsub_depth,
+                        )
+                        let _ = active.remove(op_key)
+                        if cmd_ctx.hit_close { return (false, i) }
+                        cmd_pos = trailing_blank || sub_cmd_pos
+                        continue
+                    }
+                }
+            }
+            out.push_slice(op_slice)
+            match top_case_state(case_stack) {
+                .Some(.Pattern) => {
+                    if b == ')' {
+                        set_top_case_state(mut case_stack, .Body)
+                        cmd_pos = true
+                    } else {
+                        cmd_pos = false
+                    }
+                },
+                .Some(.Body) if is_case_term => {
+                    set_top_case_state(mut case_stack, .Pattern)
+                    cmd_pos = false
+                },
+                _ => {
+                    if cmd_ctx.stop_on_zero {
+                        if b == '(' { cmd_ctx.pdepth += 1u32 }
+                        else if b == ')' {
+                            cmd_ctx.pdepth -= 1u32
+                            if cmd_ctx.pdepth == 0u32 { cmd_ctx.hit_close = true; return (false, i) }
+                        }
+                    }
+                    cmd_pos = b != ')'
+                    if b == '(' { cmd_ctx.after_lparen = true }
+                    else if b == ')' && cmd_ctx.after_lparen {
+                        cmd_ctx.expect_func_brace = true
+                        cmd_ctx.after_lparen = false
+                    } else {
+                        cmd_ctx.after_lparen = false
+                        cmd_ctx.expect_func_brace = false
+                    }
+                },
+            }
+            continue
+        }
+        if b == '<' || b == '>' {
+            out.push_byte(b)
+            i += 1
+            if b == '<' && i < n && src[i] == '<' {
+                out.push_byte('<')
+                i += 1
+                if i < n && src[i] == '<' {
+                    out.push_byte('<')
+                    i += 1
+                    while i < n && (src[i] == ' ' || src[i] == '\t') {
+                        out.push_byte(src[i])
+                        i += 1
+                    }
+                    i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, cmd_ctx.defer_cmdsub || cmd_ctx.func_brace_depth > 0u32)
+                } else {
+                    let strip_tabs = false
+                    if i < n && src[i] == '-' {
+                        out.push_byte('-')
+                        i += 1
+                        strip_tabs = true
+                    }
+                    i = parse_heredoc_delim(src, i, strip_tabs, mut out, mut pending)
+                }
+                continue
+            }
+            if i < n && (src[i] == b || src[i] == '&' || (b == '<' && src[i] == '>') || (b == '>' && src[i] == '|')) {
+                out.push_byte(src[i])
+                i += 1
+            }
+            while i < n && (src[i] == ' ' || src[i] == '\t') {
+                out.push_byte(src[i])
+                i += 1
+            }
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, cmd_ctx.defer_cmdsub || cmd_ctx.func_brace_depth > 0u32)
+            continue
+        }
+        let icb = (st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(osh.state.ZOPT_IGNORECLOSEBRACES)
+        let in_fn = cmd_ctx.defer_cmdsub || cmd_ctx.func_brace_depth > 0u32
+        if icb && b == '}' {
+            out.push_byte('}')
+            i += 1
+            if cmd_ctx.func_brace_depth > 0u32 { cmd_ctx.func_brace_depth -= 1u32 }
+            cmd_pos = true
+            continue
+        }
+        if (st.core.options.dialect is .Zsh) && cmd_pos && b == '{' && i + 1u64 < n && !is_alias_word_break(src[i + 1u64], icb) && depth < 64u32 {
+            let bkey = osh.core.ByteStr.from_str("{")
+            if !active.contains(bkey) {
+                let b_repl: Option<osh.core.ByteStr> = match st.core.aliases.get_view(bkey) {
+                    .Some(v) => .Some(osh.core.ByteStr.from_bytes(v.as_slice())),
+                    .None => .None,
+                }
+                if b_repl is .Some(repl) {
+                    let _ = active.insert(bkey.clone())
+                    let _ = scan_expand(
+                        repl.as_slice(), st, mut active, mut pending, mut case_stack, mut cmd_ctx, mut out, true, depth + 1u32, cmdsub_depth,
+                    )
+                    let _ = active.remove(bkey)
+                    if !ends_with_blank(repl.as_slice()) { out.push_byte(' ') }
+                    i += 1u64
+                    cmd_pos = false
+                    continue
+                }
+            }
+        }
+        // Scan a word starting at `i`
+        if b == '\'' {
+            i = copy_single_quoted(src, i, mut out)
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
+            note_case_non_bare_word(mut case_stack)
+            cmd_pos = false
+            continue
+        }
+        if b == '$' && i + 1 < n && src[i + 1] == '\'' {
+            i = copy_ansi_c_quoted(src, i, mut out)
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
+            note_case_non_bare_word(mut case_stack)
+            cmd_pos = false
+            continue
+        }
+        if b == '$' && i + 2 < n && src[i + 1] == '(' && src[i + 2] == '(' {
+            i = copy_arith_subst(src, i, mut out)
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
+            note_case_non_bare_word(mut case_stack)
+            cmd_pos = false
+            continue
+        }
+        if b == '$' && i + 1 < n && src[i + 1] == '(' {
+            i = expand_cmdsub_at(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
+            note_case_non_bare_word(mut case_stack)
+            cmd_pos = false
+            continue
+        }
+        if b == '"' {
+            i = copy_double_quoted(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
+            note_case_non_bare_word(mut case_stack)
+            cmd_pos = false
+            continue
+        }
+        if b == '\\' {
+            if i + 1 < n && src[i + 1] == '\n' {
+                out.push_byte('\\')
+                out.push_byte('\n')
+                i += 2
+                continue
+            }
+            if (st.core.options.dialect is .Zsh) && cmd_pos && depth < 64u32 {
+                let b_end = i + 1u64
+                while b_end < n && !is_alias_word_break(src[b_end], icb) { b_end += 1u64 }
+                let bkey = osh.core.ByteStr.from_bytes(src[i..b_end])
+                if !active.contains(bkey) {
+                    let b_repl: Option<osh.core.ByteStr> = match st.core.aliases.get_view(bkey) {
+                        .Some(v) => .Some(osh.core.ByteStr.from_bytes(v.as_slice())),
+                        .None => .None,
+                    }
+                    if b_repl is .Some(repl) {
+                        let trailing_blank = ends_with_blank(repl.as_slice())
+                        let _ = active.insert(bkey.clone())
+                        let (sub_cmd_pos, _) = scan_expand(
+                            repl.as_slice(),
+                            st,
+                            mut active,
+                            mut pending,
+                            mut case_stack,
+                            mut cmd_ctx,
+                            mut out,
+                            true,
+                            depth + 1u32,
+                            cmdsub_depth,
+                        )
+                        let _ = active.remove(bkey)
+                        i = b_end
+                        if cmd_ctx.hit_close { return (false, i) }
+                        cmd_pos = trailing_blank || sub_cmd_pos
+                        continue
+                    }
+                }
+            }
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
+            note_case_non_bare_word(mut case_stack)
+            cmd_pos = false
+            continue
+        }
+        // Check if this is a bare unquoted word eligible for alias lookup.
+        let wstart = i
+        let has_special = false
+        while i < n && !is_alias_word_break(src[i], icb) {
+            let c = src[i]
+            if c == '\'' || c == '"' || c == '\\' || c == '$' || c == '`' {
+                has_special = true
+                break
+            }
+            i += 1
+        }
+        if has_special {
+            out.push_slice(src[wstart..i])
+            i = copy_word_verbatim(src, i, st, mut active, mut pending, mut out, depth, cmdsub_depth, in_fn)
+            note_case_non_bare_word(mut case_stack)
+            cmd_pos = false
+            continue
+        }
+        let wslice = src[wstart..i]
+        // Preserve `cmd_pos` across fd-numbered redirections like `2>/dev/null`.
+        if i < n && (src[i] == '<' || src[i] == '>') && is_all_digits(wslice) {
+            out.push_slice(wslice)
+            continue
+        }
+        let case_blocks_alias = false
+        match top_case_state(case_stack) {
+            .Some(.ExpectWord) => {
+                set_top_case_state(mut case_stack, .ExpectIn)
+                case_blocks_alias = true
+            },
+            .Some(.ExpectIn) => {
+                if osh.core.bytes_eq(wslice, "in") {
+                    set_top_case_state(mut case_stack, .Pattern)
+                    case_blocks_alias = true
+                }
+            },
+            .Some(.Pattern) => {
+                if osh.core.bytes_eq(wslice, "esac") {
+                    let _ = try { case_stack.pop()? }
+                }
+                case_blocks_alias = true
+            },
+            .Some(.Body) => {
+                if cmd_pos && osh.core.bytes_eq(wslice, "esac") {
+                    let _ = try { case_stack.pop()? }
+                    case_blocks_alias = true
+                }
+            },
+            .None => {},
+        }
+        if case_blocks_alias {
+            out.push_slice(wslice)
+            cmd_pos = false
+            continue
+        }
+        if cmd_pos {
+            if is_assignment_word(wslice) {
+                out.push_slice(wslice)
+                cmd_pos = true
+                continue
+            }
+            let key = osh.core.ByteStr.from_bytes(wslice)
+            let is_zsh_cmdsub_defer = (st.core.options.dialect is .Zsh) && in_fn && cmdsub_depth > 0u32 && !st.core.options.interactive && !st.core.shopt.expand_aliases
+            let is_posix_kw = (st.core.options.posix || ((st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(osh.state.ZOPT_POSIXALIASES))) && is_shell_keyword(std.text.from_utf8_lossy(wslice))
+            let repl_opt: Option<osh.core.ByteStr> = if !is_zsh_cmdsub_defer && !is_posix_kw && depth < 64u32 && !active.contains(key) {
+                match st.core.aliases.get_view(key) {
+                    .Some(v) => .Some(osh.core.ByteStr.from_bytes(v.as_slice())),
+                    .None => if (st.core.options.dialect is .Zsh) && !cmd_ctx.defer_cmdsub {
+                        match st.session.zsh.global_aliases.get_view(key) {
+                            .Some(v) => .Some(osh.core.ByteStr.from_bytes(v.as_slice())),
+                            .None => .None,
+                        }
+                    } else { .None },
+                }
+            } else {
+                .None
+            }
+            if repl_opt is .Some(repl) {
+                let trailing_blank = ends_with_blank(repl.as_slice())
+                let _ = active.insert(key.clone())
+                let (sub_cmd_pos, _) = scan_expand(
+                    repl.as_slice(),
+                    st,
+                    mut active,
+                    mut pending,
+                    mut case_stack,
+                    mut cmd_ctx,
+                    mut out,
+                    true,
+                    depth + 1u32,
+                    cmdsub_depth,
+                )
+                let _ = active.remove(key)
+                if cmd_ctx.hit_close { return (false, i) }
+                if ends_with_digit(repl.as_slice()) && i < n && (src[i] == '<' || src[i] == '>') {
+                    out.push_byte(' ')
+                }
+                cmd_pos = trailing_blank || sub_cmd_pos
+                continue
+            }
+            if (st.core.options.dialect is .Zsh) && st.session.zsh.suffix_aliases.len() > 0u64 && depth < 64u32 && !active.contains(key) {
+                let dot_i: Option<u64> = .None
+                for di in 1u64..wslice.len {
+                    if wslice[di] == '.' { dot_i = .Some(di) }
+                }
+                if dot_i is .Some(dp) && dp + 1u64 < wslice.len {
+                    let ext = osh.core.ByteStr.from_bytes(wslice[dp + 1u64..wslice.len])
+                    let s_repl: Option<osh.core.ByteStr> = match st.session.zsh.suffix_aliases.get_view(ext) {
+                        .Some(v) => .Some(osh.core.ByteStr.from_bytes(v.as_slice())),
+                        .None => .None,
+                    }
+                    if s_repl is .Some(sv) {
+                        let combo = sv.clone()
+                        if !ends_with_blank(sv.as_slice()) { combo.push_byte(' ') }
+                        combo.push_slice(wslice)
+                        let _ = active.insert(key.clone())
+                        let (sub_cmd_pos, _) = scan_expand(
+                            combo.as_slice(),
+                            st,
+                            mut active,
+                            mut pending,
+                            mut case_stack,
+                            mut cmd_ctx,
+                            mut out,
+                            true,
+                            depth + 1u32,
+                            cmdsub_depth,
+                        )
+                        let _ = active.remove(key)
+                        if cmd_ctx.hit_close { return (false, i) }
+                        cmd_pos = sub_cmd_pos
+                        continue
+                    }
+                }
+            }
+            if cmdsub_depth > 0u32 && active.contains(key) && !is_reserved_cmd_prefix(wslice) && !is_shell_keyword(std.text.from_utf8_lossy(wslice)) {
+                out.push_byte('\\')
+            }
+            out.push_slice(wslice)
+            if osh.core.bytes_eq(wslice, "{") {
+                if cmd_ctx.expect_func_brace {
+                    cmd_ctx.func_brace_depth = 1u32
+                    cmd_ctx.expect_func_brace = false
+                } else if cmd_ctx.func_brace_depth > 0u32 {
+                    cmd_ctx.func_brace_depth += 1u32
+                }
+            } else if osh.core.bytes_eq(wslice, "}") && cmd_ctx.func_brace_depth > 0u32 {
+                cmd_ctx.func_brace_depth -= 1u32
+            }
+            if osh.core.bytes_eq(wslice, "case") {
+                case_stack.push(.ExpectWord)
+                cmd_pos = false
+            } else {
+                cmd_pos = is_reserved_cmd_prefix(wslice)
+            }
+        } else {
+            if (st.core.options.dialect is .Zsh) && st.session.zsh.global_aliases.len() > 0u64 && depth < 64u32 && !cmd_ctx.defer_cmdsub {
+                let gkey = osh.core.ByteStr.from_bytes(wslice)
+                if !active.contains(gkey) {
+                    let g_repl: Option<osh.core.ByteStr> = match st.session.zsh.global_aliases.get_view(gkey) {
+                        .Some(v) => .Some(osh.core.ByteStr.from_bytes(v.as_slice())),
+                        .None => .None,
+                    }
+                    if g_repl is .Some(repl) {
+                        let trailing_blank = ends_with_blank(repl.as_slice())
+                        let rbs = repl.as_slice()
+                        let open_dq = false
+                        let ri: u64 = 0u64
+                        while ri < rbs.len {
+                            if rbs[ri] == '\\' && ri + 1u64 < rbs.len { ri += 2u64; continue }
+                            if rbs[ri] == '"' { open_dq = !open_dq }
+                            ri += 1u64
+                        }
+                        let _ = active.insert(gkey.clone())
+                        let (sub_cmd_pos, _) = scan_expand(
+                            rbs,
+                            st,
+                            mut active,
+                            mut pending,
+                            mut case_stack,
+                            mut cmd_ctx,
+                            mut out,
+                            false,
+                            depth + 1u32,
+                            cmdsub_depth,
+                        )
+                        let _ = active.remove(gkey)
+                        if cmd_ctx.hit_close { return (false, i) }
+                        if open_dq {
+                            while i < n {
+                                let ch = src[i]
+                                out.push_byte(ch)
+                                i += 1u64
+                                if ch == '\\' && i < n { out.push_byte(src[i]); i += 1u64 }
+                                else if ch == '"' { break }
+                            }
+                            cmd_pos = false
+                            continue
+                        }
+                        cmd_pos = trailing_blank || sub_cmd_pos
+                        continue
+                    }
+                }
+            }
+            out.push_slice(wslice)
+            if osh.core.bytes_eq(wslice, "{") && cmd_ctx.expect_func_brace {
+                cmd_ctx.func_brace_depth = 1u32
+                cmd_ctx.expect_func_brace = false
+                cmd_pos = true
+            }
+        }
+    }
+    (cmd_pos, i)
+}
+

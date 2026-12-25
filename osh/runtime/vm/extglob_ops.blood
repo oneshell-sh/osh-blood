@@ -14,7 +14,7 @@ pub fn compile_elem_op(
     u: osh.hir.HirUnit,
     pe: osh.hir.ParamExpand,
     mut st: osh.state.ShellState,
-) -> Option<Option<CompiledElemOp>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<Option<CompiledElemOp>> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let extglob = st.core.shopt.extglob
     let nocase = st.core.shopt.nocasematch
     match pe.op {
@@ -319,7 +319,7 @@ pub fn resolve_nameref_subscript(
 pub fn expand_raw_subscript(
     raw: [u8],
     mut st: osh.state.ShellState,
-) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<osh.core.ByteStr> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let needs_exp = false
     for i in 0..raw.len {
         let b = raw[i]
@@ -374,7 +374,7 @@ pub fn expand_indirect_with_op(
     in_dquote: bool,
     mut st: osh.state.ShellState,
     mut segs: Vec<ExpSeg>,
-) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if pe.subscript.is_none() && pe.op is .Plain {
         if resolve_nameref_for_bang(st, pe.name) is .Some(res) {
             match res {
@@ -510,10 +510,15 @@ pub fn expand_indirect_with_op(
 
 /// Evaluates a Bash 5.3 no-fork command substitution (`${ cmd; }` or `${| cmd; }`)
 /// in-process so state mutations persist in the current shell.
+priv fn close_nofork_fd_quiet(fd: i32) needs { osh.sys.FdIo } {
+    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+}
+
+/// Evaluates `${ ...; }` (or `${| ...; }`) without forking, capturing stdout into a `memfd` (no 64 KiB pipe limit).
 pub fn eval_nofork_cmd_subst(
     src: [u8],
     mut st: osh.state.ShellState,
-) -> osh.core.ByteStr needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> osh.core.ByteStr needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if src.len > 0u64 && src[0] == '|' {
         let reply_name = osh.core.ByteStr.from_str("REPLY")
         let saved_reply = st.core.scopes.get_value(reply_name)
@@ -552,17 +557,27 @@ pub fn eval_nofork_cmd_subst(
     if try_exec_pure_builtin_cmd_subst(src, mut st) is .Some(fast) {
         return fast
     }
-    if try_exec_pure_subshell_cmd_subst(src, mut st) is .Some(fast) {
+    if try_exec_posix_spawn_cmd_subst(src, mut st) is .Some(fast) {
         return fast
     }
-    if try_exec_posix_spawn_cmd_subst(src, mut st) is .Some(fast) {
+    if try_exec_pure_subshell_cmd_subst(src, mut st) is .Some(fast) {
         return fast
     }
     if (st.core.options.dialect is .Zsh) && zsh_is_empty_or_comment(src) {
         st.core.last_status = 0u8
         return osh.core.ByteStr.empty()
     }
-    let p = try { osh.sys.FdIo.pipe(true)? } catch { _ => return osh.core.ByteStr.empty() }
+    let raw_fd = try { osh.sys.ShellExtOps.memfd_create("osh_nofork", false)? } catch { _ => return osh.core.ByteStr.empty() }
+    let cap_fd = if raw_fd <= 2 {
+        let above = try { osh.sys.FdIo.dup_above(raw_fd, 3, false)? } catch {
+            _ => { close_nofork_fd_quiet(raw_fd); return osh.core.ByteStr.empty() },
+        }
+        close_nofork_fd_quiet(raw_fd)
+        above
+    } else {
+        raw_fd
+    }
+    defer close_nofork_fd_quiet(cap_fd)
     let frame = SavedFdFrame.new()
     st.core.private_fds.reserve_restore_target(1)
     let saved_ok = true
@@ -581,12 +596,9 @@ pub fn eval_nofork_cmd_subst(
     }
     if !saved_ok {
         st.core.private_fds.release_restore_target(1)
-        let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-        let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
         return osh.core.ByteStr.empty()
     }
-    let _ = try { osh.sys.FdIo.dup2(p.write_fd, 1)? } catch { _ => () }
-    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+    let _ = try { osh.sys.FdIo.dup2(cap_fd, 1)? } catch { _ => () }
     let _ = try { osh.sys.FdIo.set_cloexec(1, false)? } catch { _ => () }
     let prev_fd = st.core.func_depth
     let prev_line = st.core.cur_line
@@ -601,9 +613,10 @@ pub fn eval_nofork_cmd_subst(
     st.core.func_depth += 1u32
     if st.core.options.dialect is .Zsh { st.core.cur_line = 1u32 }
     let rc = if (st.core.options.dialect is .Bash) && prev_line > 1u32 && prev_line <= 50000u32 {
-        let padded = osh.core.ByteStr.with_capacity(src.len + (prev_line - 1u32).to_u64())
-        let nl_i: u32 = 1u32
-        while nl_i < prev_line { padded.push_byte('\n'); nl_i += 1u32 }
+        let pad_lines = if osh.parse.bytes_contains(src, "\n") { prev_line } else { prev_line - 1u32 }
+        let padded = osh.core.ByteStr.with_capacity(src.len + pad_lines.to_u64())
+        let nl_i: u32 = 0u32
+        while nl_i < pad_lines { padded.push_byte('\n'); nl_i += 1u32 }
         padded.push_slice(src)
         eval_script(mut st, padded.as_slice())
     } else {
@@ -621,10 +634,9 @@ pub fn eval_nofork_cmd_subst(
     st.core.cur_line = prev_line
     st.core.func_depth = prev_fd
     st.core.last_status = rc
-    // Restore fd 1 first to close the last write end of the pipe before reading.
     frame.restore(mut st)
-    let out = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
-    let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+    let _ = try { osh.sys.ShellExtOps.lseek(cap_fd, 0i64, osh.sys.SEEK_SET)? } catch { _ => 0i64 }
+    let out = try { osh.sys.read_all(cap_fd)? } catch { _ => osh.core.ByteStr.empty() }
     out.strip_trailing_newlines()
 }
 
@@ -632,17 +644,17 @@ pub fn eval_nofork_cmd_subst(
 pub fn eval_cmd_subst(
     src: [u8],
     mut st: osh.state.ShellState,
-) -> osh.core.ByteStr needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> osh.core.ByteStr needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if try_read_cmd_subst(src, mut st) is .Some(fast) {
         return fast
     }
     if try_exec_pure_builtin_cmd_subst(src, mut st) is .Some(fast) {
         return fast
     }
-    if try_exec_pure_subshell_cmd_subst(src, mut st) is .Some(fast) {
+    if try_exec_posix_spawn_cmd_subst(src, mut st) is .Some(fast) {
         return fast
     }
-    if try_exec_posix_spawn_cmd_subst(src, mut st) is .Some(fast) {
+    if try_exec_pure_subshell_cmd_subst(src, mut st) is .Some(fast) {
         return fast
     }
     if (st.core.options.dialect is .Zsh) && zsh_is_empty_or_comment(src) {

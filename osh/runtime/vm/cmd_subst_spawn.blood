@@ -1,0 +1,91 @@
+namespace osh.vm
+
+pub fn csf_open_stdout_pipe() -> Option<(i32, bool, i32)> needs { osh.sys.FdIo } {
+    let p = try { osh.sys.FdIo.pipe(true)? } catch { _ => return .None }
+    let had_fd1 = osh.sys.FdIo.fd_valid(1)
+    let saved_fd1: i32 = -1
+    if had_fd1 {
+        saved_fd1 = try { osh.sys.FdIo.dup_above(1, 100, true)? } catch {
+            _ => {
+                let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+                let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+                return .None
+            },
+        }
+    }
+    let dup_ok = true
+    try { osh.sys.FdIo.dup2(p.write_fd, 1)? } catch { _ => dup_ok = false }
+    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+    if !dup_ok {
+        if had_fd1 && saved_fd1 >= 0 {
+            let _ = try { osh.sys.FdIo.close(saved_fd1)? } catch { _ => () }
+        }
+        let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+        return .None
+    }
+    .Some((p.read_fd, had_fd1, saved_fd1))
+}
+
+pub fn csf_finish_stdout_pipe(read_fd: i32, had_fd1: bool, saved_fd1: i32) -> osh.core.ByteStr needs { osh.sys.FdIo } {
+    if had_fd1 && saved_fd1 >= 0 {
+        let _ = try { osh.sys.FdIo.dup2(saved_fd1, 1)? } catch { _ => () }
+        let _ = try { osh.sys.FdIo.close(saved_fd1)? } catch { _ => () }
+    } else {
+        let _ = try { osh.sys.FdIo.close(1)? } catch { _ => () }
+    }
+    let out = try { osh.sys.read_all(read_fd)? } catch { _ => osh.core.ByteStr.empty() }
+    let _ = try { osh.sys.FdIo.close(read_fd)? } catch { _ => () }
+    out
+}
+
+/// Zero-fork `posix_spawn` fast path for simple external command substitutions
+/// (e.g. `$(git rev-parse HEAD)`, `$(dircolors -b)`). Returns `.None` to fall back to `fork()`.
+pub fn try_exec_posix_spawn_cmd_subst(
+    src: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.options.restricted {
+        return .None
+    }
+    if st.core.traps.len() > 0u64 { return .None }
+    let is_zsh = st.core.options.dialect is .Zsh
+    if is_zsh && (st.session.zsh.global_aliases.len() > 0u64 || st.session.zsh.hidden_private_env.len() > 0u64) {
+        return .None
+    }
+    let (trimmed, err_devnull) = csf_strip_trailing_err_devnull(src)
+    let words = csf_split_simple_args(trimmed, st)?
+    let cmd = words[0]
+    if lookup_enabled_builtin(cmd.to_str_lossy(), st) is .Some(_) { return .None }
+    if st.core.aliases.contains(cmd) { return .None }
+    if st.core.functions.contains(cmd) { return .None }
+    if is_zsh && st.session.zsh.autoloads.contains(cmd) { return .None }
+    let path = resolve_exec_path(cmd, st, false)?
+    let p = try { osh.sys.FdIo.pipe(true)? } catch { _ => return .None }
+    let envp = st.core.scopes.exported_env_pairs()
+    append_exported_funcs_env(mut envp, st)
+    append_lazy_exported_funcs_env(mut envp, st)
+    let mask = compute_reset_sig_mask(st)
+    let pid = match try {
+        osh.sys.ShellExtOps.posix_spawn_simple(path.as_slice(), words, envp, -1, p.write_fd, p.read_fd, false, err_devnull, mask)?
+    } {
+        .Ok(c) => c,
+        .Err(_) => {
+            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+            return .None
+        },
+    }
+    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+    let out = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
+    let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+    let wres = osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
+    loop {
+        match try { osh.sys.ProcessOps.waitpid(pid, false)? } {
+            .Ok(r) => { wres = r; break },
+            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+            .Err(_) => break,
+        }
+    }
+    st.core.last_status = wait_status_code(wres.status)
+    .Some(out.strip_trailing_newlines())
+}

@@ -1,11 +1,171 @@
 namespace osh.vm
 
+priv fn zle_inline_set_lr(
+    mut st: osh.state.ShellState,
+    move lbuf: osh.core.ByteStr,
+    move rbuf: osh.core.ByteStr,
+) {
+    let full = osh.core.ByteStr.with_capacity(lbuf.len() + rbuf.len())
+    full.push_other(lbuf)
+    full.push_other(rbuf)
+    let cpos = osh.core.ByteStr.empty()
+    cpos.push_u64(lbuf.len())
+    zch_set_var(mut st, "LBUFFER", move lbuf)
+    zch_set_var(mut st, "RBUFFER", move rbuf)
+    zch_set_var(mut st, "BUFFER", move full)
+    zch_set_var(mut st, "CURSOR", move cpos)
+}
+
+priv fn zle_utf8_prev_start(bs: [u8], pos: u64) -> u64 {
+    if pos == 0u64 { return 0u64 }
+    let i = pos - 1u64
+    while i > 0u64 && (bs[i] & 0xC0u8) == 0x80u8 { i -= 1u64 }
+    i
+}
+
+priv fn zle_utf8_next_end(bs: [u8], pos: u64) -> u64 {
+    if pos >= bs.len { return bs.len }
+    let b0 = bs[pos]
+    let step = if b0 < 0x80u8 { 1u64 }
+        else if (b0 & 0xE0u8) == 0xC0u8 { 2u64 }
+        else if (b0 & 0xF0u8) == 0xE0u8 { 3u64 }
+        else if (b0 & 0xF8u8) == 0xF0u8 { 4u64 }
+        else { 1u64 }
+    if pos + step <= bs.len { pos + step } else { bs.len }
+}
+
+priv fn try_run_zle_builtin_widget(
+    bname: osh.core.ByteStr,
+    wargs: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.BuiltinOutcome> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if bname.eq_str("complete-word") || bname.eq_str("expand-or-complete") || bname.eq_str("menu-complete") || bname.eq_str("reverse-menu-complete") {
+        return try_run_zle_comp_inline(true, false, mut st)
+    }
+    if bname.eq_str("list-choices") {
+        return try_run_zle_comp_inline(false, true, mut st)
+    }
+    if bname.eq_str("accept-line") || bname.eq_str("accept-line-and-down-history") {
+        st.session.zsh.zle_pending_action = st.session.zsh.zle_pending_action | 1u8
+        st.core.last_status = 0u8
+        return .Some(.Done(0u8))
+    }
+    if bname.eq_str("reset-prompt") {
+        st.session.zsh.zle_pending_action = st.session.zsh.zle_pending_action | 2u8
+        st.core.last_status = 0u8
+        return .Some(.Done(0u8))
+    }
+    if bname.eq_str("clear-screen") {
+        st.session.zsh.zle_pending_action = st.session.zsh.zle_pending_action | 4u8
+        st.core.last_status = 0u8
+        return .Some(.Done(0u8))
+    }
+    if bname.eq_str("redisplay") {
+        st.session.zsh.zle_pending_action = st.session.zsh.zle_pending_action | 8u8
+        st.core.last_status = 0u8
+        return .Some(.Done(0u8))
+    }
+    let lbuf = st.core.scopes.get_str("LBUFFER") ?? osh.core.ByteStr.empty()
+    let rbuf = st.core.scopes.get_str("RBUFFER") ?? osh.core.ByteStr.empty()
+    let ls = lbuf.as_slice()
+    let rs = rbuf.as_slice()
+    if bname.eq_str("end-of-line") || bname.eq_str("vi-end-of-line") {
+        let nl = std.bytes.find_byte(rs, 0u64, rs.len, '\n')
+        let moved = osh.core.ByteStr.with_capacity(ls.len + nl)
+        moved.push_other(lbuf)
+        moved.push_slice(rs[0u64..nl])
+        zle_inline_set_lr(mut st, move moved, osh.core.ByteStr.from_bytes(rs[nl..rs.len]))
+    } else if bname.eq_str("end-of-buffer-or-history") {
+        let moved = osh.core.ByteStr.with_capacity(ls.len + rs.len)
+        moved.push_other(lbuf)
+        moved.push_other(rbuf)
+        zle_inline_set_lr(mut st, move moved, osh.core.ByteStr.empty())
+    } else if bname.eq_str("beginning-of-line") || bname.eq_str("vi-beginning-of-line") {
+        let sol = ls.len
+        while sol > 0u64 && ls[sol - 1u64] != '\n' { sol -= 1u64 }
+        let nr = osh.core.ByteStr.with_capacity((ls.len - sol) + rs.len)
+        nr.push_slice(ls[sol..ls.len])
+        nr.push_other(rbuf)
+        zle_inline_set_lr(mut st, osh.core.ByteStr.from_bytes(ls[0u64..sol]), move nr)
+    } else if bname.eq_str("beginning-of-buffer-or-history") {
+        let nr = osh.core.ByteStr.with_capacity(ls.len + rs.len)
+        nr.push_other(lbuf)
+        nr.push_other(rbuf)
+        zle_inline_set_lr(mut st, osh.core.ByteStr.empty(), move nr)
+    } else if bname.eq_str("forward-char") || bname.eq_str("vi-forward-char") {
+        if rs.len > 0u64 {
+            let cut = zle_utf8_next_end(rs, 0u64)
+            let nl = osh.core.ByteStr.with_capacity(ls.len + cut)
+            nl.push_other(lbuf)
+            nl.push_slice(rs[0u64..cut])
+            zle_inline_set_lr(mut st, move nl, osh.core.ByteStr.from_bytes(rs[cut..rs.len]))
+        }
+    } else if bname.eq_str("backward-char") || bname.eq_str("vi-backward-char") {
+        if ls.len > 0u64 {
+            let cut = zle_utf8_prev_start(ls, ls.len)
+            let nr = osh.core.ByteStr.with_capacity((ls.len - cut) + rs.len)
+            nr.push_slice(ls[cut..ls.len])
+            nr.push_other(rbuf)
+            zle_inline_set_lr(mut st, osh.core.ByteStr.from_bytes(ls[0u64..cut]), move nr)
+        }
+    } else if bname.eq_str("self-insert") || bname.eq_str("magic-space") {
+        let ins = if bname.eq_str("magic-space") {
+            osh.core.ByteStr.from_str(" ")
+        } else if wargs.len() > 0u64 {
+            wargs[0].clone()
+        } else {
+            st.core.scopes.get_str("KEYS") ?? osh.core.ByteStr.empty()
+        }
+        let nl = osh.core.ByteStr.with_capacity(ls.len + ins.len())
+        nl.push_other(lbuf)
+        nl.push_other(ins)
+        zle_inline_set_lr(mut st, move nl, move rbuf)
+    } else if bname.eq_str("backward-delete-char") || bname.eq_str("vi-backward-delete-char") {
+        if ls.len > 0u64 {
+            let cut = zle_utf8_prev_start(ls, ls.len)
+            zle_inline_set_lr(mut st, osh.core.ByteStr.from_bytes(ls[0u64..cut]), move rbuf)
+        }
+    } else if bname.eq_str("delete-char") || bname.eq_str("vi-delete-char") {
+        if rs.len > 0u64 {
+            let cut = zle_utf8_next_end(rs, 0u64)
+            zle_inline_set_lr(mut st, move lbuf, osh.core.ByteStr.from_bytes(rs[cut..rs.len]))
+        }
+    } else if bname.eq_str("backward-kill-word") || bname.eq_str("vi-backward-kill-word") {
+        let cut = ls.len
+        while cut > 0u64 && (ls[cut - 1u64] == ' ' || ls[cut - 1u64] == '\t') { cut -= 1u64 }
+        while cut > 0u64 && ls[cut - 1u64] != ' ' && ls[cut - 1u64] != '\t' && ls[cut - 1u64] != '\n' { cut -= 1u64 }
+        zch_set_var(mut st, "CUTBUFFER", osh.core.ByteStr.from_bytes(ls[cut..ls.len]))
+        zle_inline_set_lr(mut st, osh.core.ByteStr.from_bytes(ls[0u64..cut]), move rbuf)
+    } else if bname.eq_str("kill-line") {
+        let nl = std.bytes.find_byte(rs, 0u64, rs.len, '\n')
+        zch_set_var(mut st, "CUTBUFFER", osh.core.ByteStr.from_bytes(rs[0u64..nl]))
+        zle_inline_set_lr(mut st, move lbuf, osh.core.ByteStr.from_bytes(rs[nl..rs.len]))
+    } else if bname.eq_str("kill-whole-line") {
+        let sol = ls.len
+        while sol > 0u64 && ls[sol - 1u64] != '\n' { sol -= 1u64 }
+        let eol = std.bytes.find_byte(rs, 0u64, rs.len, '\n')
+        if eol < rs.len { eol += 1u64 }
+        let killed = osh.core.ByteStr.with_capacity((ls.len - sol) + eol)
+        killed.push_slice(ls[sol..ls.len])
+        killed.push_slice(rs[0u64..eol])
+        zch_set_var(mut st, "CUTBUFFER", move killed)
+        zle_inline_set_lr(mut st, osh.core.ByteStr.from_bytes(ls[0u64..sol]), osh.core.ByteStr.from_bytes(rs[eol..rs.len]))
+    } else if bname.eq_str("kill-buffer") {
+        zle_inline_set_lr(mut st, osh.core.ByteStr.empty(), osh.core.ByteStr.empty())
+    } else {
+        return .None
+    }
+    st.core.last_status = 0u8
+    .Some(.Done(0u8))
+}
+
 /// Dispatches an inline user ZLE widget call (`zle <widget> [-f nolast] [-Nw] [-- args...]`)
-/// while `st.session.zsh.zle_widget_active` is true (used by `add-zle-hook-widget` `azhw:*`).
+/// while `st.session.zsh.zle_widget_active` is true (used by `add-zle-hook-widget` `azhw:*`
+/// and wrapped `zsh-autosuggestions` `autosuggest-orig-*` calls).
 pub fn try_run_zle_user_widget_inline(
     args: Vec<osh.core.ByteStr>,
     mut st: osh.state.ShellState,
-) -> Option<osh.builtins.BuiltinOutcome> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<osh.builtins.BuiltinOutcome> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if !(st.core.options.dialect is .Zsh) || !st.session.zsh.zle_widget_active || args.len() == 0u64 {
         return .None
     }
@@ -51,14 +211,36 @@ pub fn try_run_zle_user_widget_inline(
     let raw_target: osh.core.ByteStr = match st.session.zsh.widgets.get_view(wname) {
         .Some(v) => v.to_owned(),
         .None => {
-            if wname.starts_with_bytes("user:") {
+            if wname.starts_with_bytes("user:") || wname.starts_with_bytes(".") || wname.starts_with_bytes("builtin:") {
                 wname.clone()
             } else {
                 return .None
             }
         },
     }
-    if raw_target.starts_with_bytes("builtin:") || raw_target.starts_with_bytes("completion:") {
+    if raw_target.starts_with_bytes("builtin:") || raw_target.starts_with_bytes(".") {
+        let bname = if raw_target.starts_with_bytes("builtin:") {
+            raw_target.slice(8u64, raw_target.len())
+        } else {
+            raw_target.slice(1u64, raw_target.len())
+        }
+        if try_run_zle_builtin_widget(bname, wargs, mut st) is .Some(out) {
+            if !nolast {
+                zch_set_var(mut st, "LASTWIDGET", wname)
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if raw_target.starts_with_bytes("completion:") {
+        let cname = raw_target.slice(11u64, raw_target.len())
+        let is_list = cname.eq_str("list-choices")
+        if try_run_zle_comp_inline(!is_list, is_list, mut st) is .Some(out) {
+            if !nolast {
+                zch_set_var(mut st, "LASTWIDGET", wname)
+            }
+            return .Some(out)
+        }
         return .None
     }
     let fn_name = if raw_target.starts_with_bytes("user:") {
@@ -73,22 +255,18 @@ pub fn try_run_zle_user_widget_inline(
     if !st.core.functions.contains(fn_name) { return .None }
     let prev_widget = st.core.scopes.get_str("WIDGET")
     if !preserve_widget {
-        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("WIDGET"), wname.clone(), false)? } catch { _ => () }
+        zch_set_var(mut st, "WIDGET", wname.clone())
     }
     let call_argv: Vec<osh.core.ByteStr> = [fn_name]
     for wa in wargs { call_argv.push(wa.clone()) }
     let _ = run_function_with_redirs(osh.hir.HirUnit.new(), call_argv, [], [], mut st)
     let rc = st.core.last_status
     match prev_widget {
-        .Some(pw) => {
-            let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("WIDGET"), pw, false)? } catch { _ => () }
-        },
-        .None => {
-            let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("WIDGET"))? } catch { _ => () }
-        },
+        .Some(pw) => zch_set_var(mut st, "WIDGET", move pw),
+        .None => { if (try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("WIDGET"))? }).is_err() {} },
     }
     if !nolast {
-        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("LASTWIDGET"), wname, false)? } catch { _ => () }
+        zch_set_var(mut st, "LASTWIDGET", wname)
     }
     st.core.last_status = rc
     .Some(.Done(rc))

@@ -1,0 +1,167 @@
+namespace osh.vm
+
+/// Expands Zsh prompt escapes used by `${(%):-%N}` / `${(%)var}` / `print -P`.
+pub fn zsh_expand_prompt_str(raw: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
+    let pre = expand_zsh_prompt_colors(raw)
+    osh.state.zsh_prompt_expand_full(pre.as_slice(), st)
+}
+
+priv fn has_unescaped_pct_tilde(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len {
+        if raw[i] == '%' {
+            if raw[i + 1u64] == '%' { i += 2u64; continue }
+            if raw[i + 1u64] == '~' { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Expands Zsh prompt escapes, invoking `zsh_directory_name d <cwd>` for `%~`
+/// when defined (`D01prompt #9/#10`).
+pub fn zsh_expand_prompt_str_with_dir_hook(
+    raw: [u8],
+    mut st: osh.state.ShellState,
+) -> osh.core.ByteStr needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if has_unescaped_pct_tilde(raw) {
+        if try_expand_zsh_dynamic_dir_d(mut st) is .Some(drep) {
+            let sub = osh.core.ByteStr.with_capacity(raw.len + drep.len())
+            let i: u64 = 0u64
+            while i < raw.len {
+                if i + 1u64 < raw.len && raw[i] == '%' && raw[i + 1u64] == '%' {
+                    sub.push_byte('%'); sub.push_byte('%'); i += 2u64
+                } else if i + 1u64 < raw.len && raw[i] == '%' && raw[i + 1u64] == '~' {
+                    sub.push_other(drep); i += 2u64
+                } else {
+                    sub.push_byte(raw[i]); i += 1u64
+                }
+            }
+            return zsh_expand_prompt_str(sub.as_slice(), st)
+        }
+    }
+    zsh_expand_prompt_str(raw, st)
+}
+
+/// Evaluates `${(%):-%N}` / `${(%)var}` / `${(%%)arr}` with `zsh_directory_name d` hook support.
+pub fn try_eval_zsh_prompt_flag_list_raw_mut(
+    body: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let off: u64 = if body.len >= 5u64 && body[0] == '(' && body[1] == '%' && body[2] == '%' && body[3] == ')' { 4u64 }
+        else if body.len >= 4u64 && body[0] == '(' && body[1] == '%' && body[2] == ')' { 3u64 }
+        else { return .None }
+    let rest = body[off..body.len]
+    if rest.len >= 2u64 && rest[0] == ':' && (rest[1] == '-' || rest[1] == '=' || rest[1] == '+') {
+        return .Some([zsh_expand_prompt_str_with_dir_hook(rest[2..rest.len], mut st)])
+    }
+    if osh.core.is_valid_name(rest) {
+        let nm = osh.core.ByteStr.from_bytes(rest)
+        if st.core.scopes.lookup_cell(nm) is .Some(c) && c.attrs.indexed {
+            let av = st.core.scopes.array_values(nm)
+            let out: Vec<osh.core.ByteStr> = []
+            for el in av { out.push(zsh_expand_prompt_str_with_dir_hook(el.as_slice(), mut st)) }
+            return .Some(move out)
+        }
+        let v = st.core.scopes.get_value(nm) ?? return .Some([osh.core.ByteStr.empty()])
+        return .Some([zsh_expand_prompt_str_with_dir_hook(v.as_slice(), mut st)])
+    }
+    .None
+}
+
+/// Evaluates `${(%):-%N}` / `${(%)var}` / `${(%%)arr}` Zsh prompt expansion expressions,
+/// preserving array elements when the parameter is an indexed array (`D07multibyte #38`).
+pub fn try_eval_zsh_prompt_flag_list_raw(body: [u8], st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> {
+    let off: u64 = if body.len >= 5u64 && body[0] == '(' && body[1] == '%' && body[2] == '%' && body[3] == ')' { 4u64 }
+        else if body.len >= 4u64 && body[0] == '(' && body[1] == '%' && body[2] == ')' { 3u64 }
+        else { return .None }
+    let rest = body[off..body.len]
+    if rest.len >= 2u64 && rest[0] == ':' && (rest[1] == '-' || rest[1] == '=' || rest[1] == '+') {
+        return .Some([zsh_expand_prompt_str(rest[2..rest.len], st)])
+    }
+    if osh.core.is_valid_name(rest) {
+        let nm = osh.core.ByteStr.from_bytes(rest)
+        if st.core.scopes.lookup_cell(nm) is .Some(c) && c.attrs.indexed {
+            let av = st.core.scopes.array_values(nm)
+            let out: Vec<osh.core.ByteStr> = []
+            for el in av { out.push(zsh_expand_prompt_str(el.as_slice(), st)) }
+            return .Some(move out)
+        }
+        let v = st.core.scopes.get_value(nm) ?? return .Some([osh.core.ByteStr.empty()])
+        return .Some([zsh_expand_prompt_str(v.as_slice(), st)])
+    }
+    .None
+}
+
+/// Evaluates `${(%):-%N}` / `${(%)var}` / `${(%%)var}` Zsh prompt expansion expressions.
+pub fn try_eval_zsh_prompt_flag_raw(body: [u8], st: osh.state.ShellState) -> Option<osh.core.ByteStr> {
+    let vs = try_eval_zsh_prompt_flag_list_raw(body, st)?
+    if vs.len() == 0u64 { return .Some(osh.core.ByteStr.empty()) }
+    .Some(vs[0].clone())
+}
+
+/// Expands backtick and `$(...)` command substitutions inside `(%%)` when `PROMPTSUBST` is set (`D04parameter #61`).
+pub fn expand_zsh_prompt_subst(
+    raw: [u8],
+    mut st: osh.state.ShellState,
+) -> osh.core.ByteStr needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let out = osh.core.ByteStr.with_capacity(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == '`' {
+            let s = i + 1u64
+            let j = s
+            while j < raw.len && raw[j] != '`' {
+                if raw[j] == '\\' && j + 1u64 < raw.len && (raw[j + 1u64] == '`' || raw[j + 1u64] == '\\' || raw[j + 1u64] == '$') { j += 2u64 }
+                else { j += 1u64 }
+            }
+            if j < raw.len {
+                out.push_other(eval_cmd_subst(raw[s..j], mut st))
+                i = j + 1u64
+                continue
+            }
+        } else if raw[i] == '$' && i + 1u64 < raw.len && raw[i + 1u64] == '(' {
+            let s = i + 2u64
+            let j = s
+            let depth: u64 = 1u64
+            while j < raw.len && depth > 0u64 {
+                if raw[j] == '(' { depth += 1u64 }
+                else if raw[j] == ')' { depth -= 1u64 }
+                j += 1u64
+            }
+            if depth == 0u64 {
+                out.push_other(eval_cmd_subst(raw[s..j - 1u64], mut st))
+                i = j
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    move out
+}
+
+/// Reports `<sh>: unmatched "` / `'` for `${(QX)var}` when `var` has an unclosed quote (`D04parameter #62`).
+pub fn try_report_zsh_qx_unmatched(
+    raw_body: [u8],
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    let body = if raw_body.len > 4u64 && raw_body[0] == '$' && raw_body[1] == '{' && raw_body[raw_body.len - 1u64] == '}' {
+        raw_body[2..raw_body.len - 1u64]
+    } else { raw_body }
+    if body.len == 0u64 || body[0] != '(' { return false }
+    let (flags, used) = match parse_zsh_param_flags(body) { .Some(p) => p, .None => return false }
+    if !flags.unquote || !flags.strict_unquote { return false }
+    let rest = body[used..body.len]
+    let vals = eval_zsh_raw_param(rest, mut st) ?? return false
+    for v in vals {
+        if zsh_unquote_check(v.as_slice()) is .Some(qc) {
+            let qs = if qc == '"' { "\"" } else { "'" }
+            osh.sys.write_stderr("${diag_line_prefix(st)}unmatched ${qs}\n")
+            st.core.last_status = 1u8
+            return true
+        }
+    }
+    false
+}
+

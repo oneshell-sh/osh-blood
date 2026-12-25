@@ -16,6 +16,130 @@ priv fn redir_is_multio_in(op: osh.hir.RedirOp) -> bool {
     op is .Read | .HereDoc { .. } | .HereString
 }
 
+priv fn multio_close_fd(fd: i32) needs { osh.sys.FdIo } {
+    if fd >= 0 && (try { osh.sys.FdIo.close(fd)? }).is_err() {}
+}
+
+priv fn close_fd_list(fds: Vec<i32>) needs { osh.sys.FdIo } {
+    for fd in fds { multio_close_fd(fd) }
+}
+
+priv fn spawn_multio_out_tee(
+    fds: Vec<i32>,
+    target_fd: i32,
+    mut st: osh.state.ShellState,
+    move frame_opt: Option<SavedFdFrame>,
+) -> (bool, Option<SavedFdFrame>) needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let p = try { osh.sys.FdIo.pipe(false)? } catch {
+        osh.sys.SysError { kind, .. } => {
+            close_fd_list(fds)
+            osh.sys.write_stderr("${diag_line_prefix(st)}multio pipe: ${kind.message()}\n")
+            return (false, frame_opt)
+        },
+    }
+    let pid = try { osh.sys.ProcessOps.fork()? } catch {
+        osh.sys.SysError { kind, .. } => {
+            close_fd_list(fds)
+            multio_close_fd(p.read_fd)
+            multio_close_fd(p.write_fd)
+            osh.sys.write_stderr("${diag_line_prefix(st)}multio fork: ${kind.message()}\n")
+            return (false, frame_opt)
+        },
+    }
+    if pid == 0 {
+        multio_close_fd(p.write_fd)
+        let data = (try { osh.sys.read_all(p.read_fd)? }).ok() ?? osh.core.ByteStr.empty()
+        let bs = data.as_slice()
+        for ofd in fds {
+            if bs.len > 0u64 && (try { osh.sys.write_all(ofd, bs)? }).is_err() {}
+            multio_close_fd(ofd)
+        }
+        multio_close_fd(p.read_fd)
+        osh.sys.ProcessOps.exit_raw(0)
+    }
+    close_fd_list(fds)
+    multio_close_fd(p.read_fd)
+    let taken = std.mem.replace(mut frame_opt, .None)
+    if taken is .Some(fr) {
+        if (try { save_target_fd(mut fr, target_fd, mut st)? }).is_err() {
+            multio_close_fd(p.write_fd)
+            let _ = (try { osh.sys.ProcessOps.waitpid(pid, false)? }).ok()
+            return (false, .Some(move fr))
+        }
+        fr.multio_pids.push(pid)
+        frame_opt = .Some(move fr)
+    }
+    if (try { osh.sys.FdIo.dup2(p.write_fd, target_fd)? }).is_err() {
+        if p.write_fd != target_fd { multio_close_fd(p.write_fd) }
+        return (false, frame_opt)
+    }
+    if p.write_fd != target_fd { multio_close_fd(p.write_fd) }
+    (true, frame_opt)
+}
+
+priv fn close_multio_in_srcs(srcs: Vec<(bool, i32, osh.core.ByteStr)>) needs { osh.sys.FdIo } {
+    for (_, ifd, _) in srcs {
+        if ifd >= 0 { multio_close_fd(ifd) }
+    }
+}
+
+priv fn spawn_multio_in_cat(
+    srcs: Vec<(bool, i32, osh.core.ByteStr)>,
+    mut st: osh.state.ShellState,
+    move frame_opt: Option<SavedFdFrame>,
+) -> (bool, Option<SavedFdFrame>) needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let p = try { osh.sys.FdIo.pipe(false)? } catch {
+        osh.sys.SysError { kind, .. } => {
+            close_multio_in_srcs(srcs)
+            osh.sys.write_stderr("${diag_line_prefix(st)}multio pipe: ${kind.message()}\n")
+            return (false, frame_opt)
+        },
+    }
+    let pid = try { osh.sys.ProcessOps.fork()? } catch {
+        osh.sys.SysError { kind, .. } => {
+            close_multio_in_srcs(srcs)
+            multio_close_fd(p.read_fd)
+            multio_close_fd(p.write_fd)
+            osh.sys.write_stderr("${diag_line_prefix(st)}multio fork: ${kind.message()}\n")
+            return (false, frame_opt)
+        },
+    }
+    if pid == 0 {
+        multio_close_fd(p.read_fd)
+        for (is_inline, ifd, data_bs) in srcs {
+            if is_inline {
+                let bs = data_bs.as_slice()
+                if bs.len > 0u64 && (try { osh.sys.write_all(p.write_fd, bs)? }).is_err() {}
+            } else {
+                let data = (try { osh.sys.read_all(ifd)? }).ok() ?? osh.core.ByteStr.empty()
+                let bs = data.as_slice()
+                if bs.len > 0u64 && (try { osh.sys.write_all(p.write_fd, bs)? }).is_err() {}
+                multio_close_fd(ifd)
+            }
+        }
+        multio_close_fd(p.write_fd)
+        osh.sys.ProcessOps.exit_raw(0)
+    }
+    close_multio_in_srcs(srcs)
+    multio_close_fd(p.write_fd)
+    let taken = std.mem.replace(mut frame_opt, .None)
+    if taken is .Some(fr) {
+        if (try { save_target_fd(mut fr, 0, mut st)? }).is_err() {
+            multio_close_fd(p.read_fd)
+            let _ = (try { osh.sys.ProcessOps.waitpid(pid, false)? }).ok()
+            return (false, .Some(move fr))
+        }
+        fr.multio_pids.push(pid)
+        frame_opt = .Some(move fr)
+    }
+    if (try { osh.sys.FdIo.dup2(p.read_fd, 0)? }).is_err() {
+        if p.read_fd != 0 { multio_close_fd(p.read_fd) }
+        return (false, frame_opt)
+    }
+    if p.read_fd != 0 { multio_close_fd(p.read_fd) }
+    (true, frame_opt)
+}
+
 /// Attempts to apply Zsh `multios` for `redir_ids` when multiple output targets fan out
 /// (`>foo >bar`, `>*`, `3>&1 3>&2`) or multiple input targets concatenate (`<out*`, `<f1 <f2`, `<<x <<y`).
 /// Returns `(handled, ok, frame_opt)` so `frame_opt` is never dropped when no multio applies.
@@ -24,7 +148,7 @@ pub fn try_apply_zsh_multios(
     redir_ids: Vec<osh.hir.RedirId>,
     mut st: osh.state.ShellState,
     move frame_opt: Option<SavedFdFrame>,
-) -> (bool, bool, Option<SavedFdFrame>) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> (bool, bool, Option<SavedFdFrame>) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if !zsh_multios_enabled(st) || redir_ids.len() == 0u64 { return (false, true, frame_opt) }
     if redir_ids.len() >= 2u64 {
         let all_dup = true
@@ -38,58 +162,29 @@ pub fn try_apply_zsh_multios(
         }
         if all_dup && dup_tfd >= 0 {
             let dup_srcs: Vec<i32> = []
-            let valid_dups = true
-            for rid in redir_ids {
+            let valid_dups = for rid in redir_ids {
                 let r = u.redirs[rid.idx()]
                 let val = expand_word_scalar(u, r.target, mut st) ?? return (true, false, frame_opt)
                 match parse_dup_fd_spec(val.as_slice()) {
                     .Some((sfd, false)) if sfd >= 0 => dup_srcs.push(sfd),
-                    _ => { valid_dups = false; break },
+                    _ => break false,
                 }
-            }
+            } else { true }
             if valid_dups && dup_srcs.len() >= 2u64 {
                 let fds: Vec<i32> = []
                 let min_fd = st.core.private_fds.next_min_fd()
-                let dup_ok = true
-                for sfd in dup_srcs {
+                let dup_ok = for sfd in dup_srcs {
                     match (try { osh.sys.FdIo.dup_above(sfd, min_fd, false)? }).ok() {
                         .Some(dfd) => fds.push(dfd),
-                        .None => { dup_ok = false; break },
+                        .None => break false,
                     }
-                }
+                } else { true }
                 if !dup_ok {
-                    for ofd in fds { let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () } }
+                    close_fd_list(fds)
                     return (false, true, frame_opt)
                 }
-                let p = try { osh.sys.FdIo.pipe(false)? } catch {
-                    _ => {
-                        for ofd in fds { let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () } }
-                        return (false, true, frame_opt)
-                    },
-                }
-                let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
-                if pid == 0 {
-                    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-                    let data = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
-                    let bs = data.as_slice()
-                    for ofd in fds {
-                        if bs.len > 0u64 { let _ = try { osh.sys.write_all(ofd, bs)? } catch { _ => () } }
-                        let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () }
-                    }
-                    let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-                    osh.sys.ProcessOps.exit_raw(0)
-                }
-                for ofd in fds { let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () } }
-                let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-                let taken = std.mem.replace(mut frame_opt, .None)
-                if taken is .Some(fr) {
-                    let _ = try { save_target_fd(mut fr, dup_tfd, mut st)? } catch { _ => () }
-                    if pid > 0 { fr.multio_pids.push(pid) }
-                    frame_opt = .Some(move fr)
-                }
-                let _ = try { osh.sys.FdIo.dup2(p.write_fd, dup_tfd)? } catch { _ => () }
-                if p.write_fd != dup_tfd { let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () } }
-                return (true, true, frame_opt)
+                let (ok, next_frame) = spawn_multio_out_tee(fds, dup_tfd, mut st, move frame_opt)
+                return (true, ok, next_frame)
             }
         }
     }
@@ -145,42 +240,15 @@ pub fn try_apply_zsh_multios(
             }
             let fd = try { osh.sys.FdIo.open(path.as_slice(), fl, 0o666u32)? } catch {
                 osh.sys.SysError { kind, .. } => {
-                    for ofd in fds { let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () } }
+                    close_fd_list(fds)
                     osh.sys.write_stderr("${diag_line_prefix(st)}${path.to_str_lossy()}: ${kind.message()}\n")
                     return (true, false, frame_opt)
                 },
             }
             fds.push(fd)
         }
-        let p = try { osh.sys.FdIo.pipe(false)? } catch {
-            _ => {
-                for ofd in fds { let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () } }
-                return (true, false, frame_opt)
-            },
-        }
-        let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
-        if pid == 0 {
-            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-            let data = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
-            let bs = data.as_slice()
-            for ofd in fds {
-                if bs.len > 0u64 { let _ = try { osh.sys.write_all(ofd, bs)? } catch { _ => () } }
-                let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () }
-            }
-            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-            osh.sys.ProcessOps.exit_raw(0)
-        }
-        for ofd in fds { let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () } }
-        let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-        let taken = std.mem.replace(mut frame_opt, .None)
-        if taken is .Some(fr) {
-            let _ = try { save_target_fd(mut fr, 1, mut st)? } catch { _ => () }
-            if pid > 0 { fr.multio_pids.push(pid) }
-            frame_opt = .Some(move fr)
-        }
-        let _ = try { osh.sys.FdIo.dup2(p.write_fd, 1)? } catch { _ => () }
-        if p.write_fd != 1 { let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () } }
-        return (true, true, frame_opt)
+        let (ok, next_frame) = spawn_multio_out_tee(fds, 1, mut st, move frame_opt)
+        return (true, ok, next_frame)
     }
     if all_simple_in && in_targets.len() >= 2u64 {
         let srcs: Vec<(bool, i32, osh.core.ByteStr)> = []
@@ -190,7 +258,7 @@ pub fn try_apply_zsh_multios(
             } else {
                 let fd = try { osh.sys.FdIo.open(item.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
                     osh.sys.SysError { kind, .. } => {
-                        for (_, ifd, _) in srcs { if ifd >= 0 { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } } }
+                        close_multio_in_srcs(srcs)
                         osh.sys.write_stderr("${diag_line_prefix(st)}${item.to_str_lossy()}: ${kind.message()}\n")
                         return (true, false, frame_opt)
                     },
@@ -198,40 +266,8 @@ pub fn try_apply_zsh_multios(
                 srcs.push((false, fd, osh.core.ByteStr.empty()))
             }
         }
-        let p = try { osh.sys.FdIo.pipe(false)? } catch {
-            _ => {
-                for (_, ifd, _) in srcs { if ifd >= 0 { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } } }
-                return (true, false, frame_opt)
-            },
-        }
-        let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
-        if pid == 0 {
-            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-            for (is_inline, ifd, data_bs) in srcs {
-                if is_inline {
-                    let bs = data_bs.as_slice()
-                    if bs.len > 0u64 { let _ = try { osh.sys.write_all(p.write_fd, bs)? } catch { _ => () } }
-                } else {
-                    let data = try { osh.sys.read_all(ifd)? } catch { _ => osh.core.ByteStr.empty() }
-                    let bs = data.as_slice()
-                    if bs.len > 0u64 { let _ = try { osh.sys.write_all(p.write_fd, bs)? } catch { _ => () } }
-                    let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () }
-                }
-            }
-            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-            osh.sys.ProcessOps.exit_raw(0)
-        }
-        for (_, ifd, _) in srcs { if ifd >= 0 { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } } }
-        let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-        let taken = std.mem.replace(mut frame_opt, .None)
-        if taken is .Some(fr) {
-            let _ = try { save_target_fd(mut fr, 0, mut st)? } catch { _ => () }
-            if pid > 0 { fr.multio_pids.push(pid) }
-            frame_opt = .Some(move fr)
-        }
-        let _ = try { osh.sys.FdIo.dup2(p.read_fd, 0)? } catch { _ => () }
-        if p.read_fd != 0 { let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () } }
-        return (true, true, frame_opt)
+        let (ok, next_frame) = spawn_multio_in_cat(srcs, mut st, move frame_opt)
+        return (true, ok, next_frame)
     }
     (false, true, frame_opt)
 }
@@ -244,7 +280,7 @@ pub fn try_exec_zsh_pipe_multio_stage(
     has_pipe_in: bool,
     has_pipe_out: bool,
     mut st: osh.state.ShellState,
-) -> (bool, Option<osh.builtins.ControlFlow>) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> (bool, Option<osh.builtins.ControlFlow>) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if !zsh_multios_enabled(st) || (!has_pipe_in && !has_pipe_out) { return (false, .None) }
     let .Simple { assigns, words, redirs, line } = u.stmts[sid.idx()] else { return (false, .None) }
     if redirs.len() == 0u64 { return (false, .None) }
@@ -292,7 +328,7 @@ pub fn try_exec_zsh_pipe_multio_stage(
             kept_redirs.push(rid)
         }
     }
-    let frame = SavedFdFrame.new()
+    let frame_opt: Option<SavedFdFrame> = .Some(SavedFdFrame.new())
     if need_out && out_targets.len() > 0u64 {
         let fds: Vec<i32> = []
         let min_fd = st.core.private_fds.next_min_fd()
@@ -307,7 +343,8 @@ pub fn try_exec_zsh_pipe_multio_stage(
             }
             let fd = try { osh.sys.FdIo.open(path.as_slice(), fl, 0o666u32)? } catch {
                 osh.sys.SysError { kind, .. } => {
-                    for ofd in fds { let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () } }
+                    close_fd_list(fds)
+                    if frame_opt is .Some(fr) { let fr_loc = fr; fr_loc.restore_and_wait(mut st) }
                     osh.sys.write_stderr("${diag_line_prefix(st)}${path.to_str_lossy()}: ${kind.message()}\n")
                     st.core.last_status = 1u8
                     return (true, .None)
@@ -315,82 +352,45 @@ pub fn try_exec_zsh_pipe_multio_stage(
             }
             fds.push(fd)
         }
-        let p = try { osh.sys.FdIo.pipe(false)? } catch {
-            _ => {
-                for ofd in fds { let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () } }
-                st.core.last_status = 1u8
-                return (true, .None)
-            },
+        let (ok, nf) = spawn_multio_out_tee(fds, 1, mut st, move frame_opt)
+        frame_opt = nf
+        if !ok {
+            if frame_opt is .Some(fr) { let fr_loc = fr; fr_loc.restore_and_wait(mut st) }
+            st.core.last_status = 1u8
+            return (true, .None)
         }
-        let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
-        if pid == 0 {
-            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-            let data = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
-            let bs = data.as_slice()
-            for ofd in fds {
-                if bs.len > 0u64 { let _ = try { osh.sys.write_all(ofd, bs)? } catch { _ => () } }
-                let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () }
-            }
-            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-            osh.sys.ProcessOps.exit_raw(0)
-        }
-        for ofd in fds { let _ = try { osh.sys.FdIo.close(ofd)? } catch { _ => () } }
-        let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-        let _ = try { save_target_fd(mut frame, 1, mut st)? } catch { _ => () }
-        if pid > 0 { frame.multio_pids.push(pid) }
-        let _ = try { osh.sys.FdIo.dup2(p.write_fd, 1)? } catch { _ => () }
-        if p.write_fd != 1 { let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () } }
     }
     if need_in && in_targets.len() > 0u64 {
-        let fds: Vec<i32> = []
+        let srcs: Vec<(bool, i32, osh.core.ByteStr)> = []
         let min_fd = st.core.private_fds.next_min_fd()
         if (try { osh.sys.FdIo.dup_above(0, min_fd, false)? }).ok() is .Some(orig_in) {
-            fds.push(orig_in)
+            srcs.push((false, orig_in, osh.core.ByteStr.empty()))
         }
         for path in in_targets {
             let fd = try { osh.sys.FdIo.open(path.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
                 osh.sys.SysError { kind, .. } => {
-                    for ifd in fds { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } }
-                    frame.restore(mut st)
+                    close_multio_in_srcs(srcs)
+                    if frame_opt is .Some(fr) { let fr_loc = fr; fr_loc.restore_and_wait(mut st) }
                     osh.sys.write_stderr("${diag_line_prefix(st)}${path.to_str_lossy()}: ${kind.message()}\n")
                     st.core.last_status = 1u8
                     return (true, .None)
                 },
             }
-            fds.push(fd)
+            srcs.push((false, fd, osh.core.ByteStr.empty()))
         }
-        let p = try { osh.sys.FdIo.pipe(false)? } catch {
-            _ => {
-                for ifd in fds { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } }
-                frame.restore(mut st)
-                st.core.last_status = 1u8
-                return (true, .None)
-            },
+        let (ok, nf) = spawn_multio_in_cat(srcs, mut st, move frame_opt)
+        frame_opt = nf
+        if !ok {
+            if frame_opt is .Some(fr) { let fr_loc = fr; fr_loc.restore_and_wait(mut st) }
+            st.core.last_status = 1u8
+            return (true, .None)
         }
-        let pid = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
-        if pid == 0 {
-            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-            for ifd in fds {
-                let data = try { osh.sys.read_all(ifd)? } catch { _ => osh.core.ByteStr.empty() }
-                let bs = data.as_slice()
-                if bs.len > 0u64 { let _ = try { osh.sys.write_all(p.write_fd, bs)? } catch { _ => () } }
-                let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () }
-            }
-            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-            osh.sys.ProcessOps.exit_raw(0)
-        }
-        for ifd in fds { let _ = try { osh.sys.FdIo.close(ifd)? } catch { _ => () } }
-        let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-        let _ = try { save_target_fd(mut frame, 0, mut st)? } catch { _ => () }
-        if pid > 0 { frame.multio_pids.push(pid) }
-        let _ = try { osh.sys.FdIo.dup2(p.read_fd, 0)? } catch { _ => () }
-        if p.read_fd != 0 { let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () } }
     }
     let ps_mark = st.session.procsub_fds.len()
     let (cf, keep_procsub) = exec_simple_parts(u, assigns, words, kept_redirs, line, mut st, false)
     if !keep_procsub && st.session.procsub_fds.len() > ps_mark {
         close_procsub_since(mut st, ps_mark, .None)
     }
-    frame.restore(mut st)
+    if frame_opt is .Some(fr) { let fr_loc = fr; fr_loc.restore_and_wait(mut st) }
     (true, cf)
 }

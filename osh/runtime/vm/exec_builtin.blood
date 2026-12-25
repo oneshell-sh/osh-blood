@@ -10,7 +10,7 @@ pub fn run_builtin_with_redirs(
     mut st: osh.state.ShellState,
     use_default_path: bool,
     under_command: bool,
-) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let is_exec = bk is .Exec
     let is_zsh = st.core.options.dialect is .Zsh
     let save_exec_redirs = is_exec && is_execfail_active(st)
@@ -25,7 +25,7 @@ pub fn run_builtin_with_redirs(
         let frame_opt: Option<SavedFdFrame> = if !is_exec || save_exec_redirs { .Some(SavedFdFrame.new()) } else { .None }
         let res = apply_redirs(u, redirs, mut st, frame_opt)
         if res.0 && (bk is .Print) && !is_exec && is_zsh && !osh.sys.FdIo.fd_valid(1) {
-            let _ = open_and_dup(1, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_WRONLY)
+            if open_and_dup(1, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_WRONLY) {}
         }
         res
     } else {
@@ -34,15 +34,12 @@ pub fn run_builtin_with_redirs(
     if !rok {
         return run_builtin_redir_fail_slow(bk, is_exec, is_zsh, under_command, move f2, mut st)
     }
-    let args: Vec<osh.core.ByteStr> = if argv.len() > 1u64 {
-        let v: Vec<osh.core.ByteStr> = Vec.with_capacity(argv.len() - 1u64)
-        for i in 1..argv.len() { v.push(argv[i].clone()) }
-        move v
-    } else {
-        []
-    }
+    let args = take_argv_buf(mut st, if argv.len() > 1u64 { argv.len() - 1u64 } else { 0u64 })
+    for i in 1..argv.len() { args.push(argv[i].clone()) }
     if (bk is .Print) && is_zsh && (st.session.zsh.get_opt("promptsubst") || st.core.functions.contains(osh.core.ByteStr.from_str("zsh_directory_name"))) {
-        args = apply_zsh_print_prompt_subst(args, mut st)
+        let p_args = apply_zsh_print_prompt_subst(args, mut st)
+        recycle_argv_buf(mut st, move args)
+        args = move p_args
     }
     let is_zsh_pb = is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_POSIXBUILTINS)
     let is_spec = osh.builtins.is_special_builtin(bk) || (is_zsh_pb && (bk is .Times))
@@ -54,6 +51,7 @@ pub fn run_builtin_with_redirs(
     let saved_env: Vec<TempEnvSaved> = if has_extra { apply_temp_env_ex(extra_env, persist_env, mut st) } else { [] }
     if has_extra && (is_zsh || is_bash_posix_ni) {
         if st.core.exit_requested is .Some(_) || st.core.last_status == 1u8 {
+            recycle_argv_buf(mut st, move args)
             return run_builtin_temp_env_err_slow(persist_env, is_bash_posix_ni, is_spec, under_command, saved_env, move f2, mut st)
         }
         st.core.last_status = pre_ls
@@ -109,23 +107,23 @@ pub fn run_builtin_with_redirs(
             st.core.last_status = code
             if st.core.options.dialect is .Zsh { st.session.zsh.last_signed_status = .None }
             if code != 0u8 && (st.core.options.dialect is .Zsh) && (bk is .Break | .Continue) {
-                if f2 is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
-                return .Some(.Return(code))
-            }
-            if code != 0u8 && osh.builtins.is_special_builtin(bk) && !under_command && !st.core.options.interactive {
+                .Some(.Return(code))
+            } else if code != 0u8 && osh.builtins.is_special_builtin(bk) && !under_command && !st.core.options.interactive {
                 match bk {
                     .Set | .Unset | .Shift | .Export | .Readonly => {
                         let skip_shift_extra = (bk is .Shift) && has_more_than_one_pos_arg(args)
                         if st.core.options.posix && !skip_shift_extra {
                             st.core.exit_requested = .Some(code)
-                            if f2 is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
-                            return .Some(.Exit(code))
+                            .Some(.Exit(code))
+                        } else {
+                            .None
                         }
                     },
-                    _ => (),
+                    _ => .None,
                 }
+            } else {
+                .None
             }
-            .None
         },
         .Control(ctrl) => {
             if (bk is .Return) && is_zsh {
@@ -141,74 +139,86 @@ pub fn run_builtin_with_redirs(
             if (bk is .Exit) && (st.core.options.dialect is .Bash) && !st.core.options.posix {
                 if ctrl is .Exit(2u8) && has_non_numeric_exit_arg(args) {
                     st.core.last_status = 2u8
-                    if f2 is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
-                    return .None
+                    .None
+                } else {
+                    .Some(ctrl)
                 }
-            }
-            if under_command && (bk is .Return) && (st.core.options.dialect is .Bash) {
+            } else if under_command && (bk is .Return) && (st.core.options.dialect is .Bash) {
                 if ctrl is .Exit(code) {
                     st.core.last_status = code
-                    if f2 is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
-                    return .None
+                    .None
+                } else {
+                    .Some(ctrl)
                 }
+            } else {
+                .Some(ctrl)
             }
-            .Some(ctrl)
         },
         .NeedEval(src) => {
             let (ret_now, ev_cf) = run_builtin_need_eval_slow(src, under_command, mut st)
-            if ret_now {
-                if f2 is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
-                return ev_cf
-            }
-            .None
+            if ret_now { ev_cf } else { .None }
         },
         .NeedSource { path, args: sargs, search_path } => {
             let (f_out, ret_now, src_cf) = run_builtin_need_source_slow(path, sargs, search_path, under_command, move f2, mut st)
             f2 = move f_out
-            if ret_now {
-                if f2 is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
-                return src_cf
-            }
-            .None
+            if ret_now { src_cf } else { .None }
         },
         .NeedExec { argv: eargv, clear_env, login_argv0, argv0_override } => {
-            let (restore_now, ex_cf) = run_builtin_need_exec_slow(u, eargv, extra_env, clear_env, login_argv0, argv0_override, mut st)
-            if restore_now {
-                if f2 is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
-                return ex_cf
-            }
+            let (_restore_now, ex_cf) = run_builtin_need_exec_slow(u, eargv, extra_env, clear_env, login_argv0, argv0_override, mut st)
             ex_cf
         },
         .NeedCommand { use_default_path: udp, mode, argv: cargv } => {
             if st.core.options.restricted && udp {
                 osh.sys.write_stderr("${diag_line_prefix(st)}command: -p: restricted\n")
                 st.core.last_status = 1u8
-                if defer_restore { restore_temp_env_ex(saved_env, mut st) }
-                if f2 is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
-                return .None
-            }
-            match mode {
-                .ShortPrint => {
-                    st.core.last_status = exec_command_print(false, cargv, st, udp)
-                },
-                .LongPrint => {
-                    st.core.last_status = exec_command_print(true, cargv, st, udp)
-                },
-                .Run => {
-                    if cargv.len() > 0 {
-                        let allow_builtin = !(st.core.options.dialect is .Zsh) || st.session.zsh.opt_bit(osh.state.ZOPT_POSIXBUILTINS)
-                        if allow_builtin && lookup_enabled_builtin(cargv[0].as_slice(), st) is .Some(b2) {
-                            if !(b2 is .Exec && cargv.len() == 1u64) {
-                                if f2 is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
+                .None
+            } else {
+                match mode {
+                    .ShortPrint => {
+                        st.core.last_status = exec_command_print(false, cargv, st, udp)
+                        .None
+                    },
+                    .LongPrint => {
+                        st.core.last_status = exec_command_print(true, cargv, st, udp)
+                        .None
+                    },
+                    .Run => {
+                        if cargv.len() > 0 {
+                            let allow_builtin = !(st.core.options.dialect is .Zsh) || st.session.zsh.opt_bit(osh.state.ZOPT_POSIXBUILTINS)
+                            if allow_builtin {
+                                if lookup_enabled_builtin(cargv[0].as_slice(), st) is .Some(b2) {
+                                    if b2 is .Exec && cargv.len() == 1u64 { exec_noop = true }
+                                    if defer_restore { restore_temp_env_ex(saved_env, mut st) }
+                                    defer_restore = false
+                                    run_builtin_with_redirs(u, b2, cargv, extra_env, [], mut st, udp, true)
+                                } else if !(st.core.options.dialect is .Zsh) && osh.builtins.lookup_loaded_builtin_handle(st, cargv[0].as_slice()) is .Some(lh) {
+                                    if defer_restore { restore_temp_env_ex(saved_env, mut st) }
+                                    defer_restore = false
+                                    let sub_args: Vec<osh.core.ByteStr> = if cargv.len() > 1u64 {
+                                        let sv: Vec<osh.core.ByteStr> = Vec.with_capacity(cargv.len() - 1u64)
+                                        for j in 1u64..cargv.len() { sv.push(cargv[j].clone()) }
+                                        move sv
+                                    } else {
+                                        []
+                                    }
+                                    let prev_env = if extra_env.len() > 0u64 { apply_temp_env_ex(extra_env, false, mut st) } else { [] }
+                                    st.core.last_status = osh.builtins.run_loaded_builtin(cargv[0].as_slice(), lh, sub_args, st)
+                                    if extra_env.len() > 0u64 { restore_temp_env_ex(prev_env, mut st) }
+                                    .None
+                                } else {
+                                    st.core.last_status = spawn_and_wait_fg_ext(u, cargv, extra_env, [], udp || use_default_path, mut st)
+                                    .None
+                                }
+                            } else {
+                                st.core.last_status = spawn_and_wait_fg_ext(u, cargv, extra_env, [], udp || use_default_path, mut st)
+                                .None
                             }
-                            if defer_restore { restore_temp_env_ex(saved_env, mut st) }
-                            return run_builtin_with_redirs(u, b2, cargv, extra_env, [], mut st, udp, true)
+                        } else {
+                            .None
                         }
-                        st.core.last_status = spawn_and_wait_fg_ext(u, cargv, extra_env, [], udp || use_default_path, mut st)
-                    }
-                },
+                    },
+                }
             }
-            .None
         },
         .NeedMapfile { name, fd, delim, strip_delim, max_count, skip_count, origin, has_origin, quantum, callback } => {
             st.core.last_status = exec_mapfile(name, fd, delim, strip_delim, max_count, skip_count, origin, has_origin, quantum, callback, mut st)
@@ -231,33 +241,42 @@ pub fn run_builtin_with_redirs(
                 let bname = bargv[bi]
                 match osh.builtins.lookup_builtin(bname.as_slice()) {
                     .Some(bk2) => {
-                        let sub_argv: Vec<osh.core.ByteStr> = []
+                        let sub_argv: Vec<osh.core.ByteStr> = Vec.with_capacity(bargv.len() - bi)
                         for j in bi..bargv.len() { sub_argv.push(bargv[j].clone()) }
-                        let res = run_builtin_with_redirs(u, bk2, sub_argv, extra_env, [], mut st, false, false)
-                        if !(bk2 is .Exec && sub_argv.len() == 1u64) {
-                            if f2 is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
-                        }
-                        return res
+                        if bk2 is .Exec && sub_argv.len() == 1u64 { exec_noop = true }
+                        run_builtin_with_redirs(u, bk2, sub_argv, extra_env, [], mut st, false, false)
                     },
                     .None => {
-                        osh.sys.write_stderr("${diag_line_prefix(st)}builtin: ${bname.to_str_lossy()}: not a shell builtin\n")
-                        st.core.last_status = 1u8
+                        if !(st.core.options.dialect is .Zsh) && osh.builtins.lookup_loaded_builtin_handle(st, bname.as_slice()) is .Some(lh) {
+                            let sub_args: Vec<osh.core.ByteStr> = if bi + 1u64 < bargv.len() {
+                                let sv: Vec<osh.core.ByteStr> = Vec.with_capacity(bargv.len() - bi - 1u64)
+                                for j in (bi + 1u64)..bargv.len() { sv.push(bargv[j].clone()) }
+                                move sv
+                            } else {
+                                []
+                            }
+                            let prev_env = if extra_env.len() > 0u64 { apply_temp_env_ex(extra_env, false, mut st) } else { [] }
+                            st.core.last_status = osh.builtins.run_loaded_builtin(bname.as_slice(), lh, sub_args, st)
+                            if extra_env.len() > 0u64 { restore_temp_env_ex(prev_env, mut st) }
+                        } else {
+                            osh.sys.write_stderr("${diag_line_prefix(st)}builtin: ${bname.to_str_lossy()}: not a shell builtin\n")
+                            st.core.last_status = 1u8
+                        }
+                        .None
                     },
                 }
             } else {
                 st.core.last_status = 0u8
+                .None
             }
-            .None
         },
     }
     if defer_restore { restore_temp_env_ex(saved_env, mut st) }
     if f2 is .Some(fr) && !exec_noop {
         let fr_loc = fr
-        fr_loc.restore(mut st)
-        for mpid in fr_loc.multio_pids {
-            let _ = try { osh.sys.ProcessOps.waitpid(mpid, false)? } catch { _ => osh.sys.WaitResult { pid: 0, status: .Exited(0u8) } }
-        }
+        fr_loc.restore_and_wait(mut st)
     }
+    recycle_argv_buf(mut st, move args)
     cf
 }
 

@@ -2,6 +2,7 @@ namespace osh.vm
 
 /// Saved state of a single redirected FD so builtins and compound commands
 /// roll back with exact `FD_CLOEXEC` preservation and zero post-save allocation.
+@derive(Copy)
 pub struct SavedFd {
     pub target: i32
     pub backup: Option<i32>
@@ -48,20 +49,34 @@ pub fn SavedFdFrame.restore(
         let e = frame.entries[i]
         match e.backup {
             .Some(bkp) => {
-                let _ = try { osh.sys.FdIo.dup2(bkp, e.target)? } catch { _ => () }
+                if (try { osh.sys.FdIo.dup2(bkp, e.target)? }).is_err() {}
                 if e.orig_cloexec {
-                    let _ = try { osh.sys.FdIo.set_cloexec(e.target, true)? } catch { _ => () }
+                    if (try { osh.sys.FdIo.set_cloexec(e.target, true)? }).is_err() {}
                 }
-                let _ = try { osh.sys.FdIo.close(bkp)? } catch { _ => () }
+                if (try { osh.sys.FdIo.close(bkp)? }).is_err() {}
                 st.core.private_fds.unregister_private(bkp)
             },
             .None => {
-                let _ = try { osh.sys.FdIo.close(e.target)? } catch { _ => () }
+                if (try { osh.sys.FdIo.close(e.target)? }).is_err() {}
             },
         }
         st.core.private_fds.release_restore_target(e.target)
     }
     frame.entries.clear()
+}
+
+/// Restores all saved FDs and waits for any Zsh `multios` worker children to finish.
+pub fn SavedFdFrame.restore_and_wait(
+    mut frame: SavedFdFrame,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    frame.restore(mut st)
+    for mpid in frame.multio_pids {
+        if mpid > 0 {
+            let _ = (try { osh.sys.ProcessOps.waitpid(mpid, false)? }).ok()
+        }
+    }
+    frame.multio_pids.clear()
 }
 
 /// Closes and removes any process-substitution FDs recorded at or after `mark`,
@@ -79,7 +94,7 @@ pub fn close_procsub_since(
                     .None => false,
                 }
                 if !keep {
-                    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+                    if (try { osh.sys.FdIo.close(fd)? }).is_err() {}
                 }
             },
             .Err(_) => break,
@@ -92,7 +107,7 @@ pub fn apply_redirs(
     redir_ids: Vec<osh.hir.RedirId>,
     mut st: osh.state.ShellState,
     move save_into: Option<SavedFdFrame>,
-) -> (bool, Option<SavedFdFrame>) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> (bool, Option<SavedFdFrame>) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let frame_opt = save_into
     if st.core.options.dialect is .Zsh && redir_ids.len() > 0u64 {
         let taken_m = std.mem.replace(mut frame_opt, .None)
@@ -299,7 +314,7 @@ priv fn apply_one_redir(
                     },
                 }
                 if fd != target_fd {
-                    return try { osh.sys.FdIo.dup2(fd, target_fd)?; osh.sys.FdIo.close(fd)?; true } catch { _ => false }
+                    return (try { osh.sys.FdIo.dup2(fd, target_fd)?; osh.sys.FdIo.close(fd)?; true }).is_ok()
                 }
                 true
             } else {
@@ -311,7 +326,7 @@ priv fn apply_one_redir(
         .AppendBoth => open_and_dup_pfx(target_fd, arg, osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_APPEND, diag_line_prefix(st), st.core.options.dialect is .Zsh, st.core.cur_line),
         .DupIn | .DupOut => {
             if arg.eq_str("-") {
-                let _ = try { osh.sys.FdIo.close(target_fd)? } catch { _ => () }
+                if (try { osh.sys.FdIo.close(target_fd)? }).is_err() {}
                 on_coproc_fd_closed(mut st, target_fd)
                 return true
             }
@@ -319,7 +334,7 @@ priv fn apply_one_redir(
                 let cp = st.session.coprocs[st.session.coprocs.len() - 1u64]
                 let cfd = if op is .DupOut { cp.write_fd } else { cp.read_fd }
                 if cfd == target_fd { return true }
-                return try { osh.sys.FdIo.dup2(cfd, target_fd)?; true } catch { _ => false }
+                return (try { osh.sys.FdIo.dup2(cfd, target_fd)?; true }).is_ok()
             }
             let (src_fd, is_move) = match parse_dup_fd_spec(arg.as_slice()) {
                 .Some(pair) => pair,
@@ -350,9 +365,9 @@ priv fn apply_one_redir(
                     },
                 }
             }
-            let _ = try { osh.sys.FdIo.set_cloexec(target_fd, false)? } catch { _ => () }
+            if (try { osh.sys.FdIo.set_cloexec(target_fd, false)? }).is_err() {}
             if is_move && src_fd != target_fd {
-                let _ = try { osh.sys.FdIo.close(src_fd)? } catch { _ => () }
+                if (try { osh.sys.FdIo.close(src_fd)? }).is_err() {}
                 on_coproc_fd_closed(mut st, src_fd)
             }
             true
@@ -382,22 +397,22 @@ pub fn write_fd_bytes(
     if data.len > 60000 {
         let pid = try { osh.sys.ProcessOps.fork()? } catch {
             osh.sys.SysError { kind, .. } => {
-                let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-                let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+                if (try { osh.sys.FdIo.close(p.read_fd)? }).is_err() {}
+                if (try { osh.sys.FdIo.close(p.write_fd)? }).is_err() {}
                 osh.sys.write_stderr("${label} fork: ${kind.message()}\n")
                 return false
             },
         }
         if pid == 0 {
-            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-            let _ = try { osh.sys.write_all(p.write_fd, data)? } catch { _ => () }
-            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+            if (try { osh.sys.FdIo.close(p.read_fd)? }).is_err() {}
+            if (try { osh.sys.write_all(p.write_fd, data)? }).is_err() {}
+            if (try { osh.sys.FdIo.close(p.write_fd)? }).is_err() {}
             osh.sys.ProcessOps.exit_raw(0)
         }
     } else {
-        let _ = try { osh.sys.write_all(p.write_fd, data)? } catch { _ => () }
+        if (try { osh.sys.write_all(p.write_fd, data)? }).is_err() {}
     }
-    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+    if (try { osh.sys.FdIo.close(p.write_fd)? }).is_err() {}
     let ok = try {
         if p.read_fd != target_fd {
             osh.sys.FdIo.dup2(p.read_fd, target_fd)?
@@ -413,7 +428,7 @@ pub fn write_fd_bytes(
     ok
 }
 
-priv fn open_and_dup_noclobber(target_fd: i32, path: osh.core.ByteStr, flags: i32, st: osh.state.ShellState) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+priv fn open_and_dup_noclobber(target_fd: i32, path: osh.core.ByteStr, flags: i32, st: osh.state.ShellState) -> bool needs { osh.sys.FdIo } {
     let fd = try { osh.sys.FdIo.open(path.as_slice(), flags, 0o666u32)? } catch {
         osh.sys.SysError { kind, .. } => {
             let m = if kind is .Exists {
@@ -426,7 +441,7 @@ priv fn open_and_dup_noclobber(target_fd: i32, path: osh.core.ByteStr, flags: i3
     if fd != target_fd {
         return try { osh.sys.FdIo.dup2(fd, target_fd)?; osh.sys.FdIo.close(fd)?; true } catch {
             osh.sys.SysError { kind, .. } => {
-                let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+                if (try { osh.sys.FdIo.close(fd)? }).is_err() {}
                 osh.sys.write_stderr("${path.to_str_lossy()}: ${kind.message()}\n")
                 false
             },
@@ -435,7 +450,7 @@ priv fn open_and_dup_noclobber(target_fd: i32, path: osh.core.ByteStr, flags: i3
     true
 }
 
-priv fn open_and_dup(target_fd: i32, path: osh.core.ByteStr, flags: i32) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+priv fn open_and_dup(target_fd: i32, path: osh.core.ByteStr, flags: i32) -> bool needs { osh.sys.FdIo } {
     open_and_dup_pfx(target_fd, path, flags, "")
 }
 
@@ -449,7 +464,7 @@ priv fn zsh_redir_enoent_prefix(pfx: str, cur_line: u32) -> str {
     pfx.clone()
 }
 
-priv fn open_and_dup_pfx(target_fd: i32, path: osh.core.ByteStr, flags: i32, pfx: str, is_zsh: bool = false, cur_line: u32 = 1u32) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+priv fn open_and_dup_pfx(target_fd: i32, path: osh.core.ByteStr, flags: i32, pfx: str, is_zsh: bool = false, cur_line: u32 = 1u32) -> bool needs { osh.sys.FdIo } {
     let fd = try {
         osh.sys.FdIo.open(path.as_slice(), flags, 0o666u32)?
     } catch {
@@ -469,7 +484,7 @@ priv fn open_and_dup_pfx(target_fd: i32, path: osh.core.ByteStr, flags: i32, pfx
             true
         } catch {
             osh.sys.SysError { kind, .. } => {
-                let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+                if (try { osh.sys.FdIo.close(fd)? }).is_err() {}
                 osh.sys.write_stderr("${pfx}${path.to_str_lossy()}: ${kind.message()}\n")
                 false
             },
@@ -483,7 +498,7 @@ priv fn is_restricted_output_redir(op: osh.hir.RedirOp) -> bool {
     op is .Write | .Append | .Clobber | .WriteBoth | .AppendBoth | .ReadWrite
 }
 
-priv fn open_and_dup_both_pfx(path: osh.core.ByteStr, flags: i32, pfx: str) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+priv fn open_and_dup_both_pfx(path: osh.core.ByteStr, flags: i32, pfx: str) -> bool needs { osh.sys.FdIo } {
     let fd = try {
         osh.sys.FdIo.open(path.as_slice(), flags, 0o666u32)?
     } catch {
@@ -500,7 +515,7 @@ priv fn open_and_dup_both_pfx(path: osh.core.ByteStr, flags: i32, pfx: str) -> b
     } catch {
         osh.sys.SysError { kind, .. } => {
             if fd != 1 && fd != 2 {
-                let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+                if (try { osh.sys.FdIo.close(fd)? }).is_err() {}
             }
             osh.sys.write_stderr("${pfx}${path.to_str_lossy()}: ${kind.message()}\n")
             false
@@ -532,7 +547,7 @@ pub fn exec_bash_cmds_assign(
     val_wid: osh.hir.WordId,
     is_append: bool,
     mut st: osh.state.ShellState,
-) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let sub = expand_word_scalar(u, sub_wid, mut st) ?? return false
     let rhs = expand_assign_value(u, val_wid, mut st) ?? return false
     let val = if is_append {

@@ -54,6 +54,22 @@ priv fn csf_has_unsafe_printf_flag(args: Vec<osh.core.ByteStr>) -> bool {
     false
 }
 
+priv fn csf_has_glob_meta(bs: [u8]) -> bool {
+    for b in bs {
+        if b == '*' || b == '?' || b == '[' { return true }
+    }
+    false
+}
+
+priv fn csf_has_any_byte_in(val: [u8], ifs: [u8]) -> bool {
+    for vb in val {
+        for ib in ifs {
+            if vb == ib { return true }
+        }
+    }
+    false
+}
+
 priv fn csf_expand_var_into(
     src: [u8],
     i: u64,
@@ -61,6 +77,10 @@ priv fn csf_expand_var_into(
     st: osh.state.ShellState,
     mut w: osh.core.ByteStr,
 ) -> Option<u64> {
+    let is_zsh = st.core.options.dialect is .Zsh
+    if is_zsh && (st.session.zsh.zgdbm_bindings.len() > 0u64 || st.session.zsh.autoload_params.len() > 0u64) {
+        return .None
+    }
     let braced = i + 1u64 < src.len && src[i + 1u64] == '{'
     let ns = if braced { i + 2u64 } else { i + 1u64 }
     if ns >= src.len { return .None }
@@ -73,12 +93,16 @@ priv fn csf_expand_var_into(
         if idx < pp.len() {
             let pv = pp[idx]
             if !in_dq {
-                for vb in pv.as_slice() {
-                    if vb == ' ' || vb == '\t' || vb == '\n' { return .None }
+                if pv.is_empty() || csf_has_glob_meta(pv.as_slice()) { return .None }
+                if !is_zsh || st.session.zsh.opt_bit(osh.state.ZOPT_SHWORDSPLIT) {
+                    let ifs = st.get_ifs()
+                    if csf_has_any_byte_in(pv.as_slice(), ifs.as_slice()) { return .None }
                 }
+            } else if is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_POSIXSTRINGS) && pv.contains_byte(0u8) {
+                return .None
             }
             w.push_other(pv)
-        } else if st.core.options.nounset {
+        } else if st.core.options.nounset || !in_dq {
             return .None
         }
         return .Some(if braced { ne + 1u64 } else { ne })
@@ -88,21 +112,39 @@ priv fn csf_expand_var_into(
     while ne < src.len && osh.core.is_name_cont(src[ne]) { ne += 1u64 }
     if braced && (ne >= src.len || src[ne] != '}') { return .None }
     let vname = osh.core.ByteStr.from_bytes(src[ns..ne])
-    let cell = st.core.scopes.lookup_cell(vname)?
-    if cell.attrs.indexed || cell.attrs.assoc || cell.attrs.nameref { return .None }
-    if in_dq && !cell.attrs.is_set && st.core.options.nounset { return .None }
-    if !in_dq {
-        for vb in cell.value.as_slice() {
-            if vb == ' ' || vb == '\t' || vb == '\n' { return .None }
-        }
+    if !is_plain_scalar_fast_name(vname) { return .None }
+    if is_zsh && !is_fast_scalar_zsh_name(vname) { return .None }
+    let copt = st.core.scopes.lookup_cell(vname)
+    match copt {
+        .None => {
+            if st.core.options.nounset || !in_dq { return .None }
+        },
+        .Some(cell) => {
+            if cell.attrs.indexed || cell.attrs.assoc || cell.attrs.nameref || cell.attrs.pad_mode != 0u8 || cell.attrs.lazy_case {
+                return .None
+            }
+            if !cell.attrs.is_set {
+                if st.core.options.nounset || !in_dq { return .None }
+            } else {
+                if !in_dq {
+                    if cell.value.is_empty() || csf_has_glob_meta(cell.value.as_slice()) { return .None }
+                    if !is_zsh || st.session.zsh.opt_bit(osh.state.ZOPT_SHWORDSPLIT) {
+                        let ifs = st.get_ifs()
+                        if csf_has_any_byte_in(cell.value.as_slice(), ifs.as_slice()) { return .None }
+                    }
+                } else if is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_POSIXSTRINGS) && cell.value.contains_byte(0u8) {
+                    return .None
+                }
+                w.push_other(cell.value)
+            }
+        },
     }
-    w.push_other(cell.value)
     .Some(if braced { ne + 1u64 } else { ne })
 }
 
 /// Parses a simple single-command literal/plain-`$var` invocation with no redirections,
 /// globs, command substitutions, or assignments. Returns `.None` on any complex syntax.
-priv fn csf_split_simple_args(src: [u8], st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> {
+pub fn csf_split_simple_args(src: [u8], st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> {
     if src.len == 0u64 || src.len > 4096u64 { return .None }
     let words: Vec<osh.core.ByteStr> = []
     let total_bytes: u64 = 0u64
@@ -147,7 +189,7 @@ priv fn csf_split_simple_args(src: [u8], st: osh.state.ShellState) -> Option<Vec
             }
         }
         total_bytes += w.len()
-        if total_bytes > 16384u64 { return .None }
+        if total_bytes > 1048576u64 { return .None }
         words.push(move w)
         if words.len() > 64u64 { return .None }
     }
@@ -161,7 +203,7 @@ priv fn csf_split_simple_args(src: [u8], st: osh.state.ShellState) -> Option<Vec
 pub fn try_exec_pure_builtin_cmd_subst(
     src: [u8],
     mut st: osh.state.ShellState,
-) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<osh.core.ByteStr> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec {
         return .None
     }
@@ -198,28 +240,16 @@ pub fn try_exec_pure_builtin_cmd_subst(
     if cmd.eq_str("printf") && csf_has_unsafe_printf_flag(args) { return .None }
     if (cmd.eq_str("whence") || cmd.eq_str("which") || cmd.eq_str("type")) && csf_has_unsafe_whence_flag(args) { return .None }
 
-    let p = try { osh.sys.FdIo.pipe(true)? } catch { _ => return .None }
-    let had_fd1 = osh.sys.FdIo.fd_valid(1)
-    let saved_fd1: i32 = -1
-    if had_fd1 {
-        saved_fd1 = try { osh.sys.FdIo.dup_above(1, 100, true)? } catch {
-            _ => {
-                let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-                let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-                return .None
-            },
+    let use_mem_cap = osh.sys.ShellExtOps.mem_cap_push()
+    let pipe_cap: (i32, bool, i32) = if !use_mem_cap {
+        match csf_open_stdout_pipe() {
+            .Some(pinfo) => pinfo,
+            .None => return .None,
         }
+    } else {
+        (-1, false, -1)
     }
-    let dup_ok = true
-    try { osh.sys.FdIo.dup2(p.write_fd, 1)? } catch { _ => dup_ok = false }
-    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-    if !dup_ok {
-        if had_fd1 && saved_fd1 >= 0 {
-            let _ = try { osh.sys.FdIo.close(saved_fd1)? } catch { _ => () }
-        }
-        let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-        return .None
-    }
+
     let saved_fd2: i32 = -1
     let had_fd2 = false
     if err_devnull {
@@ -257,20 +287,16 @@ pub fn try_exec_pure_builtin_cmd_subst(
         }
     }
 
-    if had_fd1 && saved_fd1 >= 0 {
-        let _ = try { osh.sys.FdIo.dup2(saved_fd1, 1)? } catch { _ => () }
-        let _ = try { osh.sys.FdIo.close(saved_fd1)? } catch { _ => () }
+    let out = if use_mem_cap {
+        osh.sys.ShellExtOps.mem_cap_pop()
     } else {
-        let _ = try { osh.sys.FdIo.close(1)? } catch { _ => () }
+        csf_finish_stdout_pipe(pipe_cap.0, pipe_cap.1, pipe_cap.2)
     }
-
-    let out = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
-    let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
     st.core.last_status = rc
     .Some(out.strip_trailing_newlines())
 }
 
-priv fn csf_strip_trailing_err_devnull(src: [u8]) -> ([u8], bool) {
+pub fn csf_strip_trailing_err_devnull(src: [u8]) -> ([u8], bool) {
     let end = src.len
     while end > 0u64 && csf_is_ws(src[end - 1u64]) { end -= 1u64 }
     let dn: [u8] = "/dev/null"
@@ -299,11 +325,8 @@ priv fn csf_part_is_pure(u: osh.hir.HirUnit, p: osh.hir.WordPart, st: osh.state.
             let nb = pe.name.as_slice()
             if nb.len == 1u64 && nb[0] >= '1' && nb[0] <= '9' { return true }
             if !osh.core.is_valid_name(nb) { return false }
-            if pe.name.eq_str("ZSH_SUBSHELL") || pe.name.eq_str("RANDOM") || pe.name.eq_str("LINENO")
-                || pe.name.eq_str("EPOCHSECONDS") || pe.name.eq_str("EPOCHREALTIME")
-            {
-                return false
-            }
+            if !is_plain_scalar_fast_name(pe.name) { return false }
+            if (st.core.options.dialect is .Zsh) && !is_fast_scalar_zsh_name(pe.name) { return false }
             match st.core.scopes.lookup_cell(pe.name) {
                 .Some(c) => !c.attrs.indexed && !c.attrs.assoc && !c.attrs.nameref,
                 .None => false,
@@ -354,21 +377,34 @@ priv fn csf_word_static_val(u: osh.hir.HirUnit, wid: osh.hir.WordId, st: osh.sta
     .Some(move out)
 }
 
-priv fn csf_arith_is_pure(u: osh.hir.HirUnit, aid: osh.hir.ArithId, depth: u32) -> bool {
+priv fn csf_arith_var_is_pure(name: osh.core.ByteStr, st: osh.state.ShellState) -> bool {
+    if !osh.core.is_valid_name(name.as_slice()) || !is_plain_scalar_fast_name(name) { return false }
+    if (st.core.options.dialect is .Zsh) && !is_fast_scalar_zsh_name(name) { return false }
+    match st.core.scopes.lookup_cell(name) {
+        .None => !st.core.options.nounset,
+        .Some(c) => !c.attrs.indexed && !c.attrs.assoc && !c.attrs.nameref
+            && parse_fast_decimal_i64(c.value.as_slice()).is_some(),
+    }
+}
+
+priv fn csf_arith_is_pure(u: osh.hir.HirUnit, aid: osh.hir.ArithId, st: osh.state.ShellState, depth: u32) -> bool {
     if depth > 16u32 { return false }
     match u.ariths[aid.idx()] {
-        .Num(_) | .Var(_) => true,
-        .Unary { operand, .. } => csf_arith_is_pure(u, operand, depth + 1u32),
-        .Binary { lhs, rhs, .. } => csf_arith_is_pure(u, lhs, depth + 1u32) && csf_arith_is_pure(u, rhs, depth + 1u32),
+        .Num(_) => true,
+        .Var(vname) => csf_arith_var_is_pure(vname, st),
+        .Unary { operand, .. } => csf_arith_is_pure(u, operand, st, depth + 1u32),
+        .Binary { lhs, rhs, .. } => csf_arith_is_pure(u, lhs, st, depth + 1u32) && csf_arith_is_pure(u, rhs, st, depth + 1u32),
         .Ternary { cond, then_val, else_val } => {
-            csf_arith_is_pure(u, cond, depth + 1u32)
-                && csf_arith_is_pure(u, then_val, depth + 1u32)
-                && csf_arith_is_pure(u, else_val, depth + 1u32)
+            csf_arith_is_pure(u, cond, st, depth + 1u32)
+                && csf_arith_is_pure(u, then_val, st, depth + 1u32)
+                && csf_arith_is_pure(u, else_val, st, depth + 1u32)
         },
         .Raw(rb) => {
             let s = rb.as_slice()
             if s.len == 0u64 { return true }
-            if osh.core.is_valid_name(s) { return true }
+            if osh.core.is_valid_name(s) {
+                return csf_arith_var_is_pure(rb, st)
+            }
             for b in s {
                 if b < '0' || b > '9' { return false }
             }
@@ -398,12 +434,14 @@ priv fn csf_redirs_are_pure(u: osh.hir.HirUnit, redirs: Vec<osh.hir.RedirId>) ->
 
 priv fn csf_unalias_is_noop(u: osh.hir.HirUnit, words: Vec<osh.hir.WordId>, start_idx: u64, st: osh.state.ShellState) -> bool {
     let saw_dd = false
+    let is_zsh = st.core.options.dialect is .Zsh
     for i in start_idx..words.len() {
         let v = csf_word_static_val(u, words[i], st) ?? return false
         let s = v.as_slice()
         if !saw_dd && v.eq_str("--") { saw_dd = true; continue }
         if !saw_dd && s.len > 0u64 && s[0] == '-' { return false }
         if st.core.aliases.contains(v) { return false }
+        if is_zsh && (st.session.zsh.global_aliases.contains(v) || st.session.zsh.suffix_aliases.contains(v)) { return false }
     }
     true
 }
@@ -418,6 +456,11 @@ priv fn csf_simple_is_pure(
     if words.len() == 0u64 || !csf_redirs_are_pure(u, redirs) { return false }
     for a in assigns {
         if a.subscript.is_some() || a.array_items.is_some() || a.is_append { return false }
+        if !osh.core.is_valid_name(a.name.as_slice()) || !is_plain_scalar_fast_name(a.name) { return false }
+        if (st.core.options.dialect is .Zsh) && (a.name.eq_str("UID") || !is_fast_scalar_zsh_name(a.name)) { return false }
+        if st.core.scopes.lookup_cell(a.name) is .Some(c) && (c.attrs.readonly || c.attrs.nameref || c.attrs.indexed || c.attrs.assoc) {
+            return false
+        }
         if !csf_word_is_pure(u, a.value, st) { return false }
     }
     for wid in words {
@@ -437,6 +480,7 @@ priv fn csf_simple_is_pure(
         return false
     }
     if st.session.disabled_builtins.contains(cmd) { return false }
+    if assigns.len() > 0u64 && cmd_idx == 0u64 && cmd.eq_str(":") { return false }
     let is_zsh = st.core.options.dialect is .Zsh
     if cmd.eq_str("unalias") {
         return csf_unalias_is_noop(u, words, cmd_idx + 1u64, st)
@@ -470,7 +514,7 @@ priv fn csf_stmt_is_pure(u: osh.hir.HirUnit, sid: osh.hir.StmtId, st: osh.state.
         .Pipeline { stages, negated } => {
             !negated && stages.len() == 1u64 && csf_stmt_is_pure(u, stages[0], st, depth + 1u32)
         },
-        .ArithCmd { expr, redirs, .. } => redirs.len() == 0u64 && csf_arith_is_pure(u, expr, 0u32),
+        .ArithCmd { expr, redirs, .. } => redirs.len() == 0u64 && csf_arith_is_pure(u, expr, st, 0u32),
         _ => false,
     }
 }
@@ -515,7 +559,7 @@ pub fn try_exec_pure_subshell(
     body: osh.hir.StmtId,
     redirs: Vec<osh.hir.RedirId>,
     mut st: osh.state.ShellState,
-) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec {
         return false
     }
@@ -537,20 +581,21 @@ pub fn try_exec_pure_subshell(
     }
     let prev_line = st.core.cur_line
     let prev_cmd = st.core.cur_command.clone()
-    let prev_errexit = st.core.options.errexit
     let prev_sup_e = st.core.suppress_errexit
+    let prev_exit_req = st.core.exit_requested
+    let prev_zsh_abort = st.core.zsh_err_abort
     let prev_signed = st.session.zsh.last_signed_status
-    if !st.core.options.posix && !st.core.shopt.inherit_errexit {
-        st.core.options.errexit = false
-    }
+    let prev_math = st.session.zsh.last_math_val
     let chunk = compile_hir(u, body)
     let _ = exec_bytecode(u, chunk, mut st)
     let sub_rc = st.core.last_status
     st.core.cur_line = prev_line
     st.core.cur_command = move prev_cmd
-    st.core.options.errexit = prev_errexit
     st.core.suppress_errexit = prev_sup_e
+    st.core.exit_requested = prev_exit_req
+    st.core.zsh_err_abort = prev_zsh_abort
     st.session.zsh.last_signed_status = prev_signed
+    st.session.zsh.last_math_val = prev_math
     if fopt is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
     st.core.last_status = sub_rc
     true
@@ -562,7 +607,7 @@ pub fn try_exec_pure_subshell(
 pub fn try_exec_pure_subshell_cmd_subst(
     src: [u8],
     mut st: osh.state.ShellState,
-) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> Option<osh.core.ByteStr> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if src.len == 0u64 || src.len > 4096u64 { return .None }
     if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec {
         return .None
@@ -572,107 +617,43 @@ pub fn try_exec_pure_subshell_cmd_subst(
     let unit = (try { parse_script_for_state(src, st)? }).ok()?
     if !csf_stmt_is_pure(unit, unit.root, st, 0u32) { return .None }
 
-    let p = try { osh.sys.FdIo.pipe(true)? } catch { _ => return .None }
-    let had_fd1 = osh.sys.FdIo.fd_valid(1)
-    let saved_fd1: i32 = -1
-    if had_fd1 {
-        saved_fd1 = try { osh.sys.FdIo.dup_above(1, 100, true)? } catch {
-            _ => {
-                let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-                let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-                return .None
-            },
+    let use_mem_cap = osh.sys.ShellExtOps.mem_cap_push()
+    let pipe_cap: (i32, bool, i32) = if !use_mem_cap {
+        match csf_open_stdout_pipe() {
+            .Some(pinfo) => pinfo,
+            .None => return .None,
         }
-    }
-    let dup_ok = true
-    try { osh.sys.FdIo.dup2(p.write_fd, 1)? } catch { _ => dup_ok = false }
-    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-    if !dup_ok {
-        if had_fd1 && saved_fd1 >= 0 {
-            let _ = try { osh.sys.FdIo.close(saved_fd1)? } catch { _ => () }
-        }
-        let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-        return .None
+    } else {
+        (-1, false, -1)
     }
 
     let prev_line = st.core.cur_line
     let prev_cmd = st.core.cur_command.clone()
     let prev_errexit = st.core.options.errexit
     let prev_sup_e = st.core.suppress_errexit
+    let prev_exit_req = st.core.exit_requested
+    let prev_zsh_abort = st.core.zsh_err_abort
     let prev_signed = st.session.zsh.last_signed_status
+    let prev_math = st.session.zsh.last_math_val
     if !st.core.options.posix && !st.core.shopt.inherit_errexit {
         st.core.options.errexit = false
     }
     let chunk = compile_hir(unit, unit.root)
     let _ = exec_bytecode(unit, chunk, mut st)
+    let out = if use_mem_cap {
+        osh.sys.ShellExtOps.mem_cap_pop()
+    } else {
+        csf_finish_stdout_pipe(pipe_cap.0, pipe_cap.1, pipe_cap.2)
+    }
     let sub_rc = st.core.last_status
     st.core.cur_line = prev_line
     st.core.cur_command = move prev_cmd
     st.core.options.errexit = prev_errexit
     st.core.suppress_errexit = prev_sup_e
+    st.core.exit_requested = prev_exit_req
+    st.core.zsh_err_abort = prev_zsh_abort
     st.session.zsh.last_signed_status = prev_signed
-
-    if had_fd1 && saved_fd1 >= 0 {
-        let _ = try { osh.sys.FdIo.dup2(saved_fd1, 1)? } catch { _ => () }
-        let _ = try { osh.sys.FdIo.close(saved_fd1)? } catch { _ => () }
-    } else {
-        let _ = try { osh.sys.FdIo.close(1)? } catch { _ => () }
-    }
-
-    let out = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
-    let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+    st.session.zsh.last_math_val = prev_math
     st.core.last_status = sub_rc
-    .Some(out.strip_trailing_newlines())
-}
-
-/// Zero-fork `posix_spawn` fast path for simple external command substitutions
-/// (e.g. `$(git rev-parse HEAD)`, `$(dircolors -b)`). Returns `.None` to fall back to `fork()`.
-pub fn try_exec_posix_spawn_cmd_subst(
-    src: [u8],
-    mut st: osh.state.ShellState,
-) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.ShellExtOps } {
-    if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.options.restricted {
-        return .None
-    }
-    if st.core.traps.len() > 0u64 { return .None }
-    let is_zsh = st.core.options.dialect is .Zsh
-    if is_zsh && (st.session.zsh.global_aliases.len() > 0u64 || st.session.zsh.hidden_private_env.len() > 0u64) {
-        return .None
-    }
-    let (trimmed, err_devnull) = csf_strip_trailing_err_devnull(src)
-    let words = csf_split_simple_args(trimmed, st)?
-    let cmd = words[0]
-    if lookup_enabled_builtin(cmd.to_str_lossy(), st) is .Some(_) { return .None }
-    if st.core.aliases.contains(cmd) { return .None }
-    if st.core.functions.contains(cmd) { return .None }
-    if is_zsh && st.session.zsh.autoloads.contains(cmd) { return .None }
-    let path = resolve_exec_path(cmd, st, false)?
-    let p = try { osh.sys.FdIo.pipe(true)? } catch { _ => return .None }
-    let envp = st.core.scopes.exported_env_pairs()
-    append_exported_funcs_env(mut envp, st)
-    append_lazy_exported_funcs_env(mut envp, st)
-    let mask = compute_reset_sig_mask(st)
-    let pid = match try {
-        osh.sys.ShellExtOps.posix_spawn_simple(path.as_slice(), words, envp, -1, p.write_fd, p.read_fd, false, err_devnull, mask)?
-    } {
-        .Ok(c) => c,
-        .Err(_) => {
-            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-            return .None
-        },
-    }
-    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-    let out = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
-    let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-    let wres = osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
-    loop {
-        match try { osh.sys.ProcessOps.waitpid(pid, false)? } {
-            .Ok(r) => { wres = r; break },
-            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
-            .Err(_) => break,
-        }
-    }
-    st.core.last_status = wait_status_code(wres.status)
     .Some(out.strip_trailing_newlines())
 }

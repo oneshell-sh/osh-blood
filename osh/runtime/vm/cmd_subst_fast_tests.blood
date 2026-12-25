@@ -146,3 +146,66 @@ test "try_exec_posix_spawn_cmd_subst respects safety guards and strips trailing 
     }
     std.sync.Shared.release_mutex(move mp)
 }
+
+test "in-memory cmd subst pipe mock handles over 128 KiB without pipe deadlock" {
+    let mp = Shared.new(std.sync.Mutex.new(CsfMockPipe { data: osh.core.ByteStr.empty(), pos: 0u64 }))
+    provide {
+        CsfMockFdIo(mp), osh.sys.FsOps.Null, osh.sys.JobCtlOps.Null,
+        osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, osh.sys.ShellExtOps.Null,
+        osh.jit.JitRuntime.Disabled,
+    } {
+        let st = osh.state.ShellState.new(.Bash, osh.core.ByteStr.from_str("bash"), 102, osh.core.ByteStr.from_str("/tmp"))
+        let big = osh.core.ByteStr.with_capacity(131072u64)
+        for _ in 0u64..131072u64 { big.push_byte('A') }
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("BIG"), move big, false)? } catch { _ => () }
+        let got = try_exec_pure_builtin_cmd_subst("echo \"$${BIG}\"", mut st)
+        assert got is .Some(out) && out.len() == 131072u64
+        let got2 = try_exec_pure_subshell_cmd_subst(":; echo \"$${BIG}\"", mut st)
+        assert got2 is .Some(out2) && out2.len() == 131072u64
+    }
+    std.sync.Shared.release_mutex(move mp)
+}
+
+test "pure subshell errexit and isolation guards prevent parent leaks and fallback" {
+    let mp = Shared.new(std.sync.Mutex.new(CsfMockPipe { data: osh.core.ByteStr.empty(), pos: 0u64 }))
+    provide {
+        CsfMockFdIo(mp), osh.sys.FsOps.Null, osh.sys.JobCtlOps.Null,
+        osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, osh.sys.ShellExtOps.Null,
+        osh.jit.JitRuntime.Disabled,
+    } {
+        let st = osh.state.ShellState.new(.Bash, osh.core.ByteStr.from_str("bash"), 103, osh.core.ByteStr.from_str("/tmp"))
+        st.core.options.errexit = true
+        let u = (try { parse_script_for_state("false; echo X", st)? }).ok()
+        let .Some(unit) = u else { assert false; return }
+        assert try_exec_pure_subshell(unit, unit.root, [], mut st)
+        assert st.core.last_status == 1u8
+        assert st.core.exit_requested.is_none()
+        st.core.options.errexit = false
+
+        // Prefix assign on special builtin ':' must fall back so x=LEAK does not leak.
+        let ux = (try { parse_script_for_state("x=LEAK :", st)? }).ok()
+        let .Some(ux_u) = ux else { assert false; return }
+        assert !csf_stmt_is_pure(ux_u, ux_u.root, st, 0u32)
+
+        // Indirect arith var containing expression must not run in pure subshell.
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("ind"), osh.core.ByteStr.from_str("y=LEAK"), false)? } catch { _ => () }
+        let uind = (try { parse_script_for_state("(( ind ))", st)? }).ok()
+        let .Some(ui_u) = uind else { assert false; return }
+        assert !csf_stmt_is_pure(ui_u, ui_u.root, st, 0u32)
+
+        // IFS != whitespace, empty unquoted var, unquoted glob, nounset, RANDOM fall back.
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("IFS"), osh.core.ByteStr.from_str("\x01"), false)? } catch { _ => () }
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("a"), osh.core.ByteStr.from_str("ab\x01cd"), false)? } catch { _ => () }
+        assert csf_split_simple_args("echo $$a", st).is_none()
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("emp"), osh.core.ByteStr.empty(), false)? } catch { _ => () }
+        assert csf_split_simple_args("echo $$emp z", st).is_none()
+        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("pat"), osh.core.ByteStr.from_str("*.txt"), false)? } catch { _ => () }
+        assert csf_split_simple_args("echo $$pat", st).is_none()
+        assert csf_split_simple_args("echo $$RANDOM", st).is_none()
+        st.core.options.nounset = true
+        assert csf_split_simple_args("echo \"$$undef_x\"", st).is_none()
+    }
+    std.sync.Shared.release_mutex(move mp)
+}
