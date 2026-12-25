@@ -56,6 +56,15 @@ priv fn unescape_assoc_key_pat(pat: [u8]) -> osh.core.ByteStr {
     move out
 }
 
+priv fn has_zsh_glob_meta(bs: [u8]) -> bool {
+    for b in bs {
+        if b == '*' || b == '?' || b == '[' || b == '\\' || b == '(' || b == '|' || b == '~' || b == '^' || b == '#' {
+            return true
+        }
+    }
+    false
+}
+
 /// Evaluates Zsh subscript search flags `(r)/(R)/(i)/(I)` on an associative array,
 /// returning all matching entries for `(I)`/`(R)` (or first match for `(i)`/`(r)`).
 /// Matches against **keys** for `(i)`/`(I)` and against **values** for `(r)`/`(R)`.
@@ -67,71 +76,110 @@ pub fn zsh_lookup_assoc_flag_pair(
     want_v: bool,
 ) -> Option<Vec<osh.core.ByteStr>> {
     let (flag, _, exact, pat_bytes) = parse_zsh_sub_flag_full(sub)?
-    let keys = st.core.scopes.array_keys(name)
+    let cell = st.core.scopes.lookup_cell(name)?
+    if !cell.attrs.assoc || !cell.attrs.is_set { return .None }
+    let elems = match cell.assoc_elems { .Some(m) => m, .None => return .None }
     let is_key_pat = flag == 'k' || flag == 'K'
     let rev = flag == 'R' || flag == 'I' || flag == 'K'
     let is_idx = flag == 'i' || flag == 'I'
+    let has_bs_q = is_idx && osh.parse.bytes_contains(pat_bytes, "\\\"")
+    if !is_key_pat && is_idx && (exact || (!has_zsh_glob_meta(pat_bytes) && !has_bs_q)) {
+        let key_bs = if exact { unescape_assoc_key_pat(pat_bytes) } else { osh.core.ByteStr.from_bytes(pat_bytes) }
+        return if elems.contains(key_bs) { .Some([move key_bs]) } else { .None }
+    }
     let eff_pat_bs = if is_idx || is_key_pat { unescape_assoc_key_pat(pat_bytes) } else { osh.core.ByteStr.from_bytes(pat_bytes) }
     let eff_pat = eff_pat_bs.as_slice()
-    let pat = osh.pattern.compile_raw(pat_bytes)
     let use_ext = !exact && !is_key_pat && has_zsh_extglob_syntax(pat_bytes, [])
-    let all_out: Vec<osh.core.ByteStr> = []
-    let n = keys.len()
+    let pat_opt: Option<osh.pattern.GlobPattern> = if !exact && !is_key_pat && !use_ext && !has_bs_q {
+        .Some(osh.pattern.compile_raw(pat_bytes))
+    } else {
+        .None
+    }
+    let ks = elems.keys_view()
+    let vs = elems.values_view()
+    let n = ks.len
+    let best_idx: Option<u64> = .None
+    let matched_idxs: Vec<u64> = []
     let i: u64 = 0u64
     while i < n {
-        let pos = if rev { n - 1u64 - i } else { i }
-        if is_key_pat {
-            let ks = keys[pos].as_slice()
-            let kp = osh.pattern.compile_raw(ks)
-            if osh.pattern.glob_match(kp, eff_pat) {
-                if st.core.scopes.get_assoc_elem(name, keys[pos]) is .Some(v) {
-                    if !rev {
-                        if want_k && want_v { return .Some([keys[pos].clone(), move v]) }
-                        if want_k { return .Some([keys[pos].clone()]) }
-                        return .Some([move v])
-                    }
-                    if want_k && want_v { all_out.push(keys[pos].clone()); all_out.push(move v) }
-                    else if want_k { all_out.push(keys[pos].clone()) }
-                    else { all_out.push(move v) }
-                }
-            }
+        let matched = if is_key_pat {
+            let kp = osh.pattern.compile_raw(ks[i].as_slice())
+            osh.pattern.glob_match(kp, eff_pat)
         } else if is_idx {
-            let ks = keys[pos].as_slice()
-            let matched = if exact || osh.parse.bytes_contains(pat_bytes, "\\\"") {
-                osh.core.bytes_eq(ks, eff_pat)
+            let s = ks[i].as_slice()
+            if exact || has_bs_q {
+                osh.core.bytes_eq(s, eff_pat)
             } else if use_ext {
-                let (m, _, _, _) = zsh_glob_match_ext_full(pat_bytes, [], ks, true)
+                let (m, _, _, _) = zsh_glob_match_ext_full(pat_bytes, [], s, true)
                 m
+            } else if pat_opt is .Some(pat) {
+                osh.pattern.glob_match(pat, s)
             } else {
-                osh.pattern.glob_match(pat, ks)
+                false
             }
-            if matched {
-                if !rev { return .Some([keys[pos].clone()]) }
-                all_out.push(keys[pos].clone())
-            }
-        } else if st.core.scopes.get_assoc_elem(name, keys[pos]) is .Some(v) {
-            let matched = if exact {
-                osh.core.bytes_eq(v.as_slice(), pat_bytes)
+        } else {
+            let s = vs[i].as_slice()
+            if exact {
+                osh.core.bytes_eq(s, pat_bytes)
             } else if use_ext {
-                let (m, _, _, _) = zsh_glob_match_ext_full(pat_bytes, [], v.as_slice(), true)
+                let (m, _, _, _) = zsh_glob_match_ext_full(pat_bytes, [], s, true)
                 m
+            } else if pat_opt is .Some(pat) {
+                osh.pattern.glob_match(pat, s)
             } else {
-                osh.pattern.glob_match(pat, v.as_slice())
+                false
             }
-            if matched {
-                if !rev {
-                    if want_k && want_v { return .Some([keys[pos].clone(), move v]) }
-                    if want_k { return .Some([keys[pos].clone()]) }
-                    return .Some([move v])
+        }
+        if matched {
+            if !rev {
+                match best_idx {
+                    .None => { best_idx = .Some(i) },
+                    .Some(bi) => {
+                        if bytes_cmp_lex(ks[i].as_slice(), ks[bi].as_slice()) < 0 {
+                            best_idx = .Some(i)
+                        }
+                    },
                 }
-                if want_k && want_v { all_out.push(keys[pos].clone()); all_out.push(move v) }
-                else if want_k { all_out.push(keys[pos].clone()) }
-                else { all_out.push(move v) }
+            } else {
+                matched_idxs.push(i)
             }
         }
         i += 1u64
     }
-    if all_out.len() > 0u64 { .Some(move all_out) } else { .None }
+    if !rev {
+        let bi = best_idx?
+        if is_idx { return .Some([ks[bi].clone()]) }
+        if want_k && want_v { return .Some([ks[bi].clone(), vs[bi].clone()]) }
+        if want_k { return .Some([ks[bi].clone()]) }
+        return .Some([vs[bi].clone()])
+    }
+    let mn = matched_idxs.len()
+    if mn == 0u64 { return .None }
+    let a: u64 = 1u64
+    while a < mn {
+        let cur = matched_idxs[a]
+        let b = a
+        while b > 0u64 && bytes_cmp_lex(ks[matched_idxs[b - 1u64]].as_slice(), ks[cur].as_slice()) < 0 {
+            matched_idxs[b] = matched_idxs[b - 1u64]
+            b -= 1u64
+        }
+        matched_idxs[b] = cur
+        a += 1u64
+    }
+    let all_out: Vec<osh.core.ByteStr> = []
+    for mi in matched_idxs {
+        if is_idx {
+            all_out.push(ks[mi].clone())
+        } else if want_k && want_v {
+            all_out.push(ks[mi].clone())
+            all_out.push(vs[mi].clone())
+        } else if want_k {
+            all_out.push(ks[mi].clone())
+        } else {
+            all_out.push(vs[mi].clone())
+        }
+    }
+    .Some(move all_out)
 }
 
 pub fn zsh_lookup_assoc_flag_kv(
