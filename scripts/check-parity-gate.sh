@@ -58,8 +58,8 @@ blood check
 echo "=== [2/7] blood test ==="
 blood test
 
-echo "=== [3/7] blood build --release --lto thin ==="
-blood build --release --lto thin osh_cli.main -o ./osh-blood-release
+echo "=== [3/7] blood build --release --lto full ==="
+blood build --release --lto full osh_cli.main -o ./osh-blood-release
 
 echo "=== [4/7] Wave 2 live smoke checks ==="
 assert_eq() {

@@ -11,6 +11,7 @@ pub struct ZshOptObs {
     mb_on: bool
     s0: u8
     s1: u8
+    s0_had_own: bool
     opt_bits_match: bool
     restore_violation: bool
 }
@@ -56,21 +57,32 @@ priv fn zom_check_bits(zs: ZshState) -> bool {
 }
 
 priv fn zom_snap_slot_pack(zs: ZshState, idx: u64) -> u8 {
-    if idx >= zs.opt_snap_stack.len() { return 0xffu8 }
-    match zs.opt_snap_stack[idx] {
-        .None => 0xffu8,
-        .Some(pairs) => {
-            let local_on = false
-            let extglob_on = false
-            let mb_on = true
-            for i in 0u64..pairs.len() {
-                if pairs[i].0.eq_str("localoptions") { local_on = pairs[i].1 }
-                else if pairs[i].0.eq_str("extendedglob") { extglob_on = pairs[i].1 }
-                else if pairs[i].0.eq_str("multibyte") { mb_on = pairs[i].1 }
-            }
-            zom_pack_bits(local_on, extglob_on, mb_on)
-        },
+    if idx >= zs.opt_undo_marks.len() { return 0xffu8 }
+    let mark = zs.opt_undo_marks[idx]
+    if zs.opt_undo_log.len() <= mark { return 0xffu8 }
+    let local_on = zs.opt_bit(ZOPT_LOCALOPTIONS)
+    let extglob_on = zs.opt_bit(ZOPT_EXTENDEDGLOB)
+    let mb_on = zs.opt_bit(ZOPT_MULTIBYTE)
+    let i = zs.opt_undo_log.len()
+    while i > mark {
+        i -= 1u64
+        match zs.opt_undo_log[i] {
+            .Set { key, prev } => {
+                if key.eq_str("localoptions") { local_on = prev ?? false }
+                else if key.eq_str("extendedglob") { extglob_on = prev ?? false }
+                else if key.eq_str("multibyte") { mb_on = prev ?? true }
+            },
+            .Bulk { prev } => {
+                local_on = false; extglob_on = false; mb_on = true
+                for j in 0u64..prev.len() {
+                    if prev[j].0.eq_str("localoptions") { local_on = prev[j].1 }
+                    else if prev[j].0.eq_str("extendedglob") { extglob_on = prev[j].1 }
+                    else if prev[j].0.eq_str("multibyte") { mb_on = prev[j].1 }
+                }
+            },
+        }
     }
+    zom_pack_bits(local_on, extglob_on, mb_on)
 }
 
 priv fn zom_set_in_obs(s: ZshOptObs, opt: u8, on: bool) -> ZshOptObs {
@@ -89,6 +101,7 @@ impl verify.Model<ZshOptObs, ZshOptAct> for ZshOptModel {
             mb_on: true,
             s0: 0xffu8,
             s1: 0xffu8,
+            s0_had_own: false,
             opt_bits_match: true,
             restore_violation: false,
         })
@@ -110,9 +123,9 @@ impl verify.Model<ZshOptObs, ZshOptAct> for ZshOptModel {
             .PushCall => {
                 if s.depth >= 2u8 { return .None }
                 let ns = if s.depth == 0u8 {
-                    ZshOptObs { depth: 1u8, s0: 0xffu8, ..s }
+                    ZshOptObs { depth: 1u8, s0: 0xffu8, s0_had_own: false, ..s }
                 } else {
-                    ZshOptObs { depth: 2u8, s1: 0xffu8, ..s }
+                    ZshOptObs { depth: 2u8, s1: 0xffu8, s0_had_own: s.s0 != 0xffu8, ..s }
                 }
                 .Some(ns)
             },
@@ -130,8 +143,9 @@ impl verify.Model<ZshOptObs, ZshOptAct> for ZshOptModel {
                         local_on: rl,
                         extglob_on: re,
                         mb_on: rm,
-                        s0: if next_d == 0u8 { 0xffu8 } else { s.s0 },
+                        s0: if next_d == 0u8 || !s.s0_had_own { 0xffu8 } else { s.s0 },
                         s1: 0xffu8,
+                        s0_had_own: false,
                         opt_bits_match: s.opt_bits_match,
                         restore_violation: s.restore_violation || viol,
                     })
@@ -141,6 +155,7 @@ impl verify.Model<ZshOptObs, ZshOptAct> for ZshOptModel {
                     depth: next_d,
                     s0: if next_d == 0u8 { 0xffu8 } else { s.s0 },
                     s1: 0xffu8,
+                    s0_had_own: false,
                     restore_violation: s.restore_violation || viol,
                     ..s
                 })
@@ -209,11 +224,11 @@ impl verify.Sut<ZshOptObs, ZshOptAct> for ZshOptSut {
     fn apply(mut sut: Self, a: ZshOptAct) fails { verify.Refused } {
         match a {
             .PushCall => {
-                if sut.zs.opt_snap_stack.len() >= 2u64 { fail verify.Refused {} }
-                sut.zs.opt_snap_stack.push(.None)
+                if sut.zs.opt_scope_depth() >= 2u64 { fail verify.Refused {} }
+                sut.zs.push_opt_scope()
             },
             .PopCall => {
-                if sut.zs.opt_snap_stack.len() == 0u64 { fail verify.Refused {} }
+                if sut.zs.opt_scope_depth() == 0u64 { fail verify.Refused {} }
                 let _ = sut.zs.pop_opt_snap_restore()
             },
             .SetLocal(on) => {
@@ -230,12 +245,13 @@ impl verify.Sut<ZshOptObs, ZshOptAct> for ZshOptSut {
 
     fn observe(sut: Self) -> ZshOptObs {
         ZshOptObs {
-            depth: sut.zs.opt_snap_stack.len().to_u8(),
+            depth: sut.zs.opt_scope_depth().to_u8(),
             local_on: sut.zs.opt_bit(ZOPT_LOCALOPTIONS),
             extglob_on: sut.zs.opt_bit(ZOPT_EXTENDEDGLOB),
             mb_on: sut.zs.opt_bit(ZOPT_MULTIBYTE),
             s0: zom_snap_slot_pack(sut.zs, 0u64),
             s1: zom_snap_slot_pack(sut.zs, 1u64),
+            s0_had_own: sut.zs.opt_undo_marks.len() >= 2u64 && sut.zs.opt_undo_marks[1] > sut.zs.opt_undo_marks[0],
             opt_bits_match: zom_check_bits(sut.zs),
             restore_violation: false,
         }
@@ -268,7 +284,7 @@ test "ZshState opt_snap_stack model proved conforms and catches mutant" {
 test "ZshState real implementation conforms on opt_bits and snapshots" {
     let zs = ZshState.new()
     assert zom_check_bits(zs)
-    zs.opt_snap_stack.push(.None)
+    zs.push_opt_scope()
     zs.set_opt("localoptions", true)
     assert zom_check_bits(zs)
     zs.set_opt("extendedglob", true)
@@ -279,7 +295,7 @@ test "ZshState real implementation conforms on opt_bits and snapshots" {
     zs.set_opt("multibyte", false)
     assert zom_check_bits(zs)
     // Nested call with lazy snapshot propagation.
-    zs.opt_snap_stack.push(.None)
+    zs.push_opt_scope()
     zs.set_opt("extendedglob", false)
     assert zom_check_bits(zs)
     assert zs.pop_opt_snap_restore()

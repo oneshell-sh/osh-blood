@@ -17,6 +17,171 @@ priv struct ForState {
     idx: u64
 }
 
+@cold
+priv fn exec_push_debug_sublist_op(
+    u: osh.hir.HirUnit,
+    stmt: osh.hir.StmtId,
+    mut debug_sublist_depth: u32,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if debug_sublist_depth == 0u32 && !st.core.in_debug_trap
+        && (!st.core.has_trap_fns || !st.core.functions.contains(osh.core.ByteStr.from_str("TRAPDEBUG")))
+        && st.core.traps.get_view(1001) is .Some(h) && !h.is_empty()
+    {
+        let fl = first_stmt_line_pub(u, stmt)
+        if fl > 0u32 { st.core.cur_line = fl }
+        st.core.cur_command = format_hir_stmt_cmd(u, stmt)
+        match run_zsh_debug_trap(mut st) {
+            .Cf(dcf) => {
+                restore_all_frames(mut redir_frames, mut st)
+                return .Some(dcf)
+            },
+            _ => (),
+        }
+    }
+    debug_sublist_depth += 1u32
+    .None
+}
+
+@cold
+priv fn exec_check_errexit_slow(
+    is_zsh: bool,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if st.core.traps.len() > 0u64 || (is_zsh && st.core.has_trap_fns && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPZERR"))) {
+        if run_err_trap_cf(mut st) is .Some(tcf) {
+            restore_all_frames(mut redir_frames, mut st)
+            return .Some(tcf)
+        }
+    }
+    if st.core.options.errexit {
+        restore_all_frames(mut redir_frames, mut st)
+        return .Some(.Exit(st.core.last_status))
+    }
+    if is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_ERRRETURN) {
+        restore_all_frames(mut redir_frames, mut st)
+        return .Some(if st.core.func_depth > 0u32 { .Return(st.core.last_status) } else { .Exit(st.core.last_status) })
+    }
+    .None
+}
+
+@cold
+priv fn exec_push_redir_frame_op(
+    u: osh.hir.HirUnit,
+    ops: Vec<osh.state.Op>,
+    pc: u64,
+    stmt: osh.hir.StmtId,
+    is_zsh: bool,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<CfAction> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let redirs: Vec<osh.hir.RedirId> = match u.stmts[stmt.idx()] {
+        .BraceGroup { redirs, .. } => redirs,
+        .If { redirs, .. } => redirs,
+        .While { redirs, .. } => redirs,
+        .For(fb) => fb.view().redirs.clone(),
+        .Select(sb) => sb.view().redirs.clone(),
+        .Case { redirs, .. } => redirs,
+        .CondCmd { redirs, .. } | .ArithCmd { redirs, .. } | .Coproc { redirs, .. } => redirs,
+        .ArithFor(afb) => afb.view().redirs.clone(),
+        _ => [],
+    }
+    let fl = redir_compound_err_line(u, stmt, st)
+    if fl > 0u32 { st.core.cur_line = fl }
+    let (rok, fopt) = apply_redirs(u, redirs, mut st, .Some(SavedFdFrame.new()))
+    match fopt {
+        .Some(fr) => redir_frames.push(move fr),
+        .None => redir_frames.push(SavedFdFrame.new()),
+    }
+    if !rok {
+        if redir_frames.len() > 0 {
+            if (try { redir_frames.pop()? }).ok() is .Some(fr) { fr.restore(mut st) }
+        }
+        st.core.last_status = 1u8
+        if !st.core.suppress_errexit {
+            if exec_check_errexit_slow(is_zsh, mut redir_frames, mut st) is .Some(tcf) {
+                return .Some(.ReturnUp(tcf))
+            }
+        }
+        return .Some(.JumpTo(find_matching_pop_redir_pc(ops, pc)))
+    }
+    .None
+}
+
+@cold
+priv fn exec_osr_while_header_op(
+    u: osh.hir.HirUnit,
+    stmt: osh.hir.StmtId,
+    after_pc: u32,
+    owner_id: u64,
+    mut ephem_owner: u64,
+    mut loops: Vec<LoopFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<u64> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if loops.len() == 0 { return .None }
+    let top_i = loops.len() - 1
+    let cnt = loops[top_i].iters + 1u32
+    loops[top_i].iters = cnt
+    let eff_owner = if owner_id != 0u64 { owner_id } else { ephem_owner }
+    let run_now = false
+    if eff_owner != 0u64 {
+        let ckey = osh.state.OsrSessionCache.make_key(eff_owner, stmt.idx())
+        match st.session.osr_cache.entries.get_view(ckey) {
+            .Some(.None) => (),
+            .Some(.Some(_)) => { run_now = true },
+            .None => {
+                if owner_id != 0u64 {
+                    let prev_hot = match st.session.osr_cache.hotness.get_view(ckey) { .Some(h) => h.to_owned(), .None => 0u32 }
+                    let next_hot = prev_hot + 1u32
+                    st.session.osr_cache.hotness.insert(ckey, next_hot)
+                    if next_hot >= OSR_THRESHOLD { run_now = true }
+                } else if cnt >= OSR_THRESHOLD {
+                    run_now = true
+                }
+            },
+        }
+    } else if cnt >= OSR_THRESHOLD {
+        ephem_owner = st.session.osr_cache.alloc_owner_id()
+        eff_owner = ephem_owner
+        run_now = true
+    }
+    if run_now {
+        if try_osr_while(u, stmt, eff_owner, mut st) is .Completed {
+            loops[top_i].last_body_status = 0u8
+            return .Some(after_pc.to_u64())
+        }
+    }
+    .None
+}
+
+@cold
+priv fn exec_stmt_cf_slow(
+    cf: osh.builtins.ControlFlow,
+    is_zsh: bool,
+    mut loops: Vec<LoopFrame>,
+    mut fors: Vec<ForState>,
+    mut redir_frames: Vec<SavedFdFrame>,
+    mut debug_sublist_depth: u32,
+    mut st: osh.state.ShellState,
+) -> CfAction needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if is_zsh && (cf is .Exit(127u8)) && (st.core.exit_requested is .Some(127u8)) && !st.core.in_debug_trap {
+        if st.core.traps.len() > 0u64 || (st.core.has_trap_fns && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPZERR"))) {
+            st.core.last_status = 1u8
+            st.core.exit_requested = .None
+            let _ = run_err_trap_cf(mut st)
+            st.core.exit_requested = .Some(1u8)
+            restore_all_frames(mut redir_frames, mut st)
+            return .ReturnUp(.Exit(1u8))
+        }
+    }
+    match handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st) {
+        .JumpTo(next_pc) => { debug_sublist_depth = 0u32; .JumpTo(next_pc) },
+        .ReturnUp(out_cf) => .ReturnUp(out_cf),
+    }
+}
+
 /// Executes a compiled Tier-1 bytecode chunk iteratively.
 pub fn exec_bytecode(
     u: osh.hir.HirUnit,
@@ -97,22 +262,9 @@ pub fn exec_bytecode_with_owner(
             },
             .PushDebugSublist { stmt } => {
                 if is_zsh {
-                    if debug_sublist_depth == 0u32 && !st.core.in_debug_trap
-                        && (!st.core.has_trap_fns || !st.core.functions.contains(osh.core.ByteStr.from_str("TRAPDEBUG")))
-                        && st.core.traps.get_view(1001) is .Some(h) && !h.is_empty()
-                    {
-                        let fl = first_stmt_line_pub(u, stmt)
-                        if fl > 0u32 { st.core.cur_line = fl }
-                        st.core.cur_command = format_hir_stmt_cmd(u, stmt)
-                        match run_zsh_debug_trap(mut st) {
-                            .Cf(dcf) => {
-                                restore_all_frames(mut redir_frames, mut st)
-                                return .Some(dcf)
-                            },
-                            _ => (),
-                        }
+                    if exec_push_debug_sublist_op(u, stmt, mut debug_sublist_depth, mut redir_frames, mut st) is .Some(dcf) {
+                        return .Some(dcf)
                     }
-                    debug_sublist_depth += 1u32
                 }
             },
             .PopDebugSublist => {
@@ -153,68 +305,17 @@ pub fn exec_bytecode_with_owner(
                 }
             },
             .CheckErrexit => {
-                if !st.core.suppress_errexit && st.core.last_status == 0u8 {
-                    if is_zsh { st.core.err_trap_fired = false }
-                } else if !st.core.suppress_errexit && st.core.last_status != 0u8 {
-                    if st.core.traps.len() > 0u64 || (is_zsh && st.core.has_trap_fns && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPZERR"))) {
-                        if run_err_trap_cf(mut st) is .Some(tcf) {
-                            restore_all_frames(mut redir_frames, mut st)
-                            return .Some(tcf)
-                        }
-                    }
-                    if st.core.options.errexit {
-                        restore_all_frames(mut redir_frames, mut st)
-                        return .Some(.Exit(st.core.last_status))
-                    }
-                    if is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_ERRRETURN) {
-                        restore_all_frames(mut redir_frames, mut st)
-                        return .Some(if st.core.func_depth > 0u32 { .Return(st.core.last_status) } else { .Exit(st.core.last_status) })
+                if !st.core.suppress_errexit {
+                    if st.core.last_status == 0u8 {
+                        if is_zsh { st.core.err_trap_fired = false }
+                    } else if exec_check_errexit_slow(is_zsh, mut redir_frames, mut st) is .Some(tcf) {
+                        return .Some(tcf)
                     }
                 }
             },
             .PushRedirFrame { stmt } => {
-                let redirs: Vec<osh.hir.RedirId> = match u.stmts[stmt.idx()] {
-                    .BraceGroup { redirs, .. } => redirs,
-                    .If { redirs, .. } => redirs,
-                    .While { redirs, .. } => redirs,
-                    .For(fb) => fb.view().redirs.clone(),
-                    .Select(sb) => sb.view().redirs.clone(),
-                    .Case { redirs, .. } => redirs,
-                    .CondCmd { redirs, .. } | .ArithCmd { redirs, .. } | .Coproc { redirs, .. } => redirs,
-                    .ArithFor(afb) => afb.view().redirs.clone(),
-                    _ => [],
-                }
-                let fl = redir_compound_err_line(u, stmt, st)
-                if fl > 0u32 { st.core.cur_line = fl }
-                let (rok, fopt) = apply_redirs(u, redirs, mut st, .Some(SavedFdFrame.new()))
-                match fopt {
-                    .Some(fr) => redir_frames.push(move fr),
-                    .None => redir_frames.push(SavedFdFrame.new()),
-                }
-                if !rok {
-                    if redir_frames.len() > 0 {
-                        if (try { redir_frames.pop()? }).ok() is .Some(fr) {
-                            fr.restore(mut st)
-                        }
-                    }
-                    st.core.last_status = 1u8
-                    if !st.core.suppress_errexit {
-                        if st.core.traps.len() > 0u64 || (is_zsh && st.core.has_trap_fns && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPZERR"))) {
-                            if run_err_trap_cf(mut st) is .Some(tcf) {
-                                restore_all_frames(mut redir_frames, mut st)
-                                return .Some(tcf)
-                            }
-                        }
-                        if st.core.options.errexit {
-                            restore_all_frames(mut redir_frames, mut st)
-                            return .Some(.Exit(1u8))
-                        }
-                        if is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_ERRRETURN) {
-                            restore_all_frames(mut redir_frames, mut st)
-                            return .Some(if st.core.func_depth > 0u32 { .Return(1u8) } else { .Exit(1u8) })
-                        }
-                    }
-                    pc = find_matching_pop_redir_pc(chunk.ops, pc)
+                if exec_push_redir_frame_op(u, chunk.ops, pc, stmt, is_zsh, mut redir_frames, mut st) is .Some(act) {
+                    match act { .JumpTo(next_pc) => pc = next_pc, .ReturnUp(out_cf) => return .Some(out_cf) }
                 }
             },
             .PopRedirFrame => {
@@ -234,18 +335,8 @@ pub fn exec_bytecode_with_owner(
                 }
                 let dec_shlvl = allow_tail_exec && is_zsh_implicit_exec_tail(chunk.ops, pc, loops.len(), try_frames.len(), st)
                 if exec_simple_dbg_tail(u, stmt, mut st, false, debug_sublist_depth > 0u32, dec_shlvl) is .Some(cf) {
-                    if is_zsh && (cf is .Exit(127u8)) && (st.core.exit_requested is .Some(127u8)) && !st.core.in_debug_trap {
-                        if st.core.traps.len() > 0u64 || (st.core.has_trap_fns && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPZERR"))) {
-                            st.core.last_status = 1u8
-                            st.core.exit_requested = .None
-                            let _ = run_err_trap_cf(mut st)
-                            st.core.exit_requested = .Some(1u8)
-                            restore_all_frames(mut redir_frames, mut st)
-                            return .Some(.Exit(1u8))
-                        }
-                    }
-                    match handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st) {
-                        .JumpTo(next_pc) => { debug_sublist_depth = 0u32; pc = next_pc },
+                    match exec_stmt_cf_slow(cf, is_zsh, mut loops, mut fors, mut redir_frames, mut debug_sublist_depth, mut st) {
+                        .JumpTo(next_pc) => pc = next_pc,
                         .ReturnUp(out_cf) => return .Some(out_cf),
                     }
                 }
@@ -312,47 +403,9 @@ pub fn exec_bytecode_with_owner(
                 st.core.loop_depth += 1
             },
             .OsrWhileHeader { stmt, after_pc } => {
-                if loops.len() > 0 {
-                    let top_i = loops.len() - 1
-                    let cnt = loops[top_i].iters + 1u32
-                    loops[top_i].iters = cnt
-                    if !st.core.options.no_jit && osh.jit.JitRuntime.arch_supported() {
-                        let eff_owner = if owner_id != 0u64 { owner_id } else { ephem_owner }
-                        let run_now = false
-                        if eff_owner != 0u64 {
-                            let ckey = osh.state.OsrSessionCache.make_key(eff_owner, stmt.idx())
-                            match st.session.osr_cache.entries.get_view(ckey) {
-                                .Some(.None) => (),
-                                .Some(.Some(_)) => { run_now = true },
-                                .None => {
-                                    if owner_id != 0u64 {
-                                        let prev_hot = match st.session.osr_cache.hotness.get_view(ckey) {
-                                            .Some(h) => h.to_owned(),
-                                            .None => 0u32,
-                                        }
-                                        let next_hot = prev_hot + 1u32
-                                        st.session.osr_cache.hotness.insert(ckey, next_hot)
-                                        if next_hot >= OSR_THRESHOLD { run_now = true }
-                                    } else if cnt >= OSR_THRESHOLD {
-                                        run_now = true
-                                    }
-                                },
-                            }
-                        } else if cnt >= OSR_THRESHOLD {
-                            ephem_owner = st.session.osr_cache.alloc_owner_id()
-                            eff_owner = ephem_owner
-                            run_now = true
-                        }
-                        if run_now {
-                            let outcome = try_osr_while(u, stmt, eff_owner, mut st)
-                            match outcome {
-                                .Completed => {
-                                    loops[top_i].last_body_status = 0u8
-                                    pc = after_pc.to_u64()
-                                },
-                                .Deopt | .NotRun => (),
-                            }
-                        }
+                if !st.core.options.no_jit && osh.jit.JitRuntime.arch_supported() {
+                    if exec_osr_while_header_op(u, stmt, after_pc, owner_id, mut ephem_owner, mut loops, mut st) is .Some(npc) {
+                        pc = npc
                     }
                 }
             },

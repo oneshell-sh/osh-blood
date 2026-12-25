@@ -4,7 +4,90 @@ pub fn builtin_declare(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState
     builtin_declare_inner(args, mut st, false)
 }
 
+priv fn try_fast_zsh_integer(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> bool {
+    if st.core.scopes.frames.len() <= 1u64 || st.core.scopes.has_nameref || !st.session.zsh.private_vars.is_empty() { return false }
+    if st.session.zsh.get_opt("typesettounset") { return false }
+    if ((st.core.shopt.extra_bits >> 35u64) & 1u64) != 0u64 { return false }
+    let idx: u64 = 0u64
+    let ta = osh.state.VarAttrs { is_set: true, integer: true, lazy_case: true }
+    while idx < args.len() {
+        let arg = args[idx]
+        let a = arg.as_slice()
+        if arg.find_byte('=', 0u64) is .Some(eq) {
+            let k_slice = a[0..eq]
+            if !osh.core.is_valid_name(k_slice) { break }
+            if k_slice.len >= 9u64 && (k_slice[0] == 'E' || k_slice[0] == 'e') { break }
+            let rhs_slice = a[eq + 1u64..a.len]
+            if is_compound_array_literal(rhs_slice) { break }
+            let iv = int_to_bytestr(eval_int_str(rhs_slice, st))
+            if !st.core.scopes.try_set_local_typed_bytes(k_slice, .Some(move iv), ta) { break }
+        } else {
+            if !osh.core.is_valid_name(a) { break }
+            if !st.core.scopes.try_set_local_typed_bytes(a, .Some(osh.core.ByteStr.from_str("0")), ta) { break }
+        }
+        idx += 1u64
+    }
+    idx >= args.len()
+}
+
+@cold
+priv fn declare_list_all(delta: AttrDelta, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let names: Vec<osh.core.ByteStr> = []
+    let fi = st.core.scopes.frames.len()
+    while fi > 0 {
+        fi -= 1
+        let fks = st.core.scopes.frame_keys(fi)
+        for k in fks {
+            if seen.insert(k.clone()) { names.push(k.clone()) }
+        }
+    }
+    let only_array_filter = !delta.set_readonly && !delta.set_exported && !delta.set_integer && !delta.set_lower && !delta.set_upper && !delta.set_capcase && !delta.set_nameref
+    if st.core.options.dialect != .Zsh && only_array_filter && (delta.set_assoc || delta.set_indexed) { bash_seed_implicit_arrays(delta.set_indexed, delta.set_assoc, mut seen, mut names) }
+    names.sort()
+    let filter_attrs = attr_delta_has_set_flag(delta)
+    let out = osh.core.ByteStr.empty()
+    for name in names {
+        if st.core.scopes.lookup_cell_raw(name) is .Some(cell) {
+            if !filter_attrs || attr_matches_delta(cell.attrs, delta) { osh.state.append_declare_line(mut out, name, cell) }
+        } else if st.core.options.dialect != .Zsh && only_array_filter {
+            if bash_format_implicit_array(name, delta.set_indexed, delta.set_assoc, st) is .Some(line) { out.push_other(line) }
+        }
+    }
+    let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    0u8
+}
+
+@cold
+priv fn declare_print_named(args: Vec<osh.core.ByteStr>, start_idx: u64, decl_cmd: str, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo } {
+    let idx = start_idx
+    let out = osh.core.ByteStr.empty()
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let name = args[idx]
+        match st.core.scopes.lookup_cell_raw(name) {
+            .Some(cell) => osh.state.append_declare_line(mut out, name.clone(), cell),
+            .None => {
+                if out.len() > 0u64 {
+                    let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+                    out = osh.core.ByteStr.empty()
+                }
+                osh.sys.write_stderr("${decl_err_pfx(st)}${decl_cmd}: ${name.to_str_lossy()}: not found\n")
+                rc = 1u8
+            },
+        }
+        idx += 1
+    }
+    if out.len() > 0u64 {
+        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
+    }
+    rc
+}
+
 pub fn builtin_declare_inner(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState, default_integer: bool) -> u8 needs { osh.sys.FdIo } {
+    if default_integer && st.core.options.dialect == .Zsh && args.len() > 0u64 && args[0].len() > 0u64 && args[0].byte_at(0u64) != '-' && args[0].byte_at(0u64) != '+' {
+        if try_fast_zsh_integer(args, mut st) { return 0u8 }
+    }
     if !default_integer && st.core.options.dialect == .Zsh {
         if args.len() == 0u64 || (args[0].len() > 0u64 && (args[0].byte_at(0u64) == '-' || args[0].byte_at(0u64) == '+')) {
             if zsh_try_typeset_compat(args, mut st) is .Some(zrc) { return zrc }
@@ -111,56 +194,11 @@ pub fn builtin_declare_inner(args: Vec<osh.core.ByteStr>, mut st: osh.state.Shel
     }
 
     if args.len() == 0 || ((print_mode || attr_delta_has_set_flag(delta)) && idx >= args.len()) {
-        let seen: Set<osh.core.ByteStr> = Set.new()
-        let names: Vec<osh.core.ByteStr> = []
-        let fi = st.core.scopes.frames.len()
-        while fi > 0 {
-            fi -= 1
-            let fks = st.core.scopes.frame_keys(fi)
-            for k in fks {
-                if seen.insert(k.clone()) { names.push(k.clone()) }
-            }
-        }
-        let only_array_filter = !delta.set_readonly && !delta.set_exported && !delta.set_integer && !delta.set_lower && !delta.set_upper && !delta.set_capcase && !delta.set_nameref
-        if st.core.options.dialect != .Zsh && only_array_filter && (delta.set_assoc || delta.set_indexed) { bash_seed_implicit_arrays(delta.set_indexed, delta.set_assoc, mut seen, mut names) }
-        names.sort()
-        let filter_attrs = attr_delta_has_set_flag(delta)
-        let out = osh.core.ByteStr.empty()
-        for name in names {
-            if st.core.scopes.lookup_cell_raw(name) is .Some(cell) {
-                if !filter_attrs || attr_matches_delta(cell.attrs, delta) { osh.state.append_declare_line(mut out, name, cell) }
-            } else if st.core.options.dialect != .Zsh && only_array_filter {
-                if bash_format_implicit_array(name, delta.set_indexed, delta.set_assoc, st) is .Some(line) { out.push_other(line) }
-            }
-        }
-        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
-        return 0u8
+        return declare_list_all(delta, mut st)
     }
 
     if print_mode {
-        let out = osh.core.ByteStr.empty()
-        let rc: u8 = 0u8
-        while idx < args.len() {
-            let name = args[idx]
-            match st.core.scopes.lookup_cell_raw(name) {
-                .Some(cell) => {
-                    osh.state.append_declare_line(mut out, name.clone(), cell)
-                },
-                .None => {
-                    if out.len() > 0u64 {
-                        let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
-                        out = osh.core.ByteStr.empty()
-                    }
-                    osh.sys.write_stderr("${decl_err_pfx(st)}${decl_cmd}: ${name.to_str_lossy()}: not found\n")
-                    rc = 1u8
-                },
-            }
-            idx += 1
-        }
-        if out.len() > 0u64 {
-            let _ = try { osh.sys.write_all(1, out.as_slice())? } catch { _ => return 1u8 }
-        }
-        return rc
+        return declare_print_named(args, idx, decl_cmd, st)
     }
 
     let target_idx: u64 = if global_scope || st.core.scopes.frames.len() <= 1 || (st.core.options.dialect == .Zsh && delta.set_exported && !has_plus_g && !(st.session.zsh.zsh_opts.get_view(osh.core.ByteStr.from_str("globalexport")) is .Some(false))) {
@@ -442,8 +480,10 @@ pub fn builtin_declare_inner(args: Vec<osh.core.ByteStr>, mut st: osh.state.Shel
                 let tgt_attrs = apply_attr_delta(tgt_old, tgt_delta, true)
                 let tgt_val = if tgt_attrs.integer {
                     int_to_bytestr(eval_int_str(rhs.as_slice(), st))
-                } else {
+                } else if tgt_attrs.lower || tgt_attrs.upper || tgt_attrs.capcase {
                     osh.state.apply_case_transform(rhs.clone(), tgt_attrs)
+                } else {
+                    rhs.clone()
                 }
                 let set_ok = true
                 try {
