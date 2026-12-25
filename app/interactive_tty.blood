@@ -3,7 +3,7 @@ namespace osh_cli
 priv fn set_sig_if_untrapped(st: osh.state.ShellState, name: str, action: i32) needs { osh.sys.SignalOps } {
     if osh.sys.SignalOps.sig_num_by_name(name) is .Some(sig) {
         if !st.core.traps.contains(sig) {
-            let _ = try { osh.sys.SignalOps.set_action(sig, action)? } catch { _ => () }
+            if (try { osh.sys.SignalOps.set_action(sig, action)? }).is_err() {}
         }
     }
 }
@@ -41,14 +41,14 @@ pub fn sync_terminal_size(
         rows = 24u32
     }
     if cols > 0u32 {
-        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("COLUMNS"), osh.core.ByteStr.from_str("${cols}"), false)? } catch { _ => () }
+        if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("COLUMNS"), osh.core.ByteStr.from_str("${cols}"), false)? }).is_err() {}
     }
     if rows > 0u32 {
-        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("LINES"), osh.core.ByteStr.from_str("${rows}"), false)? } catch { _ => () }
+        if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("LINES"), osh.core.ByteStr.from_str("${rows}"), false)? }).is_err() {}
     }
 }
 
-/// Restores interactive signals, controlling TTY ownership, initial cooked `termios`,
+/// Restores interactive signals, controlling TTY ownership, frozen/initial cooked `termios`,
 /// clears stale pending signal flags, and refreshes `$COLUMNS`/`$LINES`.
 pub fn restore_interactive_tty(
     mut st: osh.state.ShellState,
@@ -57,25 +57,39 @@ pub fn restore_interactive_tty(
 ) needs { osh.sys.SignalOps, osh.sys.JobCtlOps, osh.sys.TtyOps } {
     install_interactive_signals(st)
     if osh.sys.TtyOps.isatty(in_fd) {
-        let _ = try { osh.sys.JobCtlOps.tcsetpgrp(in_fd, st.core.shell_pid)? } catch { _ => () }
+        if (try { osh.sys.JobCtlOps.tcsetpgrp(in_fd, st.core.shell_pid)? }).is_err() {}
         if initial_termios is .Some(orig) {
-            let _ = try { osh.sys.TtyOps.raw_mode_restore(in_fd, osh.sys.SavedTermios { raw: orig.raw.clone() })? } catch { _ => () }
+            if osh.builtins.is_tty_frozen(st) || !(st.core.options.dialect is .Zsh) {
+                if (try { osh.sys.TtyOps.raw_mode_restore(in_fd, osh.sys.SavedTermios { raw: orig.raw.clone() })? }).is_err() {}
+            } else {
+                if (try { osh.sys.TtyOps.raw_mode_restore(in_fd, osh.sys.SavedTermios { raw: orig.raw.clone() })? }).is_err() {}
+            }
         }
     }
     osh.sys.SignalOps.clear_pending()
     sync_terminal_size(mut st, false)
 }
 
-/// Returns `true` when `$TERM` is case-insensitively `"dumb"`.
+/// Returns `true` when `$TERM` is case-insensitively `"dumb"` or `--noediting` is active.
 pub fn is_dumb_term_state(st: osh.state.ShellState) -> bool {
+    if st.core.options.noediting { return true }
     match st.core.scopes.get_str("TERM") {
         .Some(t) => osh.zle.is_dumb_term(t.as_slice()),
         .None => false,
     }
 }
 
-/// Returns `true` when modern terminal UX (`DEC 2026`, `OSC 133`, `2004h/l`) is enabled.
+/// Returns `true` when `NO_COLOR` is set to a non-empty value (`no-color.org`).
+pub fn is_no_color_state(st: osh.state.ShellState) -> bool {
+    match st.core.scopes.get_str("NO_COLOR") {
+        .Some(v) => osh.zle.is_no_color_env(.Some(v.as_slice())),
+        .None => false,
+    }
+}
+
+/// Returns `true` when modern terminal UX (`DEC 2026`, `OSC 133`, `OSC 7`, `2004h/l`) is enabled.
 pub fn modern_tty_enabled(st: osh.state.ShellState) -> bool {
+    if st.core.options.noediting { return false }
     if st.core.scopes.get_str("OSH_TERM_INTEGRATION") is .Some(v) && v.eq_str("0") {
         return false
     }
@@ -83,6 +97,41 @@ pub fn modern_tty_enabled(st: osh.state.ShellState) -> bool {
         .Some(t) => osh.zle.term_supports_modern_ux(t.as_slice()),
         .None => false,
     }
+}
+
+/// Builds `TermDisplayOpts` from `st` for `OSC 7` and `PROMPT_SP` gating.
+pub fn term_display_opts(st: osh.state.ShellState) -> osh.zle.TermDisplayOpts {
+    osh.zle.TermDisplayOpts {
+        modern_tty: modern_tty_enabled(st),
+        dumb_term: is_dumb_term_state(st),
+        no_color: is_no_color_state(st),
+    }
+}
+
+/// Emits `OSC 7` CWD notification on `out_fd` when modern TTY UX is active.
+pub fn emit_osc7_if_enabled(
+    st: osh.state.ShellState,
+    out_fd: i32,
+) needs { osh.sys.FdIo } {
+    let opts = term_display_opts(st)
+    if !opts.modern_tty || opts.dumb_term { return }
+    let host = st.core.scopes.get_str("HOST") ?? osh.core.ByteStr.from_str("localhost")
+    osh.zle.emit_osc7_cwd(out_fd, host.as_slice(), st.session.logical_cwd.as_slice(), opts)
+}
+
+/// Emits Zsh `PROMPT_SP` / `PROMPT_EOL_MARK` when `promptcr` and `promptsp` are active.
+pub fn emit_prompt_sp_if_enabled(
+    st: osh.state.ShellState,
+    out_fd: i32,
+    cols: u64,
+) needs { osh.sys.FdIo } {
+    if !(st.core.options.dialect is .Zsh) || !st.session.zsh.get_opt("promptcr") {
+        return
+    }
+    let opts = term_display_opts(st)
+    if opts.dumb_term { return }
+    let mark = st.core.scopes.get_str("PROMPT_EOL_MARK") ?? osh.core.ByteStr.empty()
+    osh.zle.emit_prompt_sp(out_fd, mark.as_slice(), cols, opts)
 }
 
 /// Emits `OSC 133;C` (command execution start) on `out_fd` when modern TTY UX is active.
@@ -122,7 +171,7 @@ pub fn handle_interactive_exit_jobs(
         for i in 0u64..st.session.jobs.len() {
             let j = st.session.jobs[i]
             if j.done || j.stopped { continue }
-            let _ = try { osh.sys.ProcessOps.kill(j.pid, 1)? } catch { _ => () }
+            if (try { osh.sys.ProcessOps.kill(j.pid, 1)? }).is_err() {}
         }
     }
     false

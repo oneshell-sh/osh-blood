@@ -6,13 +6,22 @@
 
 ```text
 osh-blood/
-├── workspace.blood        # Pins toolchain "0.0.21" and lists the 4+1 packages
-├── app/                   # Thin multicall CLI (`osh`, `sh`, `dash`, `bash`, `zsh` incl. `+Z`/`-Z`, `-d`, `--emulate`) wiring Live layers (`FileLockTimeoutOps`, `ZselectOps`, `StrftimeBytesOps`, `ShellExtOps`)
-│   ├── main.blood
-│   ├── heredoc_check.blood # Stdin heredoc completeness scanner split out of main.blood
-│   ├── interactive.blood  # Interactive TTY loop driving osh.zle.ZleEditor.read_line_interactive, HistFileTracker, default system fpath, ~/.zshenv/.zshrc auto-source, and Zsh precmd/preexec hooks
-│   ├── interactive_zle_bridge.blood # ZLE keymap, macro, parameter, highlight, and compdef bridge helpers split out of interactive.blood
-│   └── cli_args.blood     # GNU long options, -O/+O, --emulate, SHELLOPTS/BASHOPTS startup helpers
+├── workspace.blood        # Pins toolchain "0.0.23" and lists workspace members ("osh", "osh/**", "app")
+├── app/                   # Thin multicall CLI (`osh`, `osh-blood`, `sh`, `dash`, `bash`, `rbash`, `zsh`, `ksh`, `shims-dir`, `install-shims`, `doctor`, `cache`, `login-shell`) wiring Live layers
+│   ├── main.blood         # Entrypoint wiring Live capability layers, lazy ZshState init, dialect & execution dispatch
+│   ├── cli_args.blood     # argv[0] login/dialect resolution, GNU/Zsh long & short flags, --dump-strings (rc=2), SHELLOPTS/BASHOPTS import
+│   ├── startup_rc.blood   # Lazy Zsh fpath population, Zsh/Bash/POSIX startup & logout RC sequence
+│   ├── multicall.blood    # shims-dir, atomic install-shims, doctor, cache [status|clear], version/help dispatch
+│   ├── login_shell.blood  # /etc/shells & /etc/passwd validation and chsh integration for `osh login-shell`
+│   ├── script_exec.blood  # Script file eval, -c alias-aware eval, non-ZLE stdin loop, SHLVL bump
+│   ├── interactive.blood  # Interactive ZLE session setup (`ZleConfig`, `HistFileTracker.with_mode`, PS1/PS2/RPROMPT, PROMPT_COMMAND, OSC 7, PROMPT_SP)
+│   ├── interactive_loop.blood # Interactive key decode loop (`should_timeout_escape`, user widget preapply, EINTR/SIGWINCH, `zle -F`, `Ctrl-O`, pre-exec clear)
+│   ├── interactive_tty.blood  # TTY raw/cooked termios & `ttyctl` lock, TERM=dumb/NO_COLOR/OSC 7/PROMPT_SP helpers
+│   ├── interactive_zle_bridge.blood # ZLE keymap sync, `user:` widget bridge (`$KEYS`/`$CUTBUFFER`/`$POSTDISPLAY`), autosuggest detection, compdef bridge
+│   ├── heredoc_check.blood # Stdin heredoc completeness scanner
+│   ├── stdin_eval.blood   # Stdin history expansion & Zsh parse diagnostic helpers
+│   ├── pretty_print.blood # Bash `--pretty-print` formatter
+│   └── cli_tests.blood    # Unit tests for invocation, --dump-strings, OSH_NO_JIT, multicall/shims, RC order, and POSTDISPLAY sync
 ├── osh/
 │   ├── package.blood      # Package `osh`: core, hir, pattern, parse, state (pure + pkg/verify)
 │   ├── core/              # Binary-safe ByteStr, Symbol/Interner, ShellOptions, Span/Diag, posix_quote
@@ -70,6 +79,11 @@ flowchart BT
 ```
 
 Only `osh/sys` (FFI #1) and `osh/jit` (FFI #2) declare `ffi` and link C11 shims. All other modules have zero FFI declarations and zero `std.Unsafe` usage. `osh.jit` does not depend on `osh.sys` or `osh.state`. Internal layer edges inside `osh` and `osh.runtime` (including zero `osh.vm`/`osh.jit`/`osh.zle` imports in `osh/runtime/builtins/`, and zero `osh.vm`/`osh.jit`/`osh.builtins`/FFI in `osh.zle`) are statically enforced by `scripts/check-parity-gate.sh` `[0/7]`. `osh.runtime`'s dependency on `osh.zle` is acyclic and used solely from `osh/runtime/vm/zsh_zle_comp_hook.blood` for the inline `zle` completion seam.
+
+### Capability `provide { ... }` Confinement & Build Workflow (`0.0.23`)
+
+- **Handler confinement (`anomalyco/blood#5465`)**: Blood `0.0.23` cannot self-handle recursive/effect-polymorphic `provide { ... }` blocks inside library code; therefore `provide { ... }` blocks are strictly confined to `app/`, `osh/sys/` (test mocks), and `*_tests.blood` test suites. Production library functions in `osh/`, `osh/jit/`, `osh/runtime/`, and `osh/zle/` declare `needs { ... }` (using `ShellVmSys` / `ShellIoSys` / `ShellProcSys` / `JitRuntime`) and receive handlers from `app/main.blood` or test harnesses.
+- **Toolchain & workflow**: `workspace.blood` pins `toolchain: "0.0.23"` (with `OLDEST_CHECKOUT_PIN = 0.0.23`, hydrate dependencies with `blood pkg fetch`). Use `blood test app/cli_tests.blood` (single-file test mode) for fast iteration, `BLOOD_CACHE_MAX_GB` to bound cache disk usage, and `blood check && blood test -k osh_cli && blood lint app/` + `blood build --release --lto full osh_cli.main -o ./osh-blood-release` for gate verification.
 
 ## Tier-2 Pure-Blood x86-64 OSR JIT (`osh/jit`)
 

@@ -1,0 +1,449 @@
+namespace osh_cli
+
+@derive(Copy, Eq, Show)
+pub enum LoginDialect {
+    Zsh
+    Bash
+}
+
+pub fn LoginDialect.as_str(d: LoginDialect) -> str {
+    match d {
+        .Zsh => "zsh",
+        .Bash => "bash",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoginShellAction {
+    Status
+    Set { dialect: LoginDialect, dry_run: bool }
+    Revert { dry_run: bool }
+}
+
+/// Parses `osh login-shell [status|set <zsh|bash> [--dry-run]|revert [--dry-run]]` arguments.
+/// Returns `.Ok(action)` or `.Err(msg)` (exit code 2).
+pub fn parse_login_shell_args(args: Vec<osh.core.ByteStr>) -> Result<LoginShellAction, osh.core.ByteStr> {
+    if args.len() <= 1u64 {
+        return .Ok(.Status)
+    }
+    let sub = args[1u64].to_str_lossy()
+    if sub == "status" {
+        if args.len() > 2u64 {
+            return .Err(osh.core.ByteStr.from_str("login-shell status takes no arguments"))
+        }
+        return .Ok(.Status)
+    }
+    if sub == "set" {
+        let dialect: Option<LoginDialect> = .None
+        let dry_run = false
+        let i: u64 = 2u64
+        while i < args.len() {
+            let cur = args[i].to_str_lossy()
+            if cur == "--dry-run" {
+                if dry_run {
+                    return .Err(osh.core.ByteStr.from_str("login-shell set: duplicate --dry-run flag"))
+                }
+                dry_run = true
+            } else if cur == "zsh" && dialect.is_none() {
+                dialect = .Some(.Zsh)
+            } else if cur == "bash" && dialect.is_none() {
+                dialect = .Some(.Bash)
+            } else if cur == "osh" || cur == "sh" || cur == "dash" || cur == "rbash" || cur == "ksh" || cur == "fish" {
+                return .Err(osh.core.ByteStr.from_str("login-shell set requires 'zsh' or 'bash' (never register bare osh)"))
+            } else if dialect.is_some() {
+                return .Err(osh.core.ByteStr.from_str("login-shell set: unexpected argument '${cur}'"))
+            } else {
+                return .Err(osh.core.ByteStr.from_str("login-shell set: unsupported dialect '${cur}' (expected 'zsh' or 'bash'; never register bare osh)"))
+            }
+            i += 1u64
+        }
+        return match dialect {
+            .Some(d) => .Ok(.Set { dialect: d, dry_run }),
+            .None => .Err(osh.core.ByteStr.from_str("login-shell set requires 'zsh' or 'bash' (never register bare osh)")),
+        }
+    }
+    if sub == "revert" {
+        if args.len() == 2u64 {
+            return .Ok(.Revert { dry_run: false })
+        }
+        if args.len() == 3u64 && args[2u64].eq_str("--dry-run") {
+            return .Ok(.Revert { dry_run: true })
+        }
+        return .Err(osh.core.ByteStr.from_str("login-shell revert accepts only optional --dry-run"))
+    }
+    .Err(osh.core.ByteStr.from_str("login-shell: unknown subcommand '${sub}' (expected status, set <zsh|bash>, or revert)"))
+}
+
+/// Returns `true` when `/etc/shells` content contains a non-comment line matching `shell_path`.
+pub fn etc_shells_contains(content: [u8], shell_path: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < content.len {
+        let nl = i
+        while nl < content.len && content[nl] != '\n' { nl += 1u64 }
+        let lo = i
+        let hi = nl
+        while lo < hi && (content[lo] == ' ' || content[lo] == '\t' || content[lo] == '\r') { lo += 1u64 }
+        while hi > lo && (content[hi - 1u64] == ' ' || content[hi - 1u64] == '\t' || content[hi - 1u64] == '\r') { hi -= 1u64 }
+        if hi > lo && content[lo] != '#' && osh.core.bytes_eq(content[lo..hi], shell_path) {
+            return true
+        }
+        i = if nl < content.len { nl + 1u64 } else { nl }
+    }
+    false
+}
+
+priv fn path_basename_bytes(p: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    for i in 0u64..p.len {
+        if p[i] == '/' { start = i + 1u64 }
+    }
+    p[start..p.len]
+}
+
+priv fn path_parent_bytes(p: [u8]) -> Option<[u8]> {
+    if p.len == 0u64 { return .None }
+    let end = p.len
+    while end > 1u64 && p[end - 1u64] == '/' { end -= 1u64 }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if p[i] == '/' {
+            if i == 0u64 { return .Some(p[0u64..1u64]) }
+            return .Some(p[0u64..i])
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `candidate` points to `osh` or a compatibility shim directory entry.
+pub fn is_osh_shell_path(
+    candidate: [u8],
+    bin_path: Option<osh.core.ByteStr>,
+    shims_dir: Option<osh.core.ByteStr>,
+) -> bool needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+    if osh.core.bytes_eq(path_basename_bytes(candidate), "osh") { return true }
+    if (try { osh.sys.ShellExtOps.realpath(candidate)? }).ok() is .Some(canon) {
+        if osh.core.bytes_eq(path_basename_bytes(canon.as_slice()), "osh") { return true }
+    }
+    let bn = path_basename_bytes(candidate)
+    let is_shim_nm = osh.core.bytes_eq(bn, "zsh") || osh.core.bytes_eq(bn, "bash")
+        || osh.core.bytes_eq(bn, "rbash") || osh.core.bytes_eq(bn, "sh") || osh.core.bytes_eq(bn, "dash")
+    if is_shim_nm {
+        if path_parent_bytes(candidate) is .Some(par) && osh.core.bytes_eq(path_basename_bytes(par), "osh") {
+            if path_parent_bytes(par) is .Some(gp) && osh.core.bytes_eq(path_basename_bytes(gp), "libexec") {
+                return true
+            }
+        }
+    }
+    if bin_path is .Some(bp) {
+        if osh.core.bytes_eq(candidate, bp.as_slice()) || same_dev_ino(candidate, bp.as_slice()) {
+            return true
+        }
+    }
+    if shims_dir is .Some(sd) {
+        if path_parent_bytes(candidate) is .Some(par) && osh.core.bytes_eq(par, sd.as_slice()) {
+            return true
+        }
+        let shims = ["zsh", "bash", "rbash", "sh", "dash"]
+        for nm in shims {
+            let sp = join_path_bytes(sd.as_slice(), nm)
+            if osh.core.bytes_eq(candidate, sp.as_slice()) || same_dev_ino(candidate, sp.as_slice()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_exec_regular_file(path: [u8]) -> bool needs { osh.sys.FsOps } {
+    if !osh.sys.FsOps.access(path, osh.sys.X_OK) { return false }
+    match try { osh.sys.FsOps.stat(path)? } {
+        .Ok(info) => info.is_file(),
+        .Err(_) => false,
+    }
+}
+
+priv fn revert_candidate_ok(
+    raw: [u8],
+    etc_shells: Option<osh.core.ByteStr>,
+    bin_path: Option<osh.core.ByteStr>,
+    shims_dir: Option<osh.core.ByteStr>,
+) -> bool needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+    if raw.len == 0u64 || raw[0] != '/' { return false }
+    if is_osh_shell_path(raw, bin_path, shims_dir) { return false }
+    if !is_exec_regular_file(raw) { return false }
+    if etc_shells is .Some(es) {
+        if !etc_shells_contains(es.as_slice(), raw) { return false }
+    }
+    true
+}
+
+/// Selects the safest rollback shell for `osh login-shell revert`.
+pub fn pick_revert_target(
+    saved: Option<osh.core.ByteStr>,
+    etc_shells: Option<osh.core.ByteStr>,
+    bin_path: Option<osh.core.ByteStr>,
+    shims_dir: Option<osh.core.ByteStr>,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+    if saved is .Some(sv) {
+        let trimmed = sv.to_str_lossy().trim()
+        let tb: [u8] = trimmed
+        if revert_candidate_ok(tb, etc_shells.clone(), bin_path.clone(), shims_dir.clone()) {
+            return .Some(osh.core.ByteStr.from_bytes(tb))
+        }
+    }
+    let fallbacks = ["/usr/bin/zsh", "/bin/zsh", "/usr/bin/bash", "/bin/bash", "/bin/sh"]
+    for cand in fallbacks {
+        let cb: [u8] = cand
+        if revert_candidate_ok(cb, etc_shells, bin_path, shims_dir) {
+            return .Some(osh.core.ByteStr.from_bytes(cb))
+        }
+    }
+    let sh_b: [u8] = "/bin/sh"
+    if is_exec_regular_file(sh_b) && !is_osh_shell_path(sh_b, bin_path, shims_dir) {
+        return .Some(osh.core.ByteStr.from_str("/bin/sh"))
+    }
+    .None
+}
+
+priv fn read_file_bytes_opt(path: [u8]) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo } {
+    let fd = (try { osh.sys.FdIo.open(path, osh.sys.O_RDONLY, 0u32)? }).ok()?
+    let body = (try { osh.sys.read_all(fd)? }).ok()
+    if (try { osh.sys.FdIo.close(fd)? }).is_err() {}
+    body
+}
+
+priv fn detect_account_login_shell(st: osh.state.ShellState) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let uid_val = osh.sys.ProcessOps.getuid()
+    let uid_bs = osh.core.ByteStr.empty()
+    uid_bs.push_u64(uid_val.to_u64())
+    let uname = st.core.scopes.get_str("USER")
+    let raw = read_file_bytes_opt("/etc/passwd")?
+    let bs = raw.as_slice()
+    let i: u64 = 0u64
+    while i < bs.len {
+        let nl = i
+        while nl < bs.len && bs[nl] != '\n' { nl += 1u64 }
+        let line = bs[i..nl]
+        let fields: Vec<osh.core.ByteStr> = []
+        let fstart: u64 = 0u64
+        for k in 0u64..=line.len {
+            if k == line.len || line[k] == ':' {
+                fields.push(osh.core.ByteStr.from_bytes(line[fstart..k]))
+                fstart = k + 1u64
+            }
+        }
+        if fields.len() >= 7u64 {
+            let match_uid = fields[2u64].eq_str(uid_bs.to_str_lossy())
+            let match_name = match uname { .Some(u) if !u.is_empty() => fields[0u64] == u, _ => false }
+            if match_uid || match_name {
+                if !fields[6u64].is_empty() { return .Some(fields[6u64].clone()) }
+            }
+        }
+        i = if nl < bs.len { nl + 1u64 } else { nl }
+    }
+    .None
+}
+
+priv fn previous_shell_record_path(st: osh.state.ShellState) -> Option<osh.core.ByteStr> {
+    if st.core.scopes.get_str("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return .Some(join_path_bytes(xdg.as_slice(), "osh/previous-shell"))
+    }
+    if st.core.scopes.get_str("HOME") is .Some(hm) && !hm.is_empty() {
+        return .Some(join_path_bytes(hm.as_slice(), ".config/osh/previous-shell"))
+    }
+    .None
+}
+
+priv fn run_external_cmd(
+    prog: [u8],
+    argv: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> Option<i32> needs { osh.sys.ProcessOps, osh.sys.FsOps } {
+    let resolved = osh.vm.find_in_path(prog, st, false)?
+    let envp = st.core.scopes.exported_env_pairs()
+    let pid = (try { osh.sys.ProcessOps.fork()? }).ok()?
+    if pid == 0 {
+        let _ = osh.sys.ProcessOps.execve(resolved.as_slice(), argv, envp)
+        osh.sys.ProcessOps.exit_raw(127)
+    }
+    match try { osh.sys.ProcessOps.waitpid(pid, false)? } {
+        .Ok(wr) => match wr.status {
+            .Exited(code) => .Some(code.to_i32()),
+            .Signaled(sig) => .Some(128 + sig),
+            _ => .Some(1),
+        },
+        .Err(_) => .Some(1),
+    }
+}
+
+/// Executes `osh login-shell [status|set|revert]` and returns the process exit code.
+pub fn run_login_shell_cmd(
+    raw_argv0: [u8],
+    args: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> u8 needs { osh.sys.ShellVmSys } {
+    let action = match parse_login_shell_args(args) {
+        .Ok(a) => a,
+        .Err(msg) => {
+            osh.sys.write_stderr("osh: ${msg.to_str_lossy()}\n")
+            return 2u8
+        },
+    }
+    let exe_opt = resolve_current_exe_path(raw_argv0, st)
+    let shims_opt = resolve_shims_dir(raw_argv0, st)
+    let account = detect_account_login_shell(st)
+    let prev_path_opt = previous_shell_record_path(st)
+    let saved_prev: Option<osh.core.ByteStr> = match prev_path_opt {
+        .Some(pp) => read_file_bytes_opt(pp.as_slice()),
+        .None => .None,
+    }
+    match action {
+        .Status => {
+            let acc_s = match account { .Some(a) => a.to_str_lossy(), .None => "unknown" }
+            osh.sys.write_stdout("account shell: ${acc_s}\n")
+            if st.core.scopes.get_str("SHELL") is .Some(env_sh) && !env_sh.is_empty() && !env_sh.eq_str(acc_s) {
+                osh.sys.write_stdout("session $$SHELL: ${env_sh.to_str_lossy()}\n")
+            }
+            if account is .Some(a) {
+                let uses = if is_osh_shell_path(a.as_slice(), exe_opt.clone(), shims_opt.clone()) { "yes" } else { "no" }
+                osh.sys.write_stdout("uses osh: ${uses}\n")
+            }
+            match shims_opt {
+                .Some(dir) => {
+                    osh.sys.write_stdout("shims dir: ${dir.to_str_lossy()}\n")
+                    let checks = ["zsh", "bash"]
+                    for nm in checks {
+                        let p = join_path_bytes(dir.as_slice(), nm)
+                        let ok = match exe_opt { .Some(ep) => same_dev_ino(p.as_slice(), ep.as_slice()), .None => false }
+                        let msg = if ok { p.to_str_lossy() } else { "missing (run: osh install-shims)" }
+                        osh.sys.write_stdout("  ${nm} shim: ${msg}\n")
+                    }
+                },
+                .None => osh.sys.write_stdout("shims dir: unresolved\n"),
+            }
+            let prev_s = match saved_prev { .Some(sp) => sp.to_str_lossy().trim(), .None => "none" }
+            osh.sys.write_stdout("previous shell record: ${if prev_s.is_empty() { "none" } else { prev_s }}\n")
+            0u8
+        },
+        .Set { dialect, dry_run } => {
+            let shims_dir = match shims_opt {
+                .Some(d) => d,
+                .None => {
+                    osh.sys.write_stderr("osh: cannot determine shims directory\n")
+                    return 1u8
+                },
+            }
+            let exe = match exe_opt {
+                .Some(e) => e,
+                .None => {
+                    osh.sys.write_stderr("osh: cannot resolve current executable\n")
+                    return 1u8
+                },
+            }
+            let dname = dialect.as_str()
+            let shim = join_path_bytes(shims_dir.as_slice(), dname)
+            if !same_dev_ino(shim.as_slice(), exe.as_slice()) {
+                osh.sys.write_stderr("osh: shim ${shim.to_str_lossy()} is missing or does not match ${exe.to_str_lossy()}; run `osh install-shims` first\n")
+                return 1u8
+            }
+            let envp = st.core.scopes.exported_env_pairs()
+            let smoke_pid = match try { osh.sys.ProcessOps.fork()? } {
+                .Ok(p) => p,
+                .Err(e) => {
+                    osh.sys.write_stderr("osh: failed to smoke-test ${shim.to_str_lossy()}: ${e.kind.message()}\n")
+                    return 1u8
+                },
+            }
+            if smoke_pid == 0 {
+                let _ = osh.sys.ProcessOps.execve(shim.as_slice(), [shim.clone(), osh.core.ByteStr.from_str("-lic"), osh.core.ByteStr.from_str("exit")], envp)
+                osh.sys.ProcessOps.exit_raw(127)
+            }
+            let smoke_rc = match try { osh.sys.ProcessOps.waitpid(smoke_pid, false)? } {
+                .Ok(wr) => match wr.status { .Exited(c) => c.to_i32(), _ => 1 },
+                .Err(_) => 1,
+            }
+            if smoke_rc != 0 {
+                osh.sys.write_stderr("osh: smoke test failed (${shim.to_str_lossy()} -lic exit -> ${smoke_rc}); aborting\n")
+                return 1u8
+            }
+            let etc_shells = read_file_bytes_opt("/etc/shells")
+            let already = match etc_shells {
+                .Some(es) => etc_shells_contains(es.as_slice(), shim.as_slice()),
+                .None => false,
+            }
+            let acc_s = match account { .Some(a) => a.to_str_lossy(), .None => "unknown" }
+            if dry_run {
+                osh.sys.write_stdout("mode: dry-run\nshim: ${shim.to_str_lossy()}\nsmoke test: ok\nprevious shell: ${acc_s}\n")
+                if already {
+                    osh.sys.write_stdout("etc/shells: already registered\n")
+                } else {
+                    osh.sys.write_stdout("would run: printf '%s\\n' '${shim.to_str_lossy()}' | sudo tee -a /etc/shells\n")
+                }
+                osh.sys.write_stdout("would run: chsh -s '${shim.to_str_lossy()}'\n")
+                return 0u8
+            }
+            if account is .Some(prev) && !is_osh_shell_path(prev.as_slice(), .Some(exe.clone()), .Some(shims_dir.clone())) {
+                if prev_path_opt is .Some(pp) {
+                    if path_parent_bytes(pp.as_slice()) is .Some(par) {
+                        if (try { osh.sys.ShellExtOps.mkdir_p(par, 0o755u32)? }).is_err() {}
+                    }
+                    if try { osh.sys.FdIo.open(pp.as_slice(), osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC, 0o644u32)? } is .Ok(wfd) {
+                        let data = prev.clone()
+                        data.push_byte('\n')
+                        if (try { osh.sys.write_all(wfd, data.as_slice())? }).is_err() {}
+                        if (try { osh.sys.FdIo.close(wfd)? }).is_err() {}
+                    }
+                }
+            }
+            if !already {
+                osh.sys.write_stderr("osh: add '${shim.to_str_lossy()}' to /etc/shells before running chsh\n")
+                return 1u8
+            }
+            match run_external_cmd("chsh", [osh.core.ByteStr.from_str("chsh"), osh.core.ByteStr.from_str("-s"), shim.clone()], st) {
+                .Some(0) => (),
+                .Some(rc) => {
+                    osh.sys.write_stderr("osh: chsh -s ${shim.to_str_lossy()} exited with status ${rc}\n")
+                    return 1u8
+                },
+                .None => {
+                    osh.sys.write_stderr("osh: chsh not found; run manually: sudo usermod -s '${shim.to_str_lossy()}' '$$USER'\n")
+                    return 1u8
+                },
+            }
+            osh.sys.write_stdout("Login shell updated to ${shim.to_str_lossy()}\nRevert anytime with: osh login-shell revert\n")
+            0u8
+        },
+        .Revert { dry_run } => {
+            if account is .Some(cur) && !is_osh_shell_path(cur.as_slice(), exe_opt.clone(), shims_opt.clone()) {
+                osh.sys.write_stdout("Account login shell (${cur.to_str_lossy()}) does not point to osh; nothing to revert.\n")
+                return 0u8
+            }
+            let etc_shells = read_file_bytes_opt("/etc/shells")
+            let target = match pick_revert_target(saved_prev, etc_shells, exe_opt, shims_opt) {
+                .Some(t) => t,
+                .None => {
+                    osh.sys.write_stderr("osh: could not find a safe system shell to revert to\n")
+                    return 1u8
+                },
+            }
+            if dry_run {
+                let acc_s = match account { .Some(a) => a.to_str_lossy(), .None => "unknown" }
+                osh.sys.write_stdout("mode: dry-run\ncurrent shell: ${acc_s}\ntarget shell: ${target.to_str_lossy()}\nwould run: chsh -s '${target.to_str_lossy()}'\n")
+                return 0u8
+            }
+            match run_external_cmd("chsh", [osh.core.ByteStr.from_str("chsh"), osh.core.ByteStr.from_str("-s"), target.clone()], st) {
+                .Some(0) => (),
+                _ => {
+                    osh.sys.write_stderr("osh: failed to revert login shell to ${target.to_str_lossy()}\n")
+                    return 1u8
+                },
+            }
+            if prev_path_opt is .Some(pp) {
+                if (try { osh.sys.ShellExtOps.unlink(pp.as_slice())? }).is_err() {}
+            }
+            osh.sys.write_stdout("Reverted login shell to ${target.to_str_lossy()}\n")
+            0u8
+        },
+    }
+}

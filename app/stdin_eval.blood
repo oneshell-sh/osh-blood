@@ -1,0 +1,152 @@
+namespace osh_cli
+
+/// Returns the byte offset immediately after the first newline (where heredoc body lines begin)
+/// so history expansion skips heredoc bodies.
+pub fn heredoc_header_end(src: [u8]) -> Option<u64> {
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0u64
+    let found_hd = false
+    while i < src.len {
+        let c = src[i]
+        if c == '\n' {
+            return if found_hd { .Some(i + 1u64) } else { .None }
+        }
+        if in_sq {
+            if c == '\'' { in_sq = false }
+            i += 1u64
+            continue
+        }
+        if c == '\\' && i + 1u64 < src.len {
+            i += 2u64
+            continue
+        }
+        if in_dq {
+            if c == '"' { in_dq = false }
+            i += 1u64
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1u64; continue }
+        if c == '"' { in_dq = true; i += 1u64; continue }
+        if c == '#' && (i == 0u64 || src[i - 1u64] == ' ' || src[i - 1u64] == '\t') {
+            while i < src.len && src[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if c == '<' && i + 1u64 < src.len && src[i + 1u64] == '<' {
+            if i + 2u64 < src.len && src[i + 2u64] == '<' {
+                i += 3u64
+                continue
+            }
+            found_hd = true
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Applies interactive bang-history expansion for a complete non-ZLE stdin command.
+/// Returns `.Some(expanded)` to execute, `.None` on expansion error (already reported).
+pub fn maybe_expand_zsh_stdin_hist(
+    mut st: osh.state.ShellState,
+    buf: [u8],
+    mut hist_last_search: osh.core.ByteStr,
+    mut hist_last_old: osh.core.ByteStr,
+    mut hist_last_new: osh.core.ByteStr,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo } {
+    if !(st.core.options.dialect is .Zsh) || !st.core.options.interactive {
+        return .Some(osh.core.ByteStr.from_bytes(buf))
+    }
+    let bh = match st.session.zsh.zsh_opts.get_view(osh.core.ByteStr.from_str("banghist")) {
+        .Some(v) => v.to_owned(),
+        .None => true,
+    }
+    if !bh || !osh.parse.bytes_contains(buf, "!") {
+        return .Some(osh.core.ByteStr.from_bytes(buf))
+    }
+    let hres = osh.parse.expand_history_line_zsh(
+        buf,
+        st.session.history,
+        st.session.history_base,
+        true,
+        mut hist_last_search,
+        mut hist_last_old,
+        mut hist_last_new,
+    )
+    if hres.error is .Some(hmsg) {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: ${hmsg.to_str_lossy()}\n")
+        st.core.last_status = 1u8
+        return .None
+    }
+    if hres.changed {
+        if (try { osh.sys.write_all(2, hres.expanded.as_slice())? }).is_err() {}
+        return .Some(hres.expanded)
+    }
+    .Some(osh.core.ByteStr.from_bytes(buf))
+}
+
+/// Returns true when interactive stdin entry should be appended to history.
+pub fn should_record_zsh_stdin_hist(st: osh.state.ShellState, buf: [u8]) -> bool {
+    if (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("histignorespace") {
+        if buf.len > 0u64 && (buf[0u64] == ' ' || buf[0u64] == '\t') {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks interactive stdin completeness after Zsh alias expansion (`A02alias.ztst`).
+pub fn is_stdin_cmd_complete_for_state(
+    st: osh.state.ShellState,
+    buf: [u8],
+) -> bool {
+    if (st.core.options.dialect is .Zsh) && (st.core.aliases.len() > 0 || st.session.zsh.global_aliases.len() > 0 || st.session.zsh.suffix_aliases.len() > 0) {
+        let exp = osh.vm.expand_aliases_in_source(buf, st)
+        return is_stdin_cmd_complete(exp.as_slice())
+    }
+    is_stdin_cmd_complete(buf)
+}
+
+/// Formats Zsh parse errors in Zsh 5.9.3's `parse error near \`...'` style (`A01grammar #16/#35/#61`).
+pub fn format_zsh_parse_error(arg0: str, src: [u8], diag: osh.core.Diag) -> str {
+    osh.parse.format_zsh_parse_error(arg0, src, diag)
+}
+
+/// Formats Zsh parse errors distinguishing file EOF quote lines, stdin, and `-c`.
+pub fn format_zsh_parse_error_ex(arg0: str, src: [u8], diag: osh.core.Diag, is_stdin: bool, is_dash_c: bool) -> str {
+    osh.parse.format_zsh_parse_error_ex(arg0, src, diag, is_stdin, is_dash_c)
+}
+
+/// Evaluates a non-TTY stdin buffer, formatting non-interactive Zsh parse errors
+/// without a line number (`zsh: unmatched '`, `rc=1`, `A01grammar.ztst:634`).
+pub fn eval_stdin_chunk(
+    mut st: osh.state.ShellState,
+    src: [u8],
+) -> u8 needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if (st.core.options.dialect is .Zsh) && !st.core.options.interactive {
+        match try { osh.vm.parse_script_for_state(src, st)? } {
+            .Ok(_) => (),
+            .Err(osh.parse.ParseError { diag, .. }) => {
+                osh.sys.write_stderr(osh.parse.format_zsh_parse_error_ex(st.core.arg0.to_str_lossy(), src, diag, true, false))
+                st.core.last_status = 1u8
+                return 1u8
+            },
+        }
+    }
+    let rc = osh.vm.eval_script(mut st, src)
+    if (st.core.options.dialect is .Zsh)
+        && st.session.zsh.get_opt("printexitvalue")
+        && rc != 0u8
+        && st.core.exit_requested is .None
+    {
+        let a0 = st.core.arg0.as_slice()
+        let base_start: u64 = 0u64
+        for bi in 0..a0.len {
+            if a0[bi] == '/' { base_start = bi + 1u64 }
+        }
+        let who = std.text.from_utf8_lossy(a0[base_start..a0.len])
+        osh.sys.write_stderr("${who}: exit ${rc}\n")
+    }
+    rc
+}

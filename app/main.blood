@@ -1,20 +1,38 @@
 namespace osh_cli
 
-priv fn argv0_basename(argv0: [u8]) -> str {
-    let start: u64 = 0
-    for i in 0..argv0.len {
-        if argv0[i] == '/' { start = i + 1 }
-    }
-    std.text.from_utf8_lossy(argv0[start..argv0.len])
+priv fn is_compat_applet_arg(s: [u8]) -> bool {
+    let (clean, _) = argv0_basename_info(s)
+    let cs = clean.to_str_lossy()
+    cs == "sh" || cs == "dash" || cs == "bash" || cs == "rbash" || cs == "zsh" || cs == "ksh"
 }
 
-priv fn detect_dialect(argv0: [u8]) -> osh.core.DialectId {
-    match argv0_basename(argv0) {
-        "sh" | "dash" | "osh-blood" | "osh-blood-release" => .Posix,
-        "bash" | "rbash" => .Bash,
-        "zsh" => .Zsh,
-        _ => .Zsh,
+priv fn build_startup_state(
+    dialect: osh.core.DialectId,
+    arg0: osh.core.ByteStr,
+    pid: i32,
+    cwd: osh.core.ByteStr,
+    startup_env: Vec<osh.core.ByteStr>,
+    mut bash_func_env: Vec<osh.core.ByteStr>,
+) -> osh.state.ShellState needs { osh.sys.ProcessOps, osh.sys.WcharLocaleOps } {
+    let st = osh.state.ShellState.new(dialect, arg0.clone(), pid, cwd.clone())
+    let now = osh.sys.ProcessOps.clock_realtime_us()
+    st.core.start_epoch_sec = now.sec
+    st.core.rand_state = (now.sec.to_u64() ^ now.usec.to_u64() ^ pid.to_u64()) | 1u64
+    st.core.options.posix = dialect is .Posix
+    for entry in startup_env {
+        if entry.starts_with_bytes("BASH_FUNC_") {
+            bash_func_env.push(entry.clone())
+        }
     }
+    st.import_environ(startup_env)
+    let loc = st.core.scopes.get_str("LC_ALL") ?? (st.core.scopes.get_str("LC_CTYPE") ?? (st.core.scopes.get_str("LANG") ?? osh.core.ByteStr.empty()))
+    if !loc.is_empty() { let _ = osh.sys.WcharLocaleOps.set_ctype_locale(loc.as_slice()) }
+    if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("PWD"), cwd.clone(), true)? }).is_err() {}
+    let uid_bs = osh.core.ByteStr.empty(); uid_bs.push_u64(osh.sys.ProcessOps.getuid().to_u64())
+    if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("UID"), move uid_bs, false)? }).is_err() {}
+    let euid_bs = osh.core.ByteStr.empty(); euid_bs.push_u64(osh.sys.ProcessOps.geteuid().to_u64())
+    if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("EUID"), move euid_bs, false)? }).is_err() {}
+    st
 }
 
 pub fn main() -> u8 {
@@ -32,706 +50,374 @@ pub fn main() -> u8 {
         osh.sys.WcharLocaleOps.Live,
         osh.sys.FileLockTimeoutOps.Live,
         osh.sys.ZselectOps.Live,
-        osh.sys.StrftimeBytesOps.Live, osh.sys.ShellExtOps.Live,
+        osh.sys.StrftimeBytesOps.Live,
+        osh.sys.ShellExtOps.Live,
+        osh.sys.ZshFilesOps.Live,
         osh.jit.JitSysRaw,
         osh.jit.JitRuntime.Live,
     } {
         let argv0_bytes = std.os.argv0_bytes() ?? std.bytes.Bytes.new()
         let arg0 = osh.core.ByteStr.from_bytes(argv0_bytes.view_of())
-        let dialect = detect_dialect(arg0.as_slice())
+        let inv = resolve_invocation_info(arg0.as_slice())
+        if inv.err_code != 0u8 {
+            osh.sys.write_stderr("osh: ${inv.err_msg.to_str_lossy()}\n")
+            return inv.err_code
+        }
         let pid = osh.sys.ProcessOps.getpid()
-        let cwd = try { osh.sys.FsOps.getcwd()? } catch { _ => osh.core.ByteStr.from_str("/") }
-        let st = osh.state.ShellState.new(dialect, arg0.clone(), pid, cwd.clone())
-        let now = osh.sys.ProcessOps.clock_realtime_us()
-        st.core.start_epoch_sec = now.sec
-        st.core.rand_state = (now.sec.to_u64() ^ now.usec.to_u64() ^ pid.to_u64()) | 1u64
-        st.core.options.posix = dialect is .Posix
-        let startup_env = osh.sys.FsOps.read_environ()
-        st.import_environ(startup_env.clone())
-        let loc = st.core.scopes.get_str("LC_ALL") ?? (st.core.scopes.get_str("LC_CTYPE") ?? (st.core.scopes.get_str("LANG") ?? osh.core.ByteStr.empty()))
-        if !loc.is_empty() { let _ = osh.sys.WcharLocaleOps.set_ctype_locale(loc.as_slice()) }
-        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("PWD"), cwd, true)? } catch { _ => () }
-        let uid_bs = osh.core.ByteStr.empty(); uid_bs.push_u64(osh.sys.ProcessOps.getuid().to_u64())
-        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("UID"), move uid_bs, false)? } catch { _ => () }
-        let euid_bs = osh.core.ByteStr.empty(); euid_bs.push_u64(osh.sys.ProcessOps.geteuid().to_u64())
-        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("EUID"), move euid_bs, false)? } catch { _ => () }
-
+        let cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? osh.core.ByteStr.from_str("/")
         let raw_args = std.os.args_bytes()
         let args: Vec<osh.core.ByteStr> = []
         for ra in raw_args {
             args.push(osh.core.ByteStr.from_bytes(ra.view_of()))
+        }
+        let startup_env = osh.sys.FsOps.read_environ()
+        let bash_func_env: Vec<osh.core.ByteStr> = []
+
+        let i: u64 = 0u64
+        let cli_no_jit = false
+        let eff_arg0 = arg0.clone()
+        let is_mc = inv.entry is .MulticallHost
+        let is_bc = inv.entry is .BloodCompatHost
+
+        if (is_mc || is_bc) && is_multicall_command_invocation(args.view_of(), inv) {
+            let mc_st = osh.state.ShellState.new(.Posix, arg0.clone(), pid, cwd.clone())
+            mc_st.import_environ(startup_env)
+            if try_dispatch_multicall_cmd(arg0.as_slice(), args.clone(), inv, mc_st) is .Some(mc_rc) {
+                return mc_rc
+            }
+        }
+        let eff_inv: InvocationInfo = if is_mc || is_bc {
+            while i < args.len() && args[i].eq_str("--no-jit") {
+                cli_no_jit = true
+                i += 1u64
+            }
+            if is_mc {
+                if i >= args.len() {
+                    osh.sys.write_stderr("osh: --no-jit: expected applet name (zsh, bash, rbash, sh, dash, or ksh)\n")
+                    return 2u8
+                }
+                let ap = args[i]
+                if ap.eq_str("--dialect") || ap.starts_with_bytes("--dialect=") {
+                    osh.sys.write_stderr("osh: --dialect is removed; use 'osh zsh ...', 'osh bash ...', 'osh sh ...', or symlinks in $(osh shims-dir)\n")
+                    return 2u8
+                }
+                let ap_inv = resolve_applet_info(ap.as_slice())
+                if ap_inv.err_code != 0u8 {
+                    osh.sys.write_stderr("osh: ${ap_inv.err_msg.to_str_lossy()}\n")
+                    return ap_inv.err_code
+                }
+                eff_arg0 = ap.clone()
+                i += 1u64
+                move ap_inv
+            } else if i < args.len() && is_compat_applet_arg(args[i].as_slice()) {
+                let ap = args[i]
+                let ap_inv = resolve_applet_info(ap.as_slice())
+                if ap_inv.err_code == 0u8 {
+                    eff_arg0 = ap.clone()
+                    i += 1u64
+                    move ap_inv
+                } else {
+                    move inv
+                }
+            } else {
+                move inv
+            }
+        } else {
+            move inv
+        }
+
+        let st = build_startup_state(eff_inv.dialect, eff_arg0, pid, cwd, startup_env, mut bash_func_env)
+        if cli_no_jit || env_disables_jit(st) {
+            st.core.options.no_jit = true
+        }
+        if eff_inv.emulate_mode == "ksh" {
+            st.session.zsh.reset_for_emulate("ksh")
+        }
+        if eff_inv.login {
+            st.core.options.login = true
+            if st.core.options.dialect is .Bash {
+                st.core.shopt.extra_bits = st.core.shopt.extra_bits | (1u64 << 37u64)
+            } else if st.core.options.dialect is .Zsh {
+                st.session.zsh.set_opt("login", true)
+            }
         }
 
         let cmd_str: Option<osh.core.ByteStr> = .None
         let read_stdin = false
         let one_cmd = false
         let no_rcs = false
-        let want_restricted = argv0_basename(arg0.as_slice()) == "rbash"
+        let want_restricted = eff_inv.restricted
+        let sh_letters = eff_inv.sh_letters
+        let init_file: Option<osh.core.ByteStr> = .None
+        let interactive_explicit: Option<bool> = .None
         let hist_opt_explicit = false
-        let i: u64 = 0
-        while i < args.len() && args[i].eq_str("--no-jit") {
-            st.core.options.no_jit = true
-            i += 1
-        }
-        if i < args.len() && (args[i].eq_str("sh") || args[i].eq_str("dash") || args[i].eq_str("bash") || args[i].eq_str("rbash") || args[i].eq_str("zsh")) {
-            let is_zsh_only = i + 1 == args.len() && args[i].eq_str("zsh")
-            let nxt = if i + 1 < args.len() { args[i + 1].as_slice() } else { [] }
-            if is_zsh_only || (nxt.len > 0 && (nxt[0] == '-' || nxt[0] == '+')) {
-                if args[i].eq_str("zsh") {
-                    st.core.options.dialect = .Zsh
-                    st.core.options.posix = false
-                    st.session.zsh.reset_for_emulate("zsh")
-                    if st.core.scopes.get_str("HISTSIZE").is_none() {
-                        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("HISTSIZE"), osh.core.ByteStr.from_str("30"), false)? } catch { osh.state.VarError { .. } => () }
-                    }
-                    if st.core.scopes.get_str("SAVEHIST").is_none() {
-                        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("SAVEHIST"), osh.core.ByteStr.from_str("0"), false)? } catch { osh.state.VarError { .. } => () }
-                    }
-                } else if args[i].eq_str("bash") || args[i].eq_str("rbash") {
-                    st.core.options.dialect = .Bash
-                    st.core.options.posix = false
-                    if args[i].eq_str("rbash") { want_restricted = true }
-                } else {
-                    st.core.options.dialect = .Posix
-                    st.core.options.posix = true
-                }
-                st.core.arg0 = args[i].clone()
-                i += 1
-            }
-        }
+        let opt_start = i
+
         while i < args.len() {
             let a = args[i]
-            if a.eq_str("--") {
-                i += 1
+            if a.eq_str("--") || a.eq_str("-") {
+                i += 1u64
                 break
             }
-            let long_rc = apply_gnu_long_opt(a, args, mut i, mut st)
+            let long_rc = apply_gnu_long_opt(a, args, mut i, mut st, mut init_file, mut no_rcs, mut read_stdin, mut one_cmd, opt_start)
             if long_rc == 0 {
-                i += 1
+                if a.eq_str("--emulate") && i < args.len() {
+                    let em = args[i].to_str_lossy()
+                    if em == "sh" || em == "ksh" || em == "bash" { sh_letters = true }
+                }
+                i += 1u64
                 continue
             }
             if long_rc == 1 { return 0u8 }
             if long_rc == 2 || long_rc == 3 { return if long_rc == 3 { 1u8 } else { 2u8 } }
-            if a.eq_str("--no-rcs") {
-                no_rcs = true
-                i += 1
-                continue
-            }
-            if a.eq_str("-s") {
-                read_stdin = true
-                i += 1
-                continue
-            }
-            if a.eq_str("-c") {
-                if i + 1 >= args.len() {
-                    osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: -c: option requires an argument\n")
-                    return 2u8
-                }
-                cmd_str = .Some(args[i + 1].clone())
-                i += 2
-                break
-            }
             let bs = a.as_slice()
-            if bs.len >= 2 && (bs[0] == '-' || bs[0] == '+') {
+            if bs.len >= 2u64 && (bs[0] == '-' || bs[0] == '+') {
                 let enable = bs[0] == '-'
                 let want_cmd = false
-                let j: u64 = 1
+                let end_opts = false
+                let j: u64 = 1u64
                 while j < bs.len {
                     let ch = bs[j]
-                    if ch == 'c' {
+                    if ch == 'b' && enable && (st.core.options.dialect is .Zsh) && !sh_letters {
+                        end_opts = true
+                        break
+                    }
+                    if ch == 'c' && enable {
                         want_cmd = true
-                        j += 1
+                        j += 1u64
                         continue
                     }
                     if ch == 'r' {
                         if enable { want_restricted = true }
-                        j += 1
+                        j += 1u64
                         continue
                     }
-                    if (ch == 'f' || ch == 'd') && (st.core.options.dialect is .Zsh) {
-                        if ch == 'f' { no_rcs = enable } else { st.session.zsh.set_opt("globalrcs", !enable) }
-                        j += 1
+                    if ch == 'i' {
+                        st.core.options.interactive = enable
+                        interactive_explicit = .Some(enable)
+                        j += 1u64
                         continue
                     }
                     if ch == 't' {
                         one_cmd = enable
-                        j += 1
+                        st.core.options.onecmd = enable
+                        if st.core.options.dialect is .Zsh { st.session.zsh.set_opt("singlecommand", enable) }
+                        j += 1u64
                         continue
                     }
                     if ch == 's' {
                         read_stdin = enable
-                        j += 1
+                        st.core.options.stdin_mode = enable
+                        if st.core.options.dialect is .Zsh { st.session.zsh.set_opt("shinstdin", enable) }
+                        j += 1u64
                         continue
                     }
-                    if ch == 'O' {
-                        if i + 1 >= args.len() {
+                    if ch == 'O' && (st.core.options.dialect is .Bash) {
+                        if i + 1u64 >= args.len() {
                             let _ = osh.builtins.builtin_shopt([], mut st)
                             break
                         }
-                        i += 1
+                        i += 1u64
                         if !apply_shopt_cli_flag(mut st, args[i].clone(), enable) {
                             return 2u8
                         }
                         break
                     }
                     if ch == 'o' {
-                        if i + 1 >= args.len() {
+                        let oname = if j + 1u64 < bs.len {
+                            std.text.from_utf8_lossy(bs[j + 1u64..bs.len])
+                        } else if i + 1u64 < args.len() {
+                            i += 1u64
+                            args[i].to_str_lossy()
+                        } else {
                             osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: -o: option requires an argument\n")
-                            return 2u8
+                            return if st.core.options.dialect is .Zsh { 1u8 } else { 2u8 }
                         }
-                        i += 1
-                        let oname = args[i].to_str_lossy()
                         if oname == "history" { hist_opt_explicit = true }
                         if !osh.vm.apply_cli_o_opt(mut st, oname, enable) {
                             osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: ${oname}: invalid option name\n")
-                            return 2u8
+                            return if st.core.options.dialect is .Zsh { 1u8 } else { 2u8 }
                         }
                         break
                     }
-                    if ch == 'Z' && (st.core.options.dialect is .Zsh) {
-                        st.session.zsh.set_opt("zle", enable)
-                        j += 1
-                        continue
-                    }
-                    if ch == 'V' && (st.core.options.dialect is .Zsh) {
-                        st.session.zsh.set_opt("promptcr", !enable)
-                        j += 1
-                        continue
-                    }
-                    if ch == 'g' && (st.core.options.dialect is .Zsh) {
-                        st.session.zsh.set_opt("histignorespace", enable)
-                        j += 1
-                        continue
-                    }
-                    if !st.core.options.set_short_flag(ch, enable) {
-                        let fbs = osh.core.ByteStr.empty()
-                        fbs.push_byte(bs[0])
-                        fbs.push_byte(ch)
-                        write_invalid_opt(st.core.arg0.to_str_lossy(), fbs.to_str_lossy())
-                        return 2u8
-                    }
-                    j += 1
+                    let s_rc = apply_cli_short_opt(mut st, bs[0], ch, enable, sh_letters, mut no_rcs, mut read_stdin, mut one_cmd)
+                    if s_rc != 0u8 { return s_rc }
+                    j += 1u64
                 }
                 if want_cmd {
-                    if i + 1 >= args.len() {
+                    if i + 1u64 >= args.len() {
                         osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: -c: option requires an argument\n")
-                        return 2u8
+                        return if st.core.options.dialect is .Zsh { 1u8 } else { 2u8 }
                     }
-                    cmd_str = .Some(args[i + 1].clone())
-                    i += 2
+                    cmd_str = .Some(args[i + 1u64].clone())
+                    i += 2u64
                     break
                 }
-                i += 1
+                i += 1u64
+                if end_opts { break }
             } else {
                 break
             }
         }
 
-        if want_restricted {
+        let is_stdin_mode = cmd_str.is_none() && (read_stdin || i >= args.len())
+        if interactive_explicit is .Some(exp) {
+            st.core.options.interactive = exp
+        } else if is_stdin_mode && osh.sys.FdIo.isatty(0) && osh.sys.FdIo.isatty(2) {
+            st.core.options.interactive = true
+        }
+        if st.core.options.interactive && !hist_opt_explicit {
+            st.core.options.history = true
+        }
+        if want_restricted && !((st.core.options.dialect is .Bash) && st.core.options.login) {
             st.core.options.restricted = true
         }
         if st.core.options.dialect is .Zsh {
-            let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("ZSH_VERSION"), osh.core.ByteStr.from_str("5.9.3"), false)? } catch { _ => () }
-            let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("ZSH_NAME"), osh.core.ByteStr.from_str("zsh"), false)? } catch { _ => () }
-            let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("ZSH_PATCHLEVEL"), osh.core.ByteStr.from_str("zsh-5.9.3-0-gosh"), false)? } catch { _ => () }
+            let zname = if eff_inv.clean_name.eq_str("ksh") || eff_inv.clean_name.eq_str("sh") {
+                eff_inv.clean_name.clone()
+            } else {
+                osh.core.ByteStr.from_str("zsh")
+            }
+            if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("ZSH_VERSION"), osh.core.ByteStr.from_str("5.9.3"), false)? }).is_err() {}
+            if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("ZSH_NAME"), zname, false)? }).is_err() {}
+            if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("ZSH_PATCHLEVEL"), osh.core.ByteStr.from_str("zsh-5.9.3-0-gosh"), false)? }).is_err() {}
             if st.core.scopes.get_str("NULLCMD") is .None {
-                let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("NULLCMD"), osh.core.ByteStr.from_str("cat"), false)? } catch { _ => () }
+                if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("NULLCMD"), osh.core.ByteStr.from_str("cat"), false)? }).is_err() {}
             }
             st.session.zsh.set_opt("aliases", true)
             bump_zsh_shlvl(mut st)
             populate_zsh_host_user(mut st)
             populate_default_zsh_fpath(mut st)
-            source_zsh_rc_file(mut st, ".zshenv", no_rcs)
         }
-        if st.core.options.dialect is .Bash && st.core.options.interactive { st.core.shopt.expand_aliases = true }
-        import_shell_opts_env(mut st, startup_env.clone())
-        osh.vm.import_exported_funcs(startup_env, mut st)
-        let rc: u8 = 0u8
-        match cmd_str {
-            .Some(script) => {
-                st.core.options.cmd_mode = true
-                if i < args.len() {
-                    st.core.arg0 = args[i].clone()
-                    i += 1
-                } else {
-                    apply_inherited_bash_argv0(mut st)
-                }
-                let pos: Vec<osh.core.ByteStr> = []
-                while i < args.len() {
-                    pos.push(args[i].clone())
-                    i += 1
-                }
-                st.core.scopes.set_pos_params(move pos)
-                rc = eval_cmd_string(mut st, script.as_slice())
-            },
-            .None => {
-                if !read_stdin && i < args.len() {
-                    let path = resolve_script_arg_path(args[i].clone(), st)
-                    if !check_script_not_dir(path) {
-                        return 126u8
+        if (st.core.options.dialect is .Bash) && st.core.options.interactive {
+            st.core.shopt.expand_aliases = true
+        }
+        import_shell_opts_env(mut st)
+        osh.vm.import_exported_funcs(bash_func_env, mut st)
+
+        if (st.core.options.dialect is .Bash) && cmd_str is .Some(cmd_s) {
+            st.core.bash_execution_string = .Some(cmd_s.clone())
+            if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("BASH_EXECUTION_STRING"), cmd_s.clone(), false)? }).is_err() {}
+        }
+
+        let zsh_zle_disabled = (st.core.options.dialect is .Zsh)
+            && (match st.session.zsh.zsh_opts.get_view(osh.core.ByteStr.from_str("zle")) { .Some(v) => !v.to_owned(), .None => false })
+        let will_use_zle = is_stdin_mode
+            && !(interactive_explicit is .Some(false))
+            && !st.core.options.noediting
+            && osh.sys.FdIo.isatty(0)
+            && !zsh_zle_disabled
+        let effective_norc = no_rcs || st.core.options.norc
+        if st.core.options.dialect is .Bash {
+            source_bash_startup_rcs(mut st, init_file, st.core.options.interactive, st.core.options.login, st.core.options.noprofile, effective_norc)
+            if want_restricted && st.core.options.login {
+                st.core.options.restricted = true
+            }
+        } else if (st.core.options.dialect is .Posix) || eff_inv.emulate_mode == "sh" || eff_inv.emulate_mode == "ksh" {
+            source_posix_startup_rcs(mut st, st.core.options.login, st.core.options.interactive, st.core.options.noprofile, effective_norc)
+        } else {
+            source_zsh_startup_rcs(mut st, effective_norc, st.core.options.login, st.core.options.interactive, !will_use_zle)
+        }
+
+        let rc: u8 = st.core.last_status
+        if st.core.exit_requested is .Some(ec0) {
+            rc = ec0
+        } else {
+            match cmd_str {
+                .Some(script) => {
+                    st.core.options.cmd_mode = true
+                    if i < args.len() {
+                        st.core.arg0 = args[i].clone()
+                        i += 1u64
+                    } else {
+                        apply_inherited_bash_argv0(mut st)
                     }
-                    let shell_name = st.core.arg0.clone()
-                    st.core.arg0 = path.clone()
-                    i += 1
                     let pos: Vec<osh.core.ByteStr> = []
                     while i < args.len() {
                         pos.push(args[i].clone())
-                        i += 1
+                        i += 1u64
                     }
                     st.core.scopes.set_pos_params(move pos)
-                    let fd = try { osh.sys.FdIo.open(path.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
-                        osh.sys.SysError { kind, .. } => { let msg = if st.core.options.dialect is .Zsh { "can't open input file: ${path.to_str_lossy()}" } else { "${path.to_str_lossy()}: ${kind.message()}" }; osh.sys.write_stderr("${shell_name.to_str_lossy()}: ${msg}\n"); return 127u8 },
-                    }
-                    let script = try { osh.sys.read_all(fd)? } catch { _ => osh.core.ByteStr.empty() }
-                    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
-                    if is_binary_script(script.as_slice()) {
-                        osh.sys.write_stderr("${path.to_str_lossy()}: ${path.to_str_lossy()}: cannot execute binary file\n")
-                        st.core.last_status = 126u8
-                        return 126u8
-                    }
-                    if (st.core.shopt.extra_bits & (1u64 << 38u64)) != 0u64 {
-                        match try { osh.parse.parse_script(script.as_slice())? } {
-                            .Ok(_) => {
-                                osh.sys.write_stdout(pretty_print_bash(script.as_slice()).to_str_lossy())
-                                return 0u8
-                            },
-                            .Err(osh.parse.ParseError { diag, .. }) => {
-                                osh.sys.write_stderr(osh.parse.format_bash_syntax_error(st.core.arg0.to_str_lossy(), script.as_slice(), diag, false, 0u32))
-                                return 2u8
+                    rc = eval_cmd_string(mut st, script.as_slice())
+                },
+                .None => {
+                    if !read_stdin && i < args.len() {
+                        let path = resolve_script_arg_path(args[i].clone(), st)
+                        if !check_script_not_dir(path) {
+                            return 126u8
+                        }
+                        let shell_name = st.core.arg0.clone()
+                        st.core.arg0 = path.clone()
+                        i += 1u64
+                        let pos: Vec<osh.core.ByteStr> = []
+                        while i < args.len() {
+                            pos.push(args[i].clone())
+                            i += 1u64
+                        }
+                        st.core.scopes.set_pos_params(move pos)
+                        let fd = try { osh.sys.FdIo.open(path.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
+                            osh.sys.SysError { kind, .. } => {
+                                let msg = if st.core.options.dialect is .Zsh { "can't open input file: ${path.to_str_lossy()}" } else { "${path.to_str_lossy()}: ${kind.message()}" }
+                                osh.sys.write_stderr("${shell_name.to_str_lossy()}: ${msg}\n")
+                                return 127u8
                             },
                         }
-                    }
-                    let pushed_zsrc = st.core.options.dialect is .Zsh
-                    if pushed_zsrc { st.core.source_stack.push(path.clone()) } else { source_bash_env_if_set(mut st) }
-                    rc = eval_script_file_at(mut st, path.clone(), script.as_slice())
-                    if pushed_zsrc && st.core.source_stack.len() > 0u64 {
-                        let _ = try { st.core.source_stack.pop()? } catch { _ => osh.core.ByteStr.empty() }
-                    }
-                } else {
-                    let zsh_zle_disabled = (st.core.options.dialect is .Zsh)
-                        && (match st.session.zsh.zsh_opts.get_view(osh.core.ByteStr.from_str("zle")) { .Some(v) => !v.to_owned(), .None => false })
-                    if osh.sys.FdIo.isatty(0) && !zsh_zle_disabled {
-                        rc = run_interactive_zle_loop(mut st, no_rcs)
+                        let script = (try { osh.sys.read_all(fd)? }).ok() ?? osh.core.ByteStr.empty()
+                        if (try { osh.sys.FdIo.close(fd)? }).is_err() {}
+                        if is_binary_script(script.as_slice()) {
+                            osh.sys.write_stderr("${path.to_str_lossy()}: ${path.to_str_lossy()}: cannot execute binary file\n")
+                            st.core.last_status = 126u8
+                            return 126u8
+                        }
+                        if (st.core.shopt.extra_bits & (1u64 << 38u64)) != 0u64 {
+                            match try { osh.parse.parse_script(script.as_slice())? } {
+                                .Ok(_) => {
+                                    osh.sys.write_stdout(pretty_print_bash(script.as_slice()).to_str_lossy())
+                                    return 0u8
+                                },
+                                .Err(osh.parse.ParseError { diag, .. }) => {
+                                    osh.sys.write_stderr(osh.parse.format_bash_syntax_error(st.core.arg0.to_str_lossy(), script.as_slice(), diag, false, 0u32))
+                                    return 2u8
+                                },
+                            }
+                        }
+                        let pushed_zsrc = st.core.options.dialect is .Zsh
+                        if pushed_zsrc { st.core.source_stack.push(path.clone()) }
+                        rc = eval_script_file_at(mut st, path.clone(), script.as_slice())
+                        if pushed_zsrc && st.core.source_stack.len() > 0u64 {
+                            if (try { st.core.source_stack.pop()? }).is_err() {}
+                        }
+                    } else if will_use_zle {
+                        rc = run_interactive_zle_session(mut st, effective_norc, false)
                     } else {
-                        if osh.sys.FdIo.isatty(0) { st.core.options.interactive = true }
-                        if st.core.options.interactive && !hist_opt_explicit {
-                            st.core.options.history = true
-                        }
                         if (st.core.options.dialect is .Zsh) && st.core.options.interactive && !st.session.zsh.get_opt("zle") {
                             osh.vm.init_interactive_jobctl(mut st)
                         }
-                        let buf = osh.core.ByteStr.empty()
-                        let exit_warned = false
-                        let zhs = osh.core.ByteStr.empty()
-                        let zho = osh.core.ByteStr.empty()
-                        let zhn = osh.core.ByteStr.empty()
-                        loop {
-                            if buf.is_empty() && st.core.options.interactive && (st.core.options.dialect is .Zsh) {
-                                emit_zsh_ps1_stderr(st)
-                            }
-                            let line_opt = try { osh.sys.read_line_fd(0)? } catch { _ => .None }
-                            match line_opt {
-                                .None => {
-                                    if osh.vm.handle_zsh_exit_jobs(mut st, exit_warned) {
-                                        exit_warned = true
-                                        continue
-                                    }
-                                    echo_non_pty_interactive_line(st, "exit")
-                                    break
-                                },
-                                .Some(line) => {
-                                    echo_non_pty_interactive_line(st, line.as_slice())
-                                    buf.push_other(line)
-                                    buf.push_byte('\n')
-                                    if is_interactive_cmd_complete(st, buf.as_slice()) {
-                                        let ran_one = false
-                                        if !is_blank_or_comment(buf.as_slice()) {
-                                            match maybe_expand_zsh_stdin_hist(mut st, buf.as_slice(), mut zhs, mut zho, mut zhn) {
-                                                .Some(ebuf) => {
-                                                    if should_record_zsh_stdin_hist(st, ebuf.as_slice()) { osh.vm.record_history_entry(mut st, ebuf.as_slice()) }
-                                                    rc = eval_stdin_chunk(mut st, ebuf.as_slice())
-                                                },
-                                                .None => { rc = 1u8 },
-                                            }
-                                            ran_one = true
-                                        }
-                                        buf = osh.core.ByteStr.empty()
-                                        if should_enter_zsh_zle(st) {
-                                            rc = run_interactive_zle_session(mut st, no_rcs, true)
-                                            break
-                                        }
-                                        if one_cmd && ran_one { break }
-                                        if st.core.exit_requested is .Some(ec) {
-                                            if osh.vm.handle_zsh_exit_jobs(mut st, exit_warned) {
-                                                exit_warned = true
-                                                st.core.exit_requested = .None
-                                                continue
-                                            }
-                                            rc = ec
-                                            break
-                                        }
-                                    }
-                                },
-                            }
-                        }
-                        if !buf.is_empty() && st.core.exit_requested.is_none() && !is_blank_or_comment(buf.as_slice()) {
-                            osh.vm.record_history_entry(mut st, buf.as_slice())
-                            rc = eval_stdin_chunk(mut st, buf.as_slice())
-                        }
+                        rc = run_non_zle_stdin_loop(mut st, effective_norc, one_cmd)
                         flush_histfile_on_exit(mut st)
                     }
-                }
-            },
+                },
+            }
         }
+
+        let final_rc = st.core.exit_requested ?? rc
+        st.core.exit_requested = .None
+        st.core.last_status = final_rc
+        if st.core.options.dialect is .Bash {
+            source_bash_logout_rc(mut st, st.core.options.login, effective_norc)
+        } else if (st.core.options.dialect is .Zsh) && eff_inv.emulate_mode != "sh" && eff_inv.emulate_mode != "ksh" {
+            source_zsh_logout_rcs(mut st, effective_norc, st.core.options.login, st.core.options.interactive)
+        }
+        st.core.last_status = final_rc
+
         if (st.core.options.dialect is .Zsh) && !st.core.functions.contains(osh.core.ByteStr.from_str("TRAPEXIT")) {
             let _ = osh.vm.try_load_zsh_autoload(osh.core.ByteStr.from_str("TRAPEXIT"), mut st)
         }
-        let exit_rc = osh.vm.run_exit_trap(mut st, rc)
+        let exit_rc = osh.vm.run_exit_trap(mut st, final_rc)
         if st.core.subshell_depth == 0u32 {
             osh.vm.release_osr_session_cache(mut st)
             osh.vm.release_bc_cache_mmaps(mut st)
         }
         exit_rc
     }
-}
-
-priv fn is_binary_script(src: [u8]) -> bool {
-    let limit = if src.len < 80u64 { src.len } else { 80u64 }
-    for i in 0..limit {
-        if src[i] == '\n' { return false }
-        if src[i] == 0u8 { return true }
-    }
-    false
-}
-
-priv fn is_incomplete_parse_err(msg: str) -> bool {
-    let mb: [u8] = msg
-    osh.parse.bytes_starts_with(mb, "unterminated ")
-        || osh.parse.bytes_starts_with(mb, "expected '")
-        || osh.parse.bytes_starts_with(mb, "expected pattern")
-        || osh.core.bytes_eq(mb, "unexpected token ''")
-}
-
-priv fn print_warnings(st: osh.state.ShellState, warnings: Vec<osh.core.ByteStr>, delta: u32) needs { osh.sys.FdIo } {
-    if warnings.len() == 0u64 { return }
-    let pfx = st.core.arg0.to_str_lossy()
-    for w in warnings {
-        let shifted = if delta > 0u32 { osh.parse.shift_warning_line(w, delta) } else { w.clone() }
-        osh.sys.write_stderr("${pfx}: ${shifted.to_str_lossy()}\n")
-    }
-}
-
-priv fn format_cli_syntax_error(st: osh.state.ShellState, src: [u8], diag: osh.core.Diag, is_dash_c: bool, delta: u32) -> str {
-    if st.core.options.dialect is .Zsh {
-        if osh.parse.bytes_starts_with(diag.msg, "unknown condition: ") {
-            return "${st.core.arg0.to_str_lossy()}: ${diag.msg}\n"
-        }
-        if !st.core.options.interactive {
-            return format_zsh_parse_error_ex(st.core.arg0.to_str_lossy(), src, diag, false, is_dash_c)
-        }
-    }
-    if !(st.core.options.dialect is .Bash) || st.core.options.interactive {
-        return "osh: syntax error: ${diag.format()}\n"
-    }
-    osh.parse.format_bash_syntax_error(st.core.arg0.to_str_lossy(), src, diag, is_dash_c, delta)
-}
-
-priv fn eval_cmd_string(
-    mut st: osh.state.ShellState,
-    src: [u8],
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    let line_by_line = (st.core.options.interactive || st.core.shopt.expand_aliases) && st.core.aliases.len() > 0
-        || st.core.options.history
-        || osh.parse.bytes_contains(src, "expand_aliases")
-        || (!(st.core.options.dialect is .Zsh) && osh.parse.bytes_contains(src, "alias "))
-        || osh.parse.bytes_contains(src, "history")
-    if line_by_line {
-        return eval_lines(mut st, src, true)
-    }
-    let expanded = osh.vm.expand_aliases_in_source(src, st)
-    let unit = try {
-        osh.vm.parse_script_for_state(expanded.as_slice(), st)?
-    } catch {
-        osh.parse.ParseError { diag, warnings } => {
-            print_warnings(st, warnings, 0u32)
-            osh.sys.write_stderr(format_cli_syntax_error(st, expanded.as_slice(), diag, true, 0u32))
-            let err_rc: u8 = if st.core.options.dialect is .Zsh { 1u8 } else { 2u8 }
-            st.core.last_status = err_rc
-            return err_rc
-        },
-    }
-    exec_parsed_unit(unit, mut st)
-}
-
-priv fn exec_parsed_unit(
-    unit: osh.hir.HirUnit,
-    mut st: osh.state.ShellState,
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    print_warnings(st, unit.warnings, 0u32)
-    if st.core.options.noexec {
-        return 0u8
-    }
-    let chunk = osh.vm.compile_hir(unit, unit.root)
-    match osh.vm.exec_bytecode(unit, chunk, mut st) {
-        .Some(.Exit(code)) => {
-            st.core.exit_requested = .Some(code)
-            st.core.last_status = code
-            code
-        },
-        .Some(.Return(code)) => {
-            st.core.last_status = code
-            code
-        },
-        _ => st.core.last_status,
-    }
-}
-
-priv fn eval_script_file_at(
-    mut st: osh.state.ShellState,
-    path: osh.core.ByteStr,
-    src: [u8],
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    if !st.core.options.noexec && !osh.parse.bytes_contains(src, "history") && !osh.parse.bytes_contains(src, "<<") {
-        if osh.vm.try_exec_cached_file(mut st, path, src) is .Some(crc) {
-            return crc
-        }
-    }
-    eval_script_file(mut st, src)
-}
-
-priv fn eval_script_file(
-    mut st: osh.state.ShellState,
-    src: [u8],
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    let line_by_line = !st.core.options.noexec && (
-        ((st.core.options.interactive || st.core.shopt.expand_aliases) && st.core.aliases.len() > 0)
-        || st.core.options.history
-        || st.core.options.histexpand
-        || osh.vm.has_alias_def_cmd(src)
-    )
-        || osh.parse.bytes_contains(src, "history")
-        || osh.parse.bytes_contains(src, "<<")
-    if !line_by_line {
-        match try { osh.vm.parse_script_for_state(src, st)? } {
-            .Ok(unit) => return exec_parsed_unit(unit, mut st),
-            .Err(osh.parse.ParseError { diag, warnings }) => {
-                if st.core.options.posix || osh.core.bytes_eq(diag.msg, "unterminated command substitution") || osh.core.bytes_eq(diag.msg, "unexpected token ')'") {
-                    print_warnings(st, warnings, 0u32)
-                    osh.sys.write_stderr(format_cli_syntax_error(st, src, diag, false, 0u32))
-                    let err_rc: u8 = if st.core.options.dialect is .Zsh { 1u8 } else { 2u8 }
-                    st.core.last_status = err_rc
-                    return err_rc
-                }
-            },
-        }
-    }
-    eval_lines(mut st, src, false)
-}
-
-priv fn emit_zsh_ps1_stderr(st: osh.state.ShellState) needs { osh.sys.FdIo } {
-    if st.core.scopes.get_str("PS1") is .Some(ps1) {
-        let s = ps1.as_slice()
-        let pbuf = osh.core.ByteStr.with_capacity(s.len)
-        let k: u64 = 0u64
-        while k < s.len {
-            if s[k] == '%' && k + 1u64 < s.len && s[k + 1u64] == '%' { pbuf.push_byte('%'); k += 2u64 }
-            else { pbuf.push_byte(s[k]); k += 1u64 }
-        }
-        let _ = try { osh.sys.write_all(2, pbuf.as_slice())? } catch { _ => () }
-    }
-}
-
-priv fn eval_lines(
-    mut st: osh.state.ShellState,
-    src: [u8],
-    is_dash_c: bool,
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    let rc: u8 = 0u8
-    let buf = osh.core.ByteStr.empty()
-    let pos: u64 = 0u64
-    let cur_line_no: u32 = 1u32
-    let buf_start_line: u32 = 1u32
-    let hist_last_search = osh.core.ByteStr.empty()
-    let hist_last_old = osh.core.ByteStr.empty()
-    let hist_last_new = osh.core.ByteStr.empty()
-    while pos < src.len {
-        let lstart = pos
-        while pos < src.len && src[pos] != '\n' { pos += 1u64 }
-        let lend = pos
-        if pos < src.len && src[pos] == '\n' { pos += 1u64 }
-        let line_no = cur_line_no
-        cur_line_no += 1u32
-        if buf.is_empty() {
-            if !is_dash_c && st.core.options.interactive && (st.core.options.dialect is .Zsh) && !st.session.zsh.get_opt("zle") {
-                emit_zsh_ps1_stderr(st)
-            }
-            buf_start_line = line_no
-        }
-        buf.push_slice(src[lstart..lend])
-        buf.push_byte('\n')
-        let bs = buf.as_slice()
-        if is_blank_or_comment(bs) {
-            if st.core.options.history && !(st.core.options.dialect is .Zsh) {
-                osh.vm.record_history_entry(mut st, bs)
-            }
-            buf = osh.core.ByteStr.empty()
-            continue
-        }
-        if ends_with_line_cont(bs) || has_open_heredoc(bs) {
-            continue
-        }
-        if st.core.options.histexpand && st.core.options.history {
-            let hdr_end = heredoc_header_end(bs) ?? bs.len
-            let target_bs = bs[0..hdr_end]
-            let hres = osh.parse.expand_history_line_mode(
-                target_bs,
-                st.session.history,
-                st.session.history_base,
-                true,
-                st.core.options.posix,
-                mut hist_last_search,
-                mut hist_last_old,
-                mut hist_last_new,
-            )
-            if hres.error is .Some(hmsg) {
-                osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}: line ${buf_start_line}: ${hmsg.to_str_lossy()}\n")
-                st.core.last_status = 1u8
-                rc = 1u8
-                buf = osh.core.ByteStr.empty()
-                continue
-            }
-            if hres.changed {
-                let merged = hres.expanded.clone()
-                if hdr_end < bs.len { merged.push_slice(bs[hdr_end..bs.len]) }
-                let ms = merged.as_slice()
-                let echo_start: u64 = 0u64
-                if buf_start_line != line_no {
-                    let k = if ms.len > 0u64 && ms[ms.len - 1u64] == '\n' { ms.len - 1u64 } else { ms.len }
-                    while k > 0u64 && ms[k - 1u64] != '\n' { k -= 1u64 }
-                    echo_start = k
-                }
-                osh.sys.write_stderr("${std.text.from_utf8_lossy(ms[echo_start..ms.len])}")
-                if ms.len == 0u64 || ms[ms.len - 1u64] != '\n' {
-                    osh.sys.write_stderr("\n")
-                }
-                buf = move merged
-                bs = buf.as_slice()
-                if hres.print_only {
-                    osh.vm.record_history_entry(mut st, bs)
-                    buf = osh.core.ByteStr.empty()
-                    continue
-                }
-            }
-        }
-        let aliases_on = if st.core.options.dialect is .Zsh { st.session.zsh.get_opt("aliases") } else { st.core.options.interactive || st.core.shopt.expand_aliases }
-        let expanded = if st.core.aliases.len() > 0 && aliases_on {
-            osh.vm.expand_aliases_in_source(bs, st)
-        } else {
-            buf.clone()
-        }
-        let ebs = expanded.as_slice()
-        if ends_with_line_cont(ebs) || has_open_heredoc(ebs) {
-            continue
-        }
-        match try { osh.vm.parse_script_for_state(ebs, st)? } {
-            .Ok(unit) => {
-                let delta = if buf_start_line > 1u32 { buf_start_line - 1u32 } else { 0u32 }
-                let orig_lines = osh.parse.count_lines(bs)
-                let exp_lines = osh.parse.count_lines(ebs)
-                let max_local = if exp_lines != orig_lines { orig_lines } else { 0u32 }
-                osh.parse.shift_unit_lines(mut unit, delta, max_local)
-                st.core.cur_line = buf_start_line
-                osh.vm.record_history_entry(mut st, bs)
-                rc = exec_parsed_unit(unit, mut st)
-                buf = osh.core.ByteStr.empty()
-                if st.core.exit_requested is .Some(ec) {
-                    return ec
-                }
-            },
-            .Err(osh.parse.ParseError { diag, warnings }) => {
-                if is_incomplete_parse_err(diag.msg) {
-                    continue
-                }
-                let delta = if buf_start_line > 1u32 { buf_start_line - 1u32 } else { 0u32 }
-                print_warnings(st, warnings, delta)
-                osh.sys.write_stderr(format_cli_syntax_error(st, bs, diag, is_dash_c, delta))
-                let err_rc: u8 = osh.parse.parse_err_exit_code(diag.msg, st.core.options.dialect is .Zsh)
-                st.core.last_status = err_rc
-                rc = err_rc
-                buf = osh.core.ByteStr.empty()
-                if st.core.options.posix || is_dash_c || osh.parse.bytes_contains(diag.msg, "maximum here-document count exceeded") {
-                    return err_rc
-                }
-            },
-        }
-    }
-    if !buf.is_empty() && st.core.exit_requested.is_none() && !is_blank_or_comment(buf.as_slice()) {
-        let bs = buf.as_slice()
-        let aliases_on = if st.core.options.dialect is .Zsh { st.session.zsh.get_opt("aliases") } else { st.core.options.interactive || st.core.shopt.expand_aliases }
-        let expanded = if st.core.aliases.len() > 0 && aliases_on {
-            osh.vm.expand_aliases_in_source(bs, st)
-        } else {
-            buf.clone()
-        }
-        let ebs = expanded.as_slice()
-        let delta = if buf_start_line > 1u32 { buf_start_line - 1u32 } else { 0u32 }
-        match try { osh.vm.parse_script_for_state(ebs, st)? } {
-            .Ok(unit) => {
-                let orig_lines = osh.parse.count_lines(bs)
-                let exp_lines = osh.parse.count_lines(ebs)
-                let max_local = if exp_lines != orig_lines { orig_lines } else { 0u32 }
-                osh.parse.shift_unit_lines(mut unit, delta, max_local)
-                st.core.cur_line = buf_start_line
-                osh.vm.record_history_entry(mut st, bs)
-                rc = exec_parsed_unit(unit, mut st)
-            },
-            .Err(osh.parse.ParseError { diag, warnings }) => {
-                print_warnings(st, warnings, delta)
-                osh.sys.write_stderr(format_cli_syntax_error(st, bs, diag, is_dash_c, delta))
-                let err_rc: u8 = osh.parse.parse_err_exit_code(diag.msg, st.core.options.dialect is .Zsh)
-                st.core.last_status = err_rc
-                rc = err_rc
-            },
-        }
-    }
-    rc
-}
-
-priv fn parse_shlvl_atoi(bs: [u8]) -> i64 {
-    let i: u64 = 0u64
-    while i < bs.len {
-        let b = bs[i]
-        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8 {
-            i += 1u64
-        } else {
-            break
-        }
-    }
-    let neg = false
-    if i < bs.len && (bs[i] == '-' || bs[i] == '+') {
-        neg = bs[i] == '-'
-        i += 1u64
-    }
-    let acc: i64 = 0i64
-    while i < bs.len && bs[i] >= '0' && bs[i] <= '9' {
-        let d = (bs[i] - '0').to_i64()
-        if acc < 1000000000i64 { acc = acc * 10i64 + d }
-        i += 1u64
-    }
-    if neg { -acc } else { acc }
-}
-
-priv fn bump_zsh_shlvl(mut st: osh.state.ShellState) {
-    let cur = match st.core.scopes.get_str("SHLVL") {
-        .Some(v) => parse_shlvl_atoi(v.as_slice()),
-        .None => 0i64,
-    }
-    let next = cur + 1i64
-    let _ = try {
-        st.core.scopes.set_var(
-            osh.core.ByteStr.from_str("SHLVL"),
-            osh.core.ByteStr.from_str("${next}"),
-            true,
-        )?
-    } catch { _ => () }
 }

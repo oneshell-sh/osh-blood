@@ -1,8 +1,8 @@
 # osh-blood
 
-A clean-room POSIX `sh` and early Bash 5.3 implementation of [OneShell (`osh`)](https://github.com/oneshell-sh/osh) written in [Blood](https://github.com/anomalyco/blood) (`v0.0.21`), including a pure-Blood Tier-2 x86-64 OSR JIT compiler (`osh.jit`) and Blood's pure `pkg/regex` engine.
+A clean-room POSIX `sh`, Bash 5.3, and Zsh 5.9.3 implementation of [OneShell (`osh`)](https://github.com/oneshell-sh/osh) written in [Blood](https://github.com/anomalyco/blood) (`v0.0.23`), including a pure-Blood Tier-2 x86-64 OSR JIT compiler (`osh.jit`) and Blood's pure `pkg/regex` engine.
 
-> **Status:** Early prototype targeting Blood `v0.0.21` (pre-alpha). Do not use in production.
+> **Status:** Active development targeting Blood `v0.0.23` (toolchain pinned in `workspace.blood`). Do not use in production.
 
 ## Verified Status
 
@@ -55,20 +55,30 @@ See [docs/parity-roadmap.md](docs/parity-roadmap.md) for the 7-wave plan coverin
 
 ## Requirements
 
-- Blood `0.0.21` (`toolchain: "0.0.21"` pinned in `workspace.blood`).
+- Blood `0.0.23` (`toolchain: "0.0.23"` pinned in `workspace.blood`; requires `blood pkg fetch` to hydrate the `0.0.23` package checkout pin).
 - Clang 16+ on Linux x86-64 / macOS arm64 (Tier-2 JIT currently targets x86-64; other architectures fall back cleanly to Tier-1 via `JitRuntime.arch_supported()`).
 
 ## Quick Start
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-16}"
 
+blood pkg fetch
 blood check
-blood test
-blood build osh_cli.main -o ./osh-blood
-./scripts/diff-posix.sh ./osh-blood
-OSH_NO_JIT=1 ./scripts/diff-posix.sh ./osh-blood
+blood test app/cli_tests.blood          # fast single-file unit test during development
+blood test -k osh_cli                   # full app package test suite
+blood build --release --lto full osh_cli.main -o ./osh-blood-release
+./scripts/diff-posix.sh ./osh-blood-release
+OSH_NO_JIT=1 ./scripts/diff-posix.sh ./osh-blood-release
 ```
+
+### CLI & Multicall Highlights (`app/`)
+
+- **Login & Dialect Dispatch**: `-l`/`--login` and leading-`-` `argv[0]` (`-bash`, `-zsh`, `-sh`, `-rbash`, `-dash`, `-ksh`), `--init-file`/`--rcfile`, `--norc`, `--noprofile`, `--noediting`, Zsh `-y/-G/-N/-0/-P/-H/--<opt>`, `BASH_EXECUTION_STRING`, `--dump-strings`/`--dump-po-strings`/`-D` (`rc=2`), and `OSH_NO_JIT`/`OSH_NO_CACHE` non-`"0"` handling.
+- **Full Startup / Logout RC Sequence**: Zsh globalrcs, `.zshenv` -> `.zprofile` -> `.zshrc` -> `.zlogin` -> `.zlogout`; Bash `/etc/profile`, `.bash_profile`/`.bash_login`/`.profile`, `.bashrc`/`--rcfile`, `.bash_logout`; POSIX `/etc/profile`, `.profile`, `$ENV`.
+- **Multicall Subcommands**: `shims-dir`, `install-shims`, `doctor`, `cache [status|clear]`, `login-shell [status|set|revert]`, `version`, `help`, and `ksh` emulation.
+- **Interactive ZLE**: `KeyDecoder` + `should_timeout_escape()` bracketed-paste/CSI/UTF-8 timeout guard, wrapped `user:` widget dispatch (`$KEYS`, `$CUTBUFFER`, `$POSTDISPLAY`/`$PREDISPLAY` sync and pre-exec clear), `TERM=dumb`/`--noediting` fallback, `RPROMPT`/`PS2`/`PROMPT_COMMAND`, `OSC 7`, `PROMPT_SP`, `ttyctl`, `zle -F` watches, and `Ctrl+O` prefill.
 
 ## Documentation
 

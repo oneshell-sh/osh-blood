@@ -1,0 +1,542 @@
+namespace osh_cli
+
+/// Joins `dir` and `leaf` with `'/'`.
+pub fn join_path_bytes(dir: [u8], leaf: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(dir.len + 1u64 + leaf.len)
+    out.push_slice(dir)
+    if out.len() > 0u64 && out.byte_at(out.len() - 1u64) != '/' {
+        out.push_byte('/')
+    }
+    out.push_slice(leaf)
+    out
+}
+
+/// Returns `true` when `a` and `b` refer to the same `(dev, ino)` file.
+pub fn same_dev_ino(a: [u8], b: [u8]) -> bool needs { osh.sys.FsOps } {
+    match (try { osh.sys.FsOps.stat(a)? }, try { osh.sys.FsOps.stat(b)? }) {
+        (.Ok(sa), .Ok(sb)) => sa.dev == sb.dev && sa.ino == sb.ino,
+        _ => false,
+    }
+}
+
+/// Resolves the running executable path via `/proc/self/exe` or `argv[0]`/`$PATH` lookup.
+pub fn resolve_current_exe_path(
+    raw_argv0: [u8],
+    st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+    let cand = if raw_argv0.len > 0u64 && raw_argv0[0] == '-' {
+        raw_argv0[1u64..raw_argv0.len]
+    } else {
+        raw_argv0
+    }
+    let self_exe = (try { osh.sys.ShellExtOps.readlink("/proc/self/exe")? }).ok()
+    let cb = osh.core.ByteStr.from_bytes(cand)
+    if cb.contains_byte('/') {
+        let abs = if cand.len > 0u64 && cand[0] == '/' {
+            cb.clone()
+        } else {
+            let cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? osh.core.ByteStr.from_str(".")
+            join_path_bytes(cwd.as_slice(), cand)
+        }
+        if self_exe is .Some(se) && same_dev_ino(abs.as_slice(), se.as_slice()) {
+            return .Some(abs)
+        }
+        if try { osh.sys.FsOps.stat(abs.as_slice())? } is .Ok(info) && !info.is_dir() {
+            return .Some(abs)
+        }
+    } else if !cb.is_empty() {
+        if st.core.scopes.get_str("PATH") is .Some(pv) {
+            if osh.vm.find_in_search_path(cand, pv.as_slice()) is .Some(found) {
+                if self_exe is .Some(se) && same_dev_ino(found.as_slice(), se.as_slice()) {
+                    return .Some(found)
+                }
+            }
+        }
+    }
+    self_exe
+}
+
+priv fn parent_dir_of(p: [u8]) -> Option<[u8]> {
+    if p.len == 0u64 { return .None }
+    let end = p.len
+    while end > 1u64 && p[end - 1u64] == '/' { end -= 1u64 }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if p[i] == '/' {
+            return .Some(if i == 0u64 { p[0u64..1u64] } else { p[0u64..i] })
+        }
+    }
+    .None
+}
+
+priv fn base_name_of(p: [u8]) -> [u8] {
+    let s: u64 = 0u64
+    for i in 0u64..p.len {
+        if p[i] == '/' { s = i + 1u64 }
+    }
+    p[s..p.len]
+}
+
+priv fn is_dir_path(p: [u8]) -> bool needs { osh.sys.FsOps } {
+    match try { osh.sys.FsOps.stat(p)? } {
+        .Ok(info) => info.is_dir(),
+        .Err(_) => false,
+    }
+}
+
+/// Resolves the compatibility shims directory (`OSH_SHIMS_DIR`, `<prefix>/libexec/osh`, or `~/.local/libexec/osh`).
+pub fn resolve_shims_dir(
+    raw_argv0: [u8],
+    st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+    if st.core.scopes.get_str("OSH_SHIMS_DIR") is .Some(ov) && !ov.is_empty() {
+        return .Some(ov)
+    }
+    if resolve_current_exe_path(raw_argv0, st) is .Some(exe) {
+        if parent_dir_of(exe.as_slice()) is .Some(par) && osh.core.bytes_eq(base_name_of(par), "bin") {
+            if parent_dir_of(par) is .Some(prefix) {
+                let derived = join_path_bytes(prefix, "libexec/osh")
+                if is_dir_path(derived.as_slice()) {
+                    return .Some(derived)
+                }
+                let brew_shims = join_path_bytes(prefix, "opt/osh/libexec/osh")
+                let brew_bin = join_path_bytes(prefix, "opt/osh/bin/osh")
+                if is_dir_path(brew_shims.as_slice()) && same_dev_ino(brew_bin.as_slice(), exe.as_slice()) {
+                    return .Some(brew_shims)
+                }
+                if (try { osh.sys.ShellExtOps.realpath(exe.as_slice())? }).ok() is .Some(real_exe) {
+                    if parent_dir_of(real_exe.as_slice()) is .Some(rp) && osh.core.bytes_eq(base_name_of(rp), "bin") {
+                        if parent_dir_of(rp) is .Some(rprefix) {
+                            let rshims = join_path_bytes(rprefix, "libexec/osh")
+                            if is_dir_path(rshims.as_slice()) {
+                                return .Some(rshims)
+                            }
+                        }
+                    }
+                }
+                return .Some(derived)
+            }
+        }
+    }
+    if st.core.scopes.get_str("HOME") is .Some(hm) && !hm.is_empty() {
+        return .Some(join_path_bytes(hm.as_slice(), ".local/libexec/osh"))
+    }
+    .None
+}
+
+/// Returns the multicall `osh version` banner.
+pub fn version_banner() -> str {
+    "osh-blood 0.1.0 (multicall: zsh 5.9.3, bash 5.3, posix sh; Blood v0.0.23)\n"
+}
+
+/// Returns the BusyBox-style multicall `osh help` summary.
+pub fn help_text() -> str {
+    "Usage: osh [--no-jit] <applet> [args...]\n       osh <command> [args...]\n\nApplets:\n  zsh, bash, rbash, sh, dash, ksh\n  --no-jit <applet>      Disable Tier-2 JIT (or set OSH_NO_JIT=1)\n\nCommands:\n  shims-dir              Print compatibility shims directory (OSH_SHIMS_DIR override)\n  install-shims [dir]    Install shell symlinks into [dir]\n  doctor                 Check install, shims, cache, and terminal setup\n  login-shell [cmd]      Safely inspect, set, or revert login shell\n  cache [status|clear]   Inspect or clear bytecode cache\n  version                Show version\n  help                   Show this help\n"
+}
+
+priv fn is_protected_shim_dir(
+    dir: [u8],
+    exe_opt: Option<osh.core.ByteStr>,
+) -> bool needs { osh.sys.ShellExtOps } {
+    let blocked = ["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"]
+    let canon = (try { osh.sys.ShellExtOps.realpath(dir)? }).ok()
+    for b in blocked {
+        if osh.core.bytes_eq(dir, b) { return true }
+        if canon is .Some(c) {
+            if c.eq_str(b) { return true }
+            if (try { osh.sys.ShellExtOps.realpath(b)? }).ok() is .Some(bc) && c == bc {
+                return true
+            }
+        }
+    }
+    if exe_opt is .Some(exe) {
+        if parent_dir_of(exe.as_slice()) is .Some(ed) {
+            if osh.core.bytes_eq(dir, ed) { return true }
+            if canon is .Some(c) {
+                if (try { osh.sys.ShellExtOps.realpath(ed)? }).ok() is .Some(ec) && c == ec {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn preflight_shim_dir(
+    dir: [u8],
+    exe_opt: Option<osh.core.ByteStr>,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+    let names = ["zsh", "bash", "rbash", "sh", "dash"]
+    for nm in names {
+        let dest = join_path_bytes(dir, nm)
+        let lres = try { osh.sys.FsOps.lstat(dest.as_slice())? }
+        match lres {
+            .Ok(info) => {
+                if !info.is_symlink() {
+                    return .Some(osh.core.ByteStr.from_str("refusing to replace existing non-symlink: ${dest.to_str_lossy()}"))
+                }
+                let pts_exe = match exe_opt {
+                    .Some(ep) => same_dev_ino(dest.as_slice(), ep.as_slice()),
+                    .None => false,
+                }
+                let pts_osh = match (try { osh.sys.ShellExtOps.readlink(dest.as_slice())? }).ok() {
+                    .Some(tgt) => osh.core.bytes_eq(base_name_of(tgt.as_slice()), "osh"),
+                    .None => false,
+                }
+                if !pts_exe && !pts_osh {
+                    return .Some(osh.core.ByteStr.from_str("refusing to replace unrelated symlink: ${dest.to_str_lossy()}"))
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    .None
+}
+
+/// Atomically installs `zsh`, `bash`, `rbash`, `sh`, `dash` symlinks into `target_opt` or `resolve_shims_dir`.
+pub fn run_install_shims(
+    raw_argv0: [u8],
+    target_opt: Option<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> u8 needs { osh.sys.ShellVmSys, osh.sys.ZshFilesOps } {
+    let exe = match resolve_current_exe_path(raw_argv0, st) {
+        .Some(e) => e,
+        .None => {
+            osh.sys.write_stderr("osh: cannot determine running executable\n")
+            return 1u8
+        },
+    }
+    let raw_dir = match target_opt {
+        .Some(d) => d,
+        .None => match resolve_shims_dir(raw_argv0, st) {
+            .Some(d) => d,
+            .None => {
+                osh.sys.write_stderr("osh: cannot determine shims directory; pass an explicit directory or set OSH_SHIMS_DIR\n")
+                return 1u8
+            },
+        },
+    }
+    let target_dir = if raw_dir.len() > 0u64 && raw_dir.byte_at(0u64) == '/' {
+        raw_dir
+    } else {
+        let cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? osh.core.ByteStr.from_str(".")
+        join_path_bytes(cwd.as_slice(), raw_dir.as_slice())
+    }
+    if is_protected_shim_dir(target_dir.as_slice(), .Some(exe.clone())) {
+        osh.sys.write_stderr("osh: refusing to install shims into protected directory: ${target_dir.to_str_lossy()}\n")
+        return 2u8
+    }
+    if preflight_shim_dir(target_dir.as_slice(), .Some(exe.clone())) is .Some(err) {
+        osh.sys.write_stderr("osh: ${err.to_str_lossy()}\n")
+        return 2u8
+    }
+    if try { osh.sys.ShellExtOps.mkdir_p(target_dir.as_slice(), 0o755u32)? } is .Err(e) {
+        osh.sys.write_stderr("osh: cannot create shims directory ${target_dir.to_str_lossy()}: ${e.kind.message()}\n")
+        return 1u8
+    }
+    let phys_dir = (try { osh.sys.ShellExtOps.realpath(target_dir.as_slice())? }).ok() ?? target_dir.clone()
+    if is_protected_shim_dir(phys_dir.as_slice(), .Some(exe.clone())) {
+        osh.sys.write_stderr("osh: refusing to install shims into protected directory: ${phys_dir.to_str_lossy()}\n")
+        return 2u8
+    }
+    let pid = osh.sys.ProcessOps.getpid()
+    let names = ["zsh", "bash", "rbash", "sh", "dash"]
+    let created: Vec<osh.core.ByteStr> = []
+    for nm in names {
+        let dest = join_path_bytes(phys_dir.as_slice(), nm)
+        let tmp = join_path_bytes(phys_dir.as_slice(), ".${nm}.osh-tmp.${pid}")
+        if (try { osh.sys.ShellExtOps.unlink(tmp.as_slice())? }).is_err() {}
+        if try { osh.sys.ZshFilesOps.symlink(exe.as_slice(), tmp.as_slice())? } is .Err(e) {
+            osh.sys.write_stderr("osh: failed to stage symlink ${tmp.to_str_lossy()}: ${e.kind.message()}\n")
+            for c in created { if (try { osh.sys.ShellExtOps.unlink(c.as_slice())? }).is_err() {} }
+            return 1u8
+        }
+        if try { osh.sys.ShellExtOps.rename(tmp.as_slice(), dest.as_slice())? } is .Err(e) {
+            if (try { osh.sys.ShellExtOps.unlink(tmp.as_slice())? }).is_err() {}
+            osh.sys.write_stderr("osh: failed to install shim ${dest.to_str_lossy()}: ${e.kind.message()}\n")
+            for c in created { if (try { osh.sys.ShellExtOps.unlink(c.as_slice())? }).is_err() {} }
+            return 1u8
+        }
+        created.push(dest)
+    }
+    osh.sys.write_stdout("Installed shims in ${phys_dir.to_str_lossy()}\n")
+    0u8
+}
+
+priv fn format_byte_count(bytes: u64) -> str {
+    if bytes < 1024u64 { return "${bytes} B" }
+    if bytes < 1024u64 * 1024u64 {
+        let kib10 = (bytes * 10u64) / 1024u64
+        return "${kib10 / 10u64}.${kib10 % 10u64} KiB"
+    }
+    let mib100 = (bytes * 100u64) / (1024u64 * 1024u64)
+    let frac = mib100 % 100u64
+    let pad = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    "${mib100 / 100u64}.${pad} MiB"
+}
+
+priv fn inspect_cache_stats(dir: [u8]) -> (bool, u64, u64, bool) needs { osh.sys.FsOps } {
+    let entries = match try { osh.sys.FsOps.readdir(dir)? } {
+        .Ok(v) => v,
+        .Err(_) => return (false, 0u64, 0u64, false),
+    }
+    let count: u64 = 0u64
+    let total: u64 = 0u64
+    let has_tag = false
+    for nm in entries {
+        if nm.eq_str(osh.state.CACHEDIR_TAG_FILE) {
+            has_tag = true
+        } else {
+            let s = nm.as_slice()
+            if s.len > 4u64 && osh.core.bytes_eq(s[s.len - 4u64..s.len], ".obc") {
+                let full = join_path_bytes(dir, s)
+                if try { osh.sys.FsOps.lstat(full.as_slice())? } is .Ok(info) && info.is_file() {
+                    count += 1u64
+                    if info.size > 0i64 { total += info.size.to_u64() }
+                }
+            }
+        }
+    }
+    (true, count, total, has_tag)
+}
+
+/// Executes `osh cache [status|clear]` and returns the process exit code.
+pub fn run_cache_cmd(
+    args: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+    if args.len() > 2u64 {
+        osh.sys.write_stderr("osh: cache accepts at most one subcommand: status or clear\n")
+        return 2u8
+    }
+    let is_clear = if args.len() == 2u64 {
+        let sub = args[1u64].to_str_lossy()
+        if sub == "status" { false }
+        else if sub == "clear" { true }
+        else {
+            osh.sys.write_stderr("osh: cache: unknown subcommand '${sub}' (expected status or clear)\n")
+            return 2u8
+        }
+    } else {
+        false
+    }
+    let dir = match osh.vm.resolve_bc_cache_dir(st) {
+        .Some(d) => d,
+        .None => {
+            osh.sys.write_stdout("cache disabled (OSH_NO_CACHE or no cache directory)\n")
+            return 0u8
+        },
+    }
+    if !is_clear {
+        let (exists, count, total, has_tag) = inspect_cache_stats(dir.as_slice())
+        osh.sys.write_stdout("cache:\n  dir: ${dir.to_str_lossy()}\n")
+        if exists {
+            let tag_s = if has_tag { "present" } else { "missing" }
+            osh.sys.write_stdout("  artifacts: ${count} .obc files (${format_byte_count(total)})\n  CACHEDIR.TAG: ${tag_s}\n")
+        } else {
+            osh.sys.write_stdout("  artifacts: not created yet\n")
+        }
+        return 0u8
+    }
+    let entries = match try { osh.sys.FsOps.readdir(dir.as_slice())? } {
+        .Ok(v) => v,
+        .Err(_) => {
+            osh.sys.write_stdout("Cleared 0 cache file(s) (0 B) from ${dir.to_str_lossy()}\n")
+            return 0u8
+        },
+    }
+    let removed: u64 = 0u64
+    let freed: u64 = 0u64
+    for nm in entries {
+        let s = nm.as_slice()
+        let is_obc = s.len > 4u64 && osh.core.bytes_eq(s[s.len - 4u64..s.len], ".obc")
+        let is_tmp = osh.parse.bytes_contains(s, ".tmp.")
+        if is_obc || is_tmp {
+            let full = join_path_bytes(dir.as_slice(), s)
+            let sz: u64 = match try { osh.sys.FsOps.lstat(full.as_slice())? } {
+                .Ok(info) if info.size > 0i64 => info.size.to_u64(),
+                _ => 0u64,
+            }
+            if try { osh.sys.ShellExtOps.unlink(full.as_slice())? } is .Ok(_) {
+                removed += 1u64
+                freed += sz
+            }
+        }
+    }
+    osh.sys.write_stdout("Cleared ${removed} cache file(s) (${format_byte_count(freed)}) from ${dir.to_str_lossy()}\n")
+    0u8
+}
+
+/// Executes `osh doctor` and returns `0`.
+pub fn run_doctor(
+    raw_argv0: [u8],
+    st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+    osh.sys.write_stdout("version: ${version_banner()}")
+    let exe_s = match resolve_current_exe_path(raw_argv0, st) {
+        .Some(e) => e.to_str_lossy(),
+        .None => "unknown",
+    }
+    osh.sys.write_stdout("executable: ${exe_s}\nshims:\n")
+    match resolve_shims_dir(raw_argv0, st) {
+        .Some(dir) => {
+            osh.sys.write_stdout("  dir: ${dir.to_str_lossy()}\n")
+            let names = ["zsh", "bash", "rbash", "sh", "dash"]
+            for nm in names {
+                let p = join_path_bytes(dir.as_slice(), nm)
+                let line = match try { osh.sys.FsOps.lstat(p.as_slice())? } {
+                    .Ok(info) if info.is_symlink() => {
+                        let tgt = match (try { osh.sys.ShellExtOps.readlink(p.as_slice())? }).ok() {
+                            .Some(t) => t.to_str_lossy(),
+                            .None => "?",
+                        }
+                        "  ${nm}: symlink -> ${tgt}"
+                    },
+                    .Ok(_) => "  ${nm}: present (non-symlink)",
+                    .Err(_) => "  ${nm}: missing",
+                }
+                osh.sys.write_stdout("${line}\n")
+            }
+        },
+        .None => osh.sys.write_stdout("  dir: unresolved\n"),
+    }
+    osh.sys.write_stdout("cache:\n")
+    match osh.vm.resolve_bc_cache_dir(st) {
+        .Some(cdir) => {
+            let (exists, cnt, tot, tag) = inspect_cache_stats(cdir.as_slice())
+            osh.sys.write_stdout("  dir: ${cdir.to_str_lossy()}\n")
+            if exists {
+                let ts = if tag { "present" } else { "missing" }
+                osh.sys.write_stdout("  artifacts: ${cnt} .obc files (${format_byte_count(tot)})\n  CACHEDIR.TAG: ${ts}\n")
+            } else {
+                osh.sys.write_stdout("  artifacts: not created yet\n")
+            }
+        },
+        .None => osh.sys.write_stdout("  status: disabled (OSH_NO_CACHE or no cache dir)\n"),
+    }
+    let term_v = st.core.scopes.get_str("TERM") ?? osh.core.ByteStr.empty()
+    let ti_v = st.core.scopes.get_str("OSH_TERM_INTEGRATION") ?? osh.core.ByteStr.empty()
+    let modern = !ti_v.eq_str("0") && osh.zle.term_supports_modern_ux(term_v.as_slice())
+    let term_disp = if term_v.is_empty() { "unset" } else { term_v.to_str_lossy() }
+    let mod_disp = if modern { "enabled" } else { "disabled" }
+    let ti_disp = if ti_v.is_empty() { "auto" } else { ti_v.to_str_lossy() }
+    let jit_disp = if env_disables_jit(st) { "disabled (OSH_NO_JIT)" } else { "enabled" }
+    osh.sys.write_stdout("terminal:\n  TERM: ${term_disp}\n  modern UX (DEC 2026 + OSC 133): ${mod_disp}\n  OSH_TERM_INTEGRATION: ${ti_disp}\n  JIT: ${jit_disp}\nnext:\n  Try safely: osh zsh   (type 'exit' to return)\n  Login shell: osh login-shell status\n  Clear cache: osh cache clear\n")
+    0u8
+}
+
+/// Dispatches multicall management subcommands (`shims-dir`, `install-shims`, `doctor`,
+/// Returns true when `(inv, args)` targets a multicall management subcommand
+/// (`help`, `version`, `shims-dir`, `install-shims`, `doctor`, `cache`, `login-shell`).
+pub fn is_multicall_command_invocation(
+    args: [osh.core.ByteStr],
+    inv: InvocationInfo,
+) -> bool {
+    if args.len == 0u64 {
+        return inv.entry is .MulticallHost
+    }
+    let a0 = args[0u64]
+    let s0 = a0.to_str_lossy()
+    let is_host = inv.entry is .MulticallHost
+    if s0 == "help" || s0 == "-h" || (is_host && s0 == "--help") { return true }
+    if s0 == "version" || s0 == "-V" || (is_host && s0 == "--version") { return true }
+    if s0 == "shims-dir" || s0 == "--shims-dir" { return true }
+    if s0 == "doctor" || s0 == "--doctor" { return true }
+    if s0 == "cache" || s0 == "login-shell" { return true }
+    if s0 == "install-shims" || s0 == "--install-shims" { return true }
+    a0.starts_with_bytes("--install-shims=")
+}
+
+/// `cache`, `login-shell`, `version`, `help`). Returns `.Some(rc)` when handled.
+pub fn try_dispatch_multicall_cmd(
+    raw_argv0: [u8],
+    args: Vec<osh.core.ByteStr>,
+    inv: InvocationInfo,
+    st: osh.state.ShellState,
+) -> Option<u8> needs { osh.sys.ShellVmSys, osh.sys.ZshFilesOps } {
+    if args.len() == 0u64 {
+        if inv.entry is .MulticallHost {
+            osh.sys.write_stdout(help_text())
+            return .Some(0u8)
+        }
+        return .None
+    }
+    let a0 = args[0u64]
+    let s0 = a0.to_str_lossy()
+    let is_host = inv.entry is .MulticallHost
+    if s0 == "help" || s0 == "-h" || (is_host && s0 == "--help") {
+        if args.len() > 1u64 {
+            osh.sys.write_stderr("osh: help takes no arguments\n")
+            return .Some(2u8)
+        }
+        osh.sys.write_stdout(help_text())
+        return .Some(0u8)
+    }
+    if s0 == "version" || s0 == "-V" || (is_host && s0 == "--version") {
+        if args.len() > 1u64 {
+            osh.sys.write_stderr("osh: version takes no arguments\n")
+            return .Some(2u8)
+        }
+        osh.sys.write_stdout(version_banner())
+        return .Some(0u8)
+    }
+    if s0 == "shims-dir" || s0 == "--shims-dir" {
+        if args.len() > 1u64 {
+            osh.sys.write_stderr("osh: shims-dir takes no arguments\n")
+            return .Some(2u8)
+        }
+        return match resolve_shims_dir(raw_argv0, st) {
+            .Some(d) => {
+                osh.sys.write_stdout("${d.to_str_lossy()}\n")
+                .Some(0u8)
+            },
+            .None => {
+                osh.sys.write_stderr("osh: cannot determine shims directory; set OSH_SHIMS_DIR\n")
+                .Some(1u8)
+            },
+        }
+    }
+    if s0 == "doctor" || s0 == "--doctor" {
+        if args.len() > 1u64 {
+            osh.sys.write_stderr("osh: doctor takes no arguments\n")
+            return .Some(2u8)
+        }
+        return .Some(run_doctor(raw_argv0, st))
+    }
+    if s0 == "cache" {
+        return .Some(run_cache_cmd(args, st))
+    }
+    if s0 == "login-shell" {
+        return .Some(run_login_shell_cmd(raw_argv0, args, st))
+    }
+    if s0 == "install-shims" || s0 == "--install-shims" {
+        if args.len() > 2u64 {
+            osh.sys.write_stderr("osh: install-shims accepts at most one directory argument\n")
+            return .Some(2u8)
+        }
+        let target: Option<osh.core.ByteStr> = if args.len() == 2u64 {
+            if args[1u64].is_empty() {
+                osh.sys.write_stderr("osh: install-shims: directory argument cannot be empty\n")
+                return .Some(2u8)
+            }
+            .Some(args[1u64].clone())
+        } else {
+            .None
+        }
+        return .Some(run_install_shims(raw_argv0, target, st))
+    }
+    if a0.starts_with_bytes("--install-shims=") {
+        if args.len() > 1u64 {
+            osh.sys.write_stderr("osh: --install-shims accepts at most one directory argument\n")
+            return .Some(2u8)
+        }
+        let rest = a0.slice(16u64, a0.len())
+        if rest.is_empty() {
+            osh.sys.write_stderr("osh: --install-shims: directory argument cannot be empty\n")
+            return .Some(2u8)
+        }
+        return .Some(run_install_shims(raw_argv0, .Some(rest), st))
+    }
+    .None
+}

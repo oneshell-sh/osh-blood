@@ -1,77 +1,5 @@
 namespace osh_cli
 
-/// Populates Zsh default `fpath` with real system Zsh function directories present on disk,
-/// and initializes the `fpath` indexed array variable if unset.
-pub fn populate_default_zsh_fpath(mut st: osh.state.ShellState) needs { osh.sys.FsOps } {
-    let candidates: Vec<str> = [
-        "/usr/local/share/zsh/site-functions",
-        "/usr/share/zsh/site-functions",
-        "/usr/share/zsh/functions/Chpwd",
-        "/usr/share/zsh/functions/Misc",
-        "/usr/share/zsh/functions/Completion",
-        "/usr/share/zsh/functions/Completion/Base",
-        "/usr/share/zsh/functions/Completion/Linux",
-        "/usr/share/zsh/functions/Completion/Unix",
-        "/usr/share/zsh/functions/Completion/X",
-        "/usr/share/zsh/functions/Completion/Zsh",
-        "/usr/share/zsh/functions/Prompts",
-        "/usr/share/zsh/functions/Zle",
-        "/usr/share/zsh/functions/Calendar",
-        "/usr/share/zsh/functions/Exceptions",
-        "/usr/share/zsh/functions/MIME",
-        "/usr/share/zsh/functions/Math",
-        "/usr/share/zsh/functions/Newuser",
-        "/usr/share/zsh/functions/TCP",
-        "/usr/share/zsh/functions/VCS_Info",
-        "/usr/share/zsh/functions/Zftp",
-    ]
-    for d in candidates {
-        if (try { osh.sys.FsOps.stat(d)? }).ok() is .Some(info) && info.is_dir() {
-            st.session.zsh.add_fpath(osh.core.ByteStr.from_str(d))
-        }
-    }
-    let fpath_var = osh.core.ByteStr.from_str("fpath")
-    if st.core.scopes.lookup_cell(fpath_var) is .None && st.session.zsh.fpath.len() > 0u64 {
-        let items: Vec<osh.core.ByteStr> = []
-        for d in st.session.zsh.fpath { items.push(d.clone()) }
-        let _ = try { st.core.scopes.set_indexed_array(fpath_var, items, false, false)? } catch { _ => () }
-    }
-}
-
-priv fn should_skip_zsh_rcs(st: osh.state.ShellState, no_rcs: bool) -> bool {
-    if no_rcs { return true }
-    match st.core.scopes.get_str("OSH_NO_RCS") {
-        .Some(v) => v.eq_str("1"),
-        .None => false,
-    }
-}
-
-/// Sources `$ZDOTDIR/<name>` (falling back to `$HOME/<name>`) silently if it exists.
-pub fn source_zsh_rc_file(
-    mut st: osh.state.ShellState,
-    name: str,
-    no_rcs: bool,
-) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    if !(st.core.options.dialect is .Zsh) || should_skip_zsh_rcs(st, no_rcs) { return }
-    let base = match st.core.scopes.get_str("ZDOTDIR") {
-        .Some(z) if !z.is_empty() => z,
-        _ => match st.core.scopes.get_str("HOME") {
-            .Some(h) if !h.is_empty() => h,
-            _ => return,
-        },
-    }
-    let path = base.clone()
-    if path.byte_at(path.len() - 1u64) != '/' { path.push_byte('/') }
-    path.push_str(name)
-    let fd = match try { osh.sys.FdIo.open(path.as_slice(), osh.sys.O_RDONLY, 0u32)? } {
-        .Ok(f) => f,
-        .Err(_) => return,
-    }
-    let content = try { osh.sys.read_all(fd)? } catch { _ => osh.core.ByteStr.empty() }
-    let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
-    let _ = osh.vm.exec_sourced_script_at(mut st, path, content.as_slice(), [])
-}
-
 /// Returns `true` when `buf` is a complete interactive command for `st`,
 /// using the dialect-aware parser for Zsh (so functions without trailing `;`
 /// before `}` evaluate immediately instead of hanging stdin).
@@ -84,10 +12,15 @@ pub fn is_interactive_cmd_complete(
     }
     if is_blank_or_comment(buf) { return true }
     if ends_with_line_cont(buf) || has_open_heredoc(buf) { return false }
-    let target = if st.core.aliases.len() > 0 || st.session.zsh.global_aliases.len() > 0 {
+    let target = if st.core.aliases.len() > 0 || st.session.zsh.global_aliases.len() > 0 || st.session.zsh.suffix_aliases.len() > 0 {
         osh.vm.expand_aliases_in_source(buf, st)
-    } else { osh.core.ByteStr.from_bytes(buf) }
-    match try { osh.vm.parse_script_for_state(target.as_slice(), st)? } { .Ok(_) => true, .Err(_) => false }
+    } else {
+        osh.core.ByteStr.from_bytes(buf)
+    }
+    match try { osh.vm.parse_script_for_state(target.as_slice(), st)? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
 }
 
 /// Returns `true` when an interactive Zsh TTY session should hand off to `ZleEditor`
@@ -95,408 +28,90 @@ pub fn is_interactive_cmd_complete(
 pub fn should_enter_zsh_zle(st: osh.state.ShellState) -> bool needs { osh.sys.FdIo } {
     (st.core.options.dialect is .Zsh)
         && st.core.options.interactive
+        && !st.core.options.noediting
         && osh.sys.FdIo.isatty(0)
         && st.session.zsh.get_opt("zle")
 }
 
-priv fn run_zle_hook_widget(
-    wname: str,
-    mut editor: osh.zle.ZleEditor,
-    mut st: osh.state.ShellState,
-) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    if !(st.core.options.dialect is .Zsh) { return }
-    let wbs = osh.core.ByteStr.from_str(wname)
-    let fname_opt: Option<osh.core.ByteStr> = match st.session.zsh.widgets.get_view(wbs) {
-        .Some(v) => {
-            if v.starts_with_bytes("builtin:") || v.starts_with_bytes("completion:") {
-                .None
-            } else if v.starts_with_bytes("user:") {
-                .Some(v.slice(5u64, v.len()))
-            } else {
-                .Some(v.to_owned())
+priv fn expand_zsh_prompt_str(move raw: osh.core.ByteStr, mut st: osh.state.ShellState) -> osh.core.ByteStr
+    needs { osh.sys.ShellVmSys, osh.jit.JitRuntime }
+{
+    if raw.is_empty() { return raw }
+    let saved_st = st.core.last_status
+    let sub = if st.session.zsh.get_opt("promptsubst") && (raw.contains_byte('$') || raw.contains_byte('`')) {
+        osh.vm.expand_zsh_prompt_subst(raw.as_slice(), mut st)
+    } else {
+        move raw
+    }
+    let host = st.core.scopes.get_str("HOST") ?? osh.core.ByteStr.from_str("localhost")
+    let exp = osh.state.zsh_prompt_expand_full_host(sub.as_slice(), st, host)
+    st.core.last_status = saved_st
+    move exp
+}
+
+priv fn expand_bash_prompt_str(move raw: osh.core.ByteStr, mut st: osh.state.ShellState) -> osh.core.ByteStr {
+    if raw.is_empty() { return raw }
+    let saved_st = st.core.last_status
+    let exp = osh.vm.expand_prompt_with_state(raw.as_slice(), st)
+    st.core.last_status = saved_st
+    move exp
+}
+
+priv fn run_bash_prompt_commands(mut st: osh.state.ShellState) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Bash) { return }
+    let cmds: Vec<osh.core.ByteStr> = []
+    let pc_name = osh.core.ByteStr.from_str("PROMPT_COMMAND")
+    if st.core.scopes.lookup_cell_raw(pc_name) is .Some(cell) {
+        if cell.attrs.indexed {
+            for item in st.core.scopes.array_values(pc_name) {
+                if !item.is_empty() { cmds.push(item.clone()) }
             }
-        },
-        .None => .None,
+        } else if st.core.scopes.get_str("PROMPT_COMMAND") is .Some(s) && !s.is_empty() {
+            cmds.push(move s)
+        }
     }
-    let fname = match fname_opt {
-        .Some(f) if st.core.functions.contains(f) => f.clone(),
-        _ => return,
-    }
+    if cmds.len() == 0u64 { return }
     let saved_status = st.core.last_status
-    let saved_vars = save_and_set_zle_params(editor, mut st, wbs)
-    st.session.zsh.zle_widget_active = true
-    let _ = osh.vm.run_function_with_redirs(osh.hir.HirUnit.new(), [fname], [], [], mut st)
-    st.core.zsh_err_abort = false
-    st.session.zsh.zle_widget_active = false
-    st.session.zsh.zle_pending_action = 0u8
-    apply_and_restore_zle_params(mut editor, mut st, saved_vars)
-    sync_zle_highlights(st, mut editor)
+    for cmd in cmds {
+        st.core.last_status = saved_status
+        let _ = osh.vm.eval_script(mut st, cmd.as_slice())
+        if st.core.exit_requested.is_some() { return }
+    }
     st.core.last_status = saved_status
 }
 
-priv fn run_user_zle_widget(
-    wname: osh.core.ByteStr,
-    mut editor: osh.zle.ZleEditor,
-    mut st: osh.state.ShellState,
-    saved_tty: osh.sys.SavedTermios,
-    mut raw_active: bool,
-) -> (bool, u8, osh.sys.SavedTermios) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.TtyOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    let fname_opt: Option<osh.core.ByteStr> = match st.session.zsh.widgets.get_view(wname) {
-        .Some(v) => {
-            if v.starts_with_bytes("user:") {
-                .Some(v.slice(5u64, v.len()))
-            } else {
-                .Some(v.to_owned())
-            }
-        },
-        .None => .None,
-    }
-    let fname = match fname_opt {
-        .Some(f) if st.core.functions.contains(f) => f.clone(),
-        _ => return (false, 0u8, osh.sys.SavedTermios { raw: saved_tty.raw.clone() }),
-    }
-    let saved_vars = save_and_set_zle_params(editor, mut st, wname)
-    st.session.zsh.zle_pending_action = 0u8
-    if raw_active {
-        if editor.config.modern_tty && !editor.config.dumb_term && osh.sys.TtyOps.isatty(editor.config.out_fd) {
-            osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_DISABLE)
-        }
-        let _ = try { osh.sys.TtyOps.raw_mode_restore(editor.config.in_fd, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })? } catch { _ => () }
-        raw_active = false
-    }
-    if !editor.config.prompt.is_empty() || !editor.buf.is_empty() { osh.zle.write_all_fd(editor.config.out_fd, "\r\n") }
-    st.session.zsh.zle_widget_active = true
-    let _ = osh.vm.run_function_with_redirs(osh.hir.HirUnit.new(), [fname], [], [], mut st)
-    st.core.zsh_err_abort = false
-    st.session.zsh.zle_widget_active = false
-    let action = st.session.zsh.zle_pending_action
-    st.session.zsh.zle_pending_action = 0u8
-    apply_and_restore_zle_params(mut editor, mut st, saved_vars)
-    sync_zle_highlights(st, mut editor)
-    editor.set_comp_auto_remove_space((action & 128u8) != 0u8)
-    if (action & 64u8) != 0u8 { editor.buf.clear() }
-    if (action & 6u8) != 0u8 { editor.runtime.invalidate_display(); editor.renderer.reset() }
-    if (action & 1u8) != 0u8 { return (true, action, osh.sys.SavedTermios { raw: saved_tty.raw.clone() }) }
-    if (action & 48u8) != 0u8 {
-        let (_, comp_tty) = run_zsh_compdef_bridge(mut editor, mut st, saved_tty, mut raw_active, (action & 16u8) != 0u8, true)
-        if !raw_active {
-            let re_tty = match try { osh.sys.TtyOps.raw_mode_enter(editor.config.in_fd)? } {
-                .Ok(t) => {
-                    raw_active = true
-                    if editor.config.modern_tty && !editor.config.dumb_term && osh.sys.TtyOps.isatty(editor.config.out_fd) {
-                        osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_ENABLE)
-                    }
-                    move t
-                },
-                .Err(_) => move comp_tty,
-            }
-            return (false, action, re_tty)
-        }
-        return (false, action, comp_tty)
-    }
-    let next_tty = match try { osh.sys.TtyOps.raw_mode_enter(editor.config.in_fd)? } {
-        .Ok(t) => {
-            raw_active = true
-            if editor.config.modern_tty && !editor.config.dumb_term && osh.sys.TtyOps.isatty(editor.config.out_fd) {
-                osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_ENABLE)
-            }
-            move t
-        },
-        .Err(_) => osh.sys.SavedTermios { raw: saved_tty.raw.clone() },
-    }
-    (false, action, next_tty)
-}
-
-/// Runs a registered Zsh `compdef` function with active `compadd`/`zsh/computil` context,
-/// applies matches to `editor.complete_with_state`, and emits `comptest` markers when requested.
-priv fn run_zsh_compdef_bridge(
-    mut editor: osh.zle.ZleEditor,
-    mut st: osh.state.ShellState,
-    saved_tty: osh.sys.SavedTermios,
-    mut raw_active: bool,
-    apply_match: bool,
-    emit_report: bool,
-) -> (bool, osh.sys.SavedTermios) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.TtyOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    let ctx = editor.capture_comp_context()
-    let cmd = if ctx.words.len() > 0u64 { ctx.words[0].clone() } else { osh.core.ByteStr.empty() }
-    let comp_fn = match lookup_zsh_compdef(st, cmd) {
-        .Some(f) if st.core.functions.contains(f) => f,
-        _ => return (false, osh.sys.SavedTermios { raw: saved_tty.raw.clone() }),
-    }
-    init_comp_bridge_vars(mut st, ctx)
-    if raw_active {
-        if editor.config.modern_tty && !editor.config.dumb_term && osh.sys.TtyOps.isatty(editor.config.out_fd) {
-            osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_DISABLE)
-        }
-        let _ = try { osh.sys.TtyOps.raw_mode_restore(editor.config.in_fd, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })? } catch { _ => () }
-        raw_active = false
-    }
-    let _ = osh.vm.run_function_with_redirs(osh.hir.HirUnit.new(), [comp_fn], [], [], mut st)
-    let matches = st.core.scopes.array_values(osh.core.ByteStr.from_str("__osh_comp_matches"))
-    let displays = st.core.scopes.array_values(osh.core.ByteStr.from_str("__osh_comp_display"))
-    let desc = st.core.scopes.get_str("__osh_comp_desc") ?? osh.core.ByteStr.empty()
-    clear_comp_bridge_vars(mut st)
-    let items: Vec<osh.zle.CompMenuItem> = []
-    for mi in 0..matches.len() {
-        let ins = matches[mi].clone()
-        let disp = if mi < displays.len() && !displays[mi].is_empty() { displays[mi].clone() } else { ins.clone() }
-        let is_dir = ins.len() > 0u64 && ins.byte_at(ins.len() - 1u64) == '/'
-        items.push(osh.zle.CompMenuItem { insertion: ins, display: disp, is_dir, no_space: is_dir })
-    }
-    let handled = items.len() > 0u64
-    if handled {
-        if apply_match {
-            let _ = editor.complete_with_state(items.clone())
-        }
-        if emit_report {
-            let snap = editor.sync_zle_params()
-            let rep = osh.zle.format_comptest_report(desc.as_slice(), items, snap.lbuffer.as_slice(), snap.rbuffer.as_slice(), true)
-            osh.zle.write_all_fd(editor.config.out_fd, rep.as_slice())
-        }
-    }
-    let next_tty = match try { osh.sys.TtyOps.raw_mode_enter(editor.config.in_fd)? } {
-        .Ok(t) => {
-            raw_active = true
-            if editor.config.modern_tty && !editor.config.dumb_term && osh.sys.TtyOps.isatty(editor.config.out_fd) {
-                osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_ENABLE)
-            }
-            move t
-        },
-        .Err(_) => osh.sys.SavedTermios { raw: saved_tty.raw.clone() },
-    }
-    (handled, next_tty)
-}
-
-priv fn active_zle_cols(editor: osh.zle.ZleEditor) -> u64 needs { osh.sys.TtyOps } {
-    match osh.sys.TtyOps.winsize(editor.config.in_fd) {
-        .Some(sz) if sz.cols > 0u32 => sz.cols.to_u64(),
-        _ => editor.config.default_cols,
+priv fn read_zsh_ps1_raw(st: osh.state.ShellState) -> osh.core.ByteStr {
+    let default_ps1 = if st.core.options.dialect is .Zsh { "%# " } else { "$ " }
+    match st.core.scopes.get_str("PS1") {
+        .Some(p) => move p,
+        .None => st.core.scopes.get_str("PROMPT") ?? osh.core.ByteStr.from_str(default_ps1),
     }
 }
 
-priv fn read_line_with_user_widgets(
-    mut editor: osh.zle.ZleEditor,
-    mut st: osh.state.ShellState,
-    path_env: [u8],
-    builtins: Vec<osh.core.ByteStr>,
-    has_macros: bool,
-) -> osh.zle.EditOutcome needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.TtyOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    let saved_tty = try { osh.sys.TtyOps.raw_mode_enter(editor.config.in_fd)? } catch { err => return .IoError(err) }
-    let raw_active = true
-    let paste_on = editor.config.modern_tty && !editor.config.dumb_term && osh.sys.TtyOps.isatty(editor.config.out_fd)
-    if paste_on {
-        osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_ENABLE)
+priv fn read_ps2_raw(st: osh.state.ShellState) -> osh.core.ByteStr {
+    let default_ps2 = if st.core.options.dialect is .Zsh { "%_> " } else { "> " }
+    match st.core.scopes.get_str("PS2") {
+        .Some(p) => move p,
+        .None => st.core.scopes.get_str("PROMPT2") ?? osh.core.ByteStr.from_str(default_ps2),
     }
-    defer {
-        if raw_active {
-            if paste_on {
-                osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_DISABLE)
-            }
-            let _ = try { osh.sys.TtyOps.raw_mode_restore(editor.config.in_fd, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })? } catch { _ => () }
-        }
-    }
-    editor.buf.clear()
-    editor.menu.clear()
-    editor.search.accept()
-    editor.vi_op.reset()
-    editor.vi_op.change_state.reset()
-    editor.undo_ring.reset()
-    editor.runtime.macros.reset_expansion()
-    editor.set_overwrite_mode((st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("overstrike"))
-    if (st.core.options.dialect is .Zsh) && st.session.zsh.buf_stack.len() > 0u64 {
-        let prefill = try { st.session.zsh.buf_stack.pop()? } catch { _ => osh.core.ByteStr.empty() }
-        if !prefill.is_empty() {
-            editor.buf.set_text_and_cursor(prefill.as_slice(), prefill.len())
-            editor.undo_ring.record(editor.buf)
-        }
-    }
-    editor.runtime.vi_last_replace_count = 1u64
-    editor.runtime.vi_last_del_words = 1u64
-    editor.runtime.vi_put_pop_active = false
-    editor.runtime.vi_last_was_reg = false
-    editor.runtime.vi_last_was_dd_linewise = false
-    editor.renderer.reset()
-    sync_zle_highlights(st, mut editor)
-    let cols = active_zle_cols(editor)
-    let skip_empty_init = (st.core.options.dialect is .Zsh) && editor.config.prompt.is_empty() && editor.buf.is_empty()
-    if !skip_empty_init {
-        let init_frame = editor.render_inline_snapshot(cols)
-        osh.zle.write_all_fd(editor.config.out_fd, init_frame.view_of())
-    }
+}
 
-    let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
-    let macro_pending = osh.core.ByteStr.empty()
-    let active_km = osh.core.ByteStr.from_str(if st.core.options.vi { "viins" } else { "emacs" })
-    let last_hl_buf = osh.core.ByteStr.empty()
-    let last_hl_cursor: u64 = 0u64
-    let hl_dirty = false
-    loop {
-        let skip_read = false
-        if editor.runtime.has_unread() {
-            let _ = editor.drain_unread_keys()
-            cols = active_zle_cols(editor)
-        } else {
-            if !macro_pending.is_empty() {
-                let wait_ms = read_keytimeout_ms(st)
-                let ready = match try { osh.sys.ZselectOps.poll_rwe([editor.config.in_fd], [osh.sys.ZSELECT_READ], wait_ms)? } {
-                    .Ok(r) => r.ready_count > 0u64,
-                    .Err(_) => true,
-                }
-                if !ready {
-                    flush_pending_macro(mut editor, active_km.as_slice(), mut macro_pending)
-                    skip_read = true
-                }
-            }
-            if !skip_read {
-                let n = match try { osh.sys.FdIo.read(editor.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))? } {
-                    .Ok(rn) => rn,
-                    .Err(err) => {
-                        if err.kind == .Interrupted {
-                            let mask = osh.sys.SignalOps.take_pending()
-                            let int_bit = match osh.sys.SignalOps.sig_num_by_name("INT") {
-                                .Some(s) => osh.sys.sig_bit(s),
-                                .None => 0u64,
-                            }
-                            let winch_bit = match osh.sys.SignalOps.sig_num_by_name("WINCH") {
-                                .Some(s) => osh.sys.sig_bit(s),
-                                .None => 0u64,
-                            }
-                            if (mask & int_bit) != 0u64 {
-                                let nl = editor.renderer.finish_line()
-                                osh.zle.write_all_fd(editor.config.out_fd, "^C")
-                                osh.zle.write_all_fd(editor.config.out_fd, nl.view_of())
-                                return .Interrupted
-                            }
-                            if (mask & winch_bit) != 0u64 {
-                                sync_terminal_size(mut st, false)
-                                cols = active_zle_cols(editor)
-                                let rframe = editor.render_inline_snapshot(cols)
-                                osh.zle.write_all_fd(editor.config.out_fd, rframe.view_of())
-                            }
-                            continue
-                        }
-                        return .IoError(err)
-                    },
-                }
-                if n == 0u64 {
-                    flush_pending_macro(mut editor, active_km.as_slice(), mut macro_pending)
-                    if editor.buf.is_empty() { return .Eof }
-                    let line = editor.buf.text_str()
-                    let nl = editor.renderer.finish_line()
-                    osh.zle.write_all_fd(editor.config.out_fd, nl.view_of())
-                    return .Submit(line)
-                }
-                feed_bytes_with_macros(mut editor, active_km.as_slice(), read_buf.view_of()[0..n], mut macro_pending, has_macros)
-                cols = active_zle_cols(editor)
-            }
-        }
-        let accepted = false
-        let rendered_in_batch = false
-        let tab_is_user_widget = has_user_tab_binding(st, active_km)
-        while editor.decoder.next_key() is .Some(k) {
-            if k == .Tab && !tab_is_user_widget && !editor.runtime.quoted_insert && !editor.menu.is_active() && !editor.search.active {
-                let comp_done = false
-                if (st.core.options.dialect is .Zsh) && st.session.zsh.compdefs.len() > 0u64 {
-                    let (h, next_tty) = run_zsh_compdef_bridge(mut editor, mut st, saved_tty, mut raw_active, true, false)
-                    saved_tty = move next_tty
-                    comp_done = h
-                }
-                if !comp_done {
-                    let _ = editor.trigger_live_completion(path_env, builtins)
-                }
-            } else if editor.handle_key(k, cols) is .Some(outcome) {
-                if outcome is .Submit(line) {
-                    if !line.is_empty() && !editor.config.prompt.is_empty() && (st.core.options.dialect is .Zsh) && st.session.zsh.widgets.get_view(osh.core.ByteStr.from_str("zle-line-finish")).is_some() {
-                        run_zle_hook_widget("zle-line-finish", mut editor, mut st)
-                        let fframe = editor.render_inline_snapshot(cols)
-                        osh.zle.write_all_fd(editor.config.out_fd, fframe.view_of())
-                    }
-                    editor.history.push(line.clone())
-                }
-                let nl = editor.renderer.finish_line()
-                osh.zle.write_all_fd(editor.config.out_fd, nl.view_of())
-                return outcome
-            } else if editor.runtime.take_pending_user_widget() is .Some(wname) {
-                let (did_accept, wact, next_tty) = run_user_zle_widget(wname, mut editor, mut st, saved_tty, mut raw_active)
-                saved_tty = move next_tty
-                if did_accept {
-                    let line = editor.buf.text_str()
-                    let has_zlf = (st.core.options.dialect is .Zsh) && st.session.zsh.widgets.get_view(osh.core.ByteStr.from_str("zle-line-finish")).is_some()
-                    if !line.is_empty() {
-                        if !editor.config.prompt.is_empty() && has_zlf {
-                            run_zle_hook_widget("zle-line-finish", mut editor, mut st)
-                        }
-                        editor.history.push(line.clone())
-                        if !editor.config.prompt.is_empty() && ((wact & 2u8) != 0u8 || has_zlf) {
-                            let aframe = editor.render_inline_snapshot(cols)
-                            osh.zle.write_all_fd(editor.config.out_fd, aframe.view_of())
-                            let nl = editor.renderer.finish_line()
-                            osh.zle.write_all_fd(editor.config.out_fd, nl.view_of())
-                        }
-                    }
-                    accepted = true
-                    return .Submit(line)
-                }
-                rendered_in_batch = false
-                if !editor.buf.is_empty() && (wact & 56u8) == 0u8 {
-                    if !editor.menu.is_active() && !editor.search.active && !editor.vi_search.active {
-                        run_zle_hook_widget("zle-line-pre-redraw", mut editor, mut st)
-                        last_hl_buf = editor.buf.text_str()
-                        last_hl_cursor = editor.buf.cursor
-                        hl_dirty = false
-                    }
-                    let was_rendered = editor.renderer.rendered
-                    if (wact & 4u8) != 0u8 && osh.zle.ZleHighlightConfig.parse(editor.zle_highlight_specs).has_custom_codes() {
-                        osh.zle.write_all_fd(editor.config.out_fd, "\x1b[0m\x1b[27m\x1b[24m")
-                    }
-                    let wframe = editor.render_inline_snapshot(cols)
-                    let wf = wframe.view_of()
-                    let start: u64 = if !was_rendered && skip_empty_init && wf.len >= 4u64 && wf[0] == '\r' && wf[1] == 0x1Bu8 && wf[2] == '[' && wf[3] == 'J' { 4u64 } else { 0u64 }
-                    osh.zle.write_all_fd(editor.config.out_fd, wf[start..wf.len])
-                    rendered_in_batch = true
-                }
-            }
-        }
-        if !accepted && editor.decoder.has_pending() {
-            let esc_wait = if editor.config.keytimeout_ms > 0 { editor.config.keytimeout_ms } else { 50 }
-            let esc_ready = match try { osh.sys.FdIo.poll_readable(editor.config.in_fd, esc_wait)? } {
-                .Ok(r) => r,
-                .Err(_) => true,
-            }
-            if !esc_ready {
-                while editor.decoder.next_key_flush() is .Some(fk) {
-                    if editor.handle_key(fk, cols) is .Some(outcome) {
-                        if outcome is .Submit(line) { editor.history.push(line.clone()) }
-                        let nl = editor.renderer.finish_line()
-                        osh.zle.write_all_fd(editor.config.out_fd, nl.view_of())
-                        return outcome
-                    }
-                }
-            }
-        }
-        if !accepted && !rendered_in_batch {
-            if !editor.menu.is_active() && !editor.search.active && !editor.vi_search.active {
-                let cur_txt = editor.buf.text_str()
-                if cur_txt != last_hl_buf || editor.buf.cursor != last_hl_cursor || hl_dirty {
-                    run_zle_hook_widget("zle-line-pre-redraw", mut editor, mut st)
-                    last_hl_buf = move cur_txt
-                    last_hl_cursor = editor.buf.cursor
-                    hl_dirty = false
-                }
-            }
-            let frame = editor.render_inline_snapshot(cols)
-            osh.zle.write_all_fd(editor.config.out_fd, frame.view_of())
-        }
+priv fn read_zsh_rprompt_raw(st: osh.state.ShellState) -> osh.core.ByteStr {
+    if !(st.core.options.dialect is .Zsh) { return osh.core.ByteStr.empty() }
+    match st.core.scopes.get_str("RPROMPT") {
+        .Some(rp) => move rp,
+        .None => st.core.scopes.get_str("RPS1") ?? osh.core.ByteStr.empty(),
     }
 }
 
 /// Runs the interactive TTY REPL loop using `osh.zle.ZleEditor` with inline
-/// relative redisplay, Zsh `precmd`/`preexec` hooks, user `zle -N` dispatch, and clean EOF/SIGINT handling.
+/// relative redisplay, Zsh `precmd`/`preexec` + Bash `PROMPT_COMMAND`/`PS1`,
+/// multiline `PS2`, `RPROMPT`, `OSC 7`, `PROMPT_SP`, `ttyctl`, and clean EOF/SIGINT handling.
 pub fn run_interactive_zle_session(
     mut st: osh.state.ShellState,
     no_rcs: bool,
     skip_zshrc: bool,
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.TtyOps, osh.sys.FdWatchOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> u8 needs { osh.sys.ShellVmSys, osh.sys.TtyOps, osh.sys.FdWatchOps, osh.jit.JitRuntime } {
     st.core.options.interactive = true
     install_interactive_signals(st)
     let initial_termios: Option<osh.sys.SavedTermios> = if osh.sys.TtyOps.isatty(0) {
@@ -515,20 +130,23 @@ pub fn run_interactive_zle_session(
             let _ = st.session.zsh.loaded_modules.insert(osh.core.ByteStr.from_str("zsh/zle"))
             let bp_name = osh.core.ByteStr.from_str("zle_bracketed_paste")
             if st.core.scopes.lookup_cell(bp_name) is .None {
-                let _ = try {
+                if (try {
                     st.core.scopes.set_indexed_array(
                         bp_name,
                         [osh.core.ByteStr.from_str("\x1b[?2004h"), osh.core.ByteStr.from_str("\x1b[?2004l")],
                         false,
                         false,
                     )?
-                } catch { _ => () }
+                }).is_err() {}
             }
         }
     }
-    if !skip_zshrc && st.core.options.dialect is .Zsh {
-        source_zsh_rc_file(mut st, ".zshrc", no_rcs)
+    if !skip_zshrc && (st.core.options.dialect is .Zsh) {
+        source_zsh_post_profile_rcs(mut st, no_rcs, st.core.options.login, true)
         st.core.zsh_err_abort = false
+        if st.core.exit_requested is .Some(ec) {
+            return ec
+        }
     }
     osh.vm.init_interactive_jobctl(mut st)
     let out_fd: i32 = if osh.sys.FdIo.isatty(2) { 2 } else { 1 }
@@ -543,55 +161,99 @@ pub fn run_interactive_zle_session(
         modern_tty: modern_tty_enabled(st),
         dumb_term: is_dumb_term_state(st),
         emit_osc133: true,
+        rprompt: osh.core.ByteStr.empty(),
+        no_color: is_no_color_state(st),
     }
     let editor = osh.zle.ZleEditor.new(cfg)
-    if st.core.options.dialect is .Zsh { editor.set_auto_suggest(true) }
     let hist_path = st.core.scopes.get_str("HISTFILE") ?? osh.core.ByteStr.empty()
-    let hist_tracker = osh.zle.HistFileTracker.new(
+    let append_mode = ((st.core.shopt.extra_bits >> 28u64) & 1u64) != 0u64
+        || ((st.core.options.dialect is .Zsh) && (st.session.zsh.get_opt("appendhistory") || st.session.zsh.get_opt("incappendhistory")))
+    let share_history = (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("sharehistory")
+    let hist_tracker = osh.zle.HistFileTracker.with_mode(
         hist_path,
-        ((st.core.shopt.extra_bits >> 28u64) & 1u64) != 0u64 || (st.core.options.dialect is .Zsh && st.session.zsh.get_opt("appendhistory")),
-        st.core.options.dialect is .Zsh && st.session.zsh.get_opt("sharehistory"),
+        osh.zle.HistSyncMode { append_mode, share_history },
     )
     if !hist_tracker.path.is_empty() {
         let _ = hist_tracker.on_startup(mut editor.history)
     }
     let rc: u8 = 0u8
     let exit_warned = false
+    let pending_cmd = osh.core.ByteStr.empty()
     loop {
         sync_terminal_size(mut st, false)
-        if st.core.options.dialect is .Zsh {
-            osh.vm.run_zsh_hook(mut st, "precmd", [])
-        }
-        let default_ps1 = if st.core.options.dialect is .Zsh { "%# " } else { "$ " }
-        let raw_prompt = match st.core.scopes.get_str("PS1") {
-            .Some(p) => move p,
-            .None => st.core.scopes.get_str("PROMPT") ?? osh.core.ByteStr.from_str(default_ps1),
-        }
-        editor.config.prompt = if (st.core.options.dialect is .Zsh) && !raw_prompt.is_empty() {
-            let saved_st = st.core.last_status
-            let sub = if st.session.zsh.get_opt("promptsubst") && (raw_prompt.contains_byte('$') || raw_prompt.contains_byte('`')) {
-                osh.vm.expand_zsh_prompt_subst(raw_prompt.as_slice(), mut st)
-            } else {
-                move raw_prompt
+        if !osh.builtins.is_tty_frozen(st) && osh.sys.TtyOps.isatty(0) {
+            if (try { osh.sys.TtyOps.get_termios(0)? }).ok() is .Some(cur_tty) {
+                initial_termios = .Some(move cur_tty)
             }
-            let host = st.core.scopes.get_str("HOST") ?? osh.core.ByteStr.from_str("localhost")
-            let exp = osh.state.zsh_prompt_expand_full_host(sub.as_slice(), st, host)
-            st.core.last_status = saved_st
-            move exp
-        } else {
-            move raw_prompt
         }
+        if pending_cmd.is_empty() {
+            if st.core.options.dialect is .Zsh {
+                if share_history && !hist_tracker.path.is_empty() {
+                    let _ = hist_tracker.import_new(mut editor.history)
+                }
+                osh.vm.run_zsh_hook(mut st, "precmd", [])
+                if st.core.exit_requested is .Some(ec) {
+                    rc = ec
+                    break
+                }
+            } else if st.core.options.dialect is .Bash {
+                run_bash_prompt_commands(mut st)
+                if st.core.exit_requested is .Some(ec) {
+                    rc = ec
+                    break
+                }
+            }
+        }
+        let raw_ps1 = if pending_cmd.is_empty() {
+            read_zsh_ps1_raw(st)
+        } else {
+            read_ps2_raw(st)
+        }
+        let prompt_empty = raw_ps1.is_empty()
+        editor.config.prompt = if st.core.options.dialect is .Zsh {
+            expand_zsh_prompt_str(move raw_ps1, mut st)
+        } else if st.core.options.dialect is .Bash {
+            expand_bash_prompt_str(move raw_ps1, mut st)
+        } else {
+            move raw_ps1
+        }
+        let rp_exp = if pending_cmd.is_empty() {
+            let rp_raw = read_zsh_rprompt_raw(st)
+            expand_zsh_prompt_str(move rp_raw, mut st)
+        } else {
+            osh.core.ByteStr.empty()
+        }
+        editor.set_rprompt(rp_exp.as_slice())
+        editor.set_no_color(is_no_color_state(st))
         editor.config.vi_mode = st.core.options.vi
         editor.config.keytimeout_ms = read_keytimeout_ms(st)
         editor.config.modern_tty = modern_tty_enabled(st)
         editor.config.dumb_term = is_dumb_term_state(st)
         editor.config.emit_osc133 = true
         editor.buf.mode = if st.core.options.vi { .ViInsert } else { .Emacs }
+        editor.prebuffer = pending_cmd.clone()
+        editor.set_auto_suggest((st.core.options.dialect is .Zsh) && !is_zsh_autosuggest_active(st))
         let has_macros = sync_zsh_zle_bindings(st, mut editor)
+        if pending_cmd.is_empty() && !prompt_empty {
+            emit_osc7_if_enabled(st, editor.config.out_fd)
+            let pcols = match osh.sys.TtyOps.winsize(editor.config.out_fd) {
+                .Some(sz) if sz.cols > 0u32 => sz.cols.to_u64(),
+                _ => editor.config.default_cols,
+            }
+            emit_prompt_sp_if_enabled(st, editor.config.out_fd, pcols)
+        }
         let path_env = st.core.scopes.get_str("PATH") ?? osh.core.ByteStr.empty()
         let outcome = read_line_with_user_widgets(mut editor, mut st, path_env.as_slice(), [], has_macros)
         match outcome {
             .Eof => {
+                if !pending_cmd.is_empty() {
+                    let cmd_src = move pending_cmd
+                    pending_cmd = osh.core.ByteStr.empty()
+                    editor.prebuffer = osh.core.ByteStr.empty()
+                    rc = osh.vm.eval_script(mut st, cmd_src.as_slice())
+                    if st.core.exit_requested is .Some(ec) { rc = ec; break }
+                    continue
+                }
                 if handle_interactive_exit_jobs(mut st, exit_warned) {
                     exit_warned = true
                     continue
@@ -600,15 +262,31 @@ pub fn run_interactive_zle_session(
             },
             .IoError(_) => break,
             .Interrupted => {
+                pending_cmd = osh.core.ByteStr.empty()
+                editor.prebuffer = osh.core.ByteStr.empty()
                 rc = 130u8
                 st.core.last_status = 130u8
             },
             .Submit(line) => {
                 exit_warned = false
-                if st.core.options.dialect is .Zsh {
-                    let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("region_highlight"))? } catch { _ => () }
+                if !pending_cmd.is_empty() {
+                    pending_cmd.push_other(line)
+                    pending_cmd.push_byte('\n')
+                    if !is_interactive_cmd_complete(st, pending_cmd.as_slice()) {
+                        continue
+                    }
+                    line = move pending_cmd
+                    pending_cmd = osh.core.ByteStr.empty()
+                    editor.prebuffer = osh.core.ByteStr.empty()
+                } else if !line.is_empty() && !is_interactive_cmd_complete(st, line.as_slice()) {
+                    pending_cmd = move line
+                    pending_cmd.push_byte('\n')
+                    continue
                 }
-                if !line.is_empty() {
+                if st.core.options.dialect is .Zsh {
+                    if (try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("region_highlight"))? }).is_err() {}
+                }
+                if !is_blank_or_comment(line.as_slice()) {
                     osh.vm.record_history_entry(mut st, line.as_slice())
                     let _ = hist_tracker.flush(editor.history)
                     if st.core.options.dialect is .Zsh {
@@ -637,6 +315,6 @@ pub fn run_interactive_zle_session(
 pub fn run_interactive_zle_loop(
     mut st: osh.state.ShellState,
     no_rcs: bool,
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.TtyOps, osh.sys.FdWatchOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+) -> u8 needs { osh.sys.ShellVmSys, osh.sys.TtyOps, osh.sys.FdWatchOps, osh.jit.JitRuntime } {
     run_interactive_zle_session(mut st, no_rcs, false)
 }

@@ -1,0 +1,329 @@
+namespace osh_cli
+
+/// Populates Zsh default `fpath` with real system Zsh function directories present on disk,
+/// and initializes the `fpath` indexed array variable if unset. Called lazily for `.Zsh` only.
+pub fn populate_default_zsh_fpath(mut st: osh.state.ShellState) needs { osh.sys.FsOps } {
+    if !(st.core.options.dialect is .Zsh) { return }
+    let candidates: Vec<str> = [
+        "/usr/local/share/zsh/site-functions",
+        "/usr/share/zsh/site-functions",
+        "/usr/share/zsh/functions/Chpwd",
+        "/usr/share/zsh/functions/Misc",
+        "/usr/share/zsh/functions/Completion",
+        "/usr/share/zsh/functions/Completion/Base",
+        "/usr/share/zsh/functions/Completion/Linux",
+        "/usr/share/zsh/functions/Completion/Unix",
+        "/usr/share/zsh/functions/Completion/X",
+        "/usr/share/zsh/functions/Completion/Zsh",
+        "/usr/share/zsh/functions/Prompts",
+        "/usr/share/zsh/functions/Zle",
+        "/usr/share/zsh/functions/Calendar",
+        "/usr/share/zsh/functions/Exceptions",
+        "/usr/share/zsh/functions/MIME",
+        "/usr/share/zsh/functions/Math",
+        "/usr/share/zsh/functions/Newuser",
+        "/usr/share/zsh/functions/TCP",
+        "/usr/share/zsh/functions/VCS_Info",
+        "/usr/share/zsh/functions/Zftp",
+    ]
+    for d in candidates {
+        if (try { osh.sys.FsOps.stat(d)? }).ok() is .Some(info) && info.is_dir() {
+            st.session.zsh.add_fpath(osh.core.ByteStr.from_str(d))
+        }
+    }
+    let fpath_var = osh.core.ByteStr.from_str("fpath")
+    if st.core.scopes.lookup_cell(fpath_var) is .None && st.session.zsh.fpath.len() > 0u64 {
+        let items: Vec<osh.core.ByteStr> = []
+        for d in st.session.zsh.fpath { items.push(d.clone()) }
+        if (try { st.core.scopes.set_indexed_array(fpath_var, items, false, false)? }).is_err() {}
+    }
+}
+
+/// Populates Zsh default `HOST` and `USERNAME` startup variables if unset (`D01prompt.ztst`).
+pub fn populate_zsh_host_user(mut st: osh.state.ShellState) needs { osh.sys.ShellExtOps } {
+    if st.core.scopes.get_str("HOST") is .None {
+        if (try { osh.sys.ShellExtOps.gethostname()? }).ok() is .Some(h) && !h.is_empty() {
+            if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("HOST"), h, false)? }).is_err() {}
+        }
+    }
+    if st.core.scopes.get_str("USERNAME") is .None {
+        if st.core.scopes.get_str("USER") is .Some(u) && !u.is_empty() {
+            if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("USERNAME"), u, false)? }).is_err() {}
+        }
+    }
+}
+
+priv fn should_skip_rcs_env(st: osh.state.ShellState) -> bool {
+    match st.core.scopes.get_str("OSH_NO_RCS") {
+        .Some(v) => !v.is_empty() && !v.eq_str("0"),
+        .None => false,
+    }
+}
+
+priv fn join_rc_path(dir: [u8], name: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(dir.len + 1u64 + name.len)
+    out.push_slice(dir)
+    if out.len() > 0u64 && out.byte_at(out.len() - 1u64) != '/' {
+        out.push_byte('/')
+    }
+    out.push_slice(name)
+    out
+}
+
+priv fn zsh_rc_base_dir(st: osh.state.ShellState) -> Option<osh.core.ByteStr> {
+    match st.core.scopes.get_str("ZDOTDIR") {
+        .Some(z) if !z.is_empty() => .Some(z),
+        _ => match st.core.scopes.get_str("HOME") {
+            .Some(h) if !h.is_empty() => .Some(h),
+            _ => .None,
+        },
+    }
+}
+
+/// Sources `path` into `st` silently if it exists as a non-directory regular/readable file.
+pub fn source_rc_if_exists(
+    mut st: osh.state.ShellState,
+    path: [u8],
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if path.len == 0u64 { return }
+    if try { osh.sys.FsOps.stat(path)? } is .Ok(info) && info.is_dir() {
+        return
+    }
+    let fd = match try { osh.sys.FdIo.open(path, osh.sys.O_RDONLY, 0u32)? } {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    let content = (try { osh.sys.read_all(fd)? }).ok() ?? osh.core.ByteStr.empty()
+    if (try { osh.sys.FdIo.close(fd)? }).is_err() {}
+    let pbs = osh.core.ByteStr.from_bytes(path)
+    let _ = osh.vm.exec_sourced_script_at(mut st, pbs, content.as_slice(), [])
+}
+
+/// Sources `$ZDOTDIR/<name>` (falling back to `$HOME/<name>`) silently if it exists.
+pub fn source_zsh_rc_file(
+    mut st: osh.state.ShellState,
+    name: str,
+    no_rcs: bool,
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) || no_rcs || should_skip_rcs_env(st) || !st.session.zsh.get_opt("rcs") {
+        return
+    }
+    if zsh_rc_base_dir(st) is .Some(base) {
+        let nb: [u8] = name
+        let path = join_rc_path(base.as_slice(), nb)
+        source_rc_if_exists(mut st, path.as_slice())
+    }
+}
+
+priv fn source_zsh_stage(
+    mut st: osh.state.ShellState,
+    global_path: str,
+    user_name: str,
+    skip_user: bool,
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if st.core.exit_requested.is_some() { return }
+    if !should_skip_rcs_env(st) && st.session.zsh.get_opt("globalrcs") {
+        let gp: [u8] = global_path
+        source_rc_if_exists(mut st, gp)
+        if st.core.exit_requested.is_some() { return }
+    }
+    if !skip_user {
+        source_zsh_rc_file(mut st, user_name, false)
+    }
+}
+
+/// Sources Zsh startup RC files up to `.zprofile` (or all the way through `.zlogin` when `include_post_profile` is true).
+pub fn source_zsh_startup_rcs(
+    mut st: osh.state.ShellState,
+    skip_rcs: bool,
+    login: bool,
+    interactive: bool,
+    include_post_profile: bool,
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) { return }
+    let skip_user = skip_rcs || should_skip_rcs_env(st) || !st.session.zsh.get_opt("rcs")
+    source_zsh_stage(mut st, "/etc/zsh/zshenv", ".zshenv", skip_user)
+    if st.core.exit_requested.is_some() { return }
+    if login && !skip_user {
+        source_zsh_stage(mut st, "/etc/zsh/zprofile", ".zprofile", false)
+        if st.core.exit_requested.is_some() { return }
+    }
+    if include_post_profile {
+        source_zsh_post_profile_rcs(mut st, skip_rcs, login, interactive)
+    }
+}
+
+/// Sources `.zshrc` (when interactive) and `.zlogin` (when login) after ZLE state initialization.
+pub fn source_zsh_post_profile_rcs(
+    mut st: osh.state.ShellState,
+    skip_rcs: bool,
+    login: bool,
+    interactive: bool,
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) || st.core.exit_requested.is_some() { return }
+    let skip_user = skip_rcs || should_skip_rcs_env(st) || !st.session.zsh.get_opt("rcs")
+    if skip_user { return }
+    if interactive {
+        source_zsh_stage(mut st, "/etc/zsh/zshrc", ".zshrc", false)
+        if st.core.exit_requested.is_some() { return }
+    }
+    if login {
+        source_zsh_stage(mut st, "/etc/zsh/zlogin", ".zlogin", false)
+    }
+}
+
+/// Sources `.zlogout` and `/etc/zsh/zlogout` when exiting a login interactive Zsh session.
+pub fn source_zsh_logout_rcs(
+    mut st: osh.state.ShellState,
+    skip_rcs: bool,
+    login: bool,
+    interactive: bool,
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) || !login || !interactive { return }
+    if skip_rcs || should_skip_rcs_env(st) || !st.session.zsh.get_opt("rcs") { return }
+    source_zsh_rc_file(mut st, ".zlogout", false)
+    if st.session.zsh.get_opt("globalrcs") {
+        let gp: [u8] = "/etc/zsh/zlogout"
+        source_rc_if_exists(mut st, gp)
+    }
+}
+
+/// Sources `$BASH_ENV` for non-interactive, non-POSIX Bash invocations (`execscript:95`).
+pub fn source_bash_env_if_set(mut st: osh.state.ShellState) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Bash) || st.core.options.interactive || st.core.options.posix || st.core.options.restricted {
+        return
+    }
+    let env_path = match st.core.scopes.get_str("BASH_ENV") {
+        .Some(p) if !p.is_empty() => p,
+        _ => return,
+    }
+    let fd = match try { osh.sys.FdIo.open(env_path.as_slice(), osh.sys.O_RDONLY, 0u32)? } {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    let body = (try { osh.sys.read_all(fd)? }).ok() ?? osh.core.ByteStr.empty()
+    if (try { osh.sys.FdIo.close(fd)? }).is_err() {}
+    if !body.is_empty() {
+        let saved_rc = st.core.last_status
+        let _ = osh.vm.eval_script(mut st, body.as_slice())
+        st.core.last_status = saved_rc
+    }
+}
+
+/// Sources Bash startup RC files (`/etc/profile`, `~/.bash_profile`/`~/.bash_login`/`~/.profile`, `~/.bashrc`, or `--init-file`).
+pub fn source_bash_startup_rcs(
+    mut st: osh.state.ShellState,
+    init_file: Option<osh.core.ByteStr>,
+    interactive: bool,
+    login: bool,
+    no_profile: bool,
+    no_rcs: bool,
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Bash) || should_skip_rcs_env(st) { return }
+    if !interactive && !login && !st.core.options.restricted && !st.core.options.posix {
+        source_bash_env_if_set(mut st)
+    }
+    if login && !no_profile {
+        let etc_prof: [u8] = "/etc/profile"
+        source_rc_if_exists(mut st, etc_prof)
+        if st.core.exit_requested.is_some() { return }
+        if st.core.scopes.get_str("HOME") is .Some(home) && !home.is_empty() {
+            let candidates: Vec<str> = [".bash_profile", ".bash_login", ".profile"]
+            for cand in candidates {
+                let cb: [u8] = cand
+                let full = join_rc_path(home.as_slice(), cb)
+                if try { osh.sys.FsOps.stat(full.as_slice())? } is .Ok(info) && !info.is_dir() {
+                    source_rc_if_exists(mut st, full.as_slice())
+                    break
+                }
+            }
+        }
+    } else if !login && interactive && !no_rcs {
+        if init_file is .Some(rcp) && !rcp.is_empty() {
+            source_rc_if_exists(mut st, rcp.as_slice())
+        } else if st.core.scopes.get_str("HOME") is .Some(home) && !home.is_empty() {
+            let brc: [u8] = ".bashrc"
+            let full = join_rc_path(home.as_slice(), brc)
+            source_rc_if_exists(mut st, full.as_slice())
+        }
+    }
+}
+
+/// Sources `~/.bash_logout` on Bash login shell exit when `--norc` is not set.
+pub fn source_bash_logout_rc(
+    mut st: osh.state.ShellState,
+    login: bool,
+    no_rcs: bool,
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Bash) || !login || no_rcs || should_skip_rcs_env(st) {
+        return
+    }
+    if st.core.scopes.get_str("HOME") is .Some(home) && !home.is_empty() {
+        let blo: [u8] = ".bash_logout"
+        let full = join_rc_path(home.as_slice(), blo)
+        source_rc_if_exists(mut st, full.as_slice())
+    }
+}
+
+priv fn expand_simple_env_vars(raw: [u8], st: osh.state.ShellState) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == '$' && i + 1u64 < raw.len {
+            if raw[i + 1u64] == '{' {
+                let end = i + 2u64
+                while end < raw.len && raw[end] != '}' { end += 1u64 }
+                if end < raw.len {
+                    let vn = osh.core.ByteStr.from_bytes(raw[i + 2u64..end])
+                    if st.core.scopes.get_value(vn) is .Some(v) { out.push_other(v) }
+                    i = end + 1u64
+                    continue
+                }
+            } else if osh.core.is_name_start(raw[i + 1u64]) {
+                let end = i + 2u64
+                while end < raw.len && osh.core.is_name_cont(raw[end]) { end += 1u64 }
+                let vn = osh.core.ByteStr.from_bytes(raw[i + 1u64..end])
+                if st.core.scopes.get_value(vn) is .Some(v) { out.push_other(v) }
+                i = end
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    move out
+}
+
+/// Sources POSIX `sh` / `dash` login profiles (`/etc/profile`, `~/.profile`) and interactive `$ENV`.
+pub fn source_posix_startup_rcs(
+    mut st: osh.state.ShellState,
+    login: bool,
+    interactive: bool,
+    no_profile: bool,
+    no_rcs: bool,
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if should_skip_rcs_env(st) { return }
+    if login && !no_profile {
+        let etc_prof: [u8] = "/etc/profile"
+        source_rc_if_exists(mut st, etc_prof)
+        if st.core.exit_requested.is_some() { return }
+        if st.core.scopes.get_str("HOME") is .Some(home) && !home.is_empty() {
+            let prof: [u8] = ".profile"
+            let full = join_rc_path(home.as_slice(), prof)
+            source_rc_if_exists(mut st, full.as_slice())
+            if st.core.exit_requested.is_some() { return }
+        }
+    }
+    if interactive && !no_rcs {
+        if st.core.scopes.get_str("ENV") is .Some(raw_env) && !raw_env.is_empty() {
+            let env_path = if raw_env.contains_byte('$') {
+                expand_simple_env_vars(raw_env.as_slice(), st)
+            } else {
+                move raw_env
+            }
+            if !env_path.is_empty() && !(st.core.options.restricted && env_path.contains_byte('/')) {
+                source_rc_if_exists(mut st, env_path.as_slice())
+            }
+        }
+    }
+}
