@@ -1,0 +1,215 @@
+namespace osh.vm
+
+@cold
+pub fn apply_assign_array_items_slow(
+    u: osh.hir.HirUnit,
+    a: osh.hir.Assign,
+    asym: u32,
+    item_wids: Vec<osh.hir.WordId>,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if (st.core.options.dialect is .Zsh) && a.subscript is .Some(sub_wid) {
+        return apply_zsh_array_splice(u, a, sub_wid, item_wids, mut st)
+    }
+    if !(st.core.options.dialect is .Zsh) && a.subscript is .Some(sub_wid) {
+        let sv = expand_word_scalar(u, sub_wid, mut st) ?? osh.core.ByteStr.empty()
+        osh.sys.write_stderr("${diag_line_prefix(st)}${a.name.to_str_lossy()}[${sv.to_str_lossy()}]: cannot assign list to array member\n")
+        st.core.last_status = 1u8
+        return false
+    }
+    emit_xtrace_array_assign(u, a, item_wids, st)
+    if !(st.core.options.dialect is .Zsh) && st.core.scopes.has_nameref && is_nameref_to_elem(a.name, st) {
+        let ref_name = st.core.scopes.resolve_nameref(a.name)
+        if st.core.scopes.lookup_cell_raw(ref_name) is .Some(nrc) && nrc.attrs.nameref {
+            osh.sys.write_stderr("${diag_line_prefix(st)}`${nrc.value.to_str_lossy()}': not a valid identifier\n")
+            st.core.last_status = 1u8
+            return false
+        }
+    }
+    apply_compound_assign(u, a, asym, item_wids, mut st)
+}
+
+@cold
+pub fn apply_assign_nameref_slow(
+    name: osh.core.ByteStr,
+    val: osh.core.ByteStr,
+    is_append: bool,
+    mut st: osh.state.ShellState,
+) -> Option<bool> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) && st.core.scopes.frames.len() > 1u64 {
+        let fi = st.core.scopes.frames.len() - 1u64
+        if st.core.scopes.frame_get_view(fi, name) is .Some(nrc) && nrc.attrs.nameref && nrc.attrs.is_set {
+            if osh.state.split_array_ref(nrc.value) is .Some((rb, _)) && rb.eq_str(name.to_str_lossy()) {
+                osh.sys.write_stderr("${diag_line_prefix(st)}`${nrc.value.to_str_lossy()}': not a valid identifier\n")
+                st.core.last_status = 1u8
+                return .Some(false)
+            }
+            if nrc.value.eq_str(name.to_str_lossy()) {
+                osh.sys.write_stderr("${diag_line_prefix(st)}warning: ${name.to_str_lossy()}: maximum nameref depth (8) exceeded\n")
+            }
+        }
+    }
+    if !(st.core.options.dialect is .Zsh) && !is_append {
+        if st.core.scopes.lookup_cell_raw(name) is .Some(nrc) && nrc.attrs.nameref && nrc.attrs.is_set && osh.core.is_valid_name(nrc.value.as_slice()) {
+            let target_nm = nrc.value.clone()
+            if !target_nm.eq_str(name.to_str_lossy()) {
+                if st.core.scopes.lookup_cell_raw(target_nm) is .Some(tc) && tc.attrs.nameref && tc.attrs.is_set {
+                    if osh.state.split_array_ref(tc.value) is .Some((rb, rsub)) && rb.eq_str(name.to_str_lossy()) {
+                        let idx_v = match eval_array_index_checked(rsub.as_slice(), mut st) {
+                            .Some(iv) => iv,
+                            .None => { st.core.last_status = 1u8; return .Some(false) },
+                        }
+                        osh.sys.write_stderr("${diag_line_prefix(st)}warning: ${name.to_str_lossy()}: removing nameref attribute\n")
+                        let fi = st.core.scopes.frames.len()
+                        while fi > 0u64 {
+                            fi -= 1u64
+                            if st.core.scopes.frame_slot_of(fi, name) is .Some(slot) {
+                                st.core.scopes.frames[fi].slots[slot].cell.attrs.nameref = false
+                                st.core.scopes.frames[fi].slots[slot].cell.attrs.is_set = false
+                                st.core.scopes.frames[fi].slots[slot].cell.value = osh.core.ByteStr.empty()
+                                break
+                            }
+                        }
+                        let _ = try { st.core.scopes.set_indexed_elem(name.clone(), idx_v, val.clone(), false)? } catch {
+                            osh.state.VarError { name: vn, msg } => {
+                                osh.sys.write_stderr("${diag_line_prefix(st)}${vn}: ${msg}\n")
+                                st.core.last_status = 1u8
+                                return .Some(false)
+                            },
+                        }
+                        return .Some(true)
+                    }
+                }
+            }
+        }
+    }
+    try_assign_nameref_elem(name, val.clone(), is_append, mut st)
+}
+
+@cold
+pub fn apply_assign_subscript_slow(
+    u: osh.hir.HirUnit,
+    a: osh.hir.Assign,
+    sub_wid: osh.hir.WordId,
+    move val: osh.core.ByteStr,
+    is_assoc: bool,
+    is_indexed: bool,
+    is_int: bool,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Zsh) && st.core.scopes.has_nameref {
+        let ref_name = st.core.scopes.resolve_nameref(a.name)
+        if st.core.scopes.lookup_cell_raw(ref_name) is .Some(nrc) && nrc.attrs.nameref && (!nrc.attrs.is_set || !osh.core.is_valid_name(nrc.value.as_slice())) {
+            osh.sys.write_stderr("${diag_line_prefix(st)}`${nrc.value.to_str_lossy()}': not a valid identifier\n")
+            st.core.last_status = 1u8
+            return false
+        }
+    }
+    let sub = (if is_assoc { expand_zsh_assoc_key_assign(u, sub_wid, mut st) } else { expand_word_scalar(u, sub_wid, mut st) }) ?? return false
+    if (st.core.options.dialect is .Zsh) && a.name.eq_str("aliases") { st.core.aliases.insert(sub, move val); return true }
+    if (st.core.options.dialect is .Zsh) && try_zsh_subscript_assign_special(u, a.name, sub_wid, sub, val.clone(), a.is_append, is_assoc, is_indexed, is_int, mut st) is .Some(ok) {
+        return ok
+    }
+    if (is_assoc || (!(st.core.options.dialect is .Zsh) && u.words[sub_wid.idx()].parts.len() == 0u64)) && sub.is_empty() { emit_assoc_bad_sub_word(u, a.name, sub_wid, mut st); return false }
+    if !is_assoc && !check_bash_indexed_at_write(a.name, sub, mut st) { return false }
+    let idx_v: i64 = if is_assoc { 0i64 } else {
+        match eval_array_index_checked(sub.as_slice(), mut st) {
+            .Some(iv) => {
+                if !is_assoc && !check_zsh_zero_sub_write(a.name, iv, a.is_append, mut st) { return false }
+                if !a.is_append && apply_zsh_neg_offstart(a.name, iv, val.clone(), is_int, mut st) { return true }
+                adjust_zsh_write_index(st, a.name, iv)
+            },
+            .None => { st.core.last_status = 1u8; return false },
+        }
+    }
+    let saved_za = save_zsh_extra_attrs(a.name, st)
+    try {
+        if is_assoc { zgdbm_refresh_from_disk(a.name, mut st) }
+        let store_val = if !is_assoc && (st.core.options.dialect is .Zsh) && a.name.eq_str("region_highlight") {
+            normalize_zsh_region_highlight(val.as_slice()) ?? move val
+        } else {
+            move val
+        }
+        let _ = store_elem(a.name, sub, idx_v, move store_val, is_assoc, is_int, a.is_append, mut st)?
+        if st.core.options.dialect is .Zsh { restore_and_dedup_zsh_attrs(a.name, saved_za, !is_assoc, mut st) }
+        if is_assoc { zgdbm_flush_to_disk(a.name, st) }
+        sync_zsh_tied_var(a.name, mut st)
+        true
+    } catch {
+        osh.state.VarError { name, msg } => {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${if (st.core.options.dialect is .Zsh) && msg == "readonly variable" { "read-only variable: ${name}" } else { "${name}: ${msg}" }}\n")
+            st.core.last_status = 1u8
+            false
+        },
+    }
+}
+
+@cold
+pub fn apply_assign_special_post_slow(
+    name: osh.core.ByteStr,
+    exp_flag: bool,
+    mut st: osh.state.ShellState,
+) fails { osh.state.VarError } {
+    if (st.core.options.dialect is .Zsh) {
+        if name.len() >= 3u64 && (name.byte_at(0u64) == 'P' || name.byte_at(0u64) == 'R') {
+            let p_alias: Option<str> = match name.to_str_lossy() {
+                "PROMPT" => .Some("PS1"),
+                "PS1" => .Some("PROMPT"),
+                "PROMPT2" => .Some("PS2"),
+                "PS2" => .Some("PROMPT2"),
+                "PROMPT3" => .Some("PS3"),
+                "PS3" => .Some("PROMPT3"),
+                "PROMPT4" => .Some("PS4"),
+                "PS4" => .Some("PROMPT4"),
+                "RPROMPT" => .Some("RPS1"),
+                "RPS1" => .Some("RPROMPT"),
+                _ => .None,
+            }
+            if p_alias is .Some(peer) {
+                if st.core.scopes.get_value(name) is .Some(pv) {
+                    st.core.scopes.set_var(osh.core.ByteStr.from_str(peer), pv.clone(), exp_flag)?
+                }
+            }
+        }
+        if st.session.zsh.zle_widget_active {
+            sync_zsh_zle_buffer_vars(name, mut st)
+        }
+    }
+    if name.len() >= 10u64 && name.eq_str("BASH_ARGV0") {
+        if st.core.scopes.get_value(name) is .Some(v) {
+            st.core.bash_argv0_override = .Some(v.clone())
+        }
+    }
+    if !(st.core.options.dialect is .Zsh) && name.len() == 9u64 && name.eq_str("IGNOREEOF") {
+        st.core.options.ignoreeof = true
+    }
+}
+
+@cold
+pub fn apply_assign_var_err_slow(
+    name: str,
+    msg: str,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo } {
+    if msg == "not a valid identifier" {
+        osh.sys.write_stderr("${diag_line_prefix(st)}`${name}': not a valid identifier\n")
+    } else if msg == "circular name reference" {
+        osh.sys.write_stderr("${diag_line_prefix(st)}warning: ${name}: circular name reference\n")
+    } else {
+        osh.sys.write_stderr("${diag_line_prefix(st)}${if (st.core.options.dialect is .Zsh) && msg == "readonly variable" { "read-only variable: ${name}" } else { "${name}: ${msg}" }}\n")
+    }
+    if !st.core.options.posix {
+        st.core.last_status = 1u8
+        if !(st.core.options.dialect is .Zsh) && !st.core.options.interactive && (msg == "readonly variable" || msg == "not a valid identifier") {
+            if msg == "readonly variable" && st.core.subshell_depth > 0u32 {
+                st.core.exit_requested = .Some(1u8)
+            } else if st.core.cur_line > 0u32 {
+                st.core.arith_abort_line = st.core.cur_line
+            }
+        }
+        return false
+    }
+    st.core.last_status = 127u8
+    if !st.core.options.interactive { st.core.exit_requested = .Some(127u8) }
+    false
+}

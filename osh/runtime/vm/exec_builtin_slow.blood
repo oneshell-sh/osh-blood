@@ -1,0 +1,354 @@
+namespace osh.vm
+
+@cold
+pub fn run_builtin_redir_fail_slow(
+    bk: osh.builtins.BuiltinKind,
+    is_exec: bool,
+    is_zsh: bool,
+    under_command: bool,
+    move f2: Option<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps } {
+    if f2 is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
+    st.core.last_status = 1u8
+    if (is_exec || (is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_POSIXBUILTINS) && osh.builtins.is_special_builtin(bk)))
+        && (st.core.options.posix || (is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_POSIXBUILTINS)))
+        && !under_command && !st.core.options.interactive
+    {
+        st.core.exit_requested = .Some(1u8)
+        return .Some(.Exit(1u8))
+    }
+    .None
+}
+
+@cold
+pub fn run_builtin_temp_env_err_slow(
+    persist_env: bool,
+    is_bash_posix_ni: bool,
+    is_spec: bool,
+    under_command: bool,
+    saved_env: Vec<TempEnvSaved>,
+    move f2: Option<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> Option<osh.builtins.ControlFlow> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps } {
+    if !persist_env { restore_temp_env_ex(saved_env, mut st) }
+    if f2 is .Some(fr) { let fr_loc = fr; fr_loc.restore(mut st) }
+    if st.core.exit_requested is .Some(ec) {
+        return .Some(.Exit(ec))
+    }
+    if is_bash_posix_ni && is_spec && !under_command {
+        st.core.exit_requested = .Some(1u8)
+        return .Some(.Exit(1u8))
+    }
+    .None
+}
+
+@cold
+pub fn run_builtin_need_eval_slow(
+    src: osh.core.ByteStr,
+    under_command: bool,
+    mut st: osh.state.ShellState,
+) -> (bool, Option<osh.builtins.ControlFlow>) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if st.core.options.dialect is .Zsh {
+        if find_zsh_alias_func_def_err(src.as_slice(), st) is .Some((aname, ln)) {
+            let pfx = "${st.core.arg0.to_str_lossy()}:${ln}: "
+            osh.sys.write_stderr("${pfx}defining function based on alias `${aname.to_str_lossy()}'\n${pfx}parse error near `()'\n")
+            st.core.last_status = 1u8
+            return (true, .None)
+        }
+    }
+    let expanded = expand_aliases_in_source(src.as_slice(), st)
+    let unit = try {
+        parse_script_for_state(expanded.as_slice(), st)?
+    } catch {
+        osh.parse.ParseError { diag, .. } => {
+            osh.sys.write_stderr(format_eval_syntax_error(st, src.as_slice(), diag))
+            let err_rc: u8 = if st.core.options.dialect is .Zsh { 1u8 } else { 2u8 }
+            st.core.last_status = err_rc
+            if st.core.options.posix && !under_command && !st.core.options.interactive {
+                st.core.exit_requested = .Some(err_rc)
+                return (true, .Some(.Exit(err_rc)))
+            }
+            return (true, .None)
+        },
+    }
+    if !st.core.options.noexec {
+        match exec_eval_unit(unit, mut st) {
+            .Some(.Exit(127u8)) if (st.core.options.dialect is .Zsh) && st.core.options.nounset => {
+                st.core.exit_requested = .None
+                st.core.last_status = 1u8
+            },
+            .Some(.Exit(code)) => {
+                st.core.exit_requested = .Some(code)
+                st.core.last_status = code
+            },
+            .Some(.Return(code)) => {
+                st.core.last_status = code
+            },
+            .Some(other) => {
+                return (true, .Some(other))
+            },
+            .None => (),
+        }
+    } else {
+        st.core.last_status = 0u8
+    }
+    (false, .None)
+}
+
+@cold
+pub fn run_builtin_need_source_slow(
+    path: osh.core.ByteStr,
+    sargs: Vec<osh.core.ByteStr>,
+    search_path: Option<osh.core.ByteStr>,
+    under_command: bool,
+    move f2: Option<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) -> (Option<SavedFdFrame>, bool, Option<osh.builtins.ControlFlow>) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if st.core.options.restricted && path.contains_byte('/') {
+        osh.sys.write_stderr("${diag_line_prefix(st)}.: ${path.to_str_lossy()}: restricted\n")
+        st.core.last_status = 1u8
+        return (f2, true, .None)
+    }
+    let resolved: Option<osh.core.ByteStr> = if path.contains_byte('/') {
+        .Some(path.clone())
+    } else if search_path is .Some(sp) {
+        find_in_search_path(path.as_slice(), sp.as_slice())
+    } else {
+        match find_in_path(path.as_slice(), st, false) {
+            .Some(p) => .Some(p),
+            .None => {
+                if !st.core.options.posix {
+                    match try { osh.sys.FsOps.stat(path.as_slice())? } {
+                        .Ok(_) => .Some(path.clone()),
+                        .Err(_) => .None,
+                    }
+                } else {
+                    .None
+                }
+            },
+        }
+    }
+    match resolved {
+        .Some(rp) => {
+            if (st.core.options.dialect is .Zsh) {
+                if osh.builtins.zsh_validate_zwc_sidecar(rp.as_slice()) is .Some(desc) {
+                    osh.sys.write_stderr("${diag_line_prefix(st)}${rp.to_str_lossy()}.zwc: invalid description: ${desc}\n")
+                }
+            }
+            if (st.core.options.dialect is .Bash) {
+                if (try { osh.sys.FsOps.stat(rp.as_slice())? }).ok() is .Some(info) && info.is_dir() {
+                    osh.sys.write_stderr("${diag_line_prefix(st)}.: ${path.to_str_lossy()}: is a directory\n")
+                    st.core.last_status = 1u8
+                    return (f2, true, .None)
+                }
+            }
+            let preloaded = try_prepare_cached_path_only(mut st, rp.clone())
+            if preloaded is .Some((su, sc)) {
+                let set_xt_fd = false
+                if (st.core.options.dialect is .Zsh) && st.core.options.xtrace && f2 is .Some(fr) {
+                    if st.core.scopes.get_str("BASH_XTRACEFD") is .None {
+                        let orig_fd: Option<i32> = .None
+                        for ent in fr.entries {
+                            if ent.target == 2 && ent.backup is .Some(bkp) { orig_fd = .Some(bkp); break }
+                        }
+                        if orig_fd is .Some(ofd) {
+                            let fb = osh.core.ByteStr.empty()
+                            fb.push_i64(ofd.to_i64())
+                            let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("BASH_XTRACEFD"), move fb, false)? } catch { _ => () }
+                            set_xt_fd = true
+                        }
+                    }
+                }
+                st.core.last_status = exec_sourced_preloaded_at(mut st, rp.clone(), su, sc, sargs)
+                if set_xt_fd {
+                    let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("BASH_XTRACEFD"))? } catch { _ => () }
+                }
+                return (f2, true, .None)
+            }
+            let fd = try { osh.sys.FdIo.open(rp.as_slice(), osh.sys.O_RDONLY, 0u32)? } catch {
+                osh.sys.SysError { kind, .. } => {
+                    if (st.core.options.dialect is .Zsh) && (kind is .NotFound) {
+                        let pb = st.session.zsh.opt_bit(osh.state.ZOPT_POSIXBUILTINS)
+                        let who = if st.core.arg0.eq_str("(eval)") && st.core.cur_line > 0u32 {
+                            "(eval):.:${st.core.cur_line}: "
+                        } else if st.core.cur_line > 0u32 {
+                            "zsh:.:${st.core.cur_line}: "
+                        } else {
+                            diag_line_prefix(st)
+                        }
+                        osh.sys.write_stderr("${who}no such file or directory: ${path.to_str_lossy()}\n")
+                        st.core.last_status = if pb { 1u8 } else { 127u8 }
+                        if pb && !under_command && !st.core.options.interactive {
+                            st.core.exit_requested = .Some(1u8)
+                            return (f2, true, .Some(.Exit(1u8)))
+                        }
+                    } else {
+                        osh.sys.write_stderr("${diag_line_prefix(st)}${path.to_str_lossy()}: ${kind.message()}\n")
+                        st.core.last_status = 1u8
+                    }
+                    if st.core.options.posix && !under_command && !st.core.options.interactive {
+                        st.core.exit_requested = .Some(1u8)
+                        return (f2, true, .Some(.Exit(1u8)))
+                    }
+                    return (f2, true, .None)
+                },
+            }
+            let content = try { osh.sys.read_all(fd)? } catch { _ => osh.core.ByteStr.empty() }
+            let _ = try { osh.sys.FdIo.close(fd)? } catch { _ => () }
+            if (st.core.options.dialect is .Bash) && is_binary_bytes(content.as_slice()) {
+                osh.sys.write_stderr("${diag_line_prefix(st)}.: ${path.to_str_lossy()}: cannot execute binary file\n")
+                st.core.last_status = 126u8
+                return (f2, true, .None)
+            }
+            let set_xt_fd = false
+            if (st.core.options.dialect is .Zsh) && st.core.options.xtrace && f2 is .Some(fr) {
+                if st.core.scopes.get_str("BASH_XTRACEFD") is .None {
+                    let orig_fd: Option<i32> = .None
+                    for ent in fr.entries {
+                        if ent.target == 2 && ent.backup is .Some(bkp) { orig_fd = .Some(bkp); break }
+                    }
+                    if orig_fd is .Some(ofd) {
+                        let fb = osh.core.ByteStr.empty()
+                        fb.push_i64(ofd.to_i64())
+                        let _ = try { st.core.scopes.set_var(osh.core.ByteStr.from_str("BASH_XTRACEFD"), move fb, false)? } catch { _ => () }
+                        set_xt_fd = true
+                    }
+                }
+            }
+            st.core.last_status = exec_sourced_script_at(mut st, rp.clone(), content.as_slice(), sargs)
+            if set_xt_fd {
+                let _ = try { st.core.scopes.unset_var(osh.core.ByteStr.from_str("BASH_XTRACEFD"))? } catch { _ => () }
+            }
+        },
+        .None => {
+            if st.core.options.posix || (search_path is .Some(_)) {
+                osh.sys.write_stderr("${diag_line_prefix(st)}.: ${path.to_str_lossy()}: file not found\n")
+                st.core.last_status = 1u8
+                if st.core.options.posix && !under_command && !st.core.options.interactive {
+                    st.core.exit_requested = .Some(1u8)
+                    return (f2, true, .Some(.Exit(1u8)))
+                }
+                return (f2, true, .None)
+            }
+            osh.sys.write_stderr("${diag_line_prefix(st)}${path.to_str_lossy()}: No such file or directory\n")
+            st.core.last_status = 1u8
+        },
+    }
+    (f2, false, .None)
+}
+
+@cold
+pub fn run_builtin_need_exec_slow(
+    u: osh.hir.HirUnit,
+    eargv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
+    clear_env: bool,
+    login_argv0: bool,
+    argv0_override: Option<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> (bool, Option<osh.builtins.ControlFlow>) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if st.core.options.restricted {
+        if st.core.options.dialect is .Zsh {
+            let who = if st.core.cur_line > 0u32 { "${st.core.arg0.to_str_lossy()}:exec:${st.core.cur_line}: " } else { "${st.core.arg0.to_str_lossy()}:exec: " }
+            if eargv.len() > 0u64 {
+                osh.sys.write_stderr("${who}${eargv[0].to_str_lossy()}: restricted\n")
+            } else {
+                osh.sys.write_stderr("${who}restricted\n")
+            }
+        } else {
+            osh.sys.write_stderr("${diag_line_prefix(st)}exec: restricted\n")
+        }
+        st.core.last_status = 1u8
+        return (true, .None)
+    }
+    let ef = is_execfail_active(st)
+    if eargv.len() > 0u64 && (st.core.options.dialect is .Bash) {
+        match resolve_exec_path_env(eargv[0], extra_env, st, false) {
+            .Some(ep) => {
+                if (try { osh.sys.FsOps.stat(ep.as_slice())? }).ok() is .Some(info) && info.is_dir() {
+                    osh.sys.write_stderr("${diag_line_prefix(st)}exec: ${eargv[0].to_str_lossy()}: cannot execute: Is a directory\n")
+                    if ef {
+                        st.core.last_status = 126u8
+                        return (true, .None)
+                    }
+                    let _ = st.core.traps.remove(0)
+                    return (true, .Some(.Exit(126u8)))
+                }
+            },
+            .None => {
+                if !eargv[0].contains_byte('/') {
+                    let disp = quote_invalid_utf8_if_needed(eargv[0].as_slice())
+                    osh.sys.write_stderr("${diag_line_prefix(st)}exec: ${disp.to_str_lossy()}: not found\n")
+                    if ef {
+                        st.core.last_status = 127u8
+                        return (true, .None)
+                    }
+                    let _ = st.core.traps.remove(0)
+                    return (true, .Some(.Exit(127u8)))
+                }
+            },
+        }
+    }
+    if (st.core.options.dialect is .Zsh) && !st.session.zsh.opt_bit(osh.state.ZOPT_POSIXBUILTINS) && eargv.len() > 0u64 {
+        if st.core.functions.contains(eargv[0]) {
+            let _ = run_function_with_redirs(u, eargv, extra_env, [], mut st)
+            return (true, .Some(.Exit(st.core.last_status)))
+        }
+    }
+    let code = exec_external_opts(eargv, extra_env, st, false, clear_env, login_argv0, argv0_override, ef)
+    if ef {
+        st.core.last_status = code
+        return (true, .None)
+    }
+    if !(st.core.options.dialect is .Posix) {
+        let _ = st.core.traps.remove(0)
+    }
+    (false, .Some(.Exit(code)))
+}
+
+@cold
+pub fn run_builtin_post_hooks_slow(
+    bk: osh.builtins.BuiltinKind,
+    args: Vec<osh.core.ByteStr>,
+    is_zsh: bool,
+    is_zsh_cd: bool,
+    is_cd_q: bool,
+    is_zsh_posix_trap: bool,
+    is_bash_fn_trap: bool,
+    prev_trap0: Option<osh.core.ByteStr>,
+    wait_chld_snap: Option<(u64, u64)>,
+    mut outcome: osh.builtins.BuiltinOutcome,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    if wait_chld_snap is .Some((bg0, j0)) {
+        let bg1 = st.session.bg_pids.len()
+        let j1 = st.session.jobs.len()
+        let bg_d = if bg0 > bg1 { bg0 - bg1 } else { 0u64 }
+        let j_d = if j0 > j1 { j0 - j1 } else { 0u64 }
+        let reaped = if bg_d > j_d { bg_d } else { j_d }
+        let wcode: u8 = match outcome { .Done(c) => c, _ => st.core.last_status }
+        st.core.last_status = wcode
+        let _ = dispatch_pending_traps_with_chld(mut st, .Some(reaped))
+    }
+    if is_bash_fn_trap && (outcome is .Done(0u8)) {
+        mark_bash_fn_traced_if_debug_trap(args, mut st)
+    }
+    if is_zsh_posix_trap && (outcome is .Done(0u8)) {
+        let cur_trap0: Option<osh.core.ByteStr> = match st.core.traps.get_view(0) { .Some(v) => .Some(v.to_owned()), .None => .None }
+        let changed = match (prev_trap0, cur_trap0) {
+            (.None, .Some(_)) | (.Some(_), .None) => true,
+            (.Some(p), .Some(c)) => !osh.core.bytes_eq(p.as_slice(), c.as_slice()),
+            _ => false,
+        }
+        if changed {
+            st.session.zsh.posix_exit_trap = st.core.traps.remove(0)
+        }
+    }
+    if is_zsh && st.session.zsh.pending_emulate_eval is .Some(_) { eval_pending_emulate_eval(mut st) }
+    if is_zsh_cd && !is_cd_q && (outcome is .Done(0u8)) { run_zsh_hook(mut st, "chpwd", []) }
+    if bk is .Wait { close_reaped_coproc_fds(mut st) }
+    if bk is .Wait && (outcome is .Done(127u8)) {
+        if try_dispatch_wait_interrupt_trap(mut st) is .Some(wo) { outcome = wo }
+    }
+}

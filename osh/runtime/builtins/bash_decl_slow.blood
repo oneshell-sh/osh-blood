@@ -1,0 +1,303 @@
+namespace osh.builtins
+
+@cold
+pub fn declare_parse_subscript_slow(
+    name: osh.core.ByteStr,
+    lbr: u64,
+    st: osh.state.ShellState,
+) -> Option<(osh.core.ByteStr, osh.core.ByteStr)> {
+    let nb = name.as_slice()
+    let base_slice = nb[0..lbr]
+    let sub_slice = nb[lbr + 1..nb.len - 1]
+    let allow_sub = is_balanced_subscript(sub_slice) || (
+        is_assoc_expand_once(st) &&
+        has_nonneg_subscript_depth(sub_slice) &&
+        st.core.scopes.lookup_cell_raw(osh.core.ByteStr.from_bytes(base_slice)) is .Some(ac) &&
+        ac.attrs.assoc
+    )
+    if osh.core.is_valid_name(base_slice) && allow_sub {
+        return .Some((osh.core.ByteStr.from_bytes(base_slice), osh.core.ByteStr.from_bytes(sub_slice)))
+    }
+    .None
+}
+
+@cold
+pub fn declare_handle_nameref_set_slow(
+    mut st: osh.state.ShellState,
+    decl_cmd: str,
+    global_scope: bool,
+    target_idx: u64,
+    name: osh.core.ByteStr,
+    rhs: osh.core.ByteStr,
+    has_assign: bool,
+    is_append: bool,
+    q_assign: bool,
+    delta: AttrDelta,
+    has_existing: bool,
+    old_attrs: osh.state.VarAttrs,
+    old_val: osh.core.ByteStr,
+) -> Option<u8> needs { osh.sys.FdIo } {
+    if has_assign && (q_assign || !is_compound_array_literal(rhs.as_slice())) {
+        if rhs.is_empty() && st.core.options.dialect != .Zsh {
+            osh.sys.write_stderr("${decl_err_pfx(st)}${decl_cmd}: `': not a valid identifier\n")
+            return .Some(1u8)
+        }
+        let eff_rhs = if is_append && has_existing && old_attrs.is_set {
+            let eb = old_val.clone()
+            eb.push_other(rhs)
+            move eb
+        } else {
+            rhs.clone()
+        }
+        if name.eq_str(eff_rhs.to_str_lossy()) {
+            if st.core.scopes.frames.len() > 1 && !global_scope {
+                osh.sys.write_stderr("${decl_err_pfx(st)}${decl_cmd}: warning: ${name.to_str_lossy()}: circular name reference\n")
+                if st.core.options.dialect != .Zsh {
+                    osh.sys.write_stderr("${decl_err_pfx(st)}warning: ${name.to_str_lossy()}: circular name reference\n")
+                }
+            } else {
+                let pfx = if is_append { "" } else { "${decl_cmd}: " }
+                osh.sys.write_stderr("${decl_err_pfx(st)}${pfx}${name.to_str_lossy()}: nameref variable self references not allowed\n")
+                return .Some(1u8)
+            }
+        }
+        if !is_valid_nameref_rhs(eff_rhs.as_slice()) {
+            osh.sys.write_stderr("${decl_err_pfx(st)}${decl_cmd}: `${eff_rhs.to_str_lossy()}': invalid variable name for name reference\n")
+            return .Some(1u8)
+        }
+    }
+    if st.core.options.dialect != .Zsh && delta.set_integer && has_assign {
+        return .Some(1u8)
+    }
+    if old_attrs.indexed || old_attrs.assoc || (has_assign && !q_assign && is_compound_array_literal(rhs.as_slice())) {
+        if st.core.options.dialect != .Zsh && old_attrs.nameref && old_attrs.is_set && has_assign && !q_assign && is_compound_array_literal(rhs.as_slice()) {
+            if osh.core.is_valid_name(old_val.as_slice()) {
+                let tfi = match osh.state.find_frame_index(st.core.scopes, old_val) {
+                    .Some(fi) => fi,
+                    .None => target_idx,
+                }
+                if !assign_compound_array_in_frame(mut st, tfi, old_val.clone(), rhs.as_slice(), is_append, osh.state.VarAttrs { is_set: true, indexed: true }) {
+                    return .Some(1u8)
+                }
+            } else {
+                osh.sys.write_stderr("${decl_err_pfx(st)}`${old_val.to_str_lossy()}': not a valid identifier\n")
+                return .Some(1u8)
+            }
+            return .Some(0u8)
+        }
+        osh.sys.write_stderr("${decl_err_pfx(st)}${decl_cmd}: ${name.to_str_lossy()}: reference variable cannot be an array\n")
+        if st.core.options.dialect != .Zsh && !old_attrs.indexed && !old_attrs.assoc && has_assign && !q_assign && is_compound_array_literal(rhs.as_slice()) {
+            let _ = assign_compound_array_in_frame(mut st, target_idx, name, rhs.as_slice(), is_append, osh.state.VarAttrs { exported: old_attrs.exported || delta.set_exported, is_set: true, indexed: true })
+        }
+        return .Some(1u8)
+    }
+    if !has_assign && st.core.options.dialect != .Zsh {
+        let bad_val: Option<osh.core.ByteStr> = if has_existing && old_attrs.is_set && !is_valid_nameref_rhs(old_val.as_slice()) {
+            .Some(old_val.clone())
+        } else if !has_existing && !global_scope && target_idx > 0u64 {
+            match st.core.scopes.lookup_cell_raw(name) {
+                .Some(tc) if tc.attrs.is_temp && tc.attrs.is_set && !is_valid_nameref_rhs(tc.value.as_slice()) => .Some(tc.value.clone()),
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        if bad_val is .Some(bv) {
+            osh.sys.write_stderr("${decl_err_pfx(st)}${decl_cmd}: `${bv.to_str_lossy()}': invalid variable name for name reference\n")
+            return .Some(1u8)
+        }
+    }
+    .None
+}
+
+@cold
+pub fn declare_handle_nameref_clear_slow(
+    mut st: osh.state.ShellState,
+    decl_cmd: str,
+    target_idx: u64,
+    name: osh.core.ByteStr,
+    rhs: osh.core.ByteStr,
+    delta: AttrDelta,
+    old_attrs: osh.state.VarAttrs,
+    move old_val: osh.core.ByteStr,
+    move old_idx: Vec<Map<u64, osh.core.ByteStr>>,
+    move old_assoc: Vec<Map<osh.core.ByteStr, osh.core.ByteStr>>,
+) -> u8 needs { osh.sys.FdIo } {
+    let rc: u8 = 0u8
+    let has_tgt = old_attrs.is_set && osh.core.is_valid_name(old_val.as_slice())
+    let cleared_attrs = if has_tgt {
+        osh.state.VarAttrs {
+            exported: old_attrs.exported,
+            readonly: old_attrs.readonly,
+            is_set: old_attrs.is_set,
+            integer: old_attrs.integer,
+            lower: old_attrs.lower,
+            upper: old_attrs.upper,
+            capcase: old_attrs.capcase,
+            nameref: false,
+            indexed: old_attrs.indexed,
+            assoc: old_attrs.assoc,
+        }
+    } else {
+        apply_attr_delta(old_attrs, delta, old_attrs.is_set)
+    }
+    if has_tgt {
+        let tgt_delta = delta
+        tgt_delta.set_nameref = false
+        tgt_delta.clr_nameref = false
+        let tgt_old = match st.core.scopes.lookup_cell_raw(old_val) { .Some(c) => c.attrs, .None => osh.state.VarAttrs { is_set: false } }
+        let tgt_attrs = apply_attr_delta(tgt_old, tgt_delta, true)
+        let tgt_val = if tgt_attrs.integer {
+            int_to_bytestr(eval_int_str(rhs.as_slice(), st))
+        } else if tgt_attrs.lower || tgt_attrs.upper || tgt_attrs.capcase {
+            osh.state.apply_case_transform(rhs.clone(), tgt_attrs)
+        } else {
+            rhs.clone()
+        }
+        let set_ok = true
+        try {
+            st.core.scopes.set_var(old_val.clone(), move tgt_val, st.core.options.allexport)?
+        } catch {
+            osh.state.VarError { name: ename, msg } => {
+                osh.sys.write_stderr("${decl_err_pfx(st)}${decl_cmd}: ${ename}: ${msg}\n")
+                rc = 1u8
+                set_ok = false
+            },
+        }
+        if set_ok {
+            st.core.scopes.declare_var(old_val.clone(), tgt_attrs, false, false)
+        }
+    }
+    st.core.scopes.frame_put(
+        target_idx,
+        name.clone(),
+        osh.state.VarCell {
+            value: move old_val,
+            attrs: cleared_attrs,
+            indexed_elems: move old_idx,
+            assoc_elems: move old_assoc,
+        },
+    )
+    rc
+}
+
+@cold
+pub fn declare_report_readonly_err_slow(
+    st: osh.state.ShellState,
+    decl_cmd: str,
+    name: osh.core.ByteStr,
+    rhs: osh.core.ByteStr,
+    has_assign: bool,
+    is_append: bool,
+) needs { osh.sys.FdIo } {
+    let is_compound_append = has_assign && is_append && is_compound_array_literal(rhs.as_slice())
+    osh.sys.write_stderr(if st.core.options.dialect == .Zsh {
+        "${zsh_cmd_err_pfx(st, "")}read-only variable: ${name.to_str_lossy()}\n"
+    } else if is_compound_append {
+        "${decl_err_pfx(st)}${name.to_str_lossy()}: readonly variable\n"
+    } else {
+        "${decl_err_pfx(st)}${decl_cmd}: ${name.to_str_lossy()}: readonly variable\n"
+    })
+}
+
+@cold
+pub fn declare_report_arr_conv_err_slow(
+    st: osh.state.ShellState,
+    decl_cmd: str,
+    name: osh.core.ByteStr,
+    rhs: osh.core.ByteStr,
+    has_assign: bool,
+    old_indexed: bool,
+) needs { osh.sys.FdIo } {
+    let msg = if old_indexed { "cannot convert indexed to associative array" } else { "cannot convert associative to indexed array" }
+    if has_assign && is_compound_array_literal(rhs.as_slice()) && st.core.options.dialect != .Zsh {
+        if st.core.scopes.frames.len() > 1u64 && st.core.func_stack.len() > 0u64 {
+            let fn_nm = st.core.func_stack[st.core.func_stack.len() - 1u64].to_str_lossy()
+            osh.sys.write_stderr("${decl_err_pfx(st)}${fn_nm}: ${name.to_str_lossy()}: ${msg}\n")
+            osh.sys.write_stderr("${decl_err_pfx(st)}${decl_cmd}: ${name.to_str_lossy()}: ${msg}\n")
+        } else {
+            osh.sys.write_stderr("${decl_err_pfx(st)}${name.to_str_lossy()}: ${msg}\n")
+        }
+    } else {
+        osh.sys.write_stderr("${decl_err_pfx(st)}${decl_cmd}: ${name.to_str_lossy()}: ${msg}\n")
+    }
+}
+
+@cold
+pub fn declare_eval_assign_slow(
+    mut st: osh.state.ShellState,
+    target_idx: u64,
+    name: osh.core.ByteStr,
+    move rhs: osh.core.ByteStr,
+    has_assign: bool,
+    is_append: bool,
+    has_existing: bool,
+    existing_slot: Option<u64>,
+    is_hidden_tombstone: bool,
+    new_is_set: bool,
+    old_attrs: osh.state.VarAttrs,
+    new_attrs: osh.state.VarAttrs,
+    move old_val: osh.core.ByteStr,
+    move old_idx: Vec<Map<u64, osh.core.ByteStr>>,
+    move old_assoc: Vec<Map<osh.core.ByteStr, osh.core.ByteStr>>,
+) {
+    let new_val = if has_assign {
+        if is_append {
+            let base_v = if st.core.options.dialect != .Zsh && new_attrs.indexed {
+                if old_idx.len() > 0u64 { match old_idx[0].get_view(0u64) { .Some(p) => p.to_owned(), .None => osh.core.ByteStr.empty() } } else if old_attrs.is_set && !old_attrs.assoc { old_val.clone() } else { osh.core.ByteStr.empty() }
+            } else if st.core.options.dialect != .Zsh && new_attrs.assoc {
+                if old_assoc.len() > 0u64 { match old_assoc[0].get_view(osh.core.ByteStr.from_str("0")) { .Some(p) => p.to_owned(), .None => osh.core.ByteStr.empty() } } else if old_attrs.is_set && !old_attrs.indexed { old_val.clone() } else { osh.core.ByteStr.empty() }
+            } else {
+                old_val.clone()
+            }
+            if new_attrs.integer && !new_attrs.nameref {
+                let sum = eval_int_str(base_v.as_slice(), st) + eval_int_str(rhs.as_slice(), st)
+                int_to_bytestr(sum)
+            } else {
+                base_v.push_other(rhs)
+                if st.core.options.dialect == .Zsh { move base_v } else { osh.state.apply_case_transform(move base_v, new_attrs) }
+            }
+        } else {
+            if new_attrs.integer && !new_attrs.nameref {
+                int_to_bytestr(eval_int_str(rhs.as_slice(), st))
+            } else {
+                if st.core.options.dialect == .Zsh { move rhs } else { osh.state.apply_case_transform(move rhs, new_attrs) }
+            }
+        }
+    } else if new_is_set {
+        if (!has_existing || is_hidden_tombstone) && new_attrs.integer && st.core.options.dialect == .Zsh {
+            osh.core.ByteStr.from_str("0")
+        } else {
+            if st.core.options.dialect == .Zsh { move old_val } else { osh.state.apply_case_transform(move old_val, new_attrs) }
+        }
+    } else {
+        osh.core.ByteStr.empty()
+    }
+    if has_assign && st.core.options.dialect != .Zsh {
+        let (ui, ua) = update_declare_array_maps(new_attrs, new_val, move old_idx, move old_assoc)
+        old_idx = move ui
+        old_assoc = move ua
+    }
+    if has_assign && name.eq_str("OPTIND") {
+        st.core.scopes.frames[target_idx].getopts_char_idx = 0u64
+    }
+    if existing_slot is .Some(slot) {
+        st.core.scopes.frames[target_idx].slots[slot].cell = osh.state.VarCell {
+            value: move new_val,
+            attrs: new_attrs,
+            indexed_elems: move old_idx,
+            assoc_elems: move old_assoc,
+        }
+    } else {
+        st.core.scopes.frame_put(
+            target_idx,
+            name.clone(),
+            osh.state.VarCell {
+                value: move new_val,
+                attrs: new_attrs,
+                indexed_elems: move old_idx,
+                assoc_elems: move old_assoc,
+            },
+        )
+    }
+}

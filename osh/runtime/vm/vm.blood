@@ -200,6 +200,7 @@ pub fn exec_bytecode_inner(
     exec_bytecode_with_owner(u, chunk, mut st, 0u64, allow_tail_exec)
 }
 
+@overflow(wrap)
 pub fn exec_bytecode_with_owner(
     u: osh.hir.HirUnit,
     chunk: osh.state.BytecodeChunk,
@@ -235,8 +236,8 @@ pub fn exec_bytecode_with_owner(
             break
         }
         if st.core.traps.len() > 0u64 || (is_zsh && st.core.has_trap_chld_fn && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPCHLD"))) {
-            if dispatch_pending_traps_cf(mut st) is .Some(tcf) {
-                match handle_control_flow(tcf, mut loops, mut fors, mut redir_frames, mut st) {
+            if exec_dispatch_traps_loop_slow(is_zsh, mut loops, mut fors, mut redir_frames, mut st) is .Some(act) {
+                match act {
                     .JumpTo(next_pc) => { pc = next_pc; continue },
                     .ReturnUp(out_cf) => return .Some(out_cf),
                 }
@@ -248,11 +249,7 @@ pub fn exec_bytecode_with_owner(
             .Nop => (),
             .Halt => break,
             .PushTryAlways { always_pc } => {
-                let prev_tbe: Option<osh.core.ByteStr> = match st.core.scopes.lookup_cell(osh.core.ByteStr.from_str("TRY_BLOCK_ERROR")) {
-                    .Some(c) => .Some(c.value.clone()),
-                    .None => .None,
-                }
-                try_frames.push(TryFrame { always_pc, saved_rc: 0u8, in_always: false, prev_tbe, redir_depth: redir_frames.len() })
+                exec_push_try_always_op(always_pc, redir_frames.len(), mut try_frames, st)
             },
             .EnterAlways => try_enter_always(mut try_frames, mut st),
             .ExitAlways => {
@@ -340,53 +337,20 @@ pub fn exec_bytecode_with_owner(
                         .ReturnUp(out_cf) => return .Some(out_cf),
                     }
                 }
-                if !is_zsh && !st.core.options.interactive && st.core.arith_abort_line > 0u32 {
-                    if loops.len() > 0 {
-                        st.core.arith_abort_line = 0u32
-                        match handle_control_flow(.Break(loops.len().to_u32()), mut loops, mut fors, mut redir_frames, mut st) {
-                            .JumpTo(next_pc) => { debug_sublist_depth = 0u32; pc = next_pc },
-                            .ReturnUp(out_cf) => return .Some(out_cf),
-                        }
-                    } else if st.core.subshell_depth > 0u32 {
-                        let ec = if st.core.last_status != 0u8 { st.core.last_status } else { 1u8 }
-                        st.core.exit_requested = .Some(ec)
-                        return .Some(.Exit(ec))
-                    }
-                }
-                if st.core.zsh_err_abort {
-                    match try_handle_zsh_err(mut try_frames, mut redir_frames, mut st) {
-                        .JumpTo(next_pc) => pc = next_pc,
-                        .ReturnUp(out_cf) => return .Some(out_cf),
+                if (!is_zsh && !st.core.options.interactive && st.core.arith_abort_line > 0u32) || st.core.zsh_err_abort {
+                    if exec_stmt_post_slow(is_zsh, mut loops, mut fors, mut try_frames, mut redir_frames, mut debug_sublist_depth, mut st) is .Some(act) {
+                        match act { .JumpTo(next_pc) => pc = next_pc, .ReturnUp(out_cf) => return .Some(out_cf) }
                     }
                 }
             },
             .ExecPipeline { stmt } => {
-                if exec_pipeline(u, stmt, mut st) is .Some(cf) {
-                    match handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st) {
-                        .JumpTo(next_pc) => { debug_sublist_depth = 0u32; pc = next_pc },
-                        .ReturnUp(out_cf) => return .Some(out_cf),
-                    }
-                }
-                if st.core.zsh_err_abort {
-                    match try_handle_zsh_err(mut try_frames, mut redir_frames, mut st) {
-                        .JumpTo(next_pc) => pc = next_pc,
-                        .ReturnUp(out_cf) => return .Some(out_cf),
-                    }
+                if exec_pipeline_op(u, stmt, mut loops, mut fors, mut try_frames, mut redir_frames, mut debug_sublist_depth, mut st) is .Some(act) {
+                    match act { .JumpTo(next_pc) => pc = next_pc, .ReturnUp(out_cf) => return .Some(out_cf) }
                 }
             },
             .ExecSubshell { stmt } => {
-                if allow_tail_exec
-                    && is_zsh_implicit_exec_tail(chunk.ops, pc, loops.len(), try_frames.len(), st)
-                    && unwrap_zsh_tail_subshell_simple(u, stmt) is .Some(leaf)
-                {
-                    if exec_simple_dbg_tail(u, leaf, mut st, false, debug_sublist_depth > 0u32, true) is .Some(cf) {
-                        match handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st) {
-                            .JumpTo(next_pc) => { debug_sublist_depth = 0u32; pc = next_pc },
-                            .ReturnUp(out_cf) => return .Some(out_cf),
-                        }
-                    }
-                } else {
-                    exec_subshell(u, stmt, mut st)
+                if exec_subshell_op(u, chunk.ops, pc, stmt, allow_tail_exec, mut loops, mut fors, mut try_frames, mut redir_frames, mut debug_sublist_depth, mut st) is .Some(act) {
+                    match act { .JumpTo(next_pc) => pc = next_pc, .ReturnUp(out_cf) => return .Some(out_cf) }
                 }
             },
             .ExecCoproc { stmt } => exec_coproc(u, stmt, mut st),
@@ -443,50 +407,13 @@ pub fn exec_bytecode_with_owner(
                 }
             },
             .ExecArithCmd { stmt } => {
-                if st.core.traps.len() > 0u64 && !st.core.in_debug_trap {
-                    if u.stmts[stmt.idx()] is .ArithCmd { line, .. } && line > 0u32 { st.core.cur_line = line }
-                    if run_debug_trap(mut st) { continue }
-                }
-                if st.core.options.xtrace && !(st.core.options.dialect is .Zsh) {
-                    if u.stmts[stmt.idx()] is .ArithCmd { expr, .. } {
-                        let xs = osh.core.ByteStr.from_str("((  ${expand_arith_xtrace_src(u, expr, st)}  ))")
-                        emit_xtrace_line(xs.as_slice(), st)
-                    }
-                }
-                if exec_arith_cmd(u, stmt, mut st) is .Some(cf) {
-                    match handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st) {
-                        .JumpTo(next_pc) => { debug_sublist_depth = 0u32; pc = next_pc },
-                        .ReturnUp(out_cf) => return .Some(out_cf),
-                    }
-                }
-                if st.core.zsh_err_abort {
-                    match try_handle_zsh_err(mut try_frames, mut redir_frames, mut st) {
-                        .JumpTo(next_pc) => pc = next_pc,
-                        .ReturnUp(out_cf) => return .Some(out_cf),
-                    }
+                if exec_arith_cmd_op(u, stmt, mut loops, mut fors, mut try_frames, mut redir_frames, mut debug_sublist_depth, mut st) is .Some(act) {
+                    match act { .JumpTo(next_pc) => pc = next_pc, .ReturnUp(out_cf) => return .Some(out_cf) }
                 }
             },
             .ExecCondCmd { stmt } => {
-                if u.stmts[stmt.idx()] is .CondCmd { expr, line, .. } {
-                    if line > 0u32 { st.core.cur_line = line }
-                    if u.uses_bash_command || st.core.traps.len() > 0u64 {
-                        st.core.cur_command = format_cond_cmd_str(u, expr)
-                    }
-                    if st.core.traps.len() > 0u64 && !st.core.in_debug_trap && !(st.core.options.dialect is .Zsh) {
-                        if run_debug_trap(mut st) { continue }
-                    }
-                }
-                if exec_cond_cmd(u, stmt, mut st) is .Some(cf) {
-                    match handle_control_flow(cf, mut loops, mut fors, mut redir_frames, mut st) {
-                        .JumpTo(next_pc) => { debug_sublist_depth = 0u32; pc = next_pc },
-                        .ReturnUp(out_cf) => return .Some(out_cf),
-                    }
-                }
-                if st.core.zsh_err_abort {
-                    match try_handle_zsh_err(mut try_frames, mut redir_frames, mut st) {
-                        .JumpTo(next_pc) => pc = next_pc,
-                        .ReturnUp(out_cf) => return .Some(out_cf),
-                    }
+                if exec_cond_cmd_op(u, stmt, mut loops, mut fors, mut try_frames, mut redir_frames, mut debug_sublist_depth, mut st) is .Some(act) {
+                    match act { .JumpTo(next_pc) => pc = next_pc, .ReturnUp(out_cf) => return .Some(out_cf) }
                 }
             },
             .ArithForInit { stmt } => {
@@ -506,15 +433,7 @@ pub fn exec_bytecode_with_owner(
                 if exec_select_init_op(u, stmt, mut fors, mut st) is .Some(cf) { return .Some(cf) }
             },
             .SelectNext { done_pc, .. } => {
-                if fors.len() > 0 && !(st.core.options.dialect is .Zsh) && !osh.core.is_valid_name(fors[fors.len() - 1].var_name.as_slice()) {
-                    let _ = try { fors.pop()? }
-                    pc = done_pc.to_u64()
-                } else if fors.len() > 0 && select_read_next(fors[fors.len() - 1].var_name, fors[fors.len() - 1].items, mut st) {
-                    ()
-                } else {
-                    if fors.len() > 0 { let _ = try { fors.pop()? } } else { st.core.last_status = 0u8 }
-                    pc = done_pc.to_u64()
-                }
+                if exec_select_next_op(done_pc, mut fors, mut st) is .Some(next_pc) { pc = next_pc }
             },
         }
     }
