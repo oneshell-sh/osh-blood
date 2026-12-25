@@ -1,0 +1,250 @@
+namespace osh.parse
+
+pub fn parse_cond_cmd(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
+    let kw = advance(mut p) // `[[`
+    skip_newlines(mut p)
+    let expr = parse_cond_or(mut p, mut u, depth)?
+    skip_newlines(mut p)
+    if !peek_word_eq(p, "]]") {
+        if peek_kind(p) is .Eof { fail parse_err(kw.span, if p.is_zsh { "expected ']]'" } else { "cond_eof_close" }) }
+        let t = peek_tok(p)
+        fail parse_err(t.span, "cond_unexpected_tok:${tok_lossy(p, t)}")
+    }
+    let _ = advance(mut p)
+    let redirs = parse_trailing_redirs(mut p, mut u, depth)?
+    u.push_stmt(.CondCmd { expr, redirs: move redirs, line: kw.span.line })
+}
+
+priv fn parse_cond_or(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.CondId fails { ParseError } {
+    if depth > MAX_PARSE_DEPTH { fail parse_err(peek_tok(p).span, "conditional nesting depth exceeded") }
+    let lhs = parse_cond_and(mut p, mut u, depth)?
+    loop {
+        let sv = p.pos
+        if p.is_zsh { skip_newlines(mut p) }
+        if !(peek_kind(p) is .OrIf) { p.pos = sv; break }
+        let _ = advance(mut p)
+        skip_newlines(mut p)
+        let rhs = parse_cond_and(mut p, mut u, depth)?
+        lhs = u.push_cond(.Or { lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_cond_and(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.CondId fails { ParseError } {
+    let lhs = parse_cond_not(mut p, mut u, depth)?
+    while peek_kind(p) is .AndIf {
+        let _ = advance(mut p)
+        skip_newlines(mut p)
+        let rhs = parse_cond_not(mut p, mut u, depth)?
+        lhs = u.push_cond(.And { lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_cond_not(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.CondId fails { ParseError } {
+    if depth > MAX_PARSE_DEPTH { fail parse_err(peek_tok(p).span, "conditional nesting depth exceeded") }
+    if peek_word_eq(p, "!") {
+        let _ = advance(mut p)
+        skip_newlines(mut p)
+        let inner = parse_cond_not(mut p, mut u, depth + 1)?
+        return u.push_cond(.Not(inner))
+    }
+    parse_cond_primary(mut p, mut u, depth)?
+}
+
+priv fn is_cond_unary_op(s: [u8]) -> bool {
+    if s.len != 2 || s[0] != '-' { return false }
+    let c = s[1]
+    c == 'z' || c == 'n' || c == 'f' || c == 'd' || c == 'e' ||
+    c == 'r' || c == 'w' || c == 'x' || c == 's' || c == 'L' ||
+    c == 'h' || c == 'v' || c == 'p' || c == 'c' || c == 'b' ||
+    c == 'S' || c == 't' || c == 'R' || c == 'o' || c == 'a' ||
+    c == 'N' || c == 'O' || c == 'G' || c == 'g' || c == 'u' ||
+    c == 'k'
+}
+
+priv fn is_cond_bin_token(p: Parser) -> bool {
+    let k = peek_kind(p)
+    if k is .Less || k is .Great { return true }
+    if !(k is .Word) { return false }
+    let t = tok_slice(p, peek_tok(p))
+    osh.core.bytes_eq(t, "=") || osh.core.bytes_eq(t, "==") || osh.core.bytes_eq(t, "!=") || osh.core.bytes_eq(t, "=~") ||
+    osh.core.bytes_eq(t, "-eq") || osh.core.bytes_eq(t, "-ne") || osh.core.bytes_eq(t, "-lt") || osh.core.bytes_eq(t, "-le") ||
+    osh.core.bytes_eq(t, "-gt") || osh.core.bytes_eq(t, "-ge") || osh.core.bytes_eq(t, "-nt") || osh.core.bytes_eq(t, "-ot") ||
+    osh.core.bytes_eq(t, "-ef") || (p.is_zsh && osh.core.bytes_eq(t, "-pcre-match"))
+}
+
+pub fn is_cond_end_token(p: Parser) -> bool {
+    let k = peek_kind(p)
+    k is .Eof || k is .AndIf || k is .OrIf || k is .RParen || k is .Newline || peek_word_eq(p, "]]")
+}
+
+pub fn is_extglob_prefix(b: u8) -> bool {
+    b == '?' || b == '*' || b == '+' || b == '@' || b == '!'
+}
+
+priv fn find_closing_quote(src: [u8], pos: u64, q: u8) -> u64 {
+    let p = pos + 1
+    while p < src.len && src[p] != q {
+        if q == '"' && src[p] == '\\' && p + 1 < src.len { p += 2 } else { p += 1 }
+    }
+    if p < src.len { p + 1 } else { p }
+}
+
+priv fn scan_cond_rhs_depth(src: [u8], start: u64, end: u64, is_regex: bool, mut pdepth: u32, mut bdepth: u32) {
+    let pos = start
+    while pos < end && pos < src.len {
+        let ch = src[pos]
+        if ch == '\\' && pos + 1 < end { pos += 2 }
+        else if ch == '$' && pos + 1 < end && src[pos + 1] == '\'' { skip_ansi_c_quoted(src, mut pos) }
+        else if ch == '\'' || ch == '"' { pos = find_closing_quote(src, pos, ch) }
+        else if bdepth > 0 {
+            if bdepth == 1 && (ch == '^' || ch == '!') { bdepth = 2; pos += 1 }
+            else if (bdepth == 1 || bdepth == 2) && ch == ']' { bdepth = 3; pos += 1 }
+            else if ch == '[' && pos + 1 < end && (src[pos + 1] == ':' || src[pos + 1] == '=' || src[pos + 1] == '.') {
+                let delim = src[pos + 1]
+                pos += 2
+                while pos + 1 < end && !(src[pos] == delim && src[pos + 1] == ']') { pos += 1 }
+                pos = if pos + 1 < end { pos + 2 } else { end }
+                bdepth = 3
+            } else if ch == ']' { bdepth = 0; pos += 1 }
+            else { bdepth = 3; pos += 1 }
+        }
+        else if ch == '[' { bdepth = 1; pos += 1 }
+        else if ch == '(' {
+            if is_regex || pdepth > 0 || (pos > 0 && is_extglob_prefix(src[pos - 1])) { pdepth += 1 }
+            pos += 1
+        } else if ch == ')' && pdepth > 0 { pdepth -= 1; pos += 1 }
+        else { pos += 1 }
+    }
+}
+
+priv fn parse_cond_rhs(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32, is_regex: bool) -> osh.hir.WordId fails { ParseError } {
+    if is_cond_end_token(p) {
+        fail parse_err(peek_tok(p).span, if is_regex { "expected pattern after '=~'" } else { "expected right-hand operand in conditional expression" })
+    }
+    let first = advance(mut p)
+    let start = first.span.start.to_u64()
+    let end = first.span.end.to_u64()
+    let pdepth: u32 = 0
+    let bdepth: u32 = 0
+    let allow_paren = is_regex || p.is_zsh
+    scan_cond_rhs_depth(p.src, start, end, allow_paren, mut pdepth, mut bdepth)
+    loop {
+        let k = peek_kind(p)
+        let adj_stop = pdepth == 0 && bdepth == 0 && peek_tok(p).span.start.to_u64() != end
+        let stop = k is .Eof || k is .AndIf || k is .OrIf || k is .Newline || peek_word_eq(p, "]]") ||
+            (k is .RParen && pdepth == 0 && bdepth == 0) || adj_stop
+        if stop { break }
+        if !allow_paren && pdepth == 0 && bdepth == 0 {
+            let ext_open = k is .LParen && end > start && is_extglob_prefix(p.src[end - 1])
+            if k is .Pipe || (k is .LParen && !ext_open) { break }
+        }
+        let nxt = advance(mut p)
+        let nstart = nxt.span.start.to_u64()
+        let nend = nxt.span.end.to_u64()
+        scan_cond_rhs_depth(p.src, nstart, nend, allow_paren, mut pdepth, mut bdepth)
+        end = nend
+    }
+    let raw = if start <= end && end <= p.src.len { p.src[start..end] } else { tok_slice(p, first) }
+    parse_word(mut u, raw, first.span, depth)?
+}
+
+priv fn parse_cond_primary(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.CondId fails { ParseError } {
+    let k = peek_kind(p)
+    if k is .LParen {
+        let lp = advance(mut p)
+        skip_newlines(mut p)
+        let inner = parse_cond_or(mut p, mut u, depth + 1)?
+        skip_newlines(mut p)
+        if !(peek_kind(p) is .RParen) {
+            if peek_kind(p) is .Eof { fail parse_err(lp.span, if p.is_zsh { "expected ')'" } else { "cond_eof_rparen" }) }
+            let t = peek_tok(p)
+            fail parse_err(t.span, "cond_unexpected_tok:${tok_lossy(p, t)}")
+        }
+        let _ = advance(mut p)
+        return inner
+    }
+    if !(k is .Word) || peek_word_eq(p, "]]") {
+        let t = peek_tok(p)
+        if p.is_zsh && (peek_kind(p) is .Eof) {
+            fail parse_err(t.span, "expected ']]' to close conditional command")
+        }
+        fail parse_err(t.span, "cond_bad_tok:${tok_lossy(p, t)}")
+    }
+    let first = advance(mut p)
+    let first_s = tok_slice(p, first)
+    if is_cond_unary_op(first_s) && !is_cond_end_token(p) && (!is_cond_bin_token(p) || ((peek_kind(p) is .Less || peek_kind(p) is .Great) && p.pos + 1 < p.tokens.len() && (p.tokens[p.pos + 1].kind is .Eof || tok_eq(p, p.tokens[p.pos + 1], "]]")))) {
+        if !(peek_kind(p) is .Word) {
+            let t = peek_tok(p)
+            fail parse_err(t.span, "cond_unary_arg:${tok_lossy(p, t)}")
+        }
+        let arg_tok = advance(mut p)
+        let arg = parse_word(mut u, tok_slice(p, arg_tok), arg_tok.span, depth)?
+        return u.push_cond(.Unary { op: tok_owned(p, first), arg })
+    }
+    let is_arith_bin = !p.is_zsh && is_cond_bin_token(p) && (
+        peek_word_eq(p, "-eq") || peek_word_eq(p, "-ne") ||
+        peek_word_eq(p, "-lt") || peek_word_eq(p, "-le") ||
+        peek_word_eq(p, "-gt") || peek_word_eq(p, "-ge")
+    )
+    let lhs = parse_word_ex(mut u, first_s, first.span, depth, !is_arith_bin)?
+    if is_cond_bin_token(p) {
+        let op_tok = advance(mut p)
+        let is_pcre = p.is_zsh && op_tok.kind is .Word && tok_eq(p, op_tok, "-pcre-match")
+        let is_regex = (op_tok.kind is .Word && tok_eq(p, op_tok, "=~")) || is_pcre
+        let is_pat = op_tok.kind is .Word && (tok_eq(p, op_tok, "=") || tok_eq(p, op_tok, "==") || tok_eq(p, op_tok, "!="))
+        let rhs = if is_regex || is_pat {
+            parse_cond_rhs(mut p, mut u, depth, is_regex)?
+        } else if p.is_zsh && peek_kind(p) is .LParen &&
+                  p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1].kind is .LParen &&
+                  p.tokens[p.pos].span.end == p.tokens[p.pos + 1].span.start {
+            let lp0_span = peek_tok(p).span
+            let pdepth: u32 = 0u32
+            let end_b = lp0_span.end
+            while p.pos < p.tokens.len() {
+                let nt = advance(mut p)
+                end_b = nt.span.end
+                if nt.kind is .LParen { pdepth += 1u32 }
+                else if nt.kind is .RParen {
+                    if pdepth == 0u32 { break }
+                    pdepth -= 1u32
+                    if pdepth == 0u32 { break }
+                }
+            }
+            if pdepth != 0u32 { fail parse_err(lp0_span, "unclosed '((' in condition") }
+            let abuf = osh.core.ByteStr.from_str("$")
+            let si = lp0_span.start.to_u64()
+            let ei = end_b.to_u64()
+            if ei <= p.src.len { abuf.push_slice(p.src[si..ei]) }
+            parse_word_ex(mut u, abuf.as_slice(), lp0_span, depth, !is_arith_bin)?
+        } else {
+            if !(peek_kind(p) is .Word) {
+                let t = peek_tok(p)
+                fail parse_err(t.span, "cond_bin_arg:${tok_lossy(p, t)}")
+            }
+            let rt = advance(mut p)
+            parse_word_ex(mut u, tok_slice(p, rt), rt.span, depth, !is_arith_bin)?
+        }
+        let op_out = if is_pcre { osh.core.ByteStr.from_str("=~") } else { tok_owned(p, op_tok) }
+        return u.push_cond(.Binary { op: op_out, lhs, rhs })
+    }
+    if !is_cond_end_token(p) {
+        if p.is_zsh {
+            if try_parse_zsh_deferred_cond(mut p, mut u, first, lhs, depth)? is .Some(cid) {
+                return cid
+            }
+            let t = peek_tok(p)
+            let ft = tok_slice(p, first)
+            let op_s = if ft.len >= 2 && ft[0] == '-' {
+                tok_lossy(p, first)
+            } else {
+                tok_lossy(p, t)
+            }
+            fail parse_err(t.span, "unknown condition: ${op_s}")
+        }
+        let t = peek_tok(p)
+        fail parse_err(t.span, "cond_need_binop:${tok_lossy(p, t)}")
+    }
+    u.push_cond(.Word(lhs))
+}

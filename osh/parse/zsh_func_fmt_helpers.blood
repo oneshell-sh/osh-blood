@@ -1,0 +1,414 @@
+namespace osh.parse
+
+priv fn is_zsh_assign_line_word_end(ls: [u8], eq_pos: u64) -> bool {
+    let i = eq_pos + 1u64
+    let in_sq = false
+    let in_dq = false
+    let pdepth: u32 = 0u32
+    let bdepth: u32 = 0u32
+    while i < ls.len {
+        let c = ls[i]
+        if in_sq {
+            if c == '\'' { in_sq = false }
+            i += 1u64
+            continue
+        }
+        if c == '\\' && i + 1u64 < ls.len {
+            i += 2u64
+            continue
+        }
+        if in_dq {
+            if c == '"' { in_dq = false }
+            i += 1u64
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1u64; continue }
+        if c == '"' { in_dq = true; i += 1u64; continue }
+        if c == '$' && i + 1u64 < ls.len && ls[i + 1u64] == '{' {
+            bdepth += 1u32; i += 2u64; continue
+        }
+        if bdepth > 0u32 {
+            if c == '{' { bdepth += 1u32 }
+            else if c == '}' { bdepth -= 1u32 }
+            i += 1u64
+            continue
+        }
+        if c == '(' { pdepth += 1u32; i += 1u64; continue }
+        if c == ')' && pdepth > 0u32 { pdepth -= 1u32; i += 1u64; continue }
+        if c == '`' {
+            i += 1u64
+            while i < ls.len && ls[i] != '`' {
+                if ls[i] == '\\' && i + 1u64 < ls.len { i += 2u64 } else { i += 1u64 }
+            }
+            if i < ls.len { i += 1u64 }
+            continue
+        }
+        if pdepth == 0u32 && (c == ' ' || c == '\t' || c == '\n') {
+            let k = i
+            while k < ls.len && (ls[k] == ' ' || ls[k] == '\t' || ls[k] == '\n') { k += 1u64 }
+            if k >= ls.len { return true }
+            let nk = ls[k]
+            if nk == '<' || nk == '>' || (nk == '&' && k + 1u64 < ls.len && ls[k + 1u64] == '>') {
+                return true
+            }
+            if nk >= '0' && nk <= '9' {
+                let d = k
+                while d < ls.len && ls[d] >= '0' && ls[d] <= '9' { d += 1u64 }
+                if d < ls.len && (ls[d] == '<' || ls[d] == '>') { return true }
+            }
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns true when `ls` is a standalone Zsh assignment (`name=val`, `arr=(...)`, `a+=b`)
+/// or a declaration builtin containing an assignment (`typeset x=1`, `local a=b`).
+/// Zsh `which`/`typeset -f` prints a single trailing space on such lines
+/// (`C02cond #53`, `B02typeset #12`, `A01grammar #98`).
+pub fn is_zsh_assign_line(ls: [u8]) -> bool {
+    if is_kw_line(ls, "typeset") || is_kw_line(ls, "local") ||
+       is_kw_line(ls, "export") || is_kw_line(ls, "declare") ||
+       is_kw_line(ls, "readonly") {
+        let in_sq = false; let in_dq = false; let i: u64 = 0
+        while i < ls.len {
+            let c = ls[i]
+            if in_sq {
+                if c == '\'' { in_sq = false }
+            } else if c == '\\' && i + 1 < ls.len {
+                i += 2; continue
+            } else if c == '\'' && !in_dq {
+                in_sq = true
+            } else if c == '"' {
+                in_dq = !in_dq
+            } else if c == '=' && !in_dq {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if ls.len < 2 || !zsh_is_ident_start(ls[0]) { return false }
+    let i: u64 = 1
+    while i < ls.len && zsh_is_ident_char(ls[i]) { i += 1 }
+    if i < ls.len && ls[i] == '[' {
+        match find_matching_delim(ls[i..ls.len], '[', ']') {
+            .Some(off) => { i = i + off + 1 },
+            .None => return false,
+        }
+    }
+    if i < ls.len && ls[i] == '+' { i += 1 }
+    if !(i < ls.len && ls[i] == '=' && (i + 1 >= ls.len || ls[i + 1] != '=')) {
+        return false
+    }
+    is_zsh_assign_line_word_end(ls, i)
+}
+
+priv fn simplify_zsh_neg_cond_parens(ls: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    let in_sq = false
+    let in_dq = false
+    let in_cond = false
+    while i < ls.len {
+        let c = ls[i]
+        if in_sq {
+            out.push_byte(c)
+            if c == '\'' { in_sq = false }
+            i += 1u64; continue
+        }
+        if c == '\\' && i + 1u64 < ls.len {
+            out.push_byte(c); out.push_byte(ls[i + 1u64]); i += 2u64; continue
+        }
+        if c == '\'' && !in_dq { in_sq = true; out.push_byte(c); i += 1u64; continue }
+        if c == '"' { in_dq = !in_dq; out.push_byte(c); i += 1u64; continue }
+        if !in_dq && !in_cond && c == '[' && i + 1u64 < ls.len && ls[i + 1u64] == '[' {
+            in_cond = true; out.push_str("[["); i += 2u64; continue
+        }
+        if !in_dq && in_cond && c == ']' && i + 1u64 < ls.len && ls[i + 1u64] == ']' {
+            in_cond = false; out.push_str("]]"); i += 2u64; continue
+        }
+        if !in_dq && in_cond && c == '!' {
+            let k = i + 1u64
+            while k < ls.len && (ls[k] == ' ' || ls[k] == '\t') { k += 1u64 }
+            if k < ls.len && ls[k] == '(' {
+                if find_matching_delim(ls[k..ls.len], '(', ')') is .Some(off) {
+                    let close = k + off
+                    let inner = trim_ascii_ws(ls[k + 1u64..close])
+                    let has_conn = false
+                    let m: u64 = 0u64
+                    let iq_s = false; let iq_d = false
+                    while m + 1u64 < inner.len {
+                        let b = inner[m]
+                        if iq_s { if b == '\'' { iq_s = false }; m += 1u64; continue }
+                        if b == '\\' { m += 2u64; continue }
+                        if b == '\'' && !iq_d { iq_s = true; m += 1u64; continue }
+                        if b == '"' { iq_d = !iq_d; m += 1u64; continue }
+                        if !iq_d && ((b == '&' && inner[m + 1u64] == '&') || (b == '|' && inner[m + 1u64] == '|')) {
+                            has_conn = true; break
+                        }
+                        m += 1u64
+                    }
+                    if !has_conn && inner.len > 0u64 {
+                        out.push_str("! ")
+                        out.push_slice(inner)
+                        i = close + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(c); i += 1u64
+    }
+    move out
+}
+
+/// Normalizes Zsh function-body redirections to match `which`/`typeset -f`:
+/// - inserts a space before unquoted `<<` when preceded by non-ws/non-digit (`A04redirect #22`)
+/// - strips `-` from unquoted `<<-` (`A04redirect #74`)
+/// - rewrites unquoted `|&` to `2>&1 |` (`A04redirect #74`)
+pub fn zsh_rewrite_redir_line(ls: [u8]) -> osh.core.ByteStr {
+    let base = if bytes_contains(ls, "[[") { simplify_zsh_neg_cond_parens(ls) } else { osh.core.ByteStr.from_bytes(ls) }
+    let s = base.as_slice()
+    let out = osh.core.ByteStr.empty()
+    let in_sq = false; let in_dq = false
+    let i: u64 = 0
+    while i < s.len {
+        let c = s[i]
+        if in_sq {
+            out.push_byte(c)
+            if c == '\'' { in_sq = false }
+            i += 1; continue
+        }
+        if c == '\\' && i + 1 < s.len {
+            out.push_byte(c); out.push_byte(s[i + 1])
+            i += 2; continue
+        }
+        if c == '\'' && !in_dq { in_sq = true; out.push_byte(c); i += 1; continue }
+        if c == '"' { in_dq = !in_dq; out.push_byte(c); i += 1; continue }
+        if !in_dq && c == '<' && i + 1 < s.len && s[i + 1] == '<' {
+            if i + 2 < s.len && s[i + 2] == '<' {
+                out.push_str("<<<"); i += 3; continue
+            }
+            let ob = out.as_slice()
+            if ob.len > 0 {
+                let prev = ob[ob.len - 1]
+                if prev != ' ' && prev != '\t' && !(prev >= '0' && prev <= '9') {
+                    out.push_byte(' ')
+                }
+            }
+            out.push_str("<<")
+            i += 2
+            if i < s.len && s[i] == '-' { i += 1 }
+            continue
+        }
+        if !in_dq && c == '|' && i + 1 < s.len && s[i + 1] == '&' {
+            let ob = out.as_slice()
+            if ob.len > 0 && ob[ob.len - 1] != ' ' && ob[ob.len - 1] != '\t' {
+                out.push_byte(' ')
+            }
+            out.push_str("2>&1 |")
+            i += 2; continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    move out
+}
+
+priv fn push_zsh_inline_andor_brace(ls: [u8], mut out: Vec<osh.core.ByteStr>) -> bool {
+    let i: u64 = 0u64
+    let in_sq = false
+    let in_dq = false
+    while i + 1u64 < ls.len {
+        let c = ls[i]
+        if in_sq { if c == '\'' { in_sq = false }; i += 1u64; continue }
+        if c == '\\' { i += 2u64; continue }
+        if c == '\'' && !in_dq { in_sq = true; i += 1u64; continue }
+        if c == '"' { in_dq = !in_dq; i += 1u64; continue }
+        if !in_dq && ((c == '|' && ls[i + 1u64] == '|') || (c == '&' && ls[i + 1u64] == '&')) {
+            let k = i + 2u64
+            while k < ls.len && (ls[k] == ' ' || ls[k] == '\t') { k += 1u64 }
+            if k < ls.len && ls[k] == '{' && (k + 1u64 >= ls.len || ls[k + 1u64] == ' ' || ls[k + 1u64] == '\t') {
+                if split_inline_brace_line(ls[k..ls.len]) is .Some(parts) && parts.len() >= 2u64 {
+                    let hdr = osh.core.ByteStr.from_bytes(ls[0..k + 1u64])
+                    out.push(move hdr)
+                    for pi in 1u64..parts.len() {
+                        out.push(parts[pi].clone())
+                    }
+                    return true
+                }
+                let rest = trim_ascii_ws(ls[k + 1u64..ls.len])
+                if rest.len > 0u64 && find_matching_delim(ls[k..ls.len], '{', '}') is .None {
+                    out.push(osh.core.ByteStr.from_bytes(ls[0..k + 1u64]))
+                    out.push(osh.core.ByteStr.from_bytes(rest))
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_zsh_inline_case(ls: [u8], mut out: Vec<osh.core.ByteStr>) -> bool {
+    if !is_kw_line(ls, "case") || !ends_with_kw_word(ls, "esac") { return false }
+    let i: u64 = 4u64
+    let in_sq = false
+    let in_dq = false
+    let in_idx: Option<u64> = .None
+    while i + 2u64 <= ls.len {
+        let c = ls[i]
+        if in_sq { if c == '\'' { in_sq = false }; i += 1u64; continue }
+        if c == '\\' && i + 1u64 < ls.len { i += 2u64; continue }
+        if c == '\'' && !in_dq { in_sq = true; i += 1u64; continue }
+        if c == '"' { in_dq = !in_dq; i += 1u64; continue }
+        if !in_dq && i + 2u64 <= ls.len && ls[i] == 'i' && ls[i + 1u64] == 'n' &&
+           (i == 0u64 || ls[i - 1u64] == ' ' || ls[i - 1u64] == '\t') &&
+           (i + 2u64 == ls.len || ls[i + 2u64] == ' ' || ls[i + 2u64] == '\t') {
+            in_idx = .Some(i + 2u64)
+            break
+        }
+        i += 1u64
+    }
+    let body_start = match in_idx { .Some(p) => p, .None => return false }
+    let body_end = ls.len - 4u64
+    let rest = trim_ascii_ws(ls[body_start..body_end])
+    if rest.len == 0u64 { return false }
+    out.push(osh.core.ByteStr.from_bytes(trim_ascii_ws(ls[0..body_start])))
+    let p: u64 = 0u64
+    let arm_start: u64 = 0u64
+    let iq_s = false
+    let iq_d = false
+    while p < rest.len {
+        let ch = rest[p]
+        if iq_s { if ch == '\'' { iq_s = false }; p += 1u64; continue }
+        if ch == '\\' && p + 1u64 < rest.len { p += 2u64; continue }
+        if ch == '\'' && !iq_d { iq_s = true; p += 1u64; continue }
+        if ch == '"' { iq_d = !iq_d; p += 1u64; continue }
+        if !iq_d && ch == ';' && p + 1u64 < rest.len {
+            if p + 2u64 < rest.len && rest[p + 1u64] == ';' && rest[p + 2u64] == '&' {
+                out.push(osh.core.ByteStr.from_bytes(trim_ascii_ws(rest[arm_start..p + 3u64])))
+                p += 3u64; arm_start = p; continue
+            }
+            if rest[p + 1u64] == ';' || rest[p + 1u64] == '&' || rest[p + 1u64] == '|' {
+                out.push(osh.core.ByteStr.from_bytes(trim_ascii_ws(rest[arm_start..p + 2u64])))
+                p += 2u64; arm_start = p; continue
+            }
+        }
+        p += 1u64
+    }
+    let tail = trim_ascii_ws(rest[arm_start..rest.len])
+    if tail.len > 0u64 { out.push(osh.core.ByteStr.from_bytes(tail)) }
+    out.push(osh.core.ByteStr.from_str("esac"))
+    true
+}
+
+pub fn zsh_expand_inline_lines(lines: Vec<osh.core.ByteStr>) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = []
+    for ln in lines {
+        let ls = ln.as_slice()
+        if push_zsh_inline_case(ls, mut out) { continue }
+        if push_zsh_inline_andor_brace(ls, mut out) { continue }
+        out.push(ln.clone())
+    }
+    move out
+}
+
+/// Re-indents a formatted Zsh function body replacing leading `\t`s on each
+/// line with `indent_width` ASCII spaces (used by `functions -xN`,
+/// `A01grammar #13/#15`). Returns `formatted` unchanged when `indent_width == 0`.
+pub fn zsh_reindent_func_body(formatted: [u8], indent_width: u32) -> osh.core.ByteStr {
+    if indent_width == 0u32 { return osh.core.ByteStr.from_bytes(formatted) }
+    let out = osh.core.ByteStr.empty()
+    let at_line_start = true
+    for b in formatted {
+        if at_line_start && b == '\t' {
+            for _ in 0u32..indent_width { out.push_byte(' ') }
+            continue
+        }
+        out.push_byte(b)
+        at_line_start = b == '\n'
+    }
+    move out
+}
+
+/// Strips the outer `{\n...\n}` wrapper from a formatted Zsh function body
+/// to match `$functions[name]` (`A04redirect #70/#73`).
+pub fn zsh_strip_func_outer_braces(formatted: [u8]) -> osh.core.ByteStr {
+    let t = trim_ascii_ws(formatted)
+    if t.len >= 4u64 && t[0u64] == '{' && t[1u64] == '\n' && t[t.len - 2u64] == '\n' && t[t.len - 1u64] == '}' {
+        return osh.core.ByteStr.from_bytes(t[2u64..t.len - 2u64])
+    }
+    if t.len >= 3u64 && t[0u64] == '{' && t[1u64] == '\n' && t[t.len - 1u64] == '}' {
+        return osh.core.ByteStr.from_bytes(t[2u64..t.len - 1u64])
+    }
+    osh.core.ByteStr.from_bytes(formatted)
+}
+
+/// Expands compact Zsh `! { ! } && ! (!) || ! { ! }` lines to multi-line
+/// `which`/`functions` layout (`A01grammar #15`).
+pub fn try_emit_zsh_bang_compound(ls: [u8], mut out: osh.core.ByteStr, mut indent: u32) -> bool {
+    if osh.core.bytes_eq(ls, "! { !") {
+        push_tabs(mut out, indent)
+        out.push_str("! {\n")
+        indent += 1u32
+        push_tabs(mut out, indent)
+        out.push_str("!\n")
+        return true
+    }
+    if osh.core.bytes_eq(ls, "} && ! (!) || ! { !") {
+        if indent > 1u32 { indent -= 1u32 }
+        push_tabs(mut out, indent)
+        out.push_str("} && ! (\n")
+        push_tabs(mut out, indent + 1u32)
+        out.push_str("!\n")
+        push_tabs(mut out, indent)
+        out.push_str(") || ! {\n")
+        indent += 1u32
+        push_tabs(mut out, indent)
+        out.push_str("!\n")
+        return true
+    }
+    false
+}
+
+/// Normalizes spacing after trailing function redirection operators to match Zsh
+/// `which`/`typeset -f` (e.g. `<input2 >output2 2>&1` -> `< input2 > output2 2>&1`,
+/// `A04redirect.ztst`).
+pub fn zsh_space_redir_suffix(s: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0u64
+    while i < s.len {
+        let c = s[i]
+        if in_sq { out.push_byte(c); if c == '\'' { in_sq = false }; i += 1u64; continue }
+        if c == '\\' && i + 1u64 < s.len { out.push_byte(c); out.push_byte(s[i + 1u64]); i += 2u64; continue }
+        if c == '\'' && !in_dq { in_sq = true; out.push_byte(c); i += 1u64; continue }
+        if c == '"' { in_dq = !in_dq; out.push_byte(c); i += 1u64; continue }
+        if !in_dq && (c == '<' || c == '>') {
+            let n1 = if i + 1u64 < s.len { s[i + 1u64] } else { 0u8 }
+            let n2 = if i + 2u64 < s.len { s[i + 2u64] } else { 0u8 }
+            if (c == '>' && n1 == '&') || (c == '<' && n1 == '&') {
+                out.push_byte(c); out.push_byte(n1); i += 2u64; continue
+            }
+            if c == '<' && n1 == '<' && n2 != '<' {
+                out.push_byte(c); out.push_byte(n1); i += 2u64
+                if i < s.len && s[i] == '-' { out.push_byte('-'); i += 1u64 }
+                continue
+            }
+            let op_len: u64 = 1u64
+            if c == '<' && n1 == '<' && n2 == '<' { op_len = 3u64 }
+            else if c == '>' && n1 == '>' && (n2 == '|' || n2 == '!') { op_len = 3u64 }
+            else if (c == '>' && (n1 == '>' || n1 == '|' || n1 == '!')) || (c == '<' && n1 == '>') { op_len = 2u64 }
+            out.push_slice(s[i..i + op_len])
+            i += op_len
+            if i < s.len && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' { out.push_byte(' ') }
+            continue
+        }
+        out.push_byte(c); i += 1u64
+    }
+    move out
+}

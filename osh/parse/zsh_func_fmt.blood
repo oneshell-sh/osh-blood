@@ -1,108 +1,28 @@
 namespace osh.parse
 
-/// Returns true when `ls` is a standalone Zsh assignment (`name=val`, `arr=(...)`, `a+=b`)
-/// or a declaration builtin containing an assignment (`typeset x=1`, `local a=b`).
-/// Zsh `which`/`typeset -f` prints a single trailing space on such lines
-/// (`C02cond #53`, `B02typeset #12`, `A01grammar #98`).
-pub fn is_zsh_assign_line(ls: [u8]) -> bool {
-    if is_kw_line(ls, "typeset") || is_kw_line(ls, "local") ||
-       is_kw_line(ls, "export") || is_kw_line(ls, "declare") ||
-       is_kw_line(ls, "readonly") {
-        let in_sq = false; let in_dq = false; let i: u64 = 0
-        while i < ls.len {
-            let c = ls[i]
-            if in_sq {
-                if c == '\'' { in_sq = false }
-            } else if c == '\\' && i + 1 < ls.len {
-                i += 2; continue
-            } else if c == '\'' && !in_dq {
-                in_sq = true
-            } else if c == '"' {
-                in_dq = !in_dq
-            } else if c == '=' && !in_dq {
-                return true
-            }
-            i += 1
-        }
-        return false
-    }
-    if ls.len < 2 || !zsh_is_ident_start(ls[0]) { return false }
-    let i: u64 = 1
-    while i < ls.len && zsh_is_ident_char(ls[i]) { i += 1 }
-    if i < ls.len && ls[i] == '[' {
-        match find_matching_delim(ls[i..ls.len], '[', ']') {
-            .Some(off) => { i = i + off + 1 },
-            .None => return false,
-        }
-    }
-    if i < ls.len && ls[i] == '+' { i += 1 }
-    i < ls.len && ls[i] == '=' && (i + 1 >= ls.len || ls[i + 1] != '=')
-}
-
-/// Normalizes Zsh function-body redirections to match `which`/`typeset -f`:
-/// - inserts a space before unquoted `<<` when preceded by non-ws/non-digit (`A04redirect #22`)
-/// - strips `-` from unquoted `<<-` (`A04redirect #74`)
-/// - rewrites unquoted `|&` to `2>&1 |` (`A04redirect #74`)
-pub fn zsh_rewrite_redir_line(ls: [u8]) -> osh.core.ByteStr {
-    let out = osh.core.ByteStr.empty()
-    let in_sq = false; let in_dq = false
-    let i: u64 = 0
-    while i < ls.len {
-        let c = ls[i]
-        if in_sq {
-            out.push_byte(c)
-            if c == '\'' { in_sq = false }
-            i += 1; continue
-        }
-        if c == '\\' && i + 1 < ls.len {
-            out.push_byte(c); out.push_byte(ls[i + 1])
-            i += 2; continue
-        }
-        if c == '\'' && !in_dq { in_sq = true; out.push_byte(c); i += 1; continue }
-        if c == '"' { in_dq = !in_dq; out.push_byte(c); i += 1; continue }
-        if !in_dq && c == '<' && i + 1 < ls.len && ls[i + 1] == '<' {
-            if i + 2 < ls.len && ls[i + 2] == '<' {
-                out.push_str("<<<"); i += 3; continue
-            }
-            let ob = out.as_slice()
-            if ob.len > 0 {
-                let prev = ob[ob.len - 1]
-                if prev != ' ' && prev != '\t' && !(prev >= '0' && prev <= '9') {
-                    out.push_byte(' ')
-                }
-            }
-            out.push_str("<<")
-            i += 2
-            if i < ls.len && ls[i] == '-' { i += 1 }
-            continue
-        }
-        if !in_dq && c == '|' && i + 1 < ls.len && ls[i + 1] == '&' {
-            let ob = out.as_slice()
-            if ob.len > 0 && ob[ob.len - 1] != ' ' && ob[ob.len - 1] != '\t' {
-                out.push_byte(' ')
-            }
-            out.push_str("2>&1 |")
-            i += 2; continue
-        }
-        out.push_byte(c)
-        i += 1
-    }
-    move out
-}
-
 priv fn zsh_is_case_term(ls: [u8]) -> bool {
-    osh.core.bytes_eq(ls, ";;") || osh.core.bytes_eq(ls, ";&") || osh.core.bytes_eq(ls, ";|")
+    osh.core.bytes_eq(ls, ";;") || osh.core.bytes_eq(ls, ";&") || osh.core.bytes_eq(ls, ";|") || osh.core.bytes_eq(ls, ";;&")
+}
+
+priv fn zsh_norm_case_term(term: [u8]) -> [u8] {
+    if osh.core.bytes_eq(term, ";;&") { ";|" } else { term }
 }
 
 priv fn zsh_split_case_term_end(raw: [u8]) -> Option<(osh.core.ByteStr, osh.core.ByteStr)> {
     let s = trim_ascii_ws(raw)
     if s.len < 2 { return .None }
-    let tail = s[s.len - 2..s.len]
-    if !zsh_is_case_term(tail) { return .None }
+    let tlen: u64 = if s.len >= 3 && osh.core.bytes_eq(s[s.len - 3..s.len], ";;&") {
+        3u64
+    } else if zsh_is_case_term(s[s.len - 2..s.len]) {
+        2u64
+    } else {
+        return .None
+    }
+    let tail = zsh_norm_case_term(s[s.len - tlen..s.len])
     // Ensure the terminator is not inside quotes or escaped.
     let in_sq = false; let in_dq = false
     let i: u64 = 0
-    while i < s.len - 2 {
+    while i < s.len - tlen {
         let c = s[i]
         if in_sq {
             if c == '\'' { in_sq = false }
@@ -116,7 +36,7 @@ priv fn zsh_split_case_term_end(raw: [u8]) -> Option<(osh.core.ByteStr, osh.core
         i += 1
     }
     if in_sq || in_dq { return .None }
-    let cmd = trim_ascii_ws(s[0..s.len - 2])
+    let cmd = trim_ascii_ws(s[0..s.len - tlen])
     .Some((osh.core.ByteStr.from_bytes(cmd), osh.core.ByteStr.from_bytes(tail)))
 }
 
@@ -454,103 +374,6 @@ priv fn try_emit_zsh_always_block(lines: Vec<osh.core.ByteStr>, i: u64, mut out:
     .Some(j + 1)
 }
 
-/// Re-indents a formatted Zsh function body replacing leading `\t`s on each
-/// line with `indent_width` ASCII spaces (used by `functions -xN`,
-/// `A01grammar #13/#15`). Returns `formatted` unchanged when `indent_width == 0`.
-pub fn zsh_reindent_func_body(formatted: [u8], indent_width: u32) -> osh.core.ByteStr {
-    if indent_width == 0u32 { return osh.core.ByteStr.from_bytes(formatted) }
-    let out = osh.core.ByteStr.empty()
-    let at_line_start = true
-    for b in formatted {
-        if at_line_start && b == '\t' {
-            for _ in 0u32..indent_width { out.push_byte(' ') }
-            continue
-        }
-        out.push_byte(b)
-        at_line_start = b == '\n'
-    }
-    move out
-}
-
-/// Strips the outer `{\n...\n}` wrapper from a formatted Zsh function body
-/// to match `$functions[name]` (`A04redirect #70/#73`).
-pub fn zsh_strip_func_outer_braces(formatted: [u8]) -> osh.core.ByteStr {
-    let t = trim_ascii_ws(formatted)
-    if t.len >= 4u64 && t[0u64] == '{' && t[1u64] == '\n' && t[t.len - 2u64] == '\n' && t[t.len - 1u64] == '}' {
-        return osh.core.ByteStr.from_bytes(t[2u64..t.len - 2u64])
-    }
-    if t.len >= 3u64 && t[0u64] == '{' && t[1u64] == '\n' && t[t.len - 1u64] == '}' {
-        return osh.core.ByteStr.from_bytes(t[2u64..t.len - 1u64])
-    }
-    osh.core.ByteStr.from_bytes(formatted)
-}
-
-/// Expands compact Zsh `! { ! } && ! (!) || ! { ! }` lines to multi-line
-/// `which`/`functions` layout (`A01grammar #15`).
-priv fn try_emit_zsh_bang_compound(ls: [u8], mut out: osh.core.ByteStr, mut indent: u32) -> bool {
-    if osh.core.bytes_eq(ls, "! { !") {
-        push_tabs(mut out, indent)
-        out.push_str("! {\n")
-        indent += 1u32
-        push_tabs(mut out, indent)
-        out.push_str("!\n")
-        return true
-    }
-    if osh.core.bytes_eq(ls, "} && ! (!) || ! { !") {
-        if indent > 1u32 { indent -= 1u32 }
-        push_tabs(mut out, indent)
-        out.push_str("} && ! (\n")
-        push_tabs(mut out, indent + 1u32)
-        out.push_str("!\n")
-        push_tabs(mut out, indent)
-        out.push_str(") || ! {\n")
-        indent += 1u32
-        push_tabs(mut out, indent)
-        out.push_str("!\n")
-        return true
-    }
-    false
-}
-
-/// Normalizes spacing after trailing function redirection operators to match Zsh
-/// `which`/`typeset -f` (e.g. `<input2 >output2 2>&1` -> `< input2 > output2 2>&1`,
-/// `A04redirect.ztst`).
-priv fn zsh_space_redir_suffix(s: [u8]) -> osh.core.ByteStr {
-    let out = osh.core.ByteStr.empty()
-    let in_sq = false
-    let in_dq = false
-    let i: u64 = 0u64
-    while i < s.len {
-        let c = s[i]
-        if in_sq { out.push_byte(c); if c == '\'' { in_sq = false }; i += 1u64; continue }
-        if c == '\\' && i + 1u64 < s.len { out.push_byte(c); out.push_byte(s[i + 1u64]); i += 2u64; continue }
-        if c == '\'' && !in_dq { in_sq = true; out.push_byte(c); i += 1u64; continue }
-        if c == '"' { in_dq = !in_dq; out.push_byte(c); i += 1u64; continue }
-        if !in_dq && (c == '<' || c == '>') {
-            let n1 = if i + 1u64 < s.len { s[i + 1u64] } else { 0u8 }
-            let n2 = if i + 2u64 < s.len { s[i + 2u64] } else { 0u8 }
-            if (c == '>' && n1 == '&') || (c == '<' && n1 == '&') {
-                out.push_byte(c); out.push_byte(n1); i += 2u64; continue
-            }
-            if c == '<' && n1 == '<' && n2 != '<' {
-                out.push_byte(c); out.push_byte(n1); i += 2u64
-                if i < s.len && s[i] == '-' { out.push_byte('-'); i += 1u64 }
-                continue
-            }
-            let op_len: u64 = 1u64
-            if c == '<' && n1 == '<' && n2 == '<' { op_len = 3u64 }
-            else if c == '>' && n1 == '>' && (n2 == '|' || n2 == '!') { op_len = 3u64 }
-            else if (c == '>' && (n1 == '>' || n1 == '|' || n1 == '!')) || (c == '<' && n1 == '>') { op_len = 2u64 }
-            out.push_slice(s[i..i + op_len])
-            i += op_len
-            if i < s.len && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' { out.push_byte(' ') }
-            continue
-        }
-        out.push_byte(c); i += 1u64
-    }
-    move out
-}
-
 /// Formats a captured function compound body to match Zsh `which`/`typeset -f`.
 pub fn zsh_format_func_body_src(raw: [u8]) -> osh.core.ByteStr {
     let trimmed = trim_ascii_ws(raw)
@@ -570,7 +393,7 @@ pub fn zsh_format_func_body_src(raw: [u8]) -> osh.core.ByteStr {
         .Some(c) => c,
         .None => return osh.core.ByteStr.from_bytes(trimmed),
     }
-    let lines = collect_func_lines_for_dialect(trimmed[1..close_b], true)
+    let lines = zsh_expand_inline_lines(collect_func_lines_for_dialect(trimmed[1..close_b], true))
     let suffix = trim_ascii_ws(trimmed[close_b + 1..trimmed.len])
     let out = osh.core.ByteStr.from_str("{\n")
     let indent: u32 = 1u32
@@ -601,14 +424,14 @@ pub fn zsh_format_func_body_src(raw: [u8]) -> osh.core.ByteStr {
                     i += 1; continue
                 }
                 if after.len == 0 && i + 1 < lines.len() && zsh_is_case_term(lines[i + 1].as_slice()) {
-                    emit_zsh_case_arm_single(mut out, indent, pat, [], lines[i + 1].as_slice())
+                    emit_zsh_case_arm_single(mut out, indent, pat, [], zsh_norm_case_term(lines[i + 1].as_slice()))
                     i += 2; continue
                 }
                 if after.len == 0 && i + 2 < lines.len() &&
                    zsh_is_case_term(lines[i + 2].as_slice()) &&
                    !is_kw_line(lines[i + 1].as_slice(), "case") {
                     let cmd = trim_ascii_ws(lines[i + 1].as_slice())
-                    emit_zsh_case_arm_single(mut out, indent, pat, cmd, lines[i + 2].as_slice())
+                    emit_zsh_case_arm_single(mut out, indent, pat, cmd, zsh_norm_case_term(lines[i + 2].as_slice()))
                     i += 3; continue
                 }
                 let last_idx = case_expect_pat.len() - 1
@@ -631,9 +454,26 @@ pub fn zsh_format_func_body_src(raw: [u8]) -> osh.core.ByteStr {
                 i += 1; continue
             }
         }
+        if is_kw_line(ls, "do") && ls.len > 2 && (ls[2] == ' ' || ls[2] == '\t') {
+            let body_rest = trim_ascii_ws(ls[2..ls.len])
+            if body_rest.len > 0 {
+                push_tabs(mut out, indent)
+                out.push_str("do\n")
+                indent += 1u32
+                push_tabs(mut out, indent)
+                out.push_other(zsh_rewrite_redir_line(body_rest))
+                if is_zsh_assign_line(body_rest) { out.push_byte(' ') }
+                out.push_byte('\n')
+                i += 1; continue
+            }
+        }
         push_tabs(mut out, indent)
         let emit_ls = strip_zsh_trailing_brace_semi(ls)
-        out.push_other(zsh_rewrite_redir_line(emit_ls))
+        if zsh_is_case_term(emit_ls) {
+            out.push_slice(zsh_norm_case_term(emit_ls))
+        } else {
+            out.push_other(zsh_rewrite_redir_line(emit_ls))
+        }
         if is_zsh_assign_line(emit_ls) { out.push_byte(' ') }
         out.push_byte('\n')
         if is_kw_line(ls, "case") && ends_with_kw_word(trim_ascii_ws(ls), "in") {
