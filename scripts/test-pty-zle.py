@@ -406,6 +406,60 @@ def run_default_bindkey_check(shell_path: str) -> tuple[bool, str]:
                 proc.wait(timeout=1.0)
 
 
+def run_bash_read_e_tty_edit_check(shell_path: str) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory(prefix="osh-pty-reade-") as tmpdir:
+        master, slave = pty.openpty()
+        set_winsize(slave, 24, 100)
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        env["PS1"] = "RE> "
+        env["HOME"] = tmpdir
+        proc = subprocess.Popen(
+            [os.path.abspath(shell_path), "bash", "--norc", "-i"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            cwd=tmpdir,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        os.close(slave)
+        try:
+            p0 = wait_for_bytes(master, b"RE> ", timeout=3.0)
+            if b"RE> " not in p0:
+                return False, f"bash read -e prompt timeout: {p0!r}"
+
+            cases = [
+                (b"\x7f\x7fp!\r", b"VAL=help!\r\n", "read -e backspace+insert"),
+                (b"\x08\x08\x1b[DX\r", b"VAL=heXl\r\n", "read -e BS+Left+insert"),
+            ]
+            for keys, want, label in cases:
+                os.write(master, b'read -e -p "IN> " -i "hello" val; printf "VAL=%s\\n" "$val"\r')
+                out_in = wait_for_bytes(master, b"IN> hello", timeout=3.0)
+                if b"IN> hello" not in out_in:
+                    return False, f"{label}: did not render 'IN> hello': {out_in!r}"
+                os.write(master, keys)
+                out_val = wait_for_bytes(master, want, timeout=3.0)
+                if want not in out_val:
+                    return False, f"{label}: want {want!r}, got {out_val!r}"
+                p_next = wait_for_bytes(master, b"RE> ", timeout=2.0)
+                if b"RE> " not in p_next and b"RE> " not in out_val:
+                    return False, f"{label}: prompt did not return after read -e: {out_val + p_next!r}"
+
+            os.write(master, b"exit\r")
+            proc.wait(timeout=2.0)
+            return True, "ok (bash read -e -p -i tty_edit cases 1 & 2)"
+        finally:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=1.0)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shell", default="./osh-blood-release")
@@ -430,6 +484,12 @@ def main() -> int:
             print(f"{tag2} [pty-zle {label}]: {msg2}")
             if not ok2:
                 return 1
+    elif args.mode == "bash":
+        ok2, msg2 = run_bash_read_e_tty_edit_check(args.shell)
+        tag2 = "PASS" if ok2 else "FAIL"
+        print(f"{tag2} [pty-zle bash-read-e]: {msg2}")
+        if not ok2:
+            return 1
     return 0
 
 

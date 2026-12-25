@@ -1,0 +1,186 @@
+namespace osh.builtins
+
+struct TtyTestBuf {
+    out: osh.core.ByteStr
+    err: osh.core.ByteStr
+    in_buf: osh.core.ByteStr
+    in_pos: u64
+    tty_in: bool
+    tty_err: bool
+}
+
+fn TtyTestBuf.new() -> TtyTestBuf {
+    TtyTestBuf {
+        out: osh.core.ByteStr.empty(),
+        err: osh.core.ByteStr.empty(),
+        in_buf: osh.core.ByteStr.empty(),
+        in_pos: 0u64,
+        tty_in: false,
+        tty_err: false,
+    }
+}
+
+fn tty_test_set(inner: std.sync.Mutex<TtyTestBuf>, bytes: [u8], tty_in: bool, tty_err: bool) {
+    inner.with { mut b =>
+        b.out = osh.core.ByteStr.empty()
+        b.err = osh.core.ByteStr.empty()
+        b.in_buf = osh.core.ByteStr.from_bytes(bytes)
+        b.in_pos = 0u64
+        b.tty_in = tty_in
+        b.tty_err = tty_err
+    }
+}
+
+fn tty_test_err(inner: std.sync.Mutex<TtyTestBuf>) -> str {
+    let s = ""
+    inner.with { b => s = b.err.to_str_lossy() }
+    s
+}
+
+layer TtyCapFdIo(state: Shared<std.sync.Mutex<TtyTestBuf>>): osh.sys.FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { osh.sys.SysError } { 3 }
+    fn close(_fd: i32) fails { osh.sys.SysError } {}
+    fn read(fd: i32, mut buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        if fd != 0 { return 0u64 }
+        let n: u64 = 0u64
+        state.with { inner =>
+            inner.with { mut b =>
+                let avail = if b.in_pos < b.in_buf.len() { b.in_buf.len() - b.in_pos } else { 0u64 }
+                n = if buf.len < avail { buf.len } else { avail }
+                let raw = b.in_buf.as_slice()
+                for i in 0u64..n { buf[i] = raw[b.in_pos + i] }
+                b.in_pos += n
+            }
+        }
+        n
+    }
+    fn write(fd: i32, buf: [u8]) -> u64 fails { osh.sys.SysError } {
+        state.with { inner =>
+            inner.with { mut b =>
+                if fd == 2 { b.err.push_slice(buf) } else { b.out.push_slice(buf) }
+            }
+        }
+        buf.len
+    }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { osh.sys.SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { osh.sys.SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { osh.sys.SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { osh.sys.SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd >= 0 && fd <= 2 }
+    fn pipe(_cloexec: bool) -> osh.sys.PipeFds fails { osh.sys.SysError } { osh.sys.PipeFds { read_fd: 3, write_fd: 4 } }
+    fn isatty(fd: i32) -> bool {
+        let res = false
+        state.with { inner => inner.with { b => res = if fd == 0 { b.tty_in } else if fd == 2 { b.tty_err } else { false } } }
+        res
+    }
+    fn poll_readable(fd: i32, _timeout_ms: i32) -> bool fails { osh.sys.SysError } {
+        if fd != 0 { return false }
+        let res = false
+        state.with { inner => inner.with { b => res = b.in_pos < b.in_buf.len() } }
+        res
+    }
+}
+
+fn tt_bs(s: str) -> osh.core.ByteStr { osh.core.ByteStr.from_str(s) }
+
+test "tty_edit utf8 boundary, count, validator, and backslash unescape helpers" {
+    let mb = osh.core.ByteStr.from_bytes([0x61u8, 0xC3u8, 0xA9u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8, 0x62u8])
+    let ms = mb.as_slice()
+    assert tty_count_chars(ms) == 4u64
+    assert tty_is_valid_utf8(ms)
+    assert !tty_is_valid_utf8(ms[0u64..2u64])
+    assert tty_char_boundary(ms, 0u64, true) == 1u64
+    assert tty_char_boundary(ms, 1u64, true) == 3u64
+    assert tty_char_boundary(ms, 3u64, true) == 7u64
+    assert tty_char_boundary(ms, 7u64, false) == 3u64
+    assert tty_char_boundary(ms, 3u64, false) == 1u64
+
+    let (u_line, u_esc) = tty_unescape_edited_line("\\a\\\\b\\", false, false)
+    assert u_line.eq_str("a\\b")
+    assert u_esc.len() == 3u64 && u_esc[0] && u_esc[1] && !u_esc[2]
+
+    let (r_line, r_esc) = tty_unescape_edited_line("\\a", true, false)
+    assert r_line.eq_str("\\a")
+    assert r_esc.len() == 2u64 && !r_esc[0] && !r_esc[1]
+}
+
+test "builtin_read_ext read -e interactive CSI/SS3 editing, Ctrl keys, silent, and Ctrl-C" {
+    let m = Shared.new(std.sync.Mutex.new(TtyTestBuf.new()))
+    provide { TtyCapFdIo(m), osh.sys.ShellExtOps.Null } {
+        let st = osh.state.ShellState.new(.Bash, tt_bs("bash"), 1, tt_bs("/tmp"))
+
+        // 1. -p prompt + -i initial "ab" + Left + 'X' + End + Backspace + '\r' => "aX"
+        let seq1 = osh.core.ByteStr.empty()
+        seq1.push_byte(0x1bu8); seq1.push_str("[D")
+        seq1.push_str("X")
+        seq1.push_byte(0x1bu8); seq1.push_str("[F")
+        seq1.push_byte(0x7fu8)
+        seq1.push_byte('\r')
+        m.with { inner => tty_test_set(inner, seq1.as_slice(), true, true) }
+        assert builtin_read_ext([tt_bs("-e"), tt_bs("-p"), tt_bs("P: "), tt_bs("-i"), tt_bs("ab"), tt_bs("v1")], mut st) == 0u8
+        assert st.core.scopes.get_str("v1") is .Some(v1) && v1.eq_str("aX")
+        let err1 = ""; m.with { inner => err1 = tty_test_err(inner) }
+        assert err1.starts_with("P: ab")
+        assert !err1.starts_with("P: P: ")
+
+        // 2. Home (CSI H), Del (CSI 3~), Ctrl-E, Backspace, Ctrl-A, Ctrl-K, type "hi", Ctrl-U, type "ok\n"
+        let seq2 = osh.core.ByteStr.empty()
+        seq2.push_str("abcd")
+        seq2.push_byte(0x1bu8); seq2.push_str("[H")
+        seq2.push_byte(0x1bu8); seq2.push_str("[3~")
+        seq2.push_byte(0x05u8)
+        seq2.push_byte(0x08u8)
+        seq2.push_byte(0x01u8)
+        seq2.push_byte(0x0bu8)
+        seq2.push_str("hi")
+        seq2.push_byte(0x15u8)
+        seq2.push_str("ok\n")
+        m.with { inner => tty_test_set(inner, seq2.as_slice(), true, true) }
+        assert builtin_read_ext([tt_bs("-e"), tt_bs("v2")], mut st) == 0u8
+        assert st.core.scopes.get_str("v2") is .Some(v2) && v2.eq_str("ok")
+
+        // 3. SS3 Left/Home, CSI 1~/4~, Ctrl-D mid-line deletes at cursor
+        let seq3 = osh.core.ByteStr.empty()
+        seq3.push_str("xyz")
+        seq3.push_byte(0x1bu8); seq3.push_str("OH")
+        seq3.push_byte(0x04u8)
+        seq3.push_byte(0x1bu8); seq3.push_str("[4~")
+        seq3.push_byte(0x1bu8); seq3.push_str("OD")
+        seq3.push_byte(0x04u8)
+        seq3.push_byte('\n')
+        m.with { inner => tty_test_set(inner, seq3.as_slice(), true, false) }
+        assert builtin_read_ext([tt_bs("-e"), tt_bs("v3")], mut st) == 0u8
+        assert st.core.scopes.get_str("v3") is .Some(v3) && v3.eq_str("y")
+
+        // 4. Ctrl-D on empty buffer -> hit_eof (rc = 1)
+        let seq4 = osh.core.ByteStr.empty()
+        seq4.push_byte(0x04u8)
+        m.with { inner => tty_test_set(inner, seq4.as_slice(), true, true) }
+        assert builtin_read_ext([tt_bs("-e"), tt_bs("v4")], mut st) == 1u8
+
+        // 5. Ctrl-C -> rc = 130 and ^C\n emitted
+        let seq5 = osh.core.ByteStr.empty()
+        seq5.push_str("abc")
+        seq5.push_byte(0x03u8)
+        m.with { inner => tty_test_set(inner, seq5.as_slice(), true, true) }
+        assert builtin_read_ext([tt_bs("-e"), tt_bs("v5")], mut st) == 130u8
+        let err5 = ""; m.with { inner => err5 = tty_test_err(inner) }
+        assert err5.contains("^C\n")
+
+        // 6. Silent -e -s -p "PW: " -i "seed" -> prompt written, initial/edits NOT echoed
+        let seq6 = osh.core.ByteStr.empty()
+        seq6.push_str("_x\r")
+        m.with { inner => tty_test_set(inner, seq6.as_slice(), true, true) }
+        assert builtin_read_ext([tt_bs("-e"), tt_bs("-s"), tt_bs("-p"), tt_bs("PW: "), tt_bs("-i"), tt_bs("seed"), tt_bs("v6")], mut st) == 0u8
+        assert st.core.scopes.get_str("v6") is .Some(v6) && v6.eq_str("seed_x")
+        let err6 = ""; m.with { inner => err6 = tty_test_err(inner) }
+        assert err6 == "PW: \n"
+
+        // 7. Multibyte UTF-8 backspace deletes full codepoint
+        let seq7 = osh.core.ByteStr.from_bytes([0x61u8, 0xC3u8, 0xA9u8, 0x7Fu8, 0x62u8, '\n'])
+        m.with { inner => tty_test_set(inner, seq7.as_slice(), true, true) }
+        assert builtin_read_ext([tt_bs("-e"), tt_bs("v7")], mut st) == 0u8
+        assert st.core.scopes.get_str("v7") is .Some(v7) && v7.eq_str("ab")
+    }
+    std.sync.Shared.release_mutex(move m)
+}

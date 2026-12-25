@@ -1,0 +1,365 @@
+namespace osh.builtins
+
+/// Outcome of interactive Bash `read -e` line editing on a TTY.
+pub enum TtyReadResult {
+    Edited(osh.core.ByteStr, Vec<bool>, bool),
+    CtrlC,
+    IoErr,
+}
+
+priv struct TtyEditState {
+    in_fd: i32
+    out_fd: i32
+    buf: Vec<u8>
+    cur: u64
+    silent: bool
+    cols: u64
+    cur_cols: u64
+}
+
+/// Counts UTF-8 codepoint boundaries (non-continuation bytes) in `bytes`.
+pub fn tty_count_chars(bytes: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..bytes.len {
+        if (bytes[i] & 0xC0u8) != 0x80u8 { n += 1u64 }
+    }
+    n
+}
+
+/// Steps one UTF-8 character forward or backward from `idx_in` in `bytes`.
+pub fn tty_char_boundary(bytes: [u8], idx_in: u64, forward: bool) -> u64 {
+    let idx = idx_in
+    if forward {
+        if idx < bytes.len {
+            idx += 1u64
+            while idx < bytes.len && (bytes[idx] & 0xC0u8) == 0x80u8 {
+                idx += 1u64
+            }
+        }
+        return idx
+    }
+    if idx == 0u64 { return 0u64 }
+    idx -= 1u64
+    while idx > 0u64 && (bytes[idx] & 0xC0u8) == 0x80u8 {
+        idx -= 1u64
+    }
+    idx
+}
+
+/// Returns `true` when `bytes` is valid UTF-8 (used to hold redraw mid-multibyte).
+pub fn tty_is_valid_utf8(bytes: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+            continue
+        }
+        if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= bytes.len { return false }
+            let b1 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 { return false }
+            i += 2u64
+            continue
+        }
+        if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= bytes.len { return false }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            if b0 == 0xE0u8 {
+                if b1 < 0xA0u8 || b1 > 0xBFu8 { return false }
+            } else if b0 == 0xEDu8 {
+                if b1 < 0x80u8 || b1 > 0x9Fu8 { return false }
+            } else if (b1 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            if (b2 & 0xC0u8) != 0x80u8 { return false }
+            i += 3u64
+            continue
+        }
+        if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3u64 >= bytes.len { return false }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            let b3 = bytes[i + 3u64]
+            if b0 == 0xF0u8 {
+                if b1 < 0x90u8 || b1 > 0xBFu8 { return false }
+            } else if b0 == 0xF4u8 {
+                if b1 < 0x80u8 || b1 > 0x8Fu8 { return false }
+            } else if (b1 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            if (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return false }
+            i += 4u64
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn tty_write_out(out_fd: i32, data: [u8]) needs { osh.sys.FdIo } {
+    if !try { osh.sys.write_all(out_fd, data)?; true } catch { osh.sys.SysError { .. } => false } {}
+}
+
+priv fn tty_emit(ed: TtyEditState, data: [u8]) needs { osh.sys.FdIo } {
+    if !ed.silent { tty_write_out(ed.out_fd, data) }
+}
+
+priv fn tty_move_to(mut ed: TtyEditState, target: u64) needs { osh.sys.FdIo } {
+    if ed.silent || target == ed.cur_cols { return }
+    let d: u64 = if target < ed.cur_cols { ed.cur_cols - target } else { target - ed.cur_cols }
+    let dir: u8 = if target < ed.cur_cols { 'D' } else { 'C' }
+    let seq = osh.core.ByteStr.empty()
+    seq.push_byte(0x1bu8)
+    seq.push_byte('[')
+    seq.push_u64(d)
+    seq.push_byte(dir)
+    tty_write_out(ed.out_fd, seq.as_slice())
+    ed.cur_cols = target
+}
+
+priv fn tty_redraw(mut ed: TtyEditState) needs { osh.sys.FdIo } {
+    if ed.silent { return }
+    tty_move_to(mut ed, 0u64)
+    tty_write_out(ed.out_fd, ed.buf.view_of())
+    let new_cols = tty_count_chars(ed.buf.view_of())
+    if ed.cols > new_cols {
+        let clr = osh.core.ByteStr.empty()
+        clr.push_byte(0x1bu8)
+        clr.push_byte('[')
+        clr.push_byte('K')
+        tty_write_out(ed.out_fd, clr.as_slice())
+    }
+    let tc = tty_count_chars(ed.buf.view_of()[0u64..ed.cur])
+    if new_cols > tc {
+        let back = osh.core.ByteStr.empty()
+        back.push_byte(0x1bu8)
+        back.push_byte('[')
+        back.push_u64(new_cols - tc)
+        back.push_byte('D')
+        tty_write_out(ed.out_fd, back.as_slice())
+    }
+    ed.cols = new_cols
+    ed.cur_cols = tc
+}
+
+priv fn tty_drain_range(bytes: [u8], start: u64, end: u64) -> Vec<u8> {
+    let keep_tail = if end < bytes.len { bytes.len - end } else { 0u64 }
+    let out: Vec<u8> = Vec.with_capacity(start + keep_tail)
+    for i in 0u64..start { out.push(bytes[i]) }
+    for j in end..bytes.len { out.push(bytes[j]) }
+    out
+}
+
+priv fn tty_insert_byte(bytes: [u8], pos: u64, ch: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len + 1u64)
+    for i in 0u64..pos { out.push(bytes[i]) }
+    out.push(ch)
+    for j in pos..bytes.len { out.push(bytes[j]) }
+    out
+}
+
+priv fn tty_delete_at_cursor(mut ed: TtyEditState) needs { osh.sys.FdIo } {
+    if ed.cur < ed.buf.len() {
+        let next = tty_char_boundary(ed.buf.view_of(), ed.cur, true)
+        ed.buf = tty_drain_range(ed.buf.view_of(), ed.cur, next)
+        tty_redraw(mut ed)
+    }
+}
+
+priv fn tty_read_byte(fd: i32, mut b1: std.bytes.Bytes) -> Option<Option<u8>> needs { osh.sys.FdIo } {
+    match try { osh.sys.FdIo.read(fd, mut b1.slice_mut(0u64, 1u64))? } {
+        .Ok(0u64) => .Some(.None),
+        .Ok(_) => .Some(.Some(b1.byte(0u64))),
+        .Err(_) => .None,
+    }
+}
+
+priv fn tty_handle_esc(mut ed: TtyEditState, mut b1: std.bytes.Bytes) -> bool needs { osh.sys.FdIo } {
+    let ready = try { osh.sys.FdIo.poll_readable(ed.in_fd, 50)? } catch { osh.sys.SysError { .. } => false }
+    if !ready { return true }
+    let prefix = match tty_read_byte(ed.in_fd, mut b1) {
+        .Some(.Some(c)) => c,
+        .Some(.None) => return true,
+        .None => return false,
+    }
+    let fb: u8 = 0u8
+    let param: u8 = 0u8
+    if prefix == '[' {
+        loop {
+            let b = match tty_read_byte(ed.in_fd, mut b1) {
+                .Some(.Some(c)) => c,
+                .Some(.None) => return true,
+                .None => return false,
+            }
+            if b >= 0x40u8 && b <= 0x7eu8 {
+                fb = b
+                break
+            }
+            if b >= '0' && b <= '9' && param == 0u8 {
+                param = b
+            }
+        }
+    } else if prefix == 'O' {
+        let f = match tty_read_byte(ed.in_fd, mut b1) {
+            .Some(.Some(c)) => c,
+            .Some(.None) => return true,
+            .None => return false,
+        }
+        fb = f
+    } else {
+        return true
+    }
+    match (fb, param) {
+        ('D', _) => ed.cur = tty_char_boundary(ed.buf.view_of(), ed.cur, false),
+        ('C', _) => ed.cur = tty_char_boundary(ed.buf.view_of(), ed.cur, true),
+        ('H', _) | ('~', '1') => ed.cur = 0u64,
+        ('F', _) | ('~', '4') => ed.cur = ed.buf.len(),
+        ('~', '3') => {
+            tty_delete_at_cursor(mut ed)
+            return true
+        },
+        _ => return true,
+    }
+    tty_move_to(mut ed, tty_count_chars(ed.buf.view_of()[0u64..ed.cur]))
+    true
+}
+
+/// Applies non-raw backslash escaping to a TTY-edited buffer, returning `(line, escaped_mask)`.
+pub fn tty_unescape_edited_line(raw_buf: [u8], raw: bool, hit_eof: bool) -> (osh.core.ByteStr, Vec<bool>) {
+    if raw || hit_eof {
+        let escaped: Vec<bool> = Vec.with_capacity(raw_buf.len)
+        for _ in 0u64..raw_buf.len { escaped.push(false) }
+        return (osh.core.ByteStr.from_bytes(raw_buf), escaped)
+    }
+    let out = osh.core.ByteStr.empty()
+    let escaped: Vec<bool> = Vec.with_capacity(raw_buf.len)
+    let esc = false
+    for i in 0u64..raw_buf.len {
+        let b = raw_buf[i]
+        if esc {
+            esc = false
+            if b != '\n' {
+                out.push_byte(b)
+                escaped.push(true)
+            }
+        } else if b == '\\' {
+            esc = true
+        } else {
+            out.push_byte(b)
+            escaped.push(false)
+        }
+    }
+    (move out, escaped)
+}
+
+/// Interactive line editor for Bash `read -e [-p prompt] [-i initial] [-s] [-r]`.
+pub fn read_tty_line_edited(
+    in_fd: i32,
+    prompt: [u8],
+    initial: [u8],
+    silent: bool,
+    raw: bool,
+) -> TtyReadResult needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+    let out_fd = if osh.sys.FdIo.isatty(2) { 2 } else { in_fd }
+    let saved = osh.core.ByteStr.empty()
+    let has_saved = false
+    if try { osh.sys.ShellExtOps.tty_raw_enter(in_fd)? } is .Ok(sv) {
+        saved = sv
+        has_saved = true
+    }
+    defer {
+        if has_saved {
+            let _ = try { osh.sys.ShellExtOps.tty_raw_restore(in_fd, saved.as_slice())?; true } catch { osh.sys.SysError { .. } => false }
+        }
+    }
+
+    let init_vec: Vec<u8> = Vec.with_capacity(initial.len)
+    for i in 0u64..initial.len { init_vec.push(initial[i]) }
+    let init_len = init_vec.len()
+    let ed = TtyEditState {
+        in_fd,
+        out_fd,
+        buf: move init_vec,
+        cur: init_len,
+        silent,
+        cols: 0u64,
+        cur_cols: 0u64,
+    }
+    if prompt.len > 0u64 {
+        tty_write_out(ed.out_fd, prompt)
+    }
+    if !ed.silent && ed.buf.len() > 0u64 {
+        tty_write_out(ed.out_fd, ed.buf.view_of())
+        ed.cols = tty_count_chars(ed.buf.view_of())
+        ed.cur_cols = ed.cols
+    }
+
+    let b1 = std.bytes.Bytes.zeroed(1u64)
+    let hit_eof = false
+    loop {
+        let b = match tty_read_byte(ed.in_fd, mut b1) {
+            .Some(.Some(c)) => c,
+            .Some(.None) => {
+                hit_eof = ed.buf.len() == 0u64
+                break
+            },
+            .None => return .IoErr,
+        }
+        match b {
+            '\r' | '\n' => {
+                tty_write_out(ed.out_fd, "\n")
+                hit_eof = false
+                break
+            },
+            0x03u8 => {
+                tty_emit(ed, "^C\n")
+                return .CtrlC
+            },
+            0x04u8 if ed.buf.len() == 0u64 => {
+                tty_emit(ed, "\n")
+                hit_eof = true
+                break
+            },
+            0x04u8 => tty_delete_at_cursor(mut ed),
+            0x7fu8 | 0x08u8 if ed.cur > 0u64 => {
+                let prev = tty_char_boundary(ed.buf.view_of(), ed.cur, false)
+                ed.buf = tty_drain_range(ed.buf.view_of(), prev, ed.cur)
+                ed.cur = prev
+                tty_redraw(mut ed)
+            },
+            0x01u8 => {
+                ed.cur = 0u64
+                tty_move_to(mut ed, 0u64)
+            },
+            0x05u8 => {
+                ed.cur = ed.buf.len()
+                tty_move_to(mut ed, tty_count_chars(ed.buf.view_of()))
+            },
+            0x15u8 if ed.cur > 0u64 => {
+                ed.buf = tty_drain_range(ed.buf.view_of(), 0u64, ed.cur)
+                ed.cur = 0u64
+                tty_redraw(mut ed)
+            },
+            0x0bu8 if ed.cur < ed.buf.len() => {
+                ed.buf = tty_drain_range(ed.buf.view_of(), ed.cur, ed.buf.len())
+                tty_redraw(mut ed)
+            },
+            0x1bu8 => {
+                if !tty_handle_esc(mut ed, mut b1) { return .IoErr }
+            },
+            ch if ch >= 0x20u8 => {
+                ed.buf = tty_insert_byte(ed.buf.view_of(), ed.cur, ch)
+                ed.cur += 1u64
+                if ch < 0x80u8 || tty_is_valid_utf8(ed.buf.view_of()[0u64..ed.cur]) {
+                    tty_redraw(mut ed)
+                }
+            },
+            _ => (),
+        }
+    }
+
+    let (line, escaped) = tty_unescape_edited_line(ed.buf.view_of(), raw, hit_eof)
+    .Edited(move line, escaped, hit_eof)
+}
