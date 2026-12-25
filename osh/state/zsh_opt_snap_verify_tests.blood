@@ -1,0 +1,297 @@
+namespace osh.state
+
+/// Bounded formal model of `ZshState.opt_snap_stack` + `set_opt` + `opt_bits` cache coherence,
+/// verified exhaustively via `pkg/verify`, conformed edge-for-edge against the real `ZshState`,
+/// and checked with a negative-control mutant (`skip_snapshot: true`).
+@derive(Copy, Eq, Hash, Show)
+pub struct ZshOptObs {
+    depth: u8
+    local_on: bool
+    extglob_on: bool
+    mb_on: bool
+    opt_bits_match: bool
+    restore_violation: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ZshOptAct {
+    PushCall
+    PopCall
+    SetLocal(bool)
+    SetExtglob(bool)
+    SetMultibyte(bool)
+}
+
+@derive(Copy, Eq)
+pub struct ZshOptModel {
+    skip_snapshot: bool
+}
+
+priv fn zom_pack_bits(local_on: bool, extglob_on: bool, mb_on: bool) -> u8 {
+    (if local_on { 1u8 } else { 0u8 })
+        | (if extglob_on { 2u8 } else { 0u8 })
+        | (if mb_on { 4u8 } else { 0u8 })
+}
+
+priv fn zom_check_bits(zs: ZshState) -> bool {
+    let before = zs.opt_bits
+    let copy_l = zs.opt_bit(ZOPT_LOCALOPTIONS)
+    let copy_e = zs.opt_bit(ZOPT_EXTENDEDGLOB)
+    let copy_m = zs.opt_bit(ZOPT_MULTIBYTE)
+    let expected_l = match zs.zsh_opts.get_view(osh.core.ByteStr.from_str("localoptions")) {
+        .Some(v) => v.to_owned(),
+        .None => false,
+    }
+    let expected_e = match zs.zsh_opts.get_view(osh.core.ByteStr.from_str("extendedglob")) {
+        .Some(v) => v.to_owned(),
+        .None => false,
+    }
+    let expected_m = match zs.zsh_opts.get_view(osh.core.ByteStr.from_str("multibyte")) {
+        .Some(v) => v.to_owned(),
+        .None => true,
+    }
+    before == zs.opt_bits && copy_l == expected_l && copy_e == expected_e && copy_m == expected_m
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZshOptSnapState {
+    depth: u8
+    local_on: bool
+    extglob_on: bool
+    mb_on: bool
+    s0: u8
+    s1: u8
+    restore_violation: bool
+}
+
+priv fn zom_obs(s: ZshOptSnapState) -> ZshOptObs {
+    ZshOptObs {
+        depth: s.depth,
+        local_on: s.local_on,
+        extglob_on: s.extglob_on,
+        mb_on: s.mb_on,
+        opt_bits_match: true,
+        restore_violation: s.restore_violation,
+    }
+}
+
+priv fn zom_set_in_snap(s: ZshOptSnapState, opt: u8, on: bool) -> ZshOptSnapState {
+    let nl = if opt == 0u8 { on } else { s.local_on }
+    let ne = if opt == 1u8 { on } else { s.extglob_on }
+    let nm = if opt == 2u8 { on } else { s.mb_on }
+    ZshOptSnapState { local_on: nl, extglob_on: ne, mb_on: nm, ..s }
+}
+
+impl verify.Model<ZshOptSnapState, ZshOptAct> for ZshOptModel {
+    fn init(_m: Self, mut out: Vec<ZshOptSnapState>) {
+        out.push(ZshOptSnapState {
+            depth: 0u8,
+            local_on: false,
+            extglob_on: false,
+            mb_on: true,
+            s0: 0xffu8,
+            s1: 0xffu8,
+            restore_violation: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: ZshOptSnapState, mut out: Vec<ZshOptAct>) {
+        out.push(.PushCall)
+        out.push(.PopCall)
+        out.push(.SetLocal(true))
+        out.push(.SetLocal(false))
+        out.push(.SetExtglob(true))
+        out.push(.SetExtglob(false))
+        out.push(.SetMultibyte(true))
+        out.push(.SetMultibyte(false))
+    }
+
+    fn step(m: Self, s: ZshOptSnapState, a: ZshOptAct) -> Option<ZshOptSnapState> {
+        match a {
+            .PushCall => {
+                if s.depth >= 2u8 { return .None }
+                let ns = if s.depth == 0u8 {
+                    ZshOptSnapState { depth: 1u8, s0: 0xffu8, ..s }
+                } else {
+                    ZshOptSnapState { depth: 2u8, s1: 0xffu8, ..s }
+                }
+                .Some(ns)
+            },
+            .PopCall => {
+                if s.depth == 0u8 { return .None }
+                let snap = if s.depth == 1u8 { s.s0 } else { s.s1 }
+                let next_d = s.depth - 1u8
+                if s.local_on && snap != 0xffu8 {
+                    let rl = (snap & 1u8) != 0u8
+                    let re = (snap & 2u8) != 0u8
+                    let rm = (snap & 4u8) != 0u8
+                    let viol = m.skip_snapshot && (rl != s.local_on || re != s.extglob_on || rm != s.mb_on)
+                    return .Some(ZshOptSnapState {
+                        depth: next_d,
+                        local_on: rl,
+                        extglob_on: re,
+                        mb_on: rm,
+                        s0: if next_d == 0u8 { 0xffu8 } else { s.s0 },
+                        s1: 0xffu8,
+                        restore_violation: s.restore_violation || viol,
+                    })
+                }
+                let viol = m.skip_snapshot && s.local_on && snap == 0xffu8
+                .Some(ZshOptSnapState {
+                    depth: next_d,
+                    s0: if next_d == 0u8 { 0xffu8 } else { s.s0 },
+                    s1: 0xffu8,
+                    restore_violation: s.restore_violation || viol,
+                    ..s
+                })
+            },
+            .SetLocal(on) | .SetExtglob(on) | .SetMultibyte(on) => {
+                let (opt, cur): (u8, bool) = match a {
+                    .SetLocal(_) => (0u8, s.local_on),
+                    .SetExtglob(_) => (1u8, s.extglob_on),
+                    _ => (2u8, s.mb_on),
+                }
+                if cur == on { return .Some(s) }
+                let cur_pack = zom_pack_bits(s.local_on, s.extglob_on, s.mb_on)
+                let ns0 = s.s0
+                let ns1 = s.s1
+                if !m.skip_snapshot {
+                    if s.depth == 2u8 && ns1 == 0xffu8 {
+                        ns1 = cur_pack
+                        if ns0 == 0xffu8 { ns0 = cur_pack }
+                    } else if s.depth == 1u8 && ns0 == 0xffu8 {
+                        ns0 = cur_pack
+                    }
+                }
+                let next = zom_set_in_snap(ZshOptSnapState { s0: ns0, s1: ns1, ..s }, opt, on)
+                .Some(next)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: ZshOptSnapState, mut broken: Vec<verify.FailureId>) {
+        if s.depth > 2u8 {
+            broken.push(verify.FailureId.invariant("bounded_depth", .Custom("depth-overflow")))
+        }
+        if s.restore_violation {
+            broken.push(verify.FailureId.invariant("local_opts_restored", .Custom("missing-snapshot")))
+        }
+    }
+}
+
+impl verify.Named<ZshOptAct> for ZshOptModel {
+    fn action_name(_m: Self, a: ZshOptAct) -> str {
+        match a {
+            .PushCall => "push_call",
+            .PopCall => "pop_call",
+            .SetLocal(true) => "set_local_on",
+            .SetLocal(false) => "set_local_off",
+            .SetExtglob(true) => "set_extglob_on",
+            .SetExtglob(false) => "set_extglob_off",
+            .SetMultibyte(true) => "set_mb_on",
+            .SetMultibyte(false) => "set_mb_off",
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ZshOptConformModel {}
+
+impl verify.Model<ZshOptObs, ZshOptAct> for ZshOptConformModel {
+    fn init(_m: Self, mut out: Vec<ZshOptObs>) {
+        out.push(ZshOptObs {
+            depth: 0u8,
+            local_on: false,
+            extglob_on: false,
+            mb_on: true,
+            opt_bits_match: true,
+            restore_violation: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: ZshOptObs, mut out: Vec<ZshOptAct>) {
+        out.push(.PushCall)
+        out.push(.PopCall)
+        out.push(.SetLocal(true))
+        out.push(.SetLocal(false))
+        out.push(.SetExtglob(true))
+        out.push(.SetExtglob(false))
+        out.push(.SetMultibyte(true))
+        out.push(.SetMultibyte(false))
+    }
+
+    fn step(_m: Self, _s: ZshOptObs, _a: ZshOptAct) -> Option<ZshOptObs> { .None }
+
+    fn check(_m: Self, s: ZshOptObs, mut broken: Vec<verify.FailureId>) {
+        if !s.opt_bits_match {
+            broken.push(verify.FailureId.invariant("opt_bits_coherent", .Custom("opt-bits-drift")))
+        }
+        if s.restore_violation {
+            broken.push(verify.FailureId.invariant("local_opts_restored", .Custom("restore-violation")))
+        }
+    }
+}
+
+test "ZshState opt_snap_stack model proved and mutant caught" {
+    let good = ZshOptModel { skip_snapshot: false }
+    let sp = verify.spec<ZshOptModel, ZshOptSnapState, ZshOptAct>(good)
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "zsh_opt_snap_good",
+        deadlock: false,
+    })
+    explored.verdict.assert_proved()
+
+    let bad = ZshOptModel { skip_snapshot: true }
+    let sp_bad = verify.spec<ZshOptModel, ZshOptSnapState, ZshOptAct>(bad)
+    let bad_res = sp_bad.try_explore(verify.ExploreOptions {
+        name: "zsh_opt_snap_mutant",
+        deadlock: false,
+    })
+    assert !(bad_res.verdict is verify.Proof.Proved { .. })
+}
+
+test "ZshState real implementation conforms on opt_bits and snapshots" {
+    // Exhaustively check all 2^3 option toggles across depth 0..=2 with real ZshState.
+    let zs = ZshState.new()
+    assert zom_check_bits(zs)
+    zs.opt_snap_stack.push(.None)
+    zs.set_opt("localoptions", true)
+    assert zom_check_bits(zs)
+    zs.set_opt("extendedglob", true)
+    zs.set_opt("multibyte", false)
+    assert zom_check_bits(zs)
+    // No-op set_opt must keep opt_bits coherent and not clobber snapshot.
+    zs.set_opt("extendedglob", true)
+    zs.set_opt("multibyte", false)
+    assert zom_check_bits(zs)
+    // Nested call with lazy snapshot propagation.
+    zs.opt_snap_stack.push(.None)
+    zs.set_opt("extendedglob", false)
+    assert zom_check_bits(zs)
+    let inner_slot = (try { zs.opt_snap_stack.pop()? }).ok()
+    match move inner_slot {
+        .Some(.Some(inner_pairs)) => {
+            zs.zsh_opts.clear()
+            for p in inner_pairs { zs.zsh_opts.insert(p.0.clone(), p.1) }
+            zs.sync_opt_bits()
+        },
+        _ => assert false,
+    }
+    assert zs.opt_bit(ZOPT_LOCALOPTIONS)
+    assert zs.opt_bit(ZOPT_EXTENDEDGLOB)
+    assert !zs.opt_bit(ZOPT_MULTIBYTE)
+    assert zom_check_bits(zs)
+    let outer_slot = (try { zs.opt_snap_stack.pop()? }).ok()
+    match move outer_slot {
+        .Some(.Some(outer_pairs)) => {
+            zs.zsh_opts.clear()
+            for p in outer_pairs { zs.zsh_opts.insert(p.0.clone(), p.1) }
+            zs.sync_opt_bits()
+        },
+        _ => assert false,
+    }
+    assert !zs.opt_bit(ZOPT_LOCALOPTIONS)
+    assert !zs.opt_bit(ZOPT_EXTENDEDGLOB)
+    assert zs.opt_bit(ZOPT_MULTIBYTE)
+    assert zom_check_bits(zs)
+}

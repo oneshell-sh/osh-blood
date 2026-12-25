@@ -1,0 +1,182 @@
+namespace osh.vm
+
+priv fn rprop_next(mut s: u64) -> u64 {
+    let x = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s = x
+    x
+}
+
+test "prop dynamic var fast-path bypass guard" {
+    let mp = Shared.new(std.sync.Mutex.new(CsfMockPipe { data: osh.core.ByteStr.empty(), pos: 0u64 }))
+    provide {
+        CsfMockFdIo(mp), osh.sys.FsOps.Null, osh.sys.JobCtlOps.Null,
+        osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, osh.sys.ShellExtOps.Null,
+        osh.jit.JitRuntime.Disabled,
+    } {
+        let st = osh.state.ShellState.new(.Bash, osh.core.ByteStr.from_str("bash"), 4242, osh.core.ByteStr.from_str("/tmp"))
+        let rc = eval_script(mut st, "RANDOM=42; a=$$RANDOM; b=\"$$RANDOM\"; c=$$RANDOM; echo \"$$a:$$b:$$c\"")
+        assert rc == 0u8
+        let av = st.core.scopes.get_str("a") ?? osh.core.ByteStr.empty()
+        let bv = st.core.scopes.get_str("b") ?? osh.core.ByteStr.empty()
+        let cv = st.core.scopes.get_str("c") ?? osh.core.ByteStr.empty()
+        assert !av.eq_str("42") && !bv.eq_str("42") && !cv.eq_str("42")
+        assert !osh.core.bytes_eq(av.as_slice(), bv.as_slice()) || !osh.core.bytes_eq(bv.as_slice(), cv.as_slice())
+    }
+    std.sync.Shared.release_mutex(move mp)
+    assert !is_plain_scalar_fast_name(osh.core.ByteStr.from_str("RANDOM"))
+    assert !is_plain_scalar_fast_name(osh.core.ByteStr.from_str("LINENO"))
+    assert !is_plain_scalar_fast_name(osh.core.ByteStr.from_str("SECONDS"))
+    assert !is_plain_scalar_fast_name(osh.core.ByteStr.from_str("UID"))
+    assert !is_plain_scalar_fast_name(osh.core.ByteStr.from_str("ZSH_SUBSHELL"))
+    assert !is_plain_scalar_fast_name(osh.core.ByteStr.from_str("SHELLOPTS"))
+    assert is_plain_scalar_fast_name(osh.core.ByteStr.from_str("plain_var_name"))
+}
+
+test "prop parse_fast_decimal_i64 matches full arith parser" {
+    let edges = [
+        "", "0", "-0", "+0", "010", "0x10", " 42 ", "-123", "+99",
+        "9223372036854775807", "-9223372036854775808", "99999999999999999999",
+        "1+2", "abc", "12a", "  -7\t",
+    ]
+    let st = osh.state.ShellState.new(.Bash, osh.core.ByteStr.from_str("bash"), 4242, osh.core.ByteStr.from_str("/tmp"))
+    for e in edges {
+        let eb: [u8] = e
+        if parse_fast_decimal_i64(eb) is .Some(fast_n) {
+            let tmp = osh.hir.HirUnit.new()
+            let aid = osh.parse.parse_arith_expr(mut tmp, eb, osh.core.Span.zero())?
+            let slow_n = eval_arith(tmp, aid, mut st)?
+            assert fast_n == slow_n
+        }
+    }
+    let rng: u64 = 0xA5A5A5A55A5A5A5Au64
+    let i: u64 = 0u64
+    while i < 200u64 {
+        let mode = rprop_next(mut rng) % 4u64
+        let buf = osh.core.ByteStr.empty()
+        if mode == 0u64 {
+            let v = (rprop_next(mut rng) % 1000000u64).to_i64() - 500000i64
+            buf.push_i64(v)
+        } else if mode == 1u64 {
+            buf.push_byte(' ')
+            buf.push_i64((rprop_next(mut rng) % 2000u64).to_i64() - 1000i64)
+            buf.push_byte(' ')
+        } else {
+            let n = rprop_next(mut rng) % 10u64
+            let j: u64 = 0u64
+            while j < n {
+                let b = (43u64 + (rprop_next(mut rng) % 16u64)).to_u8()
+                buf.push_byte(b)
+                j += 1u64
+            }
+        }
+        let bs = buf.as_slice()
+        if parse_fast_decimal_i64(bs) is .Some(fast_n) {
+            let tmp = osh.hir.HirUnit.new()
+            let aid = osh.parse.parse_arith_expr(mut tmp, bs, osh.core.Span.zero())?
+            let slow_n = eval_arith(tmp, aid, mut st)?
+            assert fast_n == slow_n
+        }
+        i += 1u64
+    }
+}
+
+priv fn ref_assoc_flag_pair(
+    pairs: Vec<(osh.core.ByteStr, osh.core.ByteStr)>,
+    flag: u8,
+    pat: [u8],
+    want_k: bool,
+    want_v: bool,
+) -> Option<Vec<osh.core.ByteStr>> {
+    let sorted = pairs.clone()
+    let a: u64 = 1u64
+    while a < sorted.len() {
+        let cur = sorted[a].clone()
+        let b = a
+        while b > 0u64 && bytes_cmp_lex(sorted[b - 1u64].0.as_slice(), cur.0.as_slice()) > 0 {
+            sorted[b] = sorted[b - 1u64].clone()
+            b -= 1u64
+        }
+        sorted[b] = move cur
+        a += 1u64
+    }
+    let is_idx = flag == 'i' || flag == 'I'
+    let rev = flag == 'I' || flag == 'R'
+    let cp = osh.pattern.compile_raw(pat)
+    let out: Vec<osh.core.ByteStr> = []
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let pos = if rev { sorted.len() - 1u64 - i } else { i }
+        let hit = if is_idx { osh.pattern.glob_match(cp, sorted[pos].0.as_slice()) } else { osh.pattern.glob_match(cp, sorted[pos].1.as_slice()) }
+        if hit {
+            if is_idx {
+                if !rev { return .Some([sorted[pos].0.clone()]) }
+                out.push(sorted[pos].0.clone())
+            } else {
+                if want_k && want_v {
+                    if !rev { return .Some([sorted[pos].0.clone(), sorted[pos].1.clone()]) }
+                    out.push(sorted[pos].0.clone())
+                    out.push(sorted[pos].1.clone())
+                } else if want_k {
+                    if !rev { return .Some([sorted[pos].0.clone()]) }
+                    out.push(sorted[pos].0.clone())
+                } else {
+                    if !rev { return .Some([sorted[pos].1.clone()]) }
+                    out.push(sorted[pos].1.clone())
+                }
+            }
+        }
+        i += 1u64
+    }
+    if out.len() > 0u64 { .Some(move out) } else { .None }
+}
+
+test "prop zsh_lookup_assoc_flag_pair differential 100 maps" {
+    let keys = ["alpha", "alpha2", "beta", "gamma", "delta", "eps"]
+    let vals = ["foo", "bar", "foobar", "baz", "foo1", "qux"]
+    let queries = ["(i)alpha", "(i)alpha*", "(I)alpha*", "(I)missing", "(r)foo*", "(R)foo*", "(r)zzz"]
+    let flags: Vec<u8> = ['i', 'i', 'I', 'I', 'r', 'R', 'r']
+    let pats = ["alpha", "alpha*", "alpha*", "missing", "foo*", "foo*", "zzz"]
+    let rng: u64 = 0xC0FFEE123456789Au64
+    let t: u64 = 0u64
+    while t < 100u64 {
+        let st = osh.state.ShellState.new(.Zsh, osh.core.ByteStr.from_str("zsh"), 4242, osh.core.ByteStr.from_str("/tmp"))
+        let aname = osh.core.ByteStr.from_str("map_t")
+        let pairs: Vec<(osh.core.ByteStr, osh.core.ByteStr)> = []
+        let flat: Vec<osh.core.ByteStr> = []
+        let k: u64 = 0u64
+        while k < 6u64 {
+            if (rprop_next(mut rng) & 1u64) != 0u64 {
+                let kb = osh.core.ByteStr.from_str(keys[k])
+                let vb = osh.core.ByteStr.from_str(vals[rprop_next(mut rng) % 6u64])
+                flat.push(kb.clone())
+                flat.push(vb.clone())
+                pairs.push((move kb, move vb))
+            }
+            k += 1u64
+        }
+        st.core.scopes.set_assoc_pairs(aname.clone(), flat)?
+        let q: u64 = 0u64
+        while q < queries.len() {
+            let got = zsh_lookup_assoc_flag_pair(st, aname, queries[q], true, true)
+            let exp = ref_assoc_flag_pair(pairs, flags[q], pats[q], true, true)
+            match (got, exp) {
+                (.None, .None) => (),
+                (.Some(gv), .Some(ev)) => {
+                    assert gv.len() == ev.len()
+                    let x: u64 = 0u64
+                    while x < gv.len() {
+                        assert osh.core.bytes_eq(gv[x].as_slice(), ev[x].as_slice())
+                        x += 1u64
+                    }
+                },
+                _ => assert false,
+            }
+            q += 1u64
+        }
+        t += 1u64
+    }
+}
