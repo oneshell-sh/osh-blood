@@ -13,15 +13,21 @@ priv fn build_startup_state(
     cwd: osh.core.ByteStr,
     startup_env: Vec<osh.core.ByteStr>,
     mut bash_func_env: Vec<osh.core.ByteStr>,
-) -> osh.state.ShellState needs { osh.sys.ProcessOps, osh.sys.WcharLocaleOps } {
+) -> (osh.state.ShellState, Option<osh.core.ByteStr>, Option<osh.core.ByteStr>) needs { osh.sys.ProcessOps, osh.sys.WcharLocaleOps } {
     let st = osh.state.ShellState.new(dialect, arg0.clone(), pid, cwd.clone())
     let now = osh.sys.ProcessOps.clock_realtime_us()
     st.core.start_epoch_sec = now.sec
     st.core.rand_state = (now.sec.to_u64() ^ now.usec.to_u64() ^ pid.to_u64()) | 1u64
     st.core.options.posix = dialect is .Posix
+    let env_shellopts: Option<osh.core.ByteStr> = .None
+    let env_bashopts: Option<osh.core.ByteStr> = .None
     for entry in startup_env {
         if entry.starts_with_bytes("BASH_FUNC_") {
             bash_func_env.push(entry.clone())
+        } else if entry.starts_with_bytes("SHELLOPTS=") {
+            env_shellopts = .Some(entry.slice(10u64, entry.len()))
+        } else if entry.starts_with_bytes("BASHOPTS=") {
+            env_bashopts = .Some(entry.slice(9u64, entry.len()))
         }
     }
     st.import_environ(startup_env)
@@ -29,10 +35,27 @@ priv fn build_startup_state(
     if !loc.is_empty() { let _ = osh.sys.WcharLocaleOps.set_ctype_locale(loc.as_slice()) }
     if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("PWD"), cwd.clone(), true)? }).is_err() {}
     let uid_bs = osh.core.ByteStr.empty(); uid_bs.push_u64(osh.sys.ProcessOps.getuid().to_u64())
-    if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("UID"), move uid_bs, false)? }).is_err() {}
     let euid_bs = osh.core.ByteStr.empty(); euid_bs.push_u64(osh.sys.ProcessOps.geteuid().to_u64())
-    if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("EUID"), move euid_bs, false)? }).is_err() {}
-    st
+    if dialect is .Bash {
+        let ir_attrs = osh.state.VarAttrs { is_set: true, integer: true, readonly: true }
+        let ppid_bs = osh.core.ByteStr.empty(); ppid_bs.push_i64(osh.sys.ProcessOps.getppid().to_i64())
+        let ppid_sym = st.core.scopes.interner.intern("PPID")
+        st.core.scopes.frames[0].put_sym(ppid_sym, osh.state.VarCell.scalar(move ppid_bs, ir_attrs))
+        let uid_sym = st.core.scopes.interner.intern("UID")
+        st.core.scopes.frames[0].put_sym(uid_sym, osh.state.VarCell.scalar(move uid_bs, ir_attrs))
+        let euid_sym = st.core.scopes.interner.intern("EUID")
+        st.core.scopes.frames[0].put_sym(euid_sym, osh.state.VarCell.scalar(move euid_bs, ir_attrs))
+        if st.core.scopes.get_str("TERM") is .None {
+            if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("TERM"), osh.core.ByteStr.from_str("dumb"), false)? }).is_err() {}
+        }
+        if st.core.scopes.get_str("SHLVL") is .None {
+            if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("SHLVL"), osh.core.ByteStr.from_str("1"), true)? }).is_err() {}
+        }
+    } else {
+        if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("UID"), move uid_bs, false)? }).is_err() {}
+        if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("EUID"), move euid_bs, false)? }).is_err() {}
+    }
+    (move st, move env_shellopts, move env_bashopts)
 }
 
 pub fn main() -> u8 {
@@ -126,12 +149,24 @@ pub fn main() -> u8 {
             move inv
         }
 
-        let st = build_startup_state(eff_inv.dialect, eff_arg0, pid, cwd, startup_env, mut bash_func_env)
+        if !(is_mc || is_bc) && (eff_inv.entry is .Applet) && (eff_inv.dialect is .Zsh) {
+            for entry in startup_env {
+                if entry.len() > 6u64 && entry.starts_with_bytes("ARGV0=") {
+                    apply_zsh_argv0_override(mut eff_inv, entry.as_slice()[6u64..entry.len()])
+                    break
+                }
+            }
+        }
+
+        let (st, env_shellopts, env_bashopts) = build_startup_state(eff_inv.dialect, eff_arg0, pid, cwd, startup_env, mut bash_func_env)
         if cli_no_jit || env_disables_jit(st) {
             st.core.options.no_jit = true
         }
-        if eff_inv.emulate_mode == "ksh" {
-            st.session.zsh.reset_for_emulate("ksh")
+        if (st.core.options.dialect is .Zsh) && (eff_inv.emulate_mode == "sh" || eff_inv.emulate_mode == "ksh") {
+            st.session.zsh.reset_for_emulate(eff_inv.emulate_mode)
+            if eff_inv.emulate_mode == "sh" {
+                st.core.options.posix = true
+            }
         }
         if eff_inv.login {
             st.core.options.login = true
@@ -141,6 +176,7 @@ pub fn main() -> u8 {
                 st.session.zsh.set_opt("login", true)
             }
         }
+        import_shell_opts_env(mut st, env_shellopts, env_bashopts)
 
         let cmd_str: Option<osh.core.ByteStr> = .None
         let read_stdin = false
@@ -261,6 +297,12 @@ pub fn main() -> u8 {
         }
 
         let is_stdin_mode = cmd_str.is_none() && (read_stdin || i >= args.len())
+        if is_stdin_mode {
+            st.core.options.stdin_mode = true
+            if st.core.options.dialect is .Zsh {
+                st.session.zsh.set_opt("shinstdin", true)
+            }
+        }
         if interactive_explicit is .Some(exp) {
             st.core.options.interactive = exp
         } else if is_stdin_mode && osh.sys.FdIo.isatty(0) && osh.sys.FdIo.isatty(2) {
@@ -292,7 +334,6 @@ pub fn main() -> u8 {
         if (st.core.options.dialect is .Bash) && st.core.options.interactive {
             st.core.shopt.expand_aliases = true
         }
-        import_shell_opts_env(mut st)
         osh.vm.import_exported_funcs(bash_func_env, mut st)
 
         if (st.core.options.dialect is .Bash) && cmd_str is .Some(cmd_s) {
@@ -388,8 +429,14 @@ pub fn main() -> u8 {
                             if (try { st.core.source_stack.pop()? }).is_err() {}
                         }
                     } else if will_use_zle {
+                        if (st.core.options.dialect is .Bash) && st.core.options.interactive && st.core.options.history {
+                            osh.builtins.load_histfile_if_empty(mut st)
+                        }
                         rc = run_interactive_zle_session(mut st, effective_norc, false)
                     } else {
+                        if (st.core.options.dialect is .Bash) && st.core.options.interactive && st.core.options.history {
+                            osh.builtins.load_histfile_if_empty(mut st)
+                        }
                         if (st.core.options.dialect is .Zsh) && st.core.options.interactive && !st.session.zsh.get_opt("zle") {
                             osh.vm.init_interactive_jobctl(mut st)
                         }

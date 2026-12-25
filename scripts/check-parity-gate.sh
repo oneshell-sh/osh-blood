@@ -243,7 +243,7 @@ python3 "$OSH_REF/scripts/run-bash-tests.py" \
 echo "=== [7/7] Upstream Zsh 5.9.3 (65/65) & Diff Zsh (1,454/1,454) ==="
 SYM_DIR="$(mktemp -d /tmp/osh-gate-sym.XXXXXX)"
 TMP_DIRS+=("$SYM_DIR")
-ln -s "$ROOT/osh-blood-release" "$SYM_DIR/osh"
+cp -f "$ROOT/osh-blood-release" "$SYM_DIR/osh"
 
 python3 "$OSH_REF/scripts/run-upstream-ztst.py" \
   --ztst-root "$ZTST_ROOT" \

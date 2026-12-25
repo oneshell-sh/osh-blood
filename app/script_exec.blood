@@ -1,5 +1,141 @@
 namespace osh_cli
 
+pub fn find_rev_history_match(
+    entries: Vec<osh.core.ByteStr>,
+    limit: u64,
+    needle: [u8],
+) -> Option<u64> {
+    let hi = if limit < entries.len() { limit } else { entries.len() }
+    if needle.len == 0u64 {
+        return if hi > 0u64 { .Some(hi - 1u64) } else { .None }
+    }
+    let idx = hi
+    while idx > 0u64 {
+        idx -= 1u64
+        if osh.parse.bytes_contains(entries[idx].as_slice(), needle) {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn read_bash_nontty_readline(
+    st: osh.state.ShellState,
+    mut operate_next_id: Option<u64>,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo } {
+    let line_buf = osh.core.ByteStr.empty()
+    let cur_idx = st.session.history.len()
+    let cur_id: Option<u64> = .None
+    if operate_next_id is .Some(next_id) {
+        operate_next_id = .None
+        if next_id >= st.session.history_base {
+            let pos = next_id - st.session.history_base
+            if pos < st.session.history.len() {
+                line_buf = st.session.history[pos].clone()
+                cur_idx = pos
+                cur_id = .Some(next_id)
+            }
+        }
+    }
+    let in_search = false
+    let search_query = osh.core.ByteStr.empty()
+    let search_limit = st.session.history.len()
+    let saw_any = false
+    let b1: std.bytes.Bytes = std.bytes.Bytes.zeroed(1u64)
+    loop {
+        let rn = match try { osh.sys.FdIo.read(0, mut b1.slice_mut(0u64, 1u64))? } {
+            .Ok(n) => n,
+            .Err(err) => {
+                if err.kind == .Interrupted { continue }
+                return .None
+            },
+        }
+        if rn == 0u64 {
+            if !saw_any && line_buf.is_empty() { return .None }
+            return .Some(move line_buf)
+        }
+        saw_any = true
+        let ch = b1.view_of()[0u64]
+        let hlen = st.session.history.len()
+        if ch == '\n' || ch == '\r' {
+            return .Some(move line_buf)
+        }
+        if ch == 0x0Fu8 {
+            if cur_id is .Some(cid) {
+                operate_next_id = .Some(cid + 1u64)
+            }
+            return .Some(move line_buf)
+        }
+        if ch == 0x10u8 {
+            in_search = false
+            if cur_idx > 0u64 && hlen > 0u64 {
+                cur_idx = (if cur_idx < hlen { cur_idx } else { hlen }) - 1u64
+                line_buf = osh.core.ByteStr.from_bytes(st.session.history[cur_idx].as_slice())
+                cur_id = .Some(st.session.history_base + cur_idx)
+            }
+            continue
+        }
+        if ch == 0x0Eu8 {
+            in_search = false
+            if cur_idx + 1u64 < hlen {
+                cur_idx += 1u64
+                line_buf = osh.core.ByteStr.from_bytes(st.session.history[cur_idx].as_slice())
+                cur_id = .Some(st.session.history_base + cur_idx)
+            } else {
+                cur_idx = hlen
+                cur_id = .None
+                line_buf = osh.core.ByteStr.empty()
+            }
+            continue
+        }
+        if ch == 0x12u8 {
+            if !in_search {
+                in_search = true
+                search_query = osh.core.ByteStr.empty()
+                search_limit = hlen
+            } else if cur_idx < search_limit {
+                search_limit = cur_idx
+                if find_rev_history_match(st.session.history, search_limit, search_query.as_slice()) is .Some(pos) {
+                    cur_idx = pos
+                    cur_id = .Some(st.session.history_base + pos)
+                    line_buf = osh.core.ByteStr.from_bytes(st.session.history[pos].as_slice())
+                }
+            }
+            continue
+        }
+        if ch == 0x08u8 || ch == 0x7Fu8 {
+            if in_search {
+                if !search_query.is_empty() {
+                    search_query = search_query.slice(0u64, search_query.len() - 1u64)
+                }
+            } else if !line_buf.is_empty() {
+                line_buf = line_buf.slice(0u64, line_buf.len() - 1u64)
+            }
+            continue
+        }
+        if ch == 0x15u8 {
+            in_search = false
+            line_buf = osh.core.ByteStr.empty()
+            cur_id = .None
+            cur_idx = hlen
+            continue
+        }
+        if in_search && ch >= 0x20u8 {
+            search_query.push_byte(ch)
+            if find_rev_history_match(st.session.history, search_limit, search_query.as_slice()) is .Some(pos) {
+                cur_idx = pos
+                cur_id = .Some(st.session.history_base + pos)
+                line_buf = osh.core.ByteStr.from_bytes(st.session.history[pos].as_slice())
+            }
+            continue
+        }
+        if ch >= 0x20u8 || ch == '\t' {
+            cur_id = .None
+            line_buf.push_byte(ch)
+        }
+    }
+}
+
 pub fn run_non_zle_stdin_loop(
     mut st: osh.state.ShellState,
     no_rcs: bool,
@@ -11,11 +147,20 @@ pub fn run_non_zle_stdin_loop(
     let zhs = osh.core.ByteStr.empty()
     let zho = osh.core.ByteStr.empty()
     let zhn = osh.core.ByteStr.empty()
+    let operate_next_id: Option<u64> = .None
+    let is_nontty_bash_rl = (st.core.options.dialect is .Bash)
+        && st.core.options.interactive
+        && !st.core.options.noediting
+        && !osh.sys.FdIo.isatty(0)
     loop {
         if buf.is_empty() && st.core.options.interactive && (st.core.options.dialect is .Zsh) {
             emit_zsh_ps1_stderr(st)
         }
-        let line_opt = (try { osh.sys.read_line_fd(0)? }).ok() ?? .None
+        let line_opt: Option<osh.core.ByteStr> = if is_nontty_bash_rl {
+            read_bash_nontty_readline(st, mut operate_next_id)
+        } else {
+            (try { osh.sys.read_line_fd(0)? }).ok() ?? .None
+        }
         match line_opt {
             .None => {
                 if osh.vm.handle_zsh_exit_jobs(mut st, exit_warned) {
@@ -114,23 +259,28 @@ pub fn eval_cmd_string(
     mut st: osh.state.ShellState,
     src: [u8],
 ) -> u8 needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
-    let aliases_on = if st.core.options.dialect is .Zsh {
+    let is_zsh = st.core.options.dialect is .Zsh
+    let aliases_on = if is_zsh {
         st.session.zsh.opt_bit(osh.state.ZOPT_ALIASES)
     } else {
         st.core.options.interactive || st.core.shopt.expand_aliases
     }
     let has_any_alias = st.core.aliases.len() > 0u64
-        || ((st.core.options.dialect is .Zsh)
-            && (st.session.zsh.global_aliases.len() > 0u64 || st.session.zsh.suffix_aliases.len() > 0u64))
-    let line_by_line = (aliases_on && has_any_alias)
-        || st.core.options.history
-        || osh.parse.bytes_contains(src, "expand_aliases")
-        || osh.parse.bytes_contains(src, "alias ")
+        || (is_zsh && (st.session.zsh.global_aliases.len() > 0u64 || st.session.zsh.suffix_aliases.len() > 0u64))
+    let line_by_line = st.core.options.history
         || osh.parse.bytes_contains(src, "history")
+        || (!is_zsh
+            && ((aliases_on && has_any_alias)
+                || osh.parse.bytes_contains(src, "expand_aliases")
+                || osh.parse.bytes_contains(src, "alias ")))
     if line_by_line {
         return eval_lines(mut st, src, true)
     }
-    let expanded = osh.vm.expand_aliases_in_source(src, st)
+    let expanded = if aliases_on && has_any_alias {
+        osh.vm.expand_aliases_in_source(src, st)
+    } else {
+        osh.core.ByteStr.from_bytes(src)
+    }
     let unit = try {
         osh.vm.parse_script_for_state(expanded.as_slice(), st)?
     } catch {
