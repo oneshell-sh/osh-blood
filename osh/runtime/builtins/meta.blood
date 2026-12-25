@@ -156,7 +156,13 @@ pub fn builtin_command(args: Vec<osh.core.ByteStr>) -> BuiltinOutcome {
 
 @cold
 fn meta_err_pfx(st: osh.state.ShellState) -> str {
-    if st.core.options.dialect == .Zsh { "${st.core.arg0.to_str_lossy()}: " } else if !st.core.options.interactive && st.core.cur_line > 0u32 { "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: " } else { "" }
+    if st.core.options.dialect == .Zsh || st.core.options.interactive {
+        if st.core.arg0.is_empty() { "" } else { "${st.core.arg0.to_str_lossy()}: " }
+    } else if st.core.cur_line > 0u32 {
+        "${st.core.arg0.to_str_lossy()}: line ${st.core.cur_line}: "
+    } else {
+        ""
+    }
 }
 
 priv fn parse_signal_spec(spec: [u8]) -> Option<i32> needs { osh.sys.SignalOps } {
@@ -188,9 +194,45 @@ priv fn append_trap_line(mut out: osh.core.ByteStr, sig: i32, act: [u8], is_zsh:
 
 /// Returns `true` when `sig` was inherited as `SIG_IGN` in a non-interactive Bash/POSIX shell.
 priv fn is_inherited_ignored_sig(sig: i32, st: osh.state.ShellState, is_zsh: bool) -> bool needs { osh.sys.ShellExtOps } {
-    if is_zsh || st.core.options.interactive || sig <= 0 || sig >= 1000 { return false }
+    if is_zsh || st.core.options.interactive || sig <= 0 || sig >= 1000 || sig == 9 || sig == 13 || sig == 19 { return false }
     if st.core.traps.get_view(sig).is_some() { return false }
     try { osh.sys.ShellExtOps.sig_disposition(sig)? is .Ignore } catch { osh.sys.SysError { .. } => false }
+}
+
+priv fn trap_sort_key(sig: i32, usr1: i32, usr2: i32) -> (i32, i32, i32) {
+    if sig == 0i32 { return (0i32, 0i32, 0i32) }
+    if sig > 0i32 && sig < 1000i32 {
+        let u: i32 = if sig == usr1 || sig == usr2 { 1i32 } else { 0i32 }
+        return (1i32, u, sig)
+    }
+    if sig == 1001i32 { return (2i32, 0i32, 0i32) }
+    if sig == 1002i32 { return (3i32, 0i32, 0i32) }
+    if sig == 1003i32 { return (4i32, 0i32, 0i32) }
+    (5i32, 0i32, sig)
+}
+
+priv fn trap_sig_less(a: i32, b: i32, usr1: i32, usr2: i32) -> bool {
+    let (ga, sa, va) = trap_sort_key(a, usr1, usr2)
+    let (gb, sb, vb) = trap_sort_key(b, usr1, usr2)
+    if ga != gb { return ga < gb }
+    if sa != sb { return sa < sb }
+    va < vb
+}
+
+priv fn sort_trap_sigs(mut sigs: Vec<i32>, usr1: i32, usr2: i32) {
+    let n = sigs.len()
+    if n <= 1u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && trap_sig_less(sigs[j], sigs[j - 1u64], usr1, usr2) {
+            let tmp = sigs[j - 1u64]
+            sigs[j - 1u64] = sigs[j]
+            sigs[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
 }
 
 pub fn builtin_trap(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
@@ -203,7 +245,7 @@ pub fn builtin_trap(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
         return 0u8
     }
     if is_zsh && args.len() == idx + 1u64 && args[idx].eq_str("-") { st.core.traps = Map.new(); return 0u8 }
-    if args.len() == 0 || print_p || print_upper_p {
+    if idx >= args.len() || print_p || print_upper_p {
         let out = osh.core.ByteStr.empty()
         let rc: u8 = 0u8
         if idx >= args.len() {
@@ -211,12 +253,28 @@ pub fn builtin_trap(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
             for sig in st.core.traps.keys_view() { sigs.push(sig) }
             let show_inh_exit = !is_zsh && st.core.traps.get_view(0).is_none() && st.session.inherited_exit_trap.is_some()
             if show_inh_exit { sigs.push(0) }
-            sigs.sort()
+            if !is_zsh && !st.core.options.interactive {
+                for s in 1u64..32u64 {
+                    let sig = s.to_i32()
+                    if st.core.traps.get_view(sig).is_none() && is_inherited_ignored_sig(sig, st, false) {
+                        sigs.push(sig)
+                    }
+                }
+            }
+            if is_zsh {
+                sigs.sort()
+            } else {
+                let usr1: i32 = osh.sys.SignalOps.sig_num_by_name(osh.core.ByteStr.from_str("USR1").as_slice()) ?? 10i32
+                let usr2: i32 = osh.sys.SignalOps.sig_num_by_name(osh.core.ByteStr.from_str("USR2").as_slice()) ?? 12i32
+                sort_trap_sigs(mut sigs, usr1, usr2)
+            }
             for sig in sigs {
                 if st.core.traps.get_view(sig) is .Some(act) {
                     append_trap_line(mut out, sig, act.as_slice(), is_zsh)
                 } else if sig == 0 && st.session.inherited_exit_trap is .Some(iact) {
                     append_trap_line(mut out, 0, iact.as_slice(), is_zsh)
+                } else {
+                    append_trap_line(mut out, sig, "", is_zsh)
                 }
             }
         } else {
