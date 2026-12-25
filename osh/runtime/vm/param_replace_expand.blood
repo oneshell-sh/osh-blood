@@ -240,6 +240,24 @@ priv fn try_compile_match_scalar_repl(
     .Some(move out)
 }
 
+priv fn zm_find_longest_sub_match(
+    prog: osh.pattern.ZPatProg,
+    root_id: u64,
+    mut zm: ZMatcher,
+    vs: [u8],
+    pos: u64,
+    req_e: bool,
+) -> Option<(u64, bool, bool, Vec<(osh.core.ByteStr, u64, u64)>)> {
+    let end = vs.len
+    while end > pos {
+        if req_e && end != vs.len { break }
+        let (gm, hb, hf, caps) = zm_run_matcher(prog, mut zm, root_id, vs[pos..end])
+        if gm && (hb || hf) { return .Some((end, hb, hf, move caps)) }
+        end -= 1u64
+    }
+    .None
+}
+
 /// Evaluates scalar `${var/pat/repl}` respecting `shopt patsub_replacement`.
 pub fn expand_scalar_replace(
     u: osh.hir.HirUnit,
@@ -299,23 +317,30 @@ pub fn expand_scalar_replace(
             && (zpq.len() == 0u64 || !zpq[0]) {
             let req_s = zpbs.len >= 8u64 && osh.core.bytes_eq(zpbs[4..8], std.bytes.of_str("(#s)").view_of())
             let req_e = zpbs.len >= 8u64 && osh.core.bytes_eq(zpbs[zpbs.len - 4u64..zpbs.len], std.bytes.of_str("(#e)").view_of())
-            let cbuf = osh.core.ByteStr.from_bytes(zpbs[0..4])
-            let cqbuf: Vec<bool> = [false, false, false, false]
-            let cs: u64 = if req_s { 8u64 } else { 4u64 }
-            let ce: u64 = if req_e { zpbs.len - 4u64 } else { zpbs.len }
-            if cs < ce {
-                cbuf.push_slice(zpbs[cs..ce])
-                let qk = cs
-                while qk < ce {
-                    cqbuf.push(if qk < zpq.len() { zpq[qk] } else { false })
-                    qk += 1u64
+            let hdr_unquoted = zpq.len() == 0u64 || (!zpq[0] && (zpq.len() <= 1u64 || !zpq[1]) && (zpq.len() <= 2u64 || !zpq[2]) && (zpq.len() <= 3u64 || !zpq[3]))
+            let need_cbuf = req_s || req_e || !hdr_unquoted
+            let cbuf = osh.core.ByteStr.empty()
+            let cqbuf: Vec<bool> = []
+            if need_cbuf {
+                cbuf = osh.core.ByteStr.from_bytes(zpbs[0..4])
+                cqbuf = [false, false, false, false]
+                let cs: u64 = if req_s { 8u64 } else { 4u64 }
+                let ce: u64 = if req_e { zpbs.len - 4u64 } else { zpbs.len }
+                if cs < ce {
+                    cbuf.push_slice(zpbs[cs..ce])
+                    let qk = cs
+                    while qk < ce {
+                        cqbuf.push(if qk < zpq.len() { zpq[qk] } else { false })
+                        qk += 1u64
+                    }
                 }
             }
-            let cpat = cbuf.as_slice()
-            let cq = cqbuf.view_of()
+            let cpat = if need_cbuf { cbuf.as_slice() } else { zpbs }
+            let cq = if need_cbuf { cqbuf.view_of() } else { zpq.view_of() }
             let vs = val.as_slice()
             if zpbs[2] == 'm' && !req_s && !req_e && cpat.len >= 7u64 && cpat[4] == '[' && cpat[cpat.len - 1u64] == ']' {
-                if try_parse_masked_ascii_char_class(cpat[4..cpat.len], cq[4..cpat.len]) is .Some((m0, m1)) {
+                let cq_slice: [bool] = if cq.len >= cpat.len { cq[4..cpat.len] } else { [] }
+                if try_parse_masked_ascii_char_class(cpat[4..cpat.len], cq_slice) is .Some((m0, m1)) {
                     let simple_parts: Option<Vec<(bool, osh.core.ByteStr)>> = if st.session.zsh.opt_bit(osh.state.ZOPT_POSIXSTRINGS) {
                         .None
                     } else {
@@ -368,18 +393,31 @@ pub fn expand_scalar_replace(
                     return true
                 }
             }
-            let out = osh.core.ByteStr.empty()
+            let ckey = zpat_cache_key(cpat, cq)
+            let (num_caps, need_dyn): (u64, bool) = if st.session.zsh.zpat_cache.get_view(ckey) is .Some(ce) {
+                (ce.prog.num_caps, ce.need_dyn)
+            } else {
+                if st.session.zsh.zpat_cache.len() >= 256u64 { st.session.zsh.zpat_cache.clear() }
+                let fresh = compile_zpat_entry(cpat, cq)
+                let nc = fresh.prog.num_caps
+                let nd = fresh.need_dyn
+                st.session.zsh.zpat_cache.insert(ckey.clone(), move fresh)
+                (nc, nd)
+            }
+            let zm = zm_new_scratch(num_caps, need_dyn, " \t\n\x00", "*?_-.[]~=/&;!#$%^(){}<>")
+            let out = osh.core.ByteStr.with_capacity(vs.len)
             let pos: u64 = 0u64
             let done = false
             while pos <= vs.len && !done {
                 if req_s && pos > 0u64 { break }
-                let hit: Option<(u64, bool, bool, Vec<(osh.core.ByteStr, u64, u64)>)> = .None
-                let end = vs.len
-                while end > pos {
-                    if req_e && end != vs.len { break }
-                    let (gm, hb, hf, caps) = zsh_glob_match_ext_full(cpat, cq, vs[pos..end], true)
-                    if gm && (hb || hf) { hit = .Some((end, hb, hf, move caps)); break }
-                    end -= 1u64
+                let hit = if st.session.zsh.zpat_cache.get_view(ckey) is .Some(centry) {
+                    zm_find_longest_sub_match(centry.prog, centry.root_id, mut zm, vs, pos, req_e)
+                } else {
+                    if st.session.zsh.zpat_cache.len() >= 256u64 { st.session.zsh.zpat_cache.clear() }
+                    let fresh = compile_zpat_entry(cpat, cq)
+                    let r = zm_find_longest_sub_match(fresh.prog, fresh.root_id, mut zm, vs, pos, req_e)
+                    st.session.zsh.zpat_cache.insert(ckey.clone(), move fresh)
+                    move r
                 }
                 if hit is .Some((he, hb, hf, caps)) {
                     zge_record_match_state(mut st, vs, pos, he, hb, hf, caps)
