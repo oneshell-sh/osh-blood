@@ -77,7 +77,8 @@ priv fn exec_simple_inner(
     dec_shlvl: bool,
 ) -> (Option<osh.builtins.ControlFlow>, bool) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     let .Simple { assigns, words, redirs, line } = u.stmts[sid.idx()] else { return (.None, false) }
-    exec_simple_parts_dbg(u, assigns, words, redirs, line, mut st, exec_direct, skip_dbg, dec_shlvl)
+    let first_sym = if sid.idx() < u.simple_assign_sym.len() { u.simple_assign_sym[sid.idx()] } else { UNBOUND_SYM }
+    exec_simple_parts_dbg(u, assigns, first_sym, words, redirs, line, mut st, exec_direct, skip_dbg, dec_shlvl)
 }
 
 /// Runs a simple command from explicit HIR parts (allowing pipeline multios to filter consumed redirs).
@@ -90,12 +91,13 @@ pub fn exec_simple_parts(
     mut st: osh.state.ShellState,
     exec_direct: bool,
 ) -> (Option<osh.builtins.ControlFlow>, bool) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
-    exec_simple_parts_dbg(u, assigns, words, redirs, line, mut st, exec_direct, false, false)
+    exec_simple_parts_dbg(u, assigns, UNBOUND_SYM, words, redirs, line, mut st, exec_direct, false, false)
 }
 
 priv fn exec_simple_parts_dbg(
     u: osh.hir.HirUnit,
     assigns: Vec<osh.hir.Assign>,
+    first_assign_sym: u32,
     words: Vec<osh.hir.WordId>,
     redirs: Vec<osh.hir.RedirId>,
     line: u32,
@@ -172,16 +174,16 @@ priv fn exec_simple_parts_dbg(
         if assigns.len() == 0 && try_exec_zsh_nullcmd_in(u, redirs, mut st) {
             return (.None, false)
         }
-        return (exec_assign_only(u, assigns, redirs, mut st), false)
+        return (exec_assign_only(u, assigns, first_assign_sym, redirs, mut st), false)
     }
     // Expand words first (assignment-mode tilde expansion for decl builtins and non-POSIX args).
     let argv = take_argv_buf(mut st, words.len())
-    let res = exec_simple_with_argv(u, assigns, words, redirs, mut st, exec_direct, dec_shlvl, mut argv)
+    let res = exec_simple_with_argv(u, assigns, first_assign_sym, words, redirs, mut st, exec_direct, dec_shlvl, mut argv)
     recycle_argv_buf(mut st, move argv)
     res
 }
 
-priv fn take_argv_buf(mut st: osh.state.ShellState, min_cap: u64) -> Vec<osh.core.ByteStr> {
+pub fn take_argv_buf(mut st: osh.state.ShellState, min_cap: u64) -> Vec<osh.core.ByteStr> {
     if !st.session.argv_pool.is_empty() {
         if (try { st.session.argv_pool.pop()? }).ok() is .Some(buf) {
             return move buf
@@ -190,7 +192,7 @@ priv fn take_argv_buf(mut st: osh.state.ShellState, min_cap: u64) -> Vec<osh.cor
     Vec.with_capacity(min_cap)
 }
 
-priv fn recycle_argv_buf(mut st: osh.state.ShellState, move argv: Vec<osh.core.ByteStr>) {
+pub fn recycle_argv_buf(mut st: osh.state.ShellState, move argv: Vec<osh.core.ByteStr>) {
     if st.session.argv_pool.len() < 16u64 && argv.len() <= 32u64 {
         argv.clear()
         st.session.argv_pool.push(move argv)
@@ -200,6 +202,7 @@ priv fn recycle_argv_buf(mut st: osh.state.ShellState, move argv: Vec<osh.core.B
 priv fn exec_simple_with_argv(
     u: osh.hir.HirUnit,
     assigns: Vec<osh.hir.Assign>,
+    first_assign_sym: u32,
     words: Vec<osh.hir.WordId>,
     redirs: Vec<osh.hir.RedirId>,
     mut st: osh.state.ShellState,
@@ -391,7 +394,7 @@ priv fn exec_simple_with_argv(
     // Expansion can yield zero fields (e.g. unquoted empty variable).
     if argv.len() == 0 {
         if kw_assigns.len() > 0u64 {
-            let cf = exec_assign_only(u, assigns, redirs, mut st)
+            let cf = exec_assign_only(u, assigns, first_assign_sym, redirs, mut st)
             if assigns.len() > 0u64 {
                 apply_keyword_words_with_updated_state(u, words, kw_assigns, mut st)
             } else {
@@ -406,7 +409,7 @@ priv fn exec_simple_with_argv(
             }
             if has_cs { return (.None, false) }
         }
-        return (exec_assign_only(u, assigns, redirs, mut st), false)
+        return (exec_assign_only(u, assigns, first_assign_sym, redirs, mut st), false)
     }
     // Expand prefix assignments left-to-right into temporary overlay pairs
     let extra_env: Vec<osh.core.ByteStr> = if assigns.len() > 0u64 {
@@ -469,18 +472,18 @@ priv fn exec_simple_with_argv(
         }
     }
     // 2. Check shell functions (incl. lazy Zsh fpath autoload)
-    let has_fn = st.core.functions.contains(argv[0])
-    if (st.core.options.dialect is .Zsh) && !has_fn && !st.session.zsh.autoloads.is_empty() {
+    let fn_slot_opt = st.core.functions.index_of_opt(argv[0])
+    if (st.core.options.dialect is .Zsh) && fn_slot_opt.is_none() && !st.session.zsh.autoloads.is_empty() {
         let al_rc = try_load_zsh_autoload_checked(argv[0], mut st)
         if al_rc == -1 {
             return (.None, false)
         }
         if al_rc == 1 {
-            has_fn = true
+            fn_slot_opt = st.core.functions.index_of_opt(argv[0])
         }
     }
-    if has_fn {
-        let cf = run_function_with_redirs(u, argv, extra_env, redirs, mut st)
+    if fn_slot_opt is .Some(fn_slot) {
+        let cf = run_function_at_slot(u, fn_slot, argv, extra_env, redirs, mut st)
         update_zsh_last_arg(argv, mut st)
         return (cf, false)
     }

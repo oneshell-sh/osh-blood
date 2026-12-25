@@ -241,12 +241,13 @@ pub fn maybe_warn_zsh_var_scope(name: osh.core.ByteStr, kind: str, st: osh.state
 priv fn apply_compound_assign(
     u: osh.hir.HirUnit,
     a: osh.hir.Assign,
+    asym: u32,
     item_wids: Vec<osh.hir.WordId>,
     mut st: osh.state.ShellState,
 ) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     if !check_zsh_private_array_assign(a.name, mut st) { return false }
     if zsh_var_scope_warn_active(st) { maybe_warn_zsh_var_scope(a.name, "array", st) }
-    let (is_assoc, is_int) = match st.core.scopes.lookup_cell(a.name) {
+    let (is_assoc, is_int) = match (if asym != UNBOUND_SYM && !st.core.scopes.has_nameref { st.core.scopes.lookup_cell_raw_sym(osh.core.Symbol.from_raw(asym)) } else { st.core.scopes.lookup_cell(a.name) }) {
         .Some(cell) => (cell.attrs.assoc, cell.attrs.integer),
         .None => (false, false),
     }
@@ -274,9 +275,9 @@ priv fn apply_compound_assign(
         }
     }
     if !has_keyed && !is_int && !is_assoc {
-        let items: Vec<osh.core.ByteStr> = Vec.with_capacity(item_wids.len())
+        let items = take_argv_buf(mut st, item_wids.len())
         for wid in item_wids {
-            if !expand_word_into(u, wid, mut st, mut items) { return false }
+            if !expand_word_into(u, wid, mut st, mut items) { recycle_argv_buf(mut st, move items); return false }
         }
         try {
             if (st.core.options.dialect is .Zsh) && a.name.eq_str("argv") {
@@ -289,27 +290,39 @@ priv fn apply_compound_assign(
                     for pi in 0u64..cur_ps.len() { merged.push(cur_ps[pi].clone()) }
                     for it in items { merged.push(it.clone()) }
                     st.core.scopes.set_pos_params(move merged)
+                    recycle_argv_buf(mut st, move items)
                 } else {
                     st.core.scopes.set_pos_params(move items)
                 }
                 return true
             }
             if (st.core.options.dialect is .Zsh) && a.name.eq_str("region_highlight") {
-                let norm_items: Vec<osh.core.ByteStr> = []
-                for it in items {
-                    if normalize_zsh_region_highlight(it.as_slice()) is .Some(n) {
-                        norm_items.push(move n)
-                    }
+                let wi: u64 = 0u64
+                for ri in 0u64..items.len() {
+                    if normalize_zsh_region_highlight(items[ri].as_slice()) is .Some(n) { items[wi] = move n; wi += 1u64 }
                 }
-                items = move norm_items
+                items.truncate(wi)
+            }
+            if a.is_append && items.len() == 1u64 && asym != UNBOUND_SYM && !st.core.scopes.has_nameref {
+                let single = (try { items.pop()? }).ok() ?? osh.core.ByteStr.empty()
+                match st.core.scopes.append_indexed_single_sym(osh.core.Symbol.from_raw(asym), move single) {
+                    .None => {
+                        recycle_argv_buf(mut st, move items)
+                        if is_zsh && (st.session.zsh.tied_vars.len() > 0u64 || is_builtin_zsh_tied_name(a.name)) { sync_zsh_tied_var(a.name, mut st) }
+                        return true
+                    },
+                    .Some(returned) => items.push(move returned),
+                }
             }
             st.core.scopes.set_indexed_array(a.name.clone(), items, a.is_append, false)?
+            recycle_argv_buf(mut st, move items)
             if is_zsh && (st.session.zsh.tied_vars.len() > 0u64 || is_builtin_zsh_tied_name(a.name)) {
                 sync_zsh_tied_var(a.name, mut st)
             }
             return true
         } catch {
             osh.state.VarError { name, msg } => {
+                recycle_argv_buf(mut st, move items)
                 osh.sys.write_stderr("${diag_line_prefix(st)}${if (st.core.options.dialect is .Zsh) && msg == "readonly variable" { "read-only variable: ${name}" } else { "${name}: ${msg}" }}\n")
                 st.core.last_status = 1u8
                 return false
@@ -429,6 +442,7 @@ priv fn apply_compound_assign(
 pub fn apply_bash_assign(
     u: osh.hir.HirUnit,
     a: osh.hir.Assign,
+    asym: u32,
     mut st: osh.state.ShellState,
 ) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     if is_noassign_var(a.name) { return true }
@@ -452,7 +466,7 @@ pub fn apply_bash_assign(
                 return false
             }
         }
-        return apply_compound_assign(u, a, item_wids, mut st)
+        return apply_compound_assign(u, a, asym, item_wids, mut st)
     }
     if (st.core.options.dialect is .Zsh) && a.subscript is .None && !a.is_append {
         if try_apply_zsh_glob_assign(u, a, mut st) is .Some(ok) { return ok }
@@ -530,7 +544,7 @@ pub fn apply_bash_assign(
             return ok
         }
     }
-    let (is_assoc, is_indexed, is_int, is_nameref, is_set, is_float) = match st.core.scopes.lookup_cell(a.name) {
+    let (is_assoc, is_indexed, is_int, is_nameref, is_set, is_float) = match (if asym != UNBOUND_SYM && !st.core.scopes.has_nameref { st.core.scopes.lookup_cell_raw_sym(osh.core.Symbol.from_raw(asym)) } else { st.core.scopes.lookup_cell(a.name) }) {
         .Some(cell) => (cell.attrs.assoc, cell.attrs.indexed, cell.attrs.integer, cell.attrs.nameref, cell.attrs.is_set, cell.attrs.float_fmt > 0u8),
         .None => (false, false, false, false, false, false),
     }
@@ -603,12 +617,18 @@ pub fn apply_bash_assign(
                 st.core.scopes.set_indexed_elem(a.name.clone(), 0i64, move nv, false)?
             } else if a.is_append && is_assoc {
                 st.core.scopes.set_assoc_elem(a.name.clone(), osh.core.ByteStr.from_str("0"), move nv, false)?
+            } else if asym != UNBOUND_SYM && !st.core.scopes.has_nameref {
+                st.core.scopes.set_var_sym(osh.core.Symbol.from_raw(asym), move nv, exp_flag)?
             } else {
                 st.core.scopes.set_var(a.name.clone(), move nv, exp_flag)?
             }
         } else if a.is_append && is_assoc && (st.core.options.dialect is .Zsh) {
             st.core.scopes.unset_var(a.name.clone())?
-            st.core.scopes.set_var(a.name.clone(), move val, exp_flag)?
+            if asym != UNBOUND_SYM && !st.core.scopes.has_nameref {
+                st.core.scopes.set_var_sym(osh.core.Symbol.from_raw(asym), move val, exp_flag)?
+            } else {
+                st.core.scopes.set_var(a.name.clone(), move val, exp_flag)?
+            }
             sync_zsh_tied_var(a.name, mut st)
         } else if a.is_append && is_indexed && (st.core.options.dialect is .Zsh) && !st.session.zsh.opt_bit(osh.state.ZOPT_KSHARRAYS) {
             return append_zsh_indexed_elem(a.name, move val, mut st)
@@ -622,7 +642,11 @@ pub fn apply_bash_assign(
             if (st.core.options.dialect is .Zsh) && is_indexed {
                 st.core.scopes.unset_var(a.name.clone())?
             }
-            st.core.scopes.set_var(a.name.clone(), move val, exp_flag)?
+            if asym != UNBOUND_SYM && !st.core.scopes.has_nameref {
+                st.core.scopes.set_var_sym(osh.core.Symbol.from_raw(asym), move val, exp_flag)?
+            } else {
+                st.core.scopes.set_var(a.name.clone(), move val, exp_flag)?
+            }
             if (st.core.options.dialect is .Zsh) && (a.name.len() >= 4u64 || st.session.zsh.tied_vars.len() > 0u64) { sync_zsh_tied_var(a.name, mut st) }
         }
         if (st.core.options.dialect is .Zsh) {

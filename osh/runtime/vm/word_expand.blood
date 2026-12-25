@@ -107,7 +107,7 @@ priv fn try_expand_zsh_q_brace_word(
 ) -> Option<Option<Vec<osh.core.ByteStr>>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
     if !st.core.options.braceexpand || st.session.zsh.opt_bit(osh.state.ZOPT_IGNOREBRACES) { return .None }
     if parts.len() < 2u64 { return .None }
-    let p0 = match parts[0] { .Param(pe) if pe.op is .BadSubst => pe, _ => return .None }
+    let p0 = match parts[0] { .Param(pid) if u.params[pid.idx()].op is .BadSubst => u.params[pid.idx()], _ => return .None }
     let nb = p0.name.as_slice()
     if nb.len < 7u64 || nb[0] != '$' || nb[1] != '{' || nb[2] != '(' || nb[3] != 'q' { return .None }
     let d: u64 = 0u64
@@ -244,7 +244,8 @@ priv fn sub_parts_may_split(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>, st
                 if sub_parts_may_split(u, sub, at_start, true) { return true }
                 at_start = false
             },
-            .Param(spe) => {
+            .Param(pid) => {
+                let spe = u.params[pid.idx()]
                 if spe.name.eq_str("@") || spe.name.eq_str("*") { return true }
                 at_start = false
             },
@@ -260,7 +261,8 @@ pub fn dq_parts_is_single_scalar(u: osh.hir.HirUnit, inner: Vec<osh.hir.WordPart
     for ip in inner {
         match ip {
             .DoubleQuoted(sub) => { if !dq_parts_is_single_scalar(u, sub, has_nameref) { return false } },
-            .Param(pe) => {
+            .Param(pid) => {
+                let pe = u.params[pid.idx()]
                 if pe.indirect || has_nameref { return false }
                 if (pe.op is .BadSubst) || (pe.op is .PrefixNames { .. }) || (pe.op is .Indirect) { return false }
                 if pe.name.eq_str("@") || pe.name.eq_str("*") { return false }
@@ -284,31 +286,42 @@ pub fn expand_word_to_fields(
     wid: osh.hir.WordId,
     mut st: osh.state.ShellState,
 ) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let out: Vec<osh.core.ByteStr> = []
+    if expand_word_to_fields_into(u, wid, mut st, mut out) { .Some(move out) } else { .None }
+}
+
+/// Expands a word into `out`, avoiding temporary `Vec<ByteStr>` allocation on fast paths.
+pub fn expand_word_to_fields_into(
+    u: osh.hir.HirUnit,
+    wid: osh.hir.WordId,
+    mut st: osh.state.ShellState,
+    mut out: Vec<osh.core.ByteStr>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
     let w = u.words[wid.idx()]
     if w.parts.len() == 1u64 {
         match w.parts[0] {
-            .Quoted(qb) => return .Some([qb.clone()]),
-            .Literal(lb) if is_plain_literal_eq_word(lb.as_slice(), !(st.core.options.dialect is .Zsh)) => return .Some([lb.clone()]),
-            .Param(pe) => {
+            .Quoted(qb) => { out.push(qb.clone()); return true },
+            .Literal(lb) if is_plain_literal_eq_word(lb.as_slice(), !(st.core.options.dialect is .Zsh)) => { out.push(lb.clone()); return true },
+            .Param(pid) => {
+                let pe = u.params[pid.idx()]
                 if pe.op is .Plain && pe.arg.is_none() && pe.subscript.is_none() && !pe.indirect
-                    && pe.name.len() > 0u64 && osh.core.is_name_start(pe.name.byte_at(0u64))
+                    && (if pe.sym != UNBOUND_SYM { pe.fast_scalar } else { pe.name.len() > 0u64 && osh.core.is_name_start(pe.name.byte_at(0u64)) })
                     && ((st.core.options.dialect is .Zsh) || st.core.scopes.lookup_cell_raw_sym(osh.core.SYM_IFS).is_none())
                 {
-                    if st.core.scopes.lookup_cell(pe.name) is .Some(cell)
+                    let copt = if pe.sym != UNBOUND_SYM && !st.core.scopes.has_nameref { st.core.scopes.lookup_cell_raw_sym(osh.core.Symbol.from_raw(pe.sym)) } else { st.core.scopes.lookup_cell(pe.name) }
+                    if copt is .Some(cell)
                         && cell.attrs.is_set && !cell.attrs.indexed && !cell.attrs.assoc
                         && !cell.attrs.nameref && cell.attrs.pad_mode == 0u8 && !cell.attrs.lazy_case
                         && is_safe_unsplit_param_val(cell.value.as_slice())
-                    {
-                        return .Some([cell.value.clone()])
-                    }
+                    { out.push(cell.value.clone()); return true }
                 }
             },
             .DoubleQuoted(inner) => {
-                if try_expand_dquote_plain(inner, st.core.options.dialect is .Zsh, st) is .Some(out) { return .Some([move out]) }
+                if try_expand_dquote_plain(u, inner, st.core.options.dialect is .Zsh, st) is .Some(b) { out.push(move b); return true }
                 if dq_parts_is_single_scalar(u, inner, st.core.scopes.has_nameref) {
-                    let s = expand_word_scalar(u, wid, mut st) ?? return .None
-                    if st.core.zsh_err_abort { return .None }
-                    return .Some([move s])
+                    let s = expand_word_scalar(u, wid, mut st) ?? return false
+                    if st.core.zsh_err_abort { return false }
+                    out.push(move s); return true
                 }
             },
             _ => (),
@@ -317,61 +330,39 @@ pub fn expand_word_to_fields(
     if st.core.options.dialect is .Zsh {
         if st.session.zsh.opt_bit(osh.state.ZOPT_SHFILEEXPANSION) && w.parts.len() == 1u64 {
             if w.parts[0] is .Literal(lb) && lb.len() > 1u64 && lb.byte_at(0u64) == '=' && !lb.contains_byte('{') {
-                if try_expand_zsh_eq_cmd(lb.as_slice(), [], st) is .Some(rp) {
-                    return .Some([move rp])
-                }
+                if try_expand_zsh_eq_cmd_mut(lb.as_slice(), [], mut st) is .Some(rp) { out.push(move rp); return true }
             }
         }
         if try_expand_zsh_rc_word(u, w.parts, mut st) is .Some(rc_fields) {
-            return .Some(move rc_fields)
+            for rf in rc_fields { out.push(rf.clone()) }; return true
         }
         if try_expand_zsh_q_brace_word(u, w.parts, mut st) is .Some(qb_res) {
-            return qb_res
+            return match qb_res { .Some(qbs) => { for qb in qbs { out.push(qb.clone()) }; true }, .None => false }
         }
     }
     if !(st.core.options.dialect is .Posix) && st.core.options.braceexpand && !((st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(osh.state.ZOPT_IGNOREBRACES)) {
         if expand_unbraced_param_braces(u, w.parts, mut st) is .Some(res) {
-            return res
+            return match res { .Some(rs) => { for r in rs { out.push(r.clone()) }; true }, .None => false }
         }
     }
     let segs: Vec<ExpSeg> = []
     let had_quoted = parts_has_non_at_quote(u, w.parts)
-    let ok = if parts_has_ifs_assign(u, w.parts) {
-        expand_parts_ifs_snap(u, w.parts, mut st, mut segs)
-    } else {
-        expand_parts(u, w.parts, false, mut st, mut segs)
+    let ok = if parts_has_ifs_assign(u, w.parts) { expand_parts_ifs_snap(u, w.parts, mut st, mut segs) } else { expand_parts(u, w.parts, false, mut st, mut segs) }
+    if !ok || st.core.zsh_err_abort { return false }
+    if (st.core.options.dialect is .Zsh) && w.parts.len() > 0u64 && segs.len() > 0u64 && (w.parts[0] is .Tilde(_) || w.parts[0] is .Literal(_)) && segs[0].bytes.len() > 0u64 && segs[0].bytes.byte_at(0u64) == '~' {
+        if !try_expand_zsh_dynamic_dir(mut segs, mut st) { return false }
     }
-    if !ok || st.core.zsh_err_abort { return .None }
-    if (st.core.options.dialect is .Zsh) && w.parts.len() > 0u64 && segs.len() > 0u64
-        && (w.parts[0] is .Tilde(_) || w.parts[0] is .Literal(_))
-        && segs[0].bytes.len() > 0u64 && segs[0].bytes.byte_at(0u64) == '~'
-    {
-        if !try_expand_zsh_dynamic_dir(mut segs, mut st) { return .None }
-    }
-    if (st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(osh.state.ZOPT_MAGICEQUALSUBST) {
-        expand_zsh_magic_eq_tilde(mut segs, st)
-    }
+    if (st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(osh.state.ZOPT_MAGICEQUALSUBST) { expand_zsh_magic_eq_tilde(mut segs, st) }
     if (st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(osh.state.ZOPT_BAREGLOBQUAL) && !st.core.options.noglob {
         let has_e = false; let has_lp = false; let has_rp = false
-        for sg in segs {
-            if sg.bytes.contains_byte('e') { has_e = true }
-            if sg.bytes.contains_byte('(') { has_lp = true }
-            if sg.bytes.contains_byte(')') { has_rp = true }
-        }
-        let has_e_qual = has_e && has_lp && has_rp
-        if has_e_qual {
-            let e_bytes = osh.core.ByteStr.empty()
-            let e_q: Vec<bool> = []
-            for sg in segs {
-                let sbs = sg.bytes.as_slice()
-                for si in 0..sbs.len { e_bytes.push_byte(sbs[si]); e_q.push(sg.quoted) }
-            }
-            if try_eval_zsh_e_glob_qual(e_bytes.as_slice(), e_q.view_of(), mut st) is .Some(ev) {
-                return .Some(move ev)
-            }
+        for sg in segs { if sg.bytes.contains_byte('e') { has_e = true }; if sg.bytes.contains_byte('(') { has_lp = true }; if sg.bytes.contains_byte(')') { has_rp = true } }
+        if has_e && has_lp && has_rp {
+            let e_bytes = osh.core.ByteStr.empty(); let e_q: Vec<bool> = []
+            for sg in segs { let sbs = sg.bytes.as_slice(); for si in 0..sbs.len { e_bytes.push_byte(sbs[si]); e_q.push(sg.quoted) } }
+            if try_eval_zsh_e_glob_qual(e_bytes.as_slice(), e_q.view_of(), mut st) is .Some(ev) { for e in ev { out.push(e.clone()) }; return true }
         }
     }
-    finalize_segs_to_fields_checked(segs, had_quoted, mut st)
+    finalize_segs_into_checked(segs, had_quoted, mut st, mut out)
 }
 
 pub fn finalize_segs_to_fields(
@@ -416,14 +407,20 @@ pub fn finalize_segs_to_fields(
     move globbed
 }
 
-pub fn finalize_segs_to_fields_checked(
+pub fn finalize_segs_to_fields_checked(segs: Vec<ExpSeg>, had_quoted: bool, mut st: osh.state.ShellState) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps } {
+    let out: Vec<osh.core.ByteStr> = []
+    if finalize_segs_into_checked(segs, had_quoted, mut st, mut out) { .Some(move out) } else { .None }
+}
+
+pub fn finalize_segs_into_checked(
     segs: Vec<ExpSeg>,
     had_quoted: bool,
     mut st: osh.state.ShellState,
-) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps } {
-    if try_finalize_fast_segs(segs, had_quoted, st.core.options.dialect is .Zsh, st.core.options.noglob) is .Some(qout) { return .Some(move qout) }
-    let fields = split_fields(segs, had_quoted, st)
+    mut out: Vec<osh.core.ByteStr>,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps } {
     let is_zsh = st.core.options.dialect is .Zsh
+    if try_finalize_fast_segs_into(segs, had_quoted, is_zsh, st.core.options.noglob, mut out) { return true }
+    let fields = split_fields(segs, had_quoted, st)
     let b_ccl = is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_BRACECCL)
     let ignore_br = is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_IGNOREBRACES)
     if !(st.core.options.dialect is .Posix) && st.core.options.braceexpand && !ignore_br {
@@ -434,8 +431,7 @@ pub fn finalize_segs_to_fields_checked(
             for f in fields {
                 if has_unquoted_brace_pair(f.bytes.as_slice(), f.quoted.view_of()) {
                     if expand_brace_masked_field(f.bytes.as_slice(), f.quoted.view_of(), is_zsh, b_ccl) is .Some(items) {
-                        for it in items { braced.push(it.clone()) }
-                        continue
+                        for it in items { braced.push(it.clone()) }; continue
                     }
                 }
                 braced.push(MaskedField { bytes: f.bytes.clone(), quoted: f.quoted.clone() })
@@ -444,25 +440,18 @@ pub fn finalize_segs_to_fields_checked(
         }
     }
     if st.core.options.noglob {
-        let out: Vec<osh.core.ByteStr> = []
-        for f in fields { out.push(f.bytes.clone()) }
-        return .Some(move out)
+        for f in fields { out.push(f.bytes.clone()) }; return true
     }
-    let gi_loaded = false
-    let gi: Option<osh.core.ByteStr> = .None
-    let gs: Option<osh.core.ByteStr> = .None
+    let gi_loaded = false; let gi: Option<osh.core.ByteStr> = .None; let gs: Option<osh.core.ByteStr> = .None
     let skip_post_eq = is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_SHFILEEXPANSION)
-    let globbed: Vec<osh.core.ByteStr> = []
     for f in fields {
-        let fbs = f.bytes.as_slice()
-        let fqs = f.quoted.view_of()
+        let fbs = f.bytes.as_slice(); let fqs = f.quoted.view_of()
         let leading_eq = is_zsh && fbs.len > 1u64 && fbs[0] == '=' && !(fqs.len > 0u64 && fqs[0])
         if leading_eq && !skip_post_eq && st.session.zsh.opt_bit(osh.state.ZOPT_EQUALS) {
             if osh.parse.parse_zsh_eq_cmd(fbs) is .Some(eq_cmd) {
                 if find_in_path(eq_cmd.cmd.as_slice(), st, false).is_none() {
                     osh.sys.write_stderr("${diag_line_prefix(st)}${eq_cmd.cmd.to_str_lossy()} not found\n")
-                    st.core.last_status = 1u8
-                    return .None
+                    st.core.last_status = 1u8; return false
                 }
             }
         }
@@ -471,28 +460,21 @@ pub fn finalize_segs_to_fields_checked(
             for bi in 0u64..fbs.len {
                 if !(bi < fqs.len && fqs[bi]) {
                     let cb = fbs[bi]
-                    if cb == '*' || cb == '?' || cb == '[' || cb == '(' || cb == ')'
-                        || cb == '~' || cb == '^' || cb == '#' || cb == '<' || cb == '>' || cb == '\\' {
-                        needs_glob = true; break
-                    }
+                    if cb == '*' || cb == '?' || cb == '[' || cb == '(' || cb == ')' || cb == '~' || cb == '^' || cb == '#' || cb == '<' || cb == '>' || cb == '\\' { needs_glob = true; break }
                 }
             }
-            if !needs_glob { globbed.push(f.bytes.clone()); continue }
+            if !needs_glob { out.push(f.bytes.clone()); continue }
         }
-        if !gi_loaded {
-            gi = st.core.scopes.get_value_sym(osh.core.SYM_GLOBIGNORE)
-            gs = st.core.scopes.get_value_sym(osh.core.SYM_GLOBSORT)
-            gi_loaded = true
-        }
+        if !gi_loaded { gi = st.core.scopes.get_value_sym(osh.core.SYM_GLOBIGNORE); gs = st.core.scopes.get_value_sym(osh.core.SYM_GLOBSORT); gi_loaded = true }
         let (expanded, failed) = if skip_post_eq && fbs.len > 0u64 && fbs[0] == '=' {
             expand_zsh_glob_field(fbs, fqs, st, gi.clone(), gs.clone())
         } else {
             expand_field_or_zsh_eq(fbs, fqs, st, gi.clone(), gs.clone())
         }
-        if failed { report_glob_fail(f.bytes, fqs, mut st); return .None }
-        for item in expanded { globbed.push(item.clone()) }
+        if failed { report_glob_fail(f.bytes, fqs, mut st); return false }
+        for item in expanded { out.push(item.clone()) }
     }
-    .Some(move globbed)
+    true
 }
 
 pub struct MaskedField {
@@ -505,7 +487,8 @@ pub struct MaskedField {
 pub fn is_bash_star_slice_param(u: osh.hir.HirUnit, p: osh.hir.WordPart, st: osh.state.ShellState) -> bool {
     if !(st.core.options.dialect is .Bash) { return false }
     match p {
-        .Param(pe) => {
+        .Param(pid) => {
+            let pe = u.params[pid.idx()]
             if !(pe.op is .Substr) { return false }
             if pe.name.eq_str("*") { return true }
             match pe.subscript {
