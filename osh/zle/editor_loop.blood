@@ -1,0 +1,287 @@
+namespace osh.zle
+
+priv fn active_term_cols(e: ZleEditor) -> u64 needs { osh.sys.TtyOps } {
+    match osh.sys.TtyOps.winsize(e.config.out_fd) {
+        .Some(sz) => sz.cols.to_u64(),
+        .None => e.config.default_cols,
+    }
+}
+
+priv fn redisplay_editor(mut e: ZleEditor, cols: u64) needs { osh.sys.FdIo } {
+    let bytes = e.render_inline_snapshot(cols)
+    write_all_fd(e.config.out_fd, bytes.view_of())
+}
+
+priv fn emit_pre_exec_clean_if_needed(mut e: ZleEditor, cols: u64) needs { osh.sys.FdIo } {
+    if e.has_active_overlay() {
+        let clean = e.build_pre_exec_clear(cols)
+        write_all_fd(e.config.out_fd, clean.view_of())
+    } else {
+        e.clear_autosuggest_display()
+    }
+}
+
+priv fn should_flush_pending_esc(mut e: ZleEditor) -> bool needs { osh.sys.FdIo } {
+    if !e.decoder.should_timeout_escape() { return false }
+    let wait_ms = if e.config.keytimeout_ms > 0 { e.config.keytimeout_ms } else { 50 }
+    match try { osh.sys.FdIo.poll_readable(e.config.in_fd, wait_ms)? } {
+        .Ok(ready) => !ready,
+        .Err(osh.sys.SysError { .. }) => false,
+    }
+}
+
+priv fn drain_eof(mut e: ZleEditor, cols: u64) -> EditOutcome needs { osh.sys.FdIo } {
+    if e.decoder.is_pasting() {
+        if e.decoder.finish_paste_eof() is .Some(pk) {
+            if e.handle_key(pk, cols) is .Some(outcome) {
+                emit_pre_exec_clean_if_needed(mut e, cols)
+                let nl = e.renderer.finish_line()
+                write_all_fd(e.config.out_fd, nl.view_of())
+                return outcome
+            }
+        }
+    }
+    if e.decoder.has_pending() {
+        while e.decoder.next_decoded_flush() is .Some(dk) {
+            if e.handle_decoded_key(dk, cols) is .Some(outcome) {
+                emit_pre_exec_clean_if_needed(mut e, cols)
+                let nl = e.renderer.finish_line()
+                write_all_fd(e.config.out_fd, nl.view_of())
+                return outcome
+            }
+        }
+    }
+    emit_pre_exec_clean_if_needed(mut e, cols)
+    let nl = e.renderer.finish_line()
+    write_all_fd(e.config.out_fd, nl.view_of())
+    if e.buf.is_empty() { .Eof } else { .Submit(e.buf.text_str()) }
+}
+
+/// Cooked-mode line reader for `TERM=dumb` / `--noediting` (emits plain prompt, no raw mode or ANSI).
+pub fn read_line_dumb_cooked(mut e: ZleEditor) -> EditOutcome needs { osh.sys.FdIo } {
+    e.buf.clear()
+    let _ = e.apply_operate_next_prefill()
+    e.menu.clear()
+    e.undo_ring.reset()
+    e.runtime.macros.reset_expansion()
+    e.renderer.reset()
+    redisplay_editor(mut e, e.config.default_cols)
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+    loop {
+        let n = match try { osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 4096u64))? } {
+            .Ok(rn) => rn,
+            .Err(err) => {
+                if err.kind == .Interrupted { continue }
+                return .IoError(err)
+            },
+        }
+        if n == 0u64 {
+            e.renderer.reset()
+            if e.buf.is_empty() { return .Eof }
+            return .Submit(e.buf.text_str())
+        }
+        let chunk = read_buf.view_of()[0..n]
+        let i = 0u64
+        while i < chunk.len {
+            let b = chunk[i]
+            if b == '\n' || b == '\r' {
+                let line = e.buf.text_str()
+                e.history.push(line)
+                e.renderer.reset()
+                return .Submit(move line)
+            }
+            if b == 0x04u8 && e.buf.is_empty() {
+                e.renderer.reset()
+                return .Eof
+            }
+            e.buf.insert_bytes(chunk[i..(i + 1u64)])
+            i += 1u64
+        }
+    }
+}
+
+priv fn reset_editor_for_line(mut e: ZleEditor, reset_search: bool) {
+    e.buf.clear()
+    let _ = e.apply_operate_next_prefill()
+    e.menu.clear()
+    e.undo_ring.reset()
+    if reset_search {
+        e.search.accept()
+        e.vi_op.reset()
+        e.vi_op.change_state.reset()
+        e.runtime.vi_last_replace_count = 1u64
+        e.runtime.vi_last_del_words = 1u64
+        e.runtime.vi_put_pop_active = false
+        e.runtime.vi_last_was_reg = false
+        e.runtime.vi_last_was_dd_linewise = false
+        e.runtime.vi_wait_mark = 0u8
+        e.runtime.vi_marks.clear()
+        e.runtime.vi_insert_typed = osh.core.ByteStr.empty()
+        e.runtime.vi_had_prefill = false
+        e.runtime.vi_insert_overstrike = false
+        e.runtime.vi_op_force = 0
+        e.runtime.vi_wait_visual_replace = false
+        e.runtime.vi_wait_g = false
+        e.runtime.vi_wait_visual_textobj = 0u8
+        e.region_active = 0
+        e.mark_byte = 0u64
+    }
+    e.runtime.macros.reset_expansion()
+    e.renderer.reset()
+}
+
+/// Interactive line-editing loop with live Tab completion (`trigger_live_completion` -> `CompMenu`,
+/// `alwayslastprompt` grouped multi-column overlay, arrow navigation, inline `redisplay`, and `Ctrl-R`).
+pub fn ZleEditor.read_line_interactive(
+    mut e: ZleEditor,
+    path_env: [u8],
+    builtins: Vec<osh.core.ByteStr>,
+) -> EditOutcome needs { osh.sys.FdIo, osh.sys.TtyOps, osh.sys.FsOps } {
+    if e.config.dumb_term {
+        return read_line_dumb_cooked(mut e)
+    }
+    let saved = try { osh.sys.TtyOps.raw_mode_enter(e.config.in_fd)? } catch { err => return .IoError(err) }
+    let paste_on = e.config.modern_tty && !e.config.dumb_term && osh.sys.TtyOps.isatty(e.config.out_fd)
+    if paste_on {
+        write_all_fd(e.config.out_fd, BRACKETED_PASTE_ENABLE)
+    }
+    defer {
+        if paste_on {
+            write_all_fd(e.config.out_fd, BRACKETED_PASTE_DISABLE)
+        }
+        let _ = try { osh.sys.TtyOps.raw_mode_restore(e.config.in_fd, saved)?; true } catch { osh.sys.SysError { .. } => false }
+    }
+    reset_editor_for_line(mut e, true)
+    let cols = active_term_cols(e)
+    redisplay_editor(mut e, cols)
+
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+    loop {
+        if e.runtime.has_unread() {
+            let _ = e.drain_unread_keys()
+            cols = active_term_cols(e)
+        } else {
+            let n = match try { osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 4096u64))? } {
+                .Ok(rn) => rn,
+                .Err(err) => {
+                    if err.kind == .Interrupted {
+                        let next_cols = active_term_cols(e)
+                        if next_cols != cols {
+                            cols = next_cols
+                            redisplay_editor(mut e, cols)
+                        }
+                        continue
+                    }
+                    return .IoError(err)
+                },
+            }
+            if n == 0u64 { return drain_eof(mut e, cols) }
+            e.decoder.feed(read_buf.view_of()[0..n])
+            cols = active_term_cols(e)
+        }
+        while e.decoder.next_decoded() is .Some(dk) {
+            if dk.key == .Tab && !e.runtime.quoted_insert && !e.menu.is_active() && !e.search.active {
+                let _ = e.trigger_live_completion(path_env, builtins)
+            } else if e.handle_decoded_key(dk, cols) is .Some(outcome) {
+                if outcome is .Submit(line) { e.history.push(line) }
+                emit_pre_exec_clean_if_needed(mut e, cols)
+                let nl = e.renderer.finish_line()
+                write_all_fd(e.config.out_fd, nl.view_of())
+                return outcome
+            }
+        }
+        if should_flush_pending_esc(mut e) {
+            while e.decoder.next_decoded_flush() is .Some(fdk) {
+                if e.handle_decoded_key(fdk, cols) is .Some(outcome) {
+                    if outcome is .Submit(line) { e.history.push(line) }
+                    emit_pre_exec_clean_if_needed(mut e, cols)
+                    let nl = e.renderer.finish_line()
+                    write_all_fd(e.config.out_fd, nl.view_of())
+                    return outcome
+                }
+            }
+        }
+        if !e.decoder.is_pasting() {
+            redisplay_editor(mut e, cols)
+        }
+    }
+}
+
+/// Convenience wrapper reading `$PATH` from the process environment via `FsOps.read_environ`.
+pub fn ZleEditor.read_line_interactive_env(
+    mut e: ZleEditor,
+    builtins: Vec<osh.core.ByteStr>,
+) -> EditOutcome needs { osh.sys.FdIo, osh.sys.TtyOps, osh.sys.FsOps } {
+    let path_bs = lookup_path_from_environ()
+    e.read_line_interactive(path_bs.as_slice(), builtins)
+}
+
+/// Runs an interactive line-editing session with raw-mode enter/restore and inline redisplay.
+pub fn ZleEditor.read_line(mut e: ZleEditor) -> EditOutcome needs { osh.sys.FdIo, osh.sys.TtyOps } {
+    if e.config.dumb_term {
+        return read_line_dumb_cooked(mut e)
+    }
+    let saved = try { osh.sys.TtyOps.raw_mode_enter(e.config.in_fd)? } catch { err => return .IoError(err) }
+    let paste_on = e.config.modern_tty && !e.config.dumb_term && osh.sys.TtyOps.isatty(e.config.out_fd)
+    if paste_on {
+        write_all_fd(e.config.out_fd, BRACKETED_PASTE_ENABLE)
+    }
+    defer {
+        if paste_on {
+            write_all_fd(e.config.out_fd, BRACKETED_PASTE_DISABLE)
+        }
+        let _ = try { osh.sys.TtyOps.raw_mode_restore(e.config.in_fd, saved)?; true } catch { osh.sys.SysError { .. } => false }
+    }
+    reset_editor_for_line(mut e, false)
+    let cols = active_term_cols(e)
+    redisplay_editor(mut e, cols)
+
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+    loop {
+        if e.runtime.has_unread() {
+            let _ = e.drain_unread_keys()
+            cols = active_term_cols(e)
+        } else {
+            let n = match try { osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 4096u64))? } {
+                .Ok(rn) => rn,
+                .Err(err) => {
+                    if err.kind == .Interrupted {
+                        let next_cols = active_term_cols(e)
+                        if next_cols != cols {
+                            cols = next_cols
+                            redisplay_editor(mut e, cols)
+                        }
+                        continue
+                    }
+                    return .IoError(err)
+                },
+            }
+            if n == 0u64 { return drain_eof(mut e, cols) }
+            e.decoder.feed(read_buf.view_of()[0..n])
+            cols = active_term_cols(e)
+        }
+        while e.decoder.next_decoded() is .Some(dk) {
+            if e.handle_decoded_key(dk, cols) is .Some(outcome) {
+                if outcome is .Submit(line) { e.history.push(line) }
+                emit_pre_exec_clean_if_needed(mut e, cols)
+                let nl = e.renderer.finish_line()
+                write_all_fd(e.config.out_fd, nl.view_of())
+                return outcome
+            }
+        }
+        if should_flush_pending_esc(mut e) {
+            while e.decoder.next_decoded_flush() is .Some(fdk) {
+                if e.handle_decoded_key(fdk, cols) is .Some(outcome) {
+                    if outcome is .Submit(line) { e.history.push(line) }
+                    emit_pre_exec_clean_if_needed(mut e, cols)
+                    let nl = e.renderer.finish_line()
+                    write_all_fd(e.config.out_fd, nl.view_of())
+                    return outcome
+                }
+            }
+        }
+        if !e.decoder.is_pasting() {
+            redisplay_editor(mut e, cols)
+        }
+    }
+}

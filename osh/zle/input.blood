@@ -1,5 +1,12 @@
 namespace osh.zle
 
+/// Upper bound on a single bracketed-paste payload (1 MiB, matching `osh-rust`).
+pub const MAX_PASTE_BYTES: u64 = 1_048_576u64
+
+priv const MAX_CSI_DECODE_LEN: u64 = 64u64
+priv const MAX_CSI_DRAIN_LEN: u64 = 512u64
+priv const MAX_STR_SEQ_LEN: u64 = 4096u64
+
 /// Decoded terminal input key event.
 @derive(Copy, Eq, Show)
 pub enum Key {
@@ -28,6 +35,12 @@ pub enum Key {
     Unknown
 }
 
+/// Decoded key paired with its exact terminal byte sequence for `bindkey` lookup and `$KEYS`.
+pub struct DecodedKey {
+    pub key: Key
+    pub raw: osh.core.ByteStr
+}
+
 /// Terminal escape sequence enabling bracketed paste mode (`CSI ? 2004 h`).
 pub const BRACKETED_PASTE_ENABLE: str = "\x1b[?2004h"
 
@@ -49,6 +62,8 @@ pub struct KeyDecoder {
     pending: Vec<u8>
     in_paste: bool
     paste_buf: Vec<u8>
+    pub last_raw: osh.core.ByteStr = osh.core.ByteStr.empty()
+    last_key: Option<Key> = .None
 }
 
 pub fn KeyDecoder.new() -> KeyDecoder {
@@ -56,6 +71,8 @@ pub fn KeyDecoder.new() -> KeyDecoder {
         pending: [],
         in_paste: false,
         paste_buf: [],
+        last_raw: osh.core.ByteStr.empty(),
+        last_key: .None,
     }
 }
 
@@ -85,6 +102,31 @@ pub fn KeyDecoder.has_pending(d: KeyDecoder) -> bool {
 
 pub fn KeyDecoder.is_pasting(d: KeyDecoder) -> bool {
     d.in_paste
+}
+
+/// Returns `true` ONLY when not inside a bracketed paste and pending input is a
+/// single bare `ESC` (`0x1B`), preventing premature timeout flushes of fragmented
+/// SSH/Mosh CSI, UTF-8, or bracketed-paste streams.
+pub fn KeyDecoder.should_timeout_escape(d: KeyDecoder) -> bool {
+    !d.in_paste && d.pending.len() == 1u64 && d.pending[0u64] == 0x1Bu8
+}
+
+/// Returns `true` when the next buffered byte is printable or CR/LF (not in paste).
+pub fn KeyDecoder.next_pending_is_plain_or_enter(d: KeyDecoder) -> bool {
+    if d.in_paste || d.pending.len() == 0u64 { return false }
+    let b = d.pending[0u64]
+    b == '\r' || b == '\n' || (b >= 0x20u8 && b <= 0x7Eu8) || b >= 0x80u8
+}
+
+/// Returns and clears `last_raw` if it matches `key` from the most recent `next_key` call.
+pub fn KeyDecoder.peek_last_raw_for(mut d: KeyDecoder, key: Key) -> osh.core.ByteStr {
+    if d.last_key == .Some(key) && !d.last_raw.is_empty() {
+        let out = d.last_raw.clone()
+        d.last_raw = osh.core.ByteStr.empty()
+        d.last_key = .None
+        return move out
+    }
+    osh.core.ByteStr.empty()
 }
 
 /// Drains and returns the verbatim bytes captured between `\x1b[200~` and `\x1b[201~`.
@@ -135,36 +177,50 @@ priv fn paste_end_prefix_tail(pending: Vec<u8>) -> u64 {
     0u64
 }
 
-priv fn consume_paste_chunk(mut d: KeyDecoder, flush: bool) -> Option<Key> {
+priv fn push_paste_range_capped(mut d: KeyDecoder, start: u64, end: u64) {
+    if end <= start { return }
+    let cur_len = d.paste_buf.len()
+    if cur_len >= MAX_PASTE_BYTES { return }
+    let rem = MAX_PASTE_BYTES - cur_len
+    let count = end - start
+    let take = if count < rem { count } else { rem }
+    let i = 0u64
+    while i < take {
+        d.paste_buf.push(d.pending[start + i])
+        i += 1u64
+    }
+}
+
+priv fn consume_paste_chunk(mut d: KeyDecoder, _flush: bool) -> Option<Key> {
     if find_paste_end(d.pending) is .Some(end_idx) {
-        let i = 0u64
-        while i < end_idx {
-            d.paste_buf.push(d.pending[i])
-            i += 1u64
-        }
+        push_paste_range_capped(mut d, 0u64, end_idx)
+        d.last_raw = osh.core.ByteStr.from_str("\x1b[201~")
+        d.last_key = .Some(.PasteEnd)
         consume_n(mut d, end_idx + 6u64)
         d.in_paste = false
         return .Some(.PasteEnd)
     }
-    if flush {
-        for b in d.pending {
-            d.paste_buf.push(b)
-        }
-        d.pending.clear()
-        d.in_paste = false
-        return .Some(.PasteEnd)
-    }
+    // Never flush `.PasteEnd` early on timeout; keep partial `\x1b[201~` prefix and drop excess past 1 MiB.
     let keep = paste_end_prefix_tail(d.pending)
     let move_n = d.pending.len() - keep
-    let j = 0u64
-    while j < move_n {
-        d.paste_buf.push(d.pending[j])
-        j += 1u64
-    }
     if move_n > 0u64 {
+        push_paste_range_capped(mut d, 0u64, move_n)
         consume_n(mut d, move_n)
     }
+    d.last_raw = osh.core.ByteStr.empty()
+    d.last_key = .None
     .None
+}
+
+/// Closes an active bracketed paste ONLY on genuine stream EOF.
+pub fn KeyDecoder.finish_paste_eof(mut d: KeyDecoder) -> Option<Key> {
+    if !d.in_paste { return .None }
+    push_paste_range_capped(mut d, 0u64, d.pending.len())
+    d.pending.clear()
+    d.in_paste = false
+    d.last_raw = osh.core.ByteStr.empty()
+    d.last_key = .Some(.PasteEnd)
+    .Some(.PasteEnd)
 }
 
 priv fn consume_n(mut d: KeyDecoder, n: u64) {
@@ -182,6 +238,14 @@ priv fn consume_n(mut d: KeyDecoder, n: u64) {
     d.pending = move rest
 }
 
+priv fn finish_decoded(mut d: KeyDecoder, n: u64, key: Key) -> Option<Key> {
+    let raw_end = if n > d.pending.len() { d.pending.len() } else { n }
+    d.last_raw = osh.core.ByteStr.from_bytes(d.pending.view_of()[0..raw_end])
+    d.last_key = .Some(key)
+    consume_n(mut d, n)
+    .Some(key)
+}
+
 /// Expected UTF-8 byte length for a leading byte (0 if invalid continuation/lead).
 pub fn utf8_seq_len(lead: u8) -> u64 {
     if lead < 0x80u8 { 1u64 }
@@ -191,7 +255,7 @@ pub fn utf8_seq_len(lead: u8) -> u64 {
     else { 0u64 }
 }
 
-/// Decodes one UTF-8 scalar codepoint from `bs[0..need]`.
+/// Decodes one UTF-8 scalar codepoint from `bs[start..start+need]`.
 priv fn decode_utf8_scalar(bs: Vec<u8>, start: u64, need: u64) -> Option<u32> {
     if need == 1u64 {
         return .Some(bs[start].to_u32())
@@ -252,158 +316,155 @@ pub fn encode_utf8_into(cp: u32, mut out: Vec<u8>) {
     }
 }
 
-priv fn decode_csi_key(pending: Vec<u8>, start: u64, end_idx: u64) -> Key {
-    let final_b = pending[end_idx]
-    let plen = end_idx - start
-    if plen == 0u64 {
-        return match final_b {
-            'A' => .Up,
-            'B' => .Down,
-            'C' => .Right,
-            'D' => .Left,
-            'H' => .Home,
-            'F' => .End,
-            'Z' => .BackTab,
-            _ => .Unknown,
+// Safely drains OSC (`\x1b]...\x07`/`\x1b\\`), DCS (`\x1bP...\x1b\\`), APC (`\x1b_...\x1b\\`),
+// PM (`\x1b^...\x1b\\`), and SOS (`\x1bX...\x1b\\`) without leaking payload bytes.
+priv fn decode_string_esc_seq(mut d: KeyDecoder, flush: bool, allow_bel: bool) -> Option<Key> {
+    let len = d.pending.len()
+    let limit = if len < MAX_STR_SEQ_LEN { len } else { MAX_STR_SEQ_LEN }
+    let i = 2u64
+    while i < limit {
+        let b = d.pending[i]
+        if allow_bel && b == 0x07u8 {
+            return finish_decoded(mut d, i + 1u64, .Unknown)
         }
-    }
-    if final_b == '~' && plen == 1u64 {
-        return match pending[start] {
-            '1' => .Home,
-            '3' => .Delete,
-            '4' => .End,
-            '5' => .PageUp,
-            '6' => .PageDown,
-            '7' => .Home,
-            '8' => .End,
-            _ => .Unknown,
+        if b == 0x1Bu8 {
+            if i + 1u64 >= len {
+                if flush {
+                    return finish_decoded(mut d, len, .Unknown)
+                }
+                return .None
+            }
+            if d.pending[i + 1u64] == '\\' {
+                return finish_decoded(mut d, i + 2u64, .Unknown)
+            }
+            return finish_decoded(mut d, i, .Unknown)
         }
+        i += 1u64
     }
-    if final_b == '~' && plen == 3u64
-        && pending[start] == '2'
-        && pending[start + 1u64] == '0'
-    {
-        if pending[start + 2u64] == '0' { return .PasteStart }
-        if pending[start + 2u64] == '1' { return .PasteEnd }
+    if len >= MAX_STR_SEQ_LEN {
+        return finish_decoded(mut d, MAX_STR_SEQ_LEN, .Unknown)
     }
-    if final_b == 'u' && plen == 4u64
-        && pending[start] == '1'
-        && pending[start + 1u64] == '3'
-        && pending[start + 2u64] == ';'
-        && pending[start + 3u64] == '2'
-    {
-        return .ShiftEnter
+    if flush {
+        return finish_decoded(mut d, len, .Unknown)
     }
-    if final_b == '~' && plen == 7u64
-        && pending[start] == '2'
-        && pending[start + 1u64] == '7'
-        && pending[start + 2u64] == ';'
-        && pending[start + 3u64] == '2'
-        && pending[start + 4u64] == ';'
-        && pending[start + 5u64] == '1'
-        && pending[start + 6u64] == '3'
-    {
-        return .ShiftEnter
+    .None
+}
+
+priv fn decode_csi_seq(mut d: KeyDecoder, flush: bool) -> Option<Key> {
+    let len = d.pending.len()
+    // X10 mouse report: `\x1b[M<cb><cx><cy>` (6 bytes total).
+    if len >= 3u64 && d.pending[2u64] == 'M' {
+        if len < 6u64 {
+            if flush {
+                return finish_decoded(mut d, len, .Unknown)
+            }
+            return .None
+        }
+        return finish_decoded(mut d, 6u64, .Unknown)
     }
-    if final_b == 'C' && plen == 3u64 && pending[start] == '1' && pending[start + 1u64] == ';' {
-        if pending[start + 2u64] == '5' { return .CtrlRight }
-        if pending[start + 2u64] == '3' { return .Alt('f') }
-        return .Right
+    let i = 2u64
+    while i < len {
+        let b = d.pending[i]
+        if b >= 0x40u8 && b <= 0x7Eu8 {
+            let k = if i <= MAX_CSI_DECODE_LEN {
+                decode_csi_key(d.pending, 2u64, i)
+            } else {
+                Key.Unknown
+            }
+            if k == .PasteStart {
+                d.in_paste = true
+                d.paste_buf.clear()
+            }
+            return finish_decoded(mut d, i + 1u64, k)
+        }
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return finish_decoded(mut d, i, .Unknown)
+        }
+        if i >= MAX_CSI_DRAIN_LEN {
+            return finish_decoded(mut d, i + 1u64, .Unknown)
+        }
+        i += 1u64
     }
-    if final_b == 'D' && plen == 3u64 && pending[start] == '1' && pending[start + 1u64] == ';' {
-        if pending[start + 2u64] == '5' { return .CtrlLeft }
-        if pending[start + 2u64] == '3' { return .Alt('b') }
-        return .Left
+    if flush {
+        return finish_decoded(mut d, 1u64, .Esc)
     }
-    if final_b == 'C' && plen == 1u64 && pending[start] == '5' { return .CtrlRight }
-    if final_b == 'D' && plen == 1u64 && pending[start] == '5' { return .CtrlLeft }
-    .Unknown
+    .None
+}
+
+priv fn decode_ss3_seq(mut d: KeyDecoder, flush: bool) -> Option<Key> {
+    let len = d.pending.len()
+    if len < 3u64 {
+        if flush {
+            return finish_decoded(mut d, 1u64, .Esc)
+        }
+        return .None
+    }
+    let k_opt: Option<Key> = match d.pending[2u64] {
+        'A' => .Some(.Up),
+        'B' => .Some(.Down),
+        'C' => .Some(.Right),
+        'D' => .Some(.Left),
+        'H' => .Some(.Home),
+        'F' => .Some(.End),
+        'M' => .Some(.Enter),
+        'P' | 'Q' | 'R' | 'S' => .Some(.Unknown),
+        'a' | 'b' => .Some(.Unknown),
+        'c' => .Some(.CtrlRight),
+        'd' => .Some(.CtrlLeft),
+        _ => .None,
+    }
+    if k_opt is .Some(k) {
+        return finish_decoded(mut d, 3u64, k)
+    }
+    finish_decoded(mut d, 2u64, .Alt(0x4Fu32))
 }
 
 priv fn decode_escape(mut d: KeyDecoder, flush: bool) -> Option<Key> {
     let len = d.pending.len()
     if len == 1u64 {
         if flush {
-            consume_n(mut d, 1u64)
-            return .Some(.Esc)
+            return finish_decoded(mut d, 1u64, .Esc)
         }
         return .None
     }
     let second = d.pending[1u64]
     if second == '[' {
-        let i = 2u64
-        while i < len {
-            let b = d.pending[i]
-            if b >= 0x40u8 && b <= 0x7Eu8 {
-                let k = decode_csi_key(d.pending, 2u64, i)
-                consume_n(mut d, i + 1u64)
-                if k == .PasteStart {
-                    d.in_paste = true
-                    d.paste_buf.clear()
-                }
-                return .Some(k)
-            }
-            if i >= 16u64 {
-                consume_n(mut d, i + 1u64)
-                return .Some(.Unknown)
-            }
-            i += 1u64
-        }
-        if flush {
-            consume_n(mut d, 1u64)
-            return .Some(.Esc)
-        }
-        return .None
+        return decode_csi_seq(mut d, flush)
     }
     if second == 'O' {
+        return decode_ss3_seq(mut d, flush)
+    }
+    if second == ']' {
+        return decode_string_esc_seq(mut d, flush, true)
+    }
+    if second == 'P' || second == '_' || second == '^' || second == 'X' {
+        return decode_string_esc_seq(mut d, flush, false)
+    }
+    if second == '(' || second == ')' || second == '*' || second == '+' || second == '#' || second == '%' {
         if len < 3u64 {
             if flush {
-                consume_n(mut d, 1u64)
-                return .Some(.Esc)
+                return finish_decoded(mut d, 1u64, .Esc)
             }
             return .None
         }
-        let k_opt: Option<Key> = match d.pending[2u64] {
-            'A' => .Some(.Up),
-            'B' => .Some(.Down),
-            'C' => .Some(.Right),
-            'D' => .Some(.Left),
-            'H' => .Some(.Home),
-            'F' => .Some(.End),
-            _ => .None,
-        }
-        if k_opt is .Some(k) {
-            consume_n(mut d, 3u64)
-            return .Some(k)
-        }
-        consume_n(mut d, 2u64)
-        return .Some(.Alt(0x4Fu32))
+        return finish_decoded(mut d, 3u64, .Unknown)
     }
     if second == 0x1Bu8 {
-        consume_n(mut d, 1u64)
-        return .Some(.Esc)
+        return finish_decoded(mut d, 1u64, .Esc)
     }
     let need = utf8_seq_len(second)
     if need == 0u64 {
-        consume_n(mut d, 2u64)
-        return .Some(.Unknown)
+        return finish_decoded(mut d, 2u64, .Unknown)
     }
     if len < 1u64 + need {
         if flush {
-            consume_n(mut d, 1u64)
-            return .Some(.Esc)
+            return finish_decoded(mut d, 1u64, .Esc)
         }
         return .None
     }
     match decode_utf8_scalar(d.pending, 1u64, need) {
-        .Some(cp) => {
-            consume_n(mut d, 1u64 + need)
-            .Some(.Alt(cp))
-        },
-        .None => {
-            consume_n(mut d, 2u64)
-            .Some(.Unknown)
-        },
+        .Some(cp) => finish_decoded(mut d, 1u64 + need, .Alt(cp)),
+        .None => finish_decoded(mut d, 2u64, .Unknown),
     }
 }
 
@@ -412,60 +473,51 @@ priv fn decode_next_inner(mut d: KeyDecoder, flush: bool) -> Option<Key> {
         return consume_paste_chunk(mut d, flush)
     }
     let len = d.pending.len()
-    if len == 0u64 { return .None }
+    if len == 0u64 {
+        d.last_raw = osh.core.ByteStr.empty()
+        d.last_key = .None
+        return .None
+    }
     let b = d.pending[0u64]
     if b == 0x1Bu8 {
         return decode_escape(mut d, flush)
     }
     if b == '\r' || b == '\n' {
-        consume_n(mut d, 1u64)
-        return .Some(.Enter)
+        return finish_decoded(mut d, 1u64, .Enter)
     }
     if b == 0x7Fu8 || b == 0x08u8 {
-        consume_n(mut d, 1u64)
-        return .Some(.Backspace)
+        return finish_decoded(mut d, 1u64, .Backspace)
     }
     if b == '\t' {
-        consume_n(mut d, 1u64)
-        return .Some(.Tab)
+        return finish_decoded(mut d, 1u64, .Tab)
     }
     if b == 0x00u8 {
-        consume_n(mut d, 1u64)
-        return .Some(.Ctrl(' '))
+        return finish_decoded(mut d, 1u64, .Ctrl(' '))
     }
     if b >= 0x01u8 && b <= 0x1Au8 {
-        consume_n(mut d, 1u64)
-        return .Some(.Ctrl((b + 96u8)))
+        return finish_decoded(mut d, 1u64, .Ctrl((b + 96u8)))
     }
     if b == 0x1Fu8 {
-        consume_n(mut d, 1u64)
-        return .Some(.Ctrl('_'))
+        return finish_decoded(mut d, 1u64, .Ctrl('_'))
     }
     if b < 0x80u8 {
-        consume_n(mut d, 1u64)
-        return .Some(.Char(b.to_u32()))
+        return finish_decoded(mut d, 1u64, .Char(b.to_u32()))
     }
     let need = utf8_seq_len(b)
     if need == 0u64 {
-        consume_n(mut d, 1u64)
-        return .Some(.Unknown)
+        return finish_decoded(mut d, 1u64, .Unknown)
     }
     if len < need {
         if flush {
-            consume_n(mut d, 1u64)
-            return .Some(.Unknown)
+            return finish_decoded(mut d, 1u64, .Unknown)
         }
+        d.last_raw = osh.core.ByteStr.empty()
+        d.last_key = .None
         return .None
     }
     match decode_utf8_scalar(d.pending, 0u64, need) {
-        .Some(cp) => {
-            consume_n(mut d, need)
-            .Some(.Char(cp))
-        },
-        .None => {
-            consume_n(mut d, 1u64)
-            .Some(.Unknown)
-        },
+        .Some(cp) => finish_decoded(mut d, need, .Char(cp)),
+        .None => finish_decoded(mut d, 1u64, .Unknown),
     }
 }
 
@@ -477,4 +529,30 @@ pub fn KeyDecoder.next_key(mut d: KeyDecoder) -> Option<Key> {
 /// Decodes the next key event, flushing an incomplete trailing `ESC` as `.Esc`.
 pub fn KeyDecoder.next_key_flush(mut d: KeyDecoder) -> Option<Key> {
     decode_next_inner(mut d, true)
+}
+
+/// Decodes the next complete key event together with its exact raw terminal bytes.
+pub fn KeyDecoder.next_decoded(mut d: KeyDecoder) -> Option<DecodedKey> {
+    match decode_next_inner(mut d, false) {
+        .Some(key) => {
+            let raw = d.last_raw.clone()
+            d.last_raw = osh.core.ByteStr.empty()
+            d.last_key = .None
+            .Some(DecodedKey { key, raw })
+        },
+        .None => .None,
+    }
+}
+
+/// Decodes the next key event with flush and its exact raw terminal bytes.
+pub fn KeyDecoder.next_decoded_flush(mut d: KeyDecoder) -> Option<DecodedKey> {
+    match decode_next_inner(mut d, true) {
+        .Some(key) => {
+            let raw = d.last_raw.clone()
+            d.last_raw = osh.core.ByteStr.empty()
+            d.last_key = .None
+            .Some(DecodedKey { key, raw })
+        },
+        .None => .None,
+    }
 }

@@ -1,0 +1,377 @@
+namespace osh.zle
+
+priv fn it_contains(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.len == 0u64 { return true }
+    if hay.len < nb.len { return false }
+    let i = 0u64
+    while i + nb.len <= hay.len {
+        let matched = true
+        for j in 0..nb.len {
+            if hay[i + j] != nb[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "zle KeyDecoder handles SSH Mosh jitter, should_timeout_escape, long CSI, and drains OSC/DCS/APC/X10" {
+    // 1. should_timeout_escape is true ONLY for single bare ESC when !in_paste.
+    let d = KeyDecoder.new()
+    assert !d.should_timeout_escape()
+    d.feed("\x1b")
+    assert d.should_timeout_escape()
+    d.feed("[")
+    assert !d.should_timeout_escape()
+    assert d.next_key() == .None
+    d.feed("A")
+    assert d.next_key() == .Some(.Up)
+
+    // Fragmented 3-byte UTF-8 ('中' = E4 B8 AD) never times out as escape.
+    let d_utf = KeyDecoder.new()
+    let u0: Vec<u8> = [0xE4u8, 0xB8u8]
+    let u0_bs = osh.core.ByteStr.empty()
+    for b in u0 { u0_bs.push_byte(b) }
+    d_utf.feed(u0_bs.as_slice())
+    assert !d_utf.should_timeout_escape()
+    assert d_utf.next_key() == .None
+    let u1_bs = osh.core.ByteStr.empty()
+    u1_bs.push_byte(0xADu8)
+    d_utf.feed(u1_bs.as_slice())
+    assert d_utf.next_key() == .Some(.Char(0x4E2Du32))
+
+    // 2. Long CSI / DA1 response (> 17 bytes, up to >= 64 bytes) and > 64-byte CSI drain without leaking.
+    let d_csi = KeyDecoder.new()
+    d_csi.feed("\x1b[?64;1;2;4;6;9;15;16;17;18;21;22;28;29cX")
+    assert d_csi.next_key() == .Some(.Unknown)
+    assert d_csi.next_key() == .Some(.Char(0x58u32))
+    let long_csi = osh.core.ByteStr.from_str("\x1b[")
+    let k = 0u64
+    while k < 80u64 {
+        long_csi.push_str("1;")
+        k += 1u64
+    }
+    long_csi.push_str("0cY")
+    d_csi.feed(long_csi.as_slice())
+    assert d_csi.next_key() == .Some(.Unknown)
+    assert d_csi.next_key() == .Some(.Char(0x59u32))
+
+    // 3. OSC (BEL & ST), DCS, APC, X10 mouse, and ISO-2022 `\x1b(B` drain cleanly without leaking.
+    let d_seq = KeyDecoder.new()
+    d_seq.feed("\x1b]11;rgb:0000/0000/0000\x07\x1b]0;win\x1b\\\x1bP>|kitty\x1b\\\x1b_Gi=1;OK\x1b\\\x1b[M !#\x1b(Ba")
+    assert d_seq.next_key() == .Some(.Unknown) // OSC BEL
+    assert d_seq.next_key() == .Some(.Unknown) // OSC ST
+    assert d_seq.next_key() == .Some(.Unknown) // DCS
+    assert d_seq.next_key() == .Some(.Unknown) // APC
+    assert d_seq.next_key() == .Some(.Unknown) // X10 mouse
+    assert d_seq.next_key() == .Some(.Unknown) // \x1b(B
+    assert d_seq.next_key() == .Some(.Char(0x61u32))
+    assert d_seq.next_key() == .None
+}
+
+test "zle KeyDecoder supports Kitty CSI u, modifyOtherKeys, SS3 F1-F4, rxvt, and raw bindkey" {
+    let d = KeyDecoder.new()
+    // Kitty CSI u press/repeat/release (`:1`, `:2`, `:3`) + modifyOtherKeys + SS3 F1-F4 + rxvt Ctrl-Left/Right.
+    d.feed("\x1b[97;5u\x1b[97;5:2u\x1b[97;5:3u\x1b[13;2u\x1b[27;5;98~\x1b[27;3;120~\x1bOP\x1bOQ\x1bOc\x1bOd")
+    assert d.next_key() == .Some(.Ctrl('a'))
+    assert d.next_key() == .Some(.Ctrl('a'))
+    assert d.next_key() == .Some(.Unknown) // release ignored
+    assert d.next_key() == .Some(.ShiftEnter)
+    assert d.next_key() == .Some(.Ctrl('b'))
+    assert d.next_key() == .Some(.Alt(0x78u32))
+    assert d.next_key() == .Some(.Unknown) // SS3 F1
+    assert d.next_key() == .Some(.Unknown) // SS3 F2
+    assert d.next_key() == .Some(.CtrlRight)
+    assert d.next_key() == .Some(.CtrlLeft)
+    assert d.next_key() == .None
+
+    // Raw byte preservation allows binding SS3 F1 (`\eOP`) and Kitty CSI u (`\e[97;5u`) distinctly.
+    let ed = ZleEditor.new(ZleConfig.default_for("% "))
+    ed.bind_key(
+        osh.core.ByteStr.from_str("emacs").as_slice(),
+        osh.core.ByteStr.from_str("\\eOP").as_slice(),
+        osh.core.ByteStr.from_str("my-f1-widget").as_slice(),
+    )
+    ed.decoder.feed("\x1bOP")
+    let dk = match ed.decoder.next_decoded() {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert dk.raw.eq_str("\x1bOP")
+    assert ed.handle_decoded_key(dk, 80u64) == .None
+    assert ed.runtime.take_pending_user_widget() is .Some(wn) && wn.eq_str("my-f1-widget")
+    assert ed.hooks.keys.eq_str("\x1bOP")
+}
+
+test "zle Ctrl-O operate-and-get-next recalls consecutive history lines across submits" {
+    let ed = ZleEditor.new(ZleConfig.default_for("% "))
+    ed.history.push(osh.core.ByteStr.from_str("echo first"))
+    ed.history.push(osh.core.ByteStr.from_str("echo second"))
+    ed.history.push(osh.core.ByteStr.from_str("echo third"))
+
+    // Navigate up 3 times to "echo first", then press Ctrl-O.
+    assert ed.handle_key(.Up, 80u64) == .None
+    assert ed.handle_key(.Up, 80u64) == .None
+    assert ed.handle_key(.Up, 80u64) == .None
+    assert ed.buf.text_str().eq_str("echo first")
+
+    assert ed.handle_key(.Ctrl('o'), 80u64) == .Some(.Submit(osh.core.ByteStr.from_str("echo first")))
+    ed.history.push(osh.core.ByteStr.from_str("echo first"))
+
+    // Next prompt pre-fills "echo second".
+    assert ed.apply_operate_next_prefill()
+    assert ed.buf.text_str().eq_str("echo second")
+    assert ed.handle_key(.Ctrl('o'), 80u64) == .Some(.Submit(osh.core.ByteStr.from_str("echo second")))
+    ed.history.push(osh.core.ByteStr.from_str("echo second"))
+
+    // Next prompt pre-fills "echo third".
+    assert ed.apply_operate_next_prefill()
+    assert ed.buf.text_str().eq_str("echo third")
+
+    // Ctrl-C clears operate-and-get-next pending state.
+    assert ed.handle_key(.Ctrl('o'), 80u64) == .Some(.Submit(osh.core.ByteStr.from_str("echo third")))
+    assert ed.handle_key(.Ctrl('c'), 80u64) == .Some(.Interrupted)
+    assert !ed.apply_operate_next_prefill()
+}
+
+test "zle ZleEditor.new preserves ZleConfig fields, xenl wrap, finish_line down, RPROMPT, NO_COLOR, OSC 7, PROMPT_SP, ZWJ width" {
+    // 1. ZleConfig fields preserved in ZleEditor.new.
+    let cfg = ZleConfig {
+        prompt: osh.core.ByteStr.from_str("% "),
+        in_fd: 0,
+        out_fd: 2,
+        default_cols: 100u64,
+        always_last_prompt: false,
+        vi_mode: false,
+        keytimeout_ms: 250,
+        modern_tty: true,
+        dumb_term: false,
+        emit_osc133: true,
+        rprompt: osh.core.ByteStr.from_str("[RP]"),
+        no_color: true,
+    }
+    let ed = ZleEditor.new(cfg)
+    assert ed.config.keytimeout_ms == 250
+    assert ed.config.modern_tty
+    assert !ed.config.dumb_term
+    assert ed.config.emit_osc133
+    assert ed.config.rprompt.eq_str("[RP]")
+    assert ed.config.no_color
+
+    // 2. Exact-column xenl wrap keeps cursor on row 0 without premature \x1b[1A.
+    let xr = InlineRenderer.new()
+    let _x1 = xr.build_redisplay(RenderFrame {
+        prompt: osh.core.ByteStr.from_str("> "),
+        line: osh.core.ByteStr.from_str("12345678"),
+        cursor_byte: 8u64,
+        menu_rows: [],
+        term_cols: 10u64,
+        always_last_prompt: true,
+    })
+    assert xr.prev_cursor_row == 0u64
+    assert xr.prev_end_row == 0u64
+    let x2 = xr.build_redisplay(RenderFrame {
+        prompt: osh.core.ByteStr.from_str("> "),
+        line: osh.core.ByteStr.from_str("1234567"),
+        cursor_byte: 7u64,
+        menu_rows: [],
+        term_cols: 10u64,
+        always_last_prompt: true,
+    })
+    assert !it_contains(x2.view_of(), "\x1b[1A")
+
+    // 3. Multiline cursor on row 0 moves down via finish_line().
+    let mr = InlineRenderer.new()
+    let _ = mr.build_redisplay(RenderFrame {
+        prompt: osh.core.ByteStr.from_str("> "),
+        line: osh.core.ByteStr.from_str("line1\nline2"),
+        cursor_byte: 2u64,
+        menu_rows: [],
+        term_cols: 40u64,
+        always_last_prompt: true,
+    })
+    assert mr.prev_cursor_row == 0u64
+    assert mr.prev_end_row == 1u64
+    let fin = mr.finish_line()
+    assert it_contains(fin.view_of(), "\x1b[1B\r\n")
+
+    // 4. RPROMPT right-aligned and NO_COLOR suppresses SGR.
+    let rr = InlineRenderer.new()
+    let rout = rr.build_redisplay_full(
+        RenderFrame {
+            prompt: osh.core.ByteStr.from_str("% "),
+            line: osh.core.ByteStr.from_str("hi"),
+            cursor_byte: 2u64,
+            menu_rows: [],
+            term_cols: 20u64,
+            always_last_prompt: true,
+            rprompt: osh.core.ByteStr.from_str("RP"),
+            no_color: true,
+        },
+        [],
+        osh.core.ByteStr.from_str("gh").as_slice(),
+    )
+    assert it_contains(rout.view_of(), "            RP")
+    assert !it_contains(rout.view_of(), "\x1b[90m")
+
+    // 5. Incremental self-insert append on unstyled single-row line omits \x1b[J.
+    let ir = InlineRenderer.new()
+    let _ = ir.build_redisplay(RenderFrame {
+        prompt: osh.core.ByteStr.from_str("> "),
+        line: osh.core.ByteStr.from_str("ab"),
+        cursor_byte: 2u64,
+        menu_rows: [],
+        term_cols: 40u64,
+        always_last_prompt: true,
+    })
+    let inc = ir.build_redisplay(RenderFrame {
+        prompt: osh.core.ByteStr.from_str("> "),
+        line: osh.core.ByteStr.from_str("abc"),
+        cursor_byte: 3u64,
+        menu_rows: [],
+        term_cols: 40u64,
+        always_last_prompt: true,
+    })
+    assert inc.view_of().len == 1u64 && inc.view_of()[0u64] == 'c'
+
+    // 6. ZWJ emoji, skin tone, regional indicator flags, and \x1b(B width + OSC 7 + PROMPT_SP + COLORTERM.
+    assert visible_width("👨‍👩‍👧") == 2u64
+    assert visible_width("👍🏽") == 2u64
+    assert visible_width("🇺🇸") == 2u64
+    assert visible_width("\x1b(Bhi") == 2u64
+    assert visible_width("\x1bP>|kitty\x1b\\hi") == 2u64
+    assert is_no_color_env(.Some("1"))
+    assert !is_no_color_env(.Some(""))
+    assert !is_no_color_env(.None)
+    assert supports_truecolor(.Some("truecolor"), .None)
+    assert supports_truecolor(.None, .Some("xterm-kitty"))
+    assert it_contains(format_osc7_cwd("host", "/tmp/a b").view_of(), "\x1b]7;file://host/tmp/a%20b\x07")
+    let psp = format_prompt_sp("", 10u64, TermDisplayOpts { modern_tty: true, dumb_term: false, no_color: false })
+    assert it_contains(psp.view_of(), "\x1b[1;7m%\x1b[0m")
+    assert it_contains(psp.view_of(), "\r\x1b[K")
+    assert format_prompt_sp("", 10u64, TermDisplayOpts { modern_tty: false, dumb_term: true, no_color: false }).view_of().len == 0u64
+
+    // 7. pre-exec clear_autosuggest_display emits \x1b[J without ghost text.
+    let ed2 = ZleEditor.new(ZleConfig.default_for("% "))
+    ed2.buf.set_text_and_cursor("print hi", 8u64)
+    ed2.hooks.set_postdisplay(" ghost")
+    let _ = ed2.render_inline_snapshot(40u64)
+    assert ed2.has_active_overlay()
+    let pre_exec = ed2.build_pre_exec_clear(40u64)
+    assert it_contains(pre_exec.view_of(), "\x1b[J")
+    assert !it_contains(pre_exec.view_of(), "ghost")
+    assert !it_contains(pre_exec.view_of(), "\x1b[90m")
+}
+
+test "zle signal helper handles null SignalOps cleanly" {
+    provide { osh.sys.TtyOps.Null, osh.sys.SignalOps.Null } {
+        let cfg = ZleConfig.default_for("% ")
+        let ed = ZleEditor.new(cfg)
+        let sig = ed.handle_eintr_signals(80u64)
+        assert !sig.interrupted && !sig.resized && sig.new_cols == 80u64
+    }
+}
+
+test "zle Starship U+276F and wcwidth Emoji_Presentation widths" {
+    assert unicode_char_width(0x276Fu32) == 1u64
+    assert unicode_char_width(0x2713u32) == 1u64
+    assert unicode_char_width(0x2717u32) == 1u64
+    assert visible_width("❯ ") == 2u64
+    assert visible_width("✓ ✗") == 3u64
+    assert unicode_char_width(0x26A1u32) == 2u64
+    assert unicode_char_width(0x2705u32) == 2u64
+    assert unicode_char_width(0x2728u32) == 2u64
+    assert unicode_char_width(0x274Cu32) == 2u64
+    assert unicode_char_width(0x2615u32) == 2u64
+    assert visible_width("⚡❯ ") == 4u64
+}
+
+test "zle Ctrl-E, EndOfLine, End, ForwardChar, and Right accept ghost text at end of buffer" {
+    // 1. Ctrl+E via keymap (`end-of-line` widget) accepts ghost_text when cursor == len.
+    let ed = ZleEditor.new(ZleConfig.default_for("❯ "))
+    ed.set_auto_suggest(true)
+    ed.history.push(osh.core.ByteStr.from_str("git status --short"))
+    ed.buf.set_text_and_cursor("git st", 6u64)
+    assert ed.handle_key(.Ctrl('e'), 80u64) == .None
+    assert ed.buf.text_str().eq_str("git status --short")
+    assert ed.buf.cursor == 18u64
+
+    // 2. End (`\x1b[F`) accepts POSTDISPLAY when cursor == len.
+    ed.buf.set_text_and_cursor("echo he", 7u64)
+    ed.hooks.set_postdisplay("llo")
+    assert ed.handle_key(.End, 80u64) == .None
+    assert ed.buf.text_str().eq_str("echo hello")
+    assert ed.hooks.postdisplay.is_empty()
+
+    // 3. Ctrl+E mid-line moves to end WITHOUT accepting ghost text if cursor < len.
+    ed.buf.set_text_and_cursor("echo hi", 2u64)
+    ed.hooks.set_postdisplay(" there")
+    assert ed.handle_key(.Ctrl('e'), 80u64) == .None
+    assert ed.buf.text_str().eq_str("echo hi")
+    assert ed.buf.cursor == 7u64
+    // Now at end, Ctrl+E accepts POSTDISPLAY.
+    assert ed.handle_key(.Ctrl('e'), 80u64) == .None
+    assert ed.buf.text_str().eq_str("echo hi there")
+    assert ed.hooks.postdisplay.is_empty()
+
+    // 4. invoke_widget("end-of-line") and invoke_widget("forward-char") accept ghost text too.
+    ed.buf.set_text_and_cursor("ls ", 3u64)
+    ed.set_ghost_text("-la")
+    assert ed.invoke_widget("forward-char") == .Redisplay
+    assert ed.buf.text_str().eq_str("ls -la")
+    assert ed.ghost_text.is_empty()
+}
+
+test "zle Kitty CSI u and modifyOtherKeys full modifier matrix and release ignoring" {
+    let d = KeyDecoder.new()
+    // Ctrl+E (CSI u + modifyOtherKeys), Ctrl+A, Alt+key, Shift+Enter, Ctrl+Enter.
+    d.feed("\x1b[101;5u\x1b[27;5;101~\x1b[97;5u\x1b[120;3u\x1b[13;2u\x1b[13;5u\x1b[27;5;13~")
+    assert d.next_key() == .Some(.Ctrl('e'))
+    assert d.next_key() == .Some(.Ctrl('e'))
+    assert d.next_key() == .Some(.Ctrl('a'))
+    assert d.next_key() == .Some(.Alt(0x78u32))
+    assert d.next_key() == .Some(.ShiftEnter)
+    assert d.next_key() == .Some(.Ctrl('m'))
+    assert d.next_key() == .Some(.Ctrl('m'))
+
+    // Modified Tab, Backspace, Escape.
+    d.feed("\x1b[9;5u\x1b[9;3u\x1b[9;2u\x1b[127;5u\x1b[127;3u\x1b[8;5u\x1b[27;3u")
+    assert d.next_key() == .Some(.Unknown)      // Ctrl+Tab
+    assert d.next_key() == .Some(.Alt(0x09u32)) // Alt+Tab
+    assert d.next_key() == .Some(.BackTab)      // Shift+Tab
+    assert d.next_key() == .Some(.Unknown)      // Ctrl+Backspace
+    assert d.next_key() == .Some(.Alt(0x7Fu32)) // Alt+Backspace
+    assert d.next_key() == .Some(.Unknown)      // Ctrl+BS (8)
+    assert d.next_key() == .Some(.Unknown)      // Alt+Escape
+
+    // Modified arrows/Home/End/Delete/PageUp/PageDown + :3 release events ignored.
+    d.feed("\x1b[1;2A\x1b[1;2B\x1b[1;2C\x1b[1;2D\x1b[1;2H\x1b[1;2F")
+    d.feed("\x1b[1;3A\x1b[1;3B\x1b[1;3H\x1b[1;3F\x1b[1;5A\x1b[1;5B\x1b[1;5H\x1b[1;5F")
+    d.feed("\x1b[3;5~\x1b[5;5~\x1b[6;5~\x1b[101;5:3u\x1b[1;5:3C\x1b[3;5:3~")
+    let rem = 0u64
+    while d.next_key() is .Some(k) {
+        assert k == .Unknown
+        rem += 1u64
+    }
+    assert rem == 20u64
+
+    // Ctrl+Enter submits buffer and Ctrl+E via Kitty CSI u accepts ghost text in editor.
+    let ed = ZleEditor.new(ZleConfig.default_for("> "))
+    ed.decoder.feed("echo \x1b[101;5u")
+    ed.hooks.set_postdisplay("ok")
+    while ed.decoder.next_decoded() is .Some(dk) {
+        let _ = ed.handle_decoded_key(dk, 80u64)
+    }
+    assert ed.buf.text_str().eq_str("echo ok")
+    ed.decoder.feed("\x1b[13;5u")
+    let dk_ent = match ed.decoder.next_decoded() {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert dk_ent.key == .Ctrl('m')
+    assert ed.handle_decoded_key(dk_ent, 80u64) == .Some(.Submit(osh.core.ByteStr.from_str("echo ok")))
+}

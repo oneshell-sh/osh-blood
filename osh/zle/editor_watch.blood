@@ -1,0 +1,216 @@
+namespace osh.zle
+
+/// Registered non-stdin descriptor watched alongside `in_fd` via `FdWatchOps.poll_multi`.
+@derive(Copy, Eq, Show)
+pub struct FdWatchEntry {
+    pub fd: i32
+    pub errors: u32
+    pub evict_after: u32
+}
+
+/// Outcome of one multiplexed `FdWatchOps.poll_multi` step respecting stdin fairness.
+pub struct WatchStepResult {
+    pub stdin_ready: bool
+    pub ready_fds: Vec<i32>
+    pub evicted_fds: Vec<i32>
+}
+
+/// Decoded pending signal / resize outcome for interactive ZLE `EINTR` handling.
+@derive(Copy, Eq, Show)
+pub struct ZleSignalOutcome {
+    pub interrupted: bool
+    pub resized: bool
+    pub new_cols: u64
+}
+
+/// Queries current terminal width and returns `.Some(cols)` when it differs from `prev_cols`.
+pub fn ZleEditor.check_sigwinch_resize(e: ZleEditor, prev_cols: u64) -> Option<u64>
+    needs { osh.sys.TtyOps }
+{
+    let cols = match osh.sys.TtyOps.winsize(e.config.out_fd) {
+        .Some(sz) => sz.cols.to_u64(),
+        .None => match osh.sys.TtyOps.winsize(e.config.in_fd) {
+            .Some(sz2) => sz2.cols.to_u64(),
+            .None => e.config.default_cols,
+        },
+    }
+    if cols > 0u64 && cols != prev_cols { .Some(cols) } else { .None }
+}
+
+/// Drains pending `SignalOps` bits on `EINTR` and reports `SIGINT` / `SIGWINCH` resize.
+pub fn ZleEditor.handle_eintr_signals(e: ZleEditor, prev_cols: u64) -> ZleSignalOutcome
+    needs { osh.sys.SignalOps, osh.sys.TtyOps }
+{
+    let mask = osh.sys.SignalOps.take_pending()
+    let int_bit = match osh.sys.SignalOps.sig_num_by_name("INT") {
+        .Some(s) => osh.sys.sig_bit(s),
+        .None => 0u64,
+    }
+    let winch_bit = match osh.sys.SignalOps.sig_num_by_name("WINCH") {
+        .Some(s) => osh.sys.sig_bit(s),
+        .None => 0u64,
+    }
+    if (mask & int_bit) != 0u64 {
+        return ZleSignalOutcome { interrupted: true, resized: false, new_cols: prev_cols }
+    }
+    if (mask & winch_bit) != 0u64 {
+        if e.check_sigwinch_resize(prev_cols) is .Some(next_cols) {
+            return ZleSignalOutcome { interrupted: false, resized: true, new_cols: next_cols }
+        }
+        return ZleSignalOutcome { interrupted: false, resized: true, new_cols: prev_cols }
+    }
+    ZleSignalOutcome { interrupted: false, resized: false, new_cols: prev_cols }
+}
+
+/// Registers a `zle -F [-w] <fd> <handler>` descriptor watch on `e`.
+pub fn ZleEditor.register_fd_watch(mut e: ZleEditor, fd: i32, handler: [u8], is_widget: bool) {
+    e.fd_watches.register(fd, handler, is_widget)
+}
+
+/// Removes a `zle -F <fd>` descriptor watch from `e`.
+pub fn ZleEditor.unregister_fd_watch(mut e: ZleEditor, fd: i32) -> bool {
+    e.fd_watches.unregister(fd)
+}
+
+/// Polls `in_fd` alongside all registered `zle -F` watches, syncing error counts and evictions.
+pub fn ZleEditor.poll_registered_watches(
+    mut e: ZleEditor,
+    timeout_ms: i32,
+    max_fd_burst: u32,
+) -> WatchStepResult needs { osh.sys.FdWatchOps } {
+    let entries = e.fd_watches.to_watch_entries()
+    let step = e.poll_watched_step(mut entries, timeout_ms, max_fd_burst)
+    e.fd_watches.sync_entries(entries)
+    step
+}
+
+/// Polls `in_fd` together with watched descriptors using `osh.sys.FdWatchOps.poll_multi`.
+/// Enforces `ZleFdWatchFairness`: stdin is never starved by background burst activity,
+/// and descriptors hitting repeated `POLL_READY_ERR`/`POLL_READY_HUP` errors are evicted.
+pub fn ZleEditor.poll_watched_step(
+    e: ZleEditor,
+    mut watches: Vec<FdWatchEntry>,
+    timeout_ms: i32,
+    max_fd_burst: u32,
+) -> WatchStepResult needs { osh.sys.FdWatchOps } {
+    let poll_fds: Vec<i32> = [e.config.in_fd]
+    for w in watches {
+        poll_fds.push(w.fd)
+    }
+    let res = try {
+        osh.sys.FdWatchOps.poll_multi(poll_fds, timeout_ms)?
+    } catch {
+        osh.sys.SysError { .. } => return WatchStepResult { stdin_ready: false, ready_fds: [], evicted_fds: [] }
+    }
+    let stdin_ready = res.flags.len() > 0u64 && res.flags[0u64] != 0u8
+    let ready_fds: Vec<i32> = []
+    let evicted_fds: Vec<i32> = []
+    let kept: Vec<FdWatchEntry> = []
+    let burst_cap = if max_fd_burst == 0u32 { 2u32 } else { max_fd_burst }
+    let wi = 0u64
+    while wi < watches.len() {
+        let entry = watches[wi]
+        let f_idx = wi + 1u64
+        let flags: u8 = if f_idx < res.flags.len() { res.flags[f_idx] } else { 0u8 }
+        let is_err = (flags & (osh.sys.POLL_READY_ERR | osh.sys.POLL_READY_HUP)) != 0u8
+        let is_in = (flags & osh.sys.POLL_READY_IN) != 0u8
+        if is_err && !is_in {
+            let next_err = entry.errors + 1u32
+            let limit = if entry.evict_after == 0u32 { 4u32 } else { entry.evict_after }
+            if next_err >= limit {
+                evicted_fds.push(entry.fd)
+            } else {
+                kept.push(FdWatchEntry { fd: entry.fd, errors: next_err, evict_after: entry.evict_after })
+            }
+        } else {
+            if is_in && ready_fds.len().to_u32() < burst_cap {
+                ready_fds.push(entry.fd)
+            }
+            kept.push(FdWatchEntry { fd: entry.fd, errors: 0u32, evict_after: entry.evict_after })
+        }
+        wi += 1u64
+    }
+    watches = move kept
+    WatchStepResult { stdin_ready, ready_fds, evicted_fds }
+}
+
+/// Interactive line-editing loop multiplexing `in_fd` with `watches` via `FdWatchOps.poll_multi`.
+/// Keeps `read_line` unchanged for callers that do not require `FdWatchOps`.
+pub fn ZleEditor.read_line_watched(
+    mut e: ZleEditor,
+    mut watches: Vec<FdWatchEntry>,
+    timeout_ms: i32,
+) -> EditOutcome needs { osh.sys.FdIo, osh.sys.TtyOps, osh.sys.FdWatchOps } {
+    if e.config.dumb_term {
+        return read_line_dumb_cooked(mut e)
+    }
+    let saved = try { osh.sys.TtyOps.raw_mode_enter(e.config.in_fd)? } catch { err => return .IoError(err) }
+    defer { let _ = try { osh.sys.TtyOps.raw_mode_restore(e.config.in_fd, saved)?; true } catch { osh.sys.SysError { .. } => false } }
+    e.buf.clear()
+    let _ = e.apply_operate_next_prefill()
+    e.menu.clear()
+    e.undo_ring.reset()
+    e.runtime.macros.reset_expansion()
+    e.renderer.reset()
+    let cols = active_term_cols(e)
+    redisplay_editor(mut e, cols)
+
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+    loop {
+        if e.runtime.has_unread() {
+            let _ = e.drain_unread_keys()
+            cols = active_term_cols(e)
+            while e.decoder.next_decoded() is .Some(dk) {
+                if e.handle_decoded_key(dk, cols) is .Some(outcome) {
+                    if outcome is .Submit(line) { e.history.push(line) }
+                    emit_pre_exec_clean_if_needed(mut e, cols)
+                    let nl = e.renderer.finish_line()
+                    write_all_fd(e.config.out_fd, nl.view_of())
+                    return outcome
+                }
+            }
+            if !e.decoder.is_pasting() {
+                redisplay_editor(mut e, cols)
+            }
+        } else {
+            let step = e.poll_watched_step(mut watches, timeout_ms, 2u32)
+            if !step.stdin_ready {
+                if step.evicted_fds.len() > 0u64 {
+                    cols = active_term_cols(e)
+                    redisplay_editor(mut e, cols)
+                }
+            } else {
+                let n = try {
+                    osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 4096u64))?
+                } catch {
+                    err => {
+                        if err.kind == .Interrupted {
+                            let next_cols = active_term_cols(e)
+                            if next_cols != cols {
+                                cols = next_cols
+                                redisplay_editor(mut e, cols)
+                            }
+                            continue
+                        }
+                        return .IoError(err)
+                    },
+                }
+                if n == 0u64 { return drain_eof(mut e, cols) }
+                e.decoder.feed(read_buf.view_of()[0..n])
+                cols = active_term_cols(e)
+                while e.decoder.next_decoded() is .Some(dk) {
+                    if e.handle_decoded_key(dk, cols) is .Some(outcome) {
+                        if outcome is .Submit(line) { e.history.push(line) }
+                        emit_pre_exec_clean_if_needed(mut e, cols)
+                        let nl = e.renderer.finish_line()
+                        write_all_fd(e.config.out_fd, nl.view_of())
+                        return outcome
+                    }
+                }
+                if !e.decoder.is_pasting() {
+                    redisplay_editor(mut e, cols)
+                }
+            }
+        }
+    }
+}

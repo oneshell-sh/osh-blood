@@ -9,11 +9,12 @@ pub enum EditOutcome {
     IoError(osh.sys.SysError)
 }
 
-/// Simple in-memory command history navigator.
+/// Simple in-memory command history navigator with `Ctrl-O` (`operate-and-get-next`) support.
 pub struct HistoryList {
     pub entries: Vec<osh.core.ByteStr>
     cursor: Option<u64>
     saved_line: osh.core.ByteStr
+    pub pending_next: Option<u64> = .None
 }
 
 pub fn HistoryList.new() -> HistoryList {
@@ -21,6 +22,7 @@ pub fn HistoryList.new() -> HistoryList {
         entries: [],
         cursor: .None,
         saved_line: osh.core.ByteStr.empty(),
+        pending_next: .None,
     }
 }
 
@@ -35,6 +37,34 @@ pub fn HistoryList.push(mut h: HistoryList, line: osh.core.ByteStr) {
 pub fn HistoryList.reset_nav(mut h: HistoryList) {
     h.cursor = .None
     h.saved_line = osh.core.ByteStr.empty()
+}
+
+/// Records the next history index (`cursor + 1`) for `Ctrl-O` (`operate-and-get-next`).
+pub fn HistoryList.mark_operate_next(mut h: HistoryList) {
+    h.pending_next = match h.cursor {
+        .Some(idx) => if idx + 1u64 < h.entries.len() { .Some(idx + 1u64) } else { .None },
+        .None => .None,
+    }
+    h.cursor = .None
+    h.saved_line = osh.core.ByteStr.empty()
+}
+
+pub fn HistoryList.clear_operate_next(mut h: HistoryList) {
+    h.pending_next = .None
+}
+
+/// Consumes any queued `operate-and-get-next` entry, setting `cursor` to that index.
+pub fn HistoryList.take_operate_next(mut h: HistoryList) -> Option<osh.core.ByteStr> {
+    let next_opt = h.pending_next
+    h.pending_next = .None
+    match next_opt {
+        .Some(idx) if idx < h.entries.len() => {
+            h.cursor = .Some(idx)
+            h.saved_line = osh.core.ByteStr.empty()
+            .Some(h.entries[idx].clone())
+        },
+        _ => .None,
+    }
 }
 
 pub fn HistoryList.prev(mut h: HistoryList, cur_line: osh.core.ByteStr) -> Option<osh.core.ByteStr> {
@@ -86,6 +116,8 @@ pub struct ZleConfig {
     pub modern_tty: bool = false
     pub dumb_term: bool = false
     pub emit_osc133: bool = false
+    pub rprompt: osh.core.ByteStr = osh.core.ByteStr.empty()
+    pub no_color: bool = false
 }
 
 pub fn ZleConfig.default_for(prompt: str) -> ZleConfig {
@@ -139,21 +171,6 @@ pub struct ZleEditor {
     pub paste_magic: ZlePasteMagicState
 }
 
-/// Registered non-stdin descriptor watched alongside `in_fd` via `FdWatchOps.poll_multi`.
-@derive(Copy, Eq, Show)
-pub struct FdWatchEntry {
-    pub fd: i32
-    pub errors: u32
-    pub evict_after: u32
-}
-
-/// Outcome of one multiplexed `FdWatchOps.poll_multi` step respecting stdin fairness.
-pub struct WatchStepResult {
-    pub stdin_ready: bool
-    pub ready_fds: Vec<i32>
-    pub evicted_fds: Vec<i32>
-}
-
 pub fn ZleEditor.new(config: ZleConfig) -> ZleEditor {
     let buf = LineBuffer.new()
     if config.vi_mode { buf.mode = .ViInsert }
@@ -179,6 +196,12 @@ pub fn ZleEditor.new(config: ZleConfig) -> ZleEditor {
             default_cols: config.default_cols,
             always_last_prompt: config.always_last_prompt,
             vi_mode: config.vi_mode,
+            keytimeout_ms: config.keytimeout_ms,
+            modern_tty: config.modern_tty,
+            dumb_term: config.dumb_term,
+            emit_osc133: config.emit_osc133,
+            rprompt: config.rprompt.clone(),
+            no_color: config.no_color,
         },
         highlight_spans: [],
         auto_highlight: false,
@@ -238,28 +261,6 @@ pub fn ZleEditor.set_mark_here(mut e: ZleEditor, active: i32) {
     e.region_active = if active <= 0 { 0 } else if active >= 2 { 2 } else { 1 }
 }
 
-/// Registers a `zle -F [-w] <fd> <handler>` descriptor watch on `e`.
-pub fn ZleEditor.register_fd_watch(mut e: ZleEditor, fd: i32, handler: [u8], is_widget: bool) {
-    e.fd_watches.register(fd, handler, is_widget)
-}
-
-/// Removes a `zle -F <fd>` descriptor watch from `e`.
-pub fn ZleEditor.unregister_fd_watch(mut e: ZleEditor, fd: i32) -> bool {
-    e.fd_watches.unregister(fd)
-}
-
-/// Polls `in_fd` alongside all registered `zle -F` watches, syncing error counts and evictions.
-pub fn ZleEditor.poll_registered_watches(
-    mut e: ZleEditor,
-    timeout_ms: i32,
-    max_fd_burst: u32,
-) -> WatchStepResult needs { osh.sys.FdWatchOps } {
-    let entries = e.fd_watches.to_watch_entries()
-    let step = e.poll_watched_step(mut entries, timeout_ms, max_fd_burst)
-    e.fd_watches.sync_entries(entries)
-    step
-}
-
 /// Records `$LASTWIDGET`/`$WIDGET`/`$KEYS` and returns the bound function name for `zle -N`.
 pub fn ZleEditor.run_custom_widget(
     mut e: ZleEditor,
@@ -276,6 +277,54 @@ pub fn ZleEditor.set_ghost_text(mut e: ZleEditor, ghost: [u8]) {
 
 pub fn ZleEditor.set_auto_suggest(mut e: ZleEditor, enabled: bool) {
     e.auto_suggest = enabled
+}
+
+pub fn ZleEditor.set_rprompt(mut e: ZleEditor, rprompt: [u8]) {
+    e.config.rprompt = osh.core.ByteStr.from_bytes(rprompt)
+}
+
+pub fn ZleEditor.set_no_color(mut e: ZleEditor, enabled: bool) {
+    e.config.no_color = enabled
+}
+
+/// Returns `true` when ghost text, `$POSTDISPLAY`, completion menu, or status line is displayed.
+pub fn ZleEditor.has_active_overlay(e: ZleEditor) -> bool {
+    e.renderer.prev_had_overlay
+        || !e.ghost_text.is_empty()
+        || !e.hooks.postdisplay.is_empty()
+        || e.menu.is_active()
+        || !e.runtime.status_msg.is_empty()
+}
+
+/// Clears autosuggestion ghost text, `$POSTDISPLAY`, completion menu, and status messages.
+pub fn ZleEditor.clear_autosuggest_display(mut e: ZleEditor) {
+    e.ghost_text = osh.core.ByteStr.empty()
+    e.hooks.clear_postdisplay()
+    e.menu.clear()
+    e.runtime.clear_status_msg()
+}
+
+/// Clears autosuggestion/overlay state and builds the pre-exec `\x1b[J` redraw bytes.
+pub fn ZleEditor.build_pre_exec_clear(mut e: ZleEditor, cols: u64) -> std.bytes.Bytes {
+    e.clear_autosuggest_display()
+    if e.config.dumb_term {
+        return std.bytes.Bytes.new()
+    }
+    e.render_inline_snapshot(cols)
+}
+
+/// Marks `operate-and-get-next` (`Ctrl-O`) recall from the current history cursor.
+pub fn ZleEditor.mark_operate_and_get_next(mut e: ZleEditor) {
+    e.history.mark_operate_next()
+}
+
+/// Applies queued `operate-and-get-next` history prefill into `e.buf` if active.
+pub fn ZleEditor.apply_operate_next_prefill(mut e: ZleEditor) -> bool {
+    if e.history.take_operate_next() is .Some(line) {
+        e.buf.set_text_and_cursor(line.as_slice(), line.len())
+        return true
+    }
+    false
 }
 
 pub fn ZleEditor.set_menu_policy(mut e: ZleEditor, policy: CompMenuPolicy) {
@@ -309,7 +358,7 @@ pub fn ZleEditor.compute_history_suggestion(e: ZleEditor) -> osh.core.ByteStr {
     compute_history_autosuggest(e.buf, e.history)
 }
 
-priv fn active_ghost_text(e: ZleEditor) -> osh.core.ByteStr {
+pub fn active_ghost_text(e: ZleEditor) -> osh.core.ByteStr {
     let suppressed = e.menu.is_active() || e.search.active || e.vi_search.active || e.menu_search.active
     let tail = if e.auto_suggest {
         compute_history_autosuggest(e.buf, e.history)
@@ -319,17 +368,13 @@ priv fn active_ghost_text(e: ZleEditor) -> osh.core.ByteStr {
     compose_postdisplay_tail(e.ghost_text, e.hooks.postdisplay, tail, suppressed)
 }
 
-priv fn active_highlight_spans(e: ZleEditor) -> Vec<HlSpan> {
+pub fn active_highlight_spans(e: ZleEditor) -> Vec<HlSpan> {
     compose_editor_highlights(e)
-}
-
-priv fn redisplay_editor(mut e: ZleEditor, cols: u64) needs { osh.sys.FdIo } {
-    let bytes = e.render_inline_snapshot(cols)
-    write_all_fd(e.config.out_fd, bytes.view_of())
 }
 
 pub fn ZleEditor.current_frame(e: ZleEditor, term_cols: u64) -> RenderFrame {
     let cols = if term_cols == 0u64 { e.config.default_cols } else { term_cols }
+    let searching = e.menu_search.active || e.vi_search.active || e.search.active
     let base_prompt = if e.menu_search.active {
         e.menu_search.prompt_str()
     } else if e.vi_search.active {
@@ -340,6 +385,7 @@ pub fn ZleEditor.current_frame(e: ZleEditor, term_cols: u64) -> RenderFrame {
         e.config.prompt.clone()
     }
     let prompt = compose_predisplay_prompt(base_prompt, e.hooks.predisplay)
+    let rprompt = if searching { osh.core.ByteStr.empty() } else { e.config.rprompt.clone() }
     let menu_rows = e.menu.render_rows(cols)
     if !e.runtime.status_msg.is_empty() {
         for srow in e.runtime.status_rows() {
@@ -356,15 +402,8 @@ pub fn ZleEditor.current_frame(e: ZleEditor, term_cols: u64) -> RenderFrame {
         modern_tty: e.config.modern_tty,
         dumb_term: e.config.dumb_term,
         emit_osc133: e.config.emit_osc133,
-    }
-}
-
-priv fn should_flush_pending_esc(mut e: ZleEditor) -> bool needs { osh.sys.FdIo } {
-    if !e.decoder.has_pending() { return false }
-    let wait_ms = if e.config.keytimeout_ms > 0 { e.config.keytimeout_ms } else { 50 }
-    match try { osh.sys.FdIo.poll_readable(e.config.in_fd, wait_ms)? } {
-        .Ok(ready) => !ready,
-        .Err(_) => false,
+        rprompt,
+        no_color: e.config.no_color,
     }
 }
 
@@ -383,10 +422,25 @@ pub fn ZleEditor.trigger_live_completion(
     true
 }
 
+/// Accepts active ghost text / `$POSTDISPLAY` when cursor is at the end of `e.buf`.
+pub fn ZleEditor.try_accept_ghost_at_end(mut e: ZleEditor) -> bool {
+    let ghost = active_ghost_text(e)
+    if e.buf.cursor == e.buf.bytes.len() && !ghost.is_empty() {
+        e.buf.insert_bytes(ghost.as_slice())
+        e.ghost_text = osh.core.ByteStr.empty()
+        e.hooks.clear_postdisplay()
+        return true
+    }
+    false
+}
+
 /// Dispatches a named standard ZLE widget against `e`.
 pub fn ZleEditor.invoke_widget(mut e: ZleEditor, widget_name: [u8]) -> WidgetEffect {
     e.hooks.record_widget_call(widget_name, osh.core.ByteStr.empty().as_slice())
     let w = parse_zle_widget(widget_name)
+    if (w == .EndOfLine || w == .ForwardChar) && e.try_accept_ghost_at_end() {
+        return .Redisplay
+    }
     dispatch_widget_state(w, mut e.buf, mut e.history, mut e.search)
 }
 
@@ -402,306 +456,4 @@ pub fn ZleEditor.open_completion_groups(
 
 pub fn ZleEditor.trigger_completions(mut e: ZleEditor, word_start: u64, items: Vec<CompMenuItem>) {
     e.menu.trigger_items(mut e.buf, word_start, items)
-}
-
-priv fn active_term_cols(e: ZleEditor) -> u64 needs { osh.sys.TtyOps } {
-    match osh.sys.TtyOps.winsize(e.config.out_fd) {
-        .Some(sz) => sz.cols.to_u64(),
-        .None => e.config.default_cols,
-    }
-}
-
-/// Polls `in_fd` together with watched descriptors using `osh.sys.FdWatchOps.poll_multi`.
-/// Enforces `ZleFdWatchFairness`: stdin is never starved by background burst activity,
-/// and descriptors hitting repeated `POLL_READY_ERR`/`POLL_READY_HUP` errors are evicted.
-pub fn ZleEditor.poll_watched_step(
-    e: ZleEditor,
-    mut watches: Vec<FdWatchEntry>,
-    timeout_ms: i32,
-    max_fd_burst: u32,
-) -> WatchStepResult needs { osh.sys.FdWatchOps } {
-    let poll_fds: Vec<i32> = [e.config.in_fd]
-    for w in watches {
-        poll_fds.push(w.fd)
-    }
-    let res = try {
-        osh.sys.FdWatchOps.poll_multi(poll_fds, timeout_ms)?
-    } catch {
-        _ => return WatchStepResult { stdin_ready: false, ready_fds: [], evicted_fds: [] }
-    }
-    let stdin_ready = res.flags.len() > 0u64 && res.flags[0u64] != 0u8
-    let ready_fds: Vec<i32> = []
-    let evicted_fds: Vec<i32> = []
-    let kept: Vec<FdWatchEntry> = []
-    let burst_cap = if max_fd_burst == 0u32 { 2u32 } else { max_fd_burst }
-    let wi = 0u64
-    while wi < watches.len() {
-        let entry = watches[wi]
-        let f_idx = wi + 1u64
-        let flags: u8 = if f_idx < res.flags.len() { res.flags[f_idx] } else { 0u8 }
-        let is_err = (flags & (osh.sys.POLL_READY_ERR | osh.sys.POLL_READY_HUP)) != 0u8
-        let is_in = (flags & osh.sys.POLL_READY_IN) != 0u8
-        if is_err && !is_in {
-            let next_err = entry.errors + 1u32
-            let limit = if entry.evict_after == 0u32 { 4u32 } else { entry.evict_after }
-            if next_err >= limit {
-                evicted_fds.push(entry.fd)
-            } else {
-                kept.push(FdWatchEntry { fd: entry.fd, errors: next_err, evict_after: entry.evict_after })
-            }
-        } else {
-            if is_in && ready_fds.len().to_u32() < burst_cap {
-                ready_fds.push(entry.fd)
-            }
-            kept.push(FdWatchEntry { fd: entry.fd, errors: 0u32, evict_after: entry.evict_after })
-        }
-        wi += 1u64
-    }
-    watches = move kept
-    WatchStepResult { stdin_ready, ready_fds, evicted_fds }
-}
-
-priv fn drain_eof(mut e: ZleEditor, cols: u64) -> EditOutcome needs { osh.sys.FdIo } {
-    if e.decoder.has_pending() {
-        while e.decoder.next_key_flush() is .Some(k) {
-            if e.handle_key(k, cols) is .Some(outcome) {
-                let nl = e.renderer.finish_line()
-                write_all_fd(e.config.out_fd, nl.view_of())
-                return outcome
-            }
-        }
-    }
-    let nl = e.renderer.finish_line()
-    write_all_fd(e.config.out_fd, nl.view_of())
-    if e.buf.is_empty() { .Eof } else { .Submit(e.buf.text_str()) }
-}
-
-/// Interactive line-editing loop multiplexing `in_fd` with `watches` via `FdWatchOps.poll_multi`.
-/// Keeps `read_line` unchanged for callers that do not require `FdWatchOps`.
-pub fn ZleEditor.read_line_watched(
-    mut e: ZleEditor,
-    mut watches: Vec<FdWatchEntry>,
-    timeout_ms: i32,
-) -> EditOutcome needs { osh.sys.FdIo, osh.sys.TtyOps, osh.sys.FdWatchOps } {
-    let saved = try { osh.sys.TtyOps.raw_mode_enter(e.config.in_fd)? } catch { err => return .IoError(err) }
-    defer { let _ = try { osh.sys.TtyOps.raw_mode_restore(e.config.in_fd, saved)? } catch { _ => () } }
-    e.buf.clear()
-    e.menu.clear()
-    e.undo_ring.reset()
-    e.runtime.macros.reset_expansion()
-    e.renderer.reset()
-    let cols = active_term_cols(e)
-    redisplay_editor(mut e, cols)
-
-    let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
-    loop {
-        if e.runtime.has_unread() {
-            let _ = e.drain_unread_keys()
-            cols = active_term_cols(e)
-            while e.decoder.next_key() is .Some(k) {
-                if e.handle_key(k, cols) is .Some(outcome) {
-                    if outcome is .Submit(line) { e.history.push(line.clone()) }
-                    let nl = e.renderer.finish_line()
-                    write_all_fd(e.config.out_fd, nl.view_of())
-                    return outcome
-                }
-            }
-            redisplay_editor(mut e, cols)
-        } else {
-            let step = e.poll_watched_step(mut watches, timeout_ms, 2u32)
-            if !step.stdin_ready {
-                if step.evicted_fds.len() > 0u64 {
-                    cols = active_term_cols(e)
-                    redisplay_editor(mut e, cols)
-                }
-            } else {
-                let n = try {
-                    osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))?
-                } catch {
-                    err => return .IoError(err)
-                }
-                if n == 0u64 { return drain_eof(mut e, cols) }
-                e.decoder.feed(read_buf.view_of()[0..n])
-                cols = active_term_cols(e)
-                while e.decoder.next_key() is .Some(k) {
-                    if e.handle_key(k, cols) is .Some(outcome) {
-                        if outcome is .Submit(line) { e.history.push(line.clone()) }
-                        let nl = e.renderer.finish_line()
-                        write_all_fd(e.config.out_fd, nl.view_of())
-                        return outcome
-                    }
-                }
-                redisplay_editor(mut e, cols)
-            }
-        }
-    }
-}
-
-/// Interactive line-editing loop with live Tab completion (`trigger_live_completion` -> `CompMenu`,
-/// `alwayslastprompt` grouped multi-column overlay, arrow navigation, inline `redisplay`, and `Ctrl-R`).
-pub fn ZleEditor.read_line_interactive(
-    mut e: ZleEditor,
-    path_env: [u8],
-    builtins: Vec<osh.core.ByteStr>,
-) -> EditOutcome needs { osh.sys.FdIo, osh.sys.TtyOps, osh.sys.FsOps } {
-    let saved = try { osh.sys.TtyOps.raw_mode_enter(e.config.in_fd)? } catch { err => return .IoError(err) }
-    let paste_on = e.config.modern_tty && !e.config.dumb_term && osh.sys.TtyOps.isatty(e.config.out_fd)
-    if paste_on {
-        write_all_fd(e.config.out_fd, BRACKETED_PASTE_ENABLE)
-    }
-    defer {
-        if paste_on {
-            write_all_fd(e.config.out_fd, BRACKETED_PASTE_DISABLE)
-        }
-        let _ = try { osh.sys.TtyOps.raw_mode_restore(e.config.in_fd, saved)? } catch { _ => () }
-    }
-    e.buf.clear()
-    e.menu.clear()
-    e.undo_ring.reset()
-    e.search.accept()
-    e.vi_op.reset()
-    e.vi_op.change_state.reset()
-    e.runtime.vi_last_replace_count = 1u64
-    e.runtime.vi_last_del_words = 1u64
-    e.runtime.vi_put_pop_active = false
-    e.runtime.vi_last_was_reg = false
-    e.runtime.vi_last_was_dd_linewise = false
-    e.runtime.vi_wait_mark = 0u8
-    e.runtime.vi_marks.clear()
-    e.runtime.vi_insert_typed = osh.core.ByteStr.empty()
-    e.runtime.vi_had_prefill = false
-    e.runtime.vi_insert_overstrike = false
-    e.runtime.vi_op_force = 0
-    e.runtime.vi_wait_visual_replace = false
-    e.runtime.vi_wait_g = false
-    e.runtime.vi_wait_visual_textobj = 0u8
-    e.region_active = 0
-    e.mark_byte = 0u64
-    e.runtime.macros.reset_expansion()
-    e.renderer.reset()
-    let cols = active_term_cols(e)
-    redisplay_editor(mut e, cols)
-
-    let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
-    loop {
-        if e.runtime.has_unread() {
-            let _ = e.drain_unread_keys()
-            cols = active_term_cols(e)
-        } else {
-            let n = match try { osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))? } {
-                .Ok(rn) => rn,
-                .Err(err) => {
-                    if err.kind == .Interrupted {
-                        let next_cols = active_term_cols(e)
-                        if next_cols != cols {
-                            cols = next_cols
-                            redisplay_editor(mut e, cols)
-                        }
-                        continue
-                    }
-                    return .IoError(err)
-                },
-            }
-            if n == 0u64 { return drain_eof(mut e, cols) }
-            e.decoder.feed(read_buf.view_of()[0..n])
-            cols = active_term_cols(e)
-        }
-        while e.decoder.next_key() is .Some(k) {
-            if k == .Tab && !e.runtime.quoted_insert && !e.menu.is_active() && !e.search.active {
-                let _ = e.trigger_live_completion(path_env, builtins)
-            } else if e.handle_key(k, cols) is .Some(outcome) {
-                if outcome is .Submit(line) { e.history.push(line.clone()) }
-                let nl = e.renderer.finish_line()
-                write_all_fd(e.config.out_fd, nl.view_of())
-                return outcome
-            }
-        }
-        if should_flush_pending_esc(mut e) {
-            while e.decoder.next_key_flush() is .Some(fk) {
-                if e.handle_key(fk, cols) is .Some(outcome) {
-                    if outcome is .Submit(line) { e.history.push(line.clone()) }
-                    let nl = e.renderer.finish_line()
-                    write_all_fd(e.config.out_fd, nl.view_of())
-                    return outcome
-                }
-            }
-        }
-        redisplay_editor(mut e, cols)
-    }
-}
-
-/// Convenience wrapper reading `$PATH` from the process environment via `FsOps.read_environ`.
-pub fn ZleEditor.read_line_interactive_env(
-    mut e: ZleEditor,
-    builtins: Vec<osh.core.ByteStr>,
-) -> EditOutcome needs { osh.sys.FdIo, osh.sys.TtyOps, osh.sys.FsOps } {
-    let path_bs = lookup_path_from_environ()
-    e.read_line_interactive(path_bs.as_slice(), builtins)
-}
-
-/// Runs an interactive line-editing session with raw-mode enter/restore and inline redisplay.
-pub fn ZleEditor.read_line(mut e: ZleEditor) -> EditOutcome needs { osh.sys.FdIo, osh.sys.TtyOps } {
-    let saved = try { osh.sys.TtyOps.raw_mode_enter(e.config.in_fd)? } catch { err => return .IoError(err) }
-    let paste_on = e.config.modern_tty && !e.config.dumb_term && osh.sys.TtyOps.isatty(e.config.out_fd)
-    if paste_on {
-        write_all_fd(e.config.out_fd, BRACKETED_PASTE_ENABLE)
-    }
-    defer {
-        if paste_on {
-            write_all_fd(e.config.out_fd, BRACKETED_PASTE_DISABLE)
-        }
-        let _ = try { osh.sys.TtyOps.raw_mode_restore(e.config.in_fd, saved)? } catch { _ => () }
-    }
-    e.buf.clear()
-    e.menu.clear()
-    e.undo_ring.reset()
-    e.runtime.macros.reset_expansion()
-    e.renderer.reset()
-    let cols = active_term_cols(e)
-    redisplay_editor(mut e, cols)
-
-    let read_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
-    loop {
-        if e.runtime.has_unread() {
-            let _ = e.drain_unread_keys()
-            cols = active_term_cols(e)
-        } else {
-            let n = match try { osh.sys.FdIo.read(e.config.in_fd, mut read_buf.slice_mut(0u64, 64u64))? } {
-                .Ok(rn) => rn,
-                .Err(err) => {
-                    if err.kind == .Interrupted {
-                        let next_cols = active_term_cols(e)
-                        if next_cols != cols {
-                            cols = next_cols
-                            redisplay_editor(mut e, cols)
-                        }
-                        continue
-                    }
-                    return .IoError(err)
-                },
-            }
-            if n == 0u64 { return drain_eof(mut e, cols) }
-            e.decoder.feed(read_buf.view_of()[0..n])
-            cols = active_term_cols(e)
-        }
-        while e.decoder.next_key() is .Some(k) {
-            if e.handle_key(k, cols) is .Some(outcome) {
-                if outcome is .Submit(line) { e.history.push(line.clone()) }
-                let nl = e.renderer.finish_line()
-                write_all_fd(e.config.out_fd, nl.view_of())
-                return outcome
-            }
-        }
-        if should_flush_pending_esc(mut e) {
-            while e.decoder.next_key_flush() is .Some(fk) {
-                if e.handle_key(fk, cols) is .Some(outcome) {
-                    if outcome is .Submit(line) { e.history.push(line.clone()) }
-                    let nl = e.renderer.finish_line()
-                    write_all_fd(e.config.out_fd, nl.view_of())
-                    return outcome
-                }
-            }
-        }
-        redisplay_editor(mut e, cols)
-    }
 }

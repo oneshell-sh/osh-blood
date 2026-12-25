@@ -1,12 +1,45 @@
 namespace osh.zle
 
-/// Computes terminal display width of `bs`, ignoring ANSI CSI/OSC escape sequences,
-/// Zsh `%{...%}` / Bash `\x01...\x02` zero-width spans, and accounting for CJK/Emoji/combining width.
+priv fn grapheme_step_width(
+    cp: u32,
+    mut after_zwj: bool,
+    mut ri_pending: bool,
+) -> u64 {
+    if cp == 0x200Du32 {
+        after_zwj = true
+        ri_pending = false
+        return 0u64
+    }
+    if is_regional_indicator(cp) {
+        after_zwj = false
+        if ri_pending {
+            ri_pending = false
+            return 0u64
+        }
+        ri_pending = true
+        return 2u64
+    }
+    ri_pending = false
+    let w = unicode_char_width(cp)
+    if w == 0u64 {
+        return 0u64
+    }
+    if after_zwj {
+        after_zwj = false
+        return 0u64
+    }
+    w
+}
+
+/// Computes terminal display width of `bs`, ignoring ANSI CSI/OSC/DCS/APC/ISO-2022 escapes,
+/// Zsh `%{...%}` / Bash `\x01...\x02` zero-width spans, and accounting for CJK/Emoji/ZWJ/combining width.
 pub fn visible_width(bs: [u8]) -> u64 {
     let w = 0u64
     let i = 0u64
     let in_zw_pct = false
     let in_zw_rl = false
+    let after_zwj = false
+    let ri_pending = false
     while i < bs.len {
         let b = bs[i]
         if in_zw_pct {
@@ -27,36 +60,15 @@ pub fn visible_width(bs: [u8]) -> u64 {
         } else if b == 0x01u8 {
             in_zw_rl = true
             i += 1u64
-        } else if b == 0x1Bu8 && i + 1u64 < bs.len {
-            let nxt = bs[i + 1u64]
-            if nxt == '[' {
-                i += 2u64
-                while i < bs.len && !(bs[i] >= 0x40u8 && bs[i] <= 0x7Eu8) {
-                    i += 1u64
-                }
-                if i < bs.len { i += 1u64 }
-            } else if nxt == ']' {
-                i += 2u64
-                let done = false
-                while i < bs.len && !done {
-                    if bs[i] == 0x07u8 {
-                        i += 1u64
-                        done = true
-                    } else if bs[i] == 0x1Bu8 && i + 1u64 < bs.len && bs[i + 1u64] == '\\' {
-                        i += 2u64
-                        done = true
-                    } else {
-                        i += 1u64
-                    }
-                }
-            } else {
-                i += 2u64
-            }
+        } else if b == 0x1Bu8 {
+            i += skip_ansi_escape_len(bs, i)
         } else if b == '\r' || b == '\n' || b < 0x20u8 || b == 0x7Fu8 {
+            after_zwj = false
+            ri_pending = false
             i += 1u64
         } else {
             let (cp, step) = decode_utf8_scalar_step(bs, i)
-            w += unicode_char_width(cp)
+            w += grapheme_step_width(cp, mut after_zwj, mut ri_pending)
             i += step
         }
     }
@@ -74,6 +86,8 @@ priv fn advance_pos_wrap(
     let i = 0u64
     let in_zw_pct = false
     let in_zw_rl = false
+    let after_zwj = false
+    let ri_pending = false
     while i < bs.len {
         let b = bs[i]
         if in_zw_pct {
@@ -94,57 +108,31 @@ priv fn advance_pos_wrap(
         } else if b == 0x01u8 {
             in_zw_rl = true
             i += 1u64
-        } else if b == 0x1Bu8 && i + 1u64 < bs.len {
-            let nxt = bs[i + 1u64]
-            if nxt == '[' {
-                i += 2u64
-                while i < bs.len && !(bs[i] >= 0x40u8 && bs[i] <= 0x7Eu8) {
-                    i += 1u64
-                }
-                if i < bs.len { i += 1u64 }
-            } else if nxt == ']' {
-                i += 2u64
-                let done = false
-                while i < bs.len && !done {
-                    if bs[i] == 0x07u8 {
-                        i += 1u64
-                        done = true
-                    } else if bs[i] == 0x1Bu8 && i + 1u64 < bs.len && bs[i + 1u64] == '\\' {
-                        i += 2u64
-                        done = true
-                    } else {
-                        i += 1u64
-                    }
-                }
-            } else {
-                i += 2u64
-            }
+        } else if b == 0x1Bu8 {
+            i += skip_ansi_escape_len(bs, i)
         } else if b == '\n' {
             row += 1u64
             col = 0u64
             pending_wrap = false
+            after_zwj = false
+            ri_pending = false
             i += 1u64
         } else if b == '\r' {
             col = 0u64
             pending_wrap = false
+            after_zwj = false
+            ri_pending = false
             i += 1u64
         } else if b < 0x20u8 || b == 0x7Fu8 {
+            after_zwj = false
+            ri_pending = false
             i += 1u64
         } else {
             let (cp, step) = decode_utf8_scalar_step(bs, i)
-            let cw = unicode_char_width(cp)
+            let cw = grapheme_step_width(cp, mut after_zwj, mut ri_pending)
             advance_cell_width(cw, cols, mut row, mut col, mut pending_wrap)
             i += step
         }
-    }
-}
-
-priv fn advance_pos(bs: [u8], term_cols: u64, mut row: u64, mut col: u64) {
-    let pw = false
-    advance_pos_wrap(bs, term_cols, mut row, mut col, mut pw)
-    if pw {
-        row += 1u64
-        col = 0u64
     }
 }
 
@@ -179,6 +167,24 @@ priv fn push_esc_num(mut buf: std.bytes.Bytes, n: u64, suffix: u8) {
     buf.push_byte(suffix)
 }
 
+priv fn bytes_starts_with_slice(hay: [u8], pfx: [u8]) -> bool {
+    if hay.len < pfx.len { return false }
+    let i = 0u64
+    while i < pfx.len {
+        if hay[i] != pfx[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_plain_append_delta(delta: [u8]) -> bool {
+    if delta.len == 0u64 { return false }
+    for b in delta {
+        if b < 0x20u8 || b == 0x7Fu8 { return false }
+    }
+    true
+}
+
 /// Snapshot describing a single inline prompt, edit buffer, and completion overlay frame.
 pub struct RenderFrame {
     pub prompt: osh.core.ByteStr
@@ -190,6 +196,8 @@ pub struct RenderFrame {
     pub modern_tty: bool = false
     pub dumb_term: bool = false
     pub emit_osc133: bool = false
+    pub rprompt: osh.core.ByteStr = osh.core.ByteStr.empty()
+    pub no_color: bool = false
 }
 
 /// Strictly inline ANSI renderer: redraws prompt/line/menu relative to the current cursor row
@@ -199,6 +207,13 @@ pub struct InlineRenderer {
     pub prev_end_row: u64
     pub rendered: bool
     pub last_prompt: Option<osh.core.ByteStr> = .None
+    pub prev_had_overlay: bool = false
+    prev_line: osh.core.ByteStr = osh.core.ByteStr.empty()
+    prev_cursor_byte: u64 = 0u64
+    prev_term_cols: u64 = 0u64
+    prev_styled: bool = false
+    prev_rprompt_active: bool = false
+    prev_end_pw: bool = false
 }
 
 pub fn InlineRenderer.new() -> InlineRenderer {
@@ -207,6 +222,13 @@ pub fn InlineRenderer.new() -> InlineRenderer {
         prev_end_row: 0u64,
         rendered: false,
         last_prompt: .None,
+        prev_had_overlay: false,
+        prev_line: osh.core.ByteStr.empty(),
+        prev_cursor_byte: 0u64,
+        prev_term_cols: 0u64,
+        prev_styled: false,
+        prev_rprompt_active: false,
+        prev_end_pw: false,
     }
 }
 
@@ -215,6 +237,27 @@ pub fn InlineRenderer.reset(mut r: InlineRenderer) {
     r.prev_end_row = 0u64
     r.rendered = false
     r.last_prompt = .None
+    r.prev_had_overlay = false
+    r.prev_line = osh.core.ByteStr.empty()
+    r.prev_cursor_byte = 0u64
+    r.prev_term_cols = 0u64
+    r.prev_styled = false
+    r.prev_rprompt_active = false
+    r.prev_end_pw = false
+}
+
+pub fn InlineRenderer.had_overlay(r: InlineRenderer) -> bool {
+    r.prev_had_overlay
+}
+
+/// Returns lightweight `\x1b[J` bytes to erase ghost/menu overlay below the cursor.
+pub fn InlineRenderer.erase_below_bytes(r: InlineRenderer) -> std.bytes.Bytes {
+    let _ = r.rendered
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    out.push_byte(0x1Bu8)
+    out.push_byte('[')
+    out.push_byte('J')
+    out
 }
 
 /// Builds ANSI bytes for an inline redisplay frame (never emits full-screen clear `\x1b[2J` or `\x1b[H`).
@@ -244,7 +287,7 @@ pub fn InlineRenderer.build_redisplay_full(
 }
 
 /// Builds ANSI bytes for an inline redisplay frame with optional `$zle_highlight` custom
-/// wrapper codes, `zsh/nearcolor` quantization, and inline dim ghost text
+/// wrapper codes, `zsh/nearcolor` quantization, `RPROMPT`, `NO_COLOR`, and inline dim ghost text
 /// (NEVER emits `\x1b[2J` or `\x1b[H`).
 pub fn InlineRenderer.build_redisplay_zle(
     mut r: InlineRenderer,
@@ -259,6 +302,7 @@ pub fn InlineRenderer.build_redisplay_zle(
     let raw_prompt_bs = frame.prompt.as_slice()
     let prompt_clean = strip_zero_width_markers(raw_prompt_bs)
     let prompt_clean_bs = prompt_clean.as_slice()
+    let rprompt_clean = strip_zero_width_markers(frame.rprompt.as_slice())
     let line_bs = frame.line.as_slice()
     let cpos = if frame.cursor_byte > line_bs.len { line_bs.len } else { frame.cursor_byte }
 
@@ -271,6 +315,13 @@ pub fn InlineRenderer.build_redisplay_zle(
         r.last_prompt = .Some(move prompt_clean)
         r.prev_cursor_row = 0u64
         r.prev_end_row = 0u64
+        r.prev_had_overlay = false
+        r.prev_line = frame.line.clone()
+        r.prev_cursor_byte = cpos
+        r.prev_term_cols = cols
+        r.prev_styled = false
+        r.prev_rprompt_active = false
+        r.prev_end_pw = false
         return out
     }
 
@@ -288,7 +339,44 @@ pub fn InlineRenderer.build_redisplay_zle(
             .None => false,
         }
 
-    if frame.modern_tty {
+    let has_styles = !frame.no_color && (spans.len() > 0u64 || hl_cfg.has_custom_codes())
+    let prev_lbs = r.prev_line.as_slice()
+    let sync_tty = frame.modern_tty && !frame.dumb_term
+
+    // Mosh-friendly incremental append: when appending plain chars at end of an unstyled single-row line.
+    if reuse_prompt
+        && cols == r.prev_term_cols
+        && !r.prev_had_overlay
+        && !r.prev_styled
+        && !has_styles
+        && !r.prev_rprompt_active
+        && !r.prev_end_pw
+        && ghost_text.len == 0u64
+        && frame.menu_rows.len() == 0u64
+        && rprompt_clean.is_empty()
+        && cpos == line_bs.len
+        && r.prev_cursor_byte == prev_lbs.len
+        && line_bs.len > prev_lbs.len
+        && bytes_starts_with_slice(line_bs, prev_lbs)
+    {
+        let delta = line_bs[prev_lbs.len..line_bs.len]
+        if is_plain_append_delta(delta) {
+            let next_row = prompt_rows
+            let next_col = prompt_tail_cols
+            let next_pw = prompt_pw
+            advance_pos_wrap(line_bs, cols, mut next_row, mut next_col, mut next_pw)
+            if next_row == r.prev_cursor_row && !next_pw {
+                push_slice(mut out, delta)
+                r.prev_line = frame.line.clone()
+                r.prev_cursor_byte = cpos
+                r.prev_end_row = next_row
+                r.prev_end_pw = false
+                return out
+            }
+        }
+    }
+
+    if sync_tty {
         push_slice(mut out, "\x1b[?2026h")
     }
 
@@ -305,19 +393,28 @@ pub fn InlineRenderer.build_redisplay_zle(
     out.push_byte('J')
 
     if !reuse_prompt {
-        let wrap_osc = frame.modern_tty && frame.emit_osc133 && !bytes_contain_osc133(prompt_clean_bs)
+        let wrap_osc = sync_tty && frame.emit_osc133 && !bytes_contain_osc133(prompt_clean_bs)
         if wrap_osc {
             push_slice(mut out, "\x1b]133;A\x07")
         }
-        emit_with_crlf(prompt_clean_bs, mut out)
+        if frame.no_color {
+            let plain_p = strip_ansi_escapes(prompt_clean_bs)
+            emit_with_crlf(plain_p.as_slice(), mut out)
+        } else {
+            emit_with_crlf(prompt_clean_bs, mut out)
+        }
         if wrap_osc {
             push_slice(mut out, "\x1b]133;B\x07")
         }
     }
 
-    let styled_buf = std.bytes.Bytes.with_capacity(line_bs.len + 32u64)
-    apply_highlight_spans_zle(line_bs, spans, hl_cfg, nearcolor, mut styled_buf)
-    emit_with_crlf(styled_buf.view_of(), mut out)
+    if frame.no_color {
+        emit_with_crlf(line_bs, mut out)
+    } else {
+        let styled_buf = std.bytes.Bytes.with_capacity(line_bs.len + 32u64)
+        apply_highlight_spans_zle(line_bs, spans, hl_cfg, nearcolor, mut styled_buf)
+        emit_with_crlf(styled_buf.view_of(), mut out)
+    }
 
     let cursor_row = prompt_rows
     let cursor_col = prompt_tail_cols
@@ -330,17 +427,43 @@ pub fn InlineRenderer.build_redisplay_zle(
     advance_pos_wrap(line_bs[cpos..line_bs.len], cols, mut end_row, mut end_col, mut end_pw)
 
     if ghost_text.len > 0u64 {
-        out.push_byte(0x1Bu8)
-        out.push_byte('[')
-        out.push_byte('9')
-        out.push_byte('0')
-        out.push_byte('m')
+        if !frame.no_color {
+            out.push_byte(0x1Bu8)
+            out.push_byte('[')
+            out.push_byte('9')
+            out.push_byte('0')
+            out.push_byte('m')
+        }
         emit_with_crlf(ghost_text, mut out)
-        out.push_byte(0x1Bu8)
-        out.push_byte('[')
-        out.push_byte('0')
-        out.push_byte('m')
+        if !frame.no_color {
+            out.push_byte(0x1Bu8)
+            out.push_byte('[')
+            out.push_byte('0')
+            out.push_byte('m')
+        }
         advance_pos_wrap(ghost_text, cols, mut end_row, mut end_col, mut end_pw)
+    }
+
+    let rprompt_active = false
+    if !rprompt_clean.is_empty() && end_row == prompt_rows && !end_pw {
+        let rprompt_cols = visible_width(frame.rprompt.as_slice())
+        if rprompt_cols > 0u64 && end_col + 1u64 + rprompt_cols <= cols {
+            let pad = cols - end_col - rprompt_cols
+            let pi = 0u64
+            while pi < pad {
+                out.push_byte(' ')
+                pi += 1u64
+            }
+            if frame.no_color {
+                let plain_rp = strip_ansi_escapes(rprompt_clean.as_slice())
+                emit_with_crlf(plain_rp.as_slice(), mut out)
+            } else {
+                emit_with_crlf(rprompt_clean.as_slice(), mut out)
+            }
+            end_col = cols
+            end_pw = true
+            rprompt_active = true
+        }
     }
 
     for mrow in frame.menu_rows {
@@ -354,26 +477,31 @@ pub fn InlineRenderer.build_redisplay_zle(
         advance_pos_wrap(mbs, cols, mut end_row, mut end_col, mut end_pw)
     }
 
-    let eff_cursor_row = if cursor_pw { cursor_row + 1u64 } else { cursor_row }
-    let eff_cursor_col = if cursor_pw { 0u64 } else { cursor_col }
-    let eff_end_row = if end_pw { end_row + 1u64 } else { end_row }
-
+    // VT100 xenl deferred wrap keeps the physical cursor on `cursor_row` / `end_row` even when `*_pw` is true.
     if frame.always_last_prompt || frame.menu_rows.len() == 0u64 {
-        if eff_end_row > eff_cursor_row {
-            push_esc_num(mut out, eff_end_row - eff_cursor_row, 'A')
+        if end_row > cursor_row {
+            push_esc_num(mut out, end_row - cursor_row, 'A')
         }
         out.push_byte('\r')
-        if eff_cursor_col > 0u64 {
-            push_esc_num(mut out, eff_cursor_col, 'C')
+        let move_col = if cols > 0u64 && cursor_col >= cols { cols - 1u64 } else { cursor_col }
+        if move_col > 0u64 {
+            push_esc_num(mut out, move_col, 'C')
         }
-        r.prev_cursor_row = eff_cursor_row
+        r.prev_cursor_row = cursor_row
     } else {
-        r.prev_cursor_row = eff_end_row
+        r.prev_cursor_row = end_row
     }
-    r.prev_end_row = eff_end_row
+    r.prev_end_row = end_row
     r.last_prompt = .Some(move prompt_clean)
     r.rendered = true
-    if frame.modern_tty {
+    r.prev_had_overlay = ghost_text.len > 0u64 || frame.menu_rows.len() > 0u64
+    r.prev_line = frame.line.clone()
+    r.prev_cursor_byte = cpos
+    r.prev_term_cols = cols
+    r.prev_styled = has_styles
+    r.prev_rprompt_active = rprompt_active
+    r.prev_end_pw = end_pw
+    if sync_tty {
         push_slice(mut out, "\x1b[?2026l")
     }
     out
@@ -395,23 +523,37 @@ pub fn InlineRenderer.build_clear_screen(mut r: InlineRenderer, frame: RenderFra
     out
 }
 
-/// Builds bytes to commit an accepted line and move to a fresh prompt line.
-pub fn InlineRenderer.finish_line(mut r: InlineRenderer) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(2u64)
-    out.push_byte('\r')
-    out.push_byte('\n')
+/// Builds bytes to move below any multiline/menu rows, emit `suffix`, and reset row tracking.
+pub fn InlineRenderer.finish_line_with_suffix(mut r: InlineRenderer, suffix: [u8]) -> std.bytes.Bytes {
+    let down = if r.prev_end_row > r.prev_cursor_row {
+        r.prev_end_row - r.prev_cursor_row
+    } else {
+        0u64
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64 + suffix.len)
+    if down > 0u64 {
+        push_esc_num(mut out, down, 'B')
+    }
+    push_slice(mut out, suffix)
     r.reset()
     out
 }
 
-/// Writes `data` completely to `fd`.
+/// Builds bytes to commit an accepted line and move to a fresh prompt line (cursor-down safe).
+pub fn InlineRenderer.finish_line(mut r: InlineRenderer) -> std.bytes.Bytes {
+    let suffix: [u8] = "\r\n"
+    r.finish_line_with_suffix(suffix)
+}
+
+/// Writes `data` completely to `fd`, retrying on `EINTR`.
 pub fn write_all_fd(fd: i32, data: [u8]) needs { osh.sys.FdIo } {
     let off = 0u64
     while off < data.len {
         let written = try {
             osh.sys.FdIo.write(fd, data[off..data.len])?
         } catch {
-            _ => return
+            osh.sys.SysError { kind: .Interrupted, .. } => continue,
+            osh.sys.SysError { .. } => return,
         }
         if written == 0u64 { return }
         off += written

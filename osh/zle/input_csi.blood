@@ -1,0 +1,257 @@
+namespace osh.zle
+
+priv fn parse_csi_u64(bs: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    let val = 0u64
+    let i = start
+    while i < end {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        val = val * 10u64 + (b - '0').to_u64()
+        if val > 0x10FFFFu64 { return .None }
+        i += 1u64
+    }
+    .Some(val)
+}
+
+// Parses `<main>[:<sub1>[:<sub2>]]` inside one `;`-separated CSI parameter field.
+priv fn parse_csi_subparts(bs: [u8], start: u64, end: u64) -> (Option<u64>, Option<u64>) {
+    let colon1 = end
+    let i = start
+    while i < end {
+        if bs[i] == ':' {
+            colon1 = i
+            break
+        }
+        i += 1u64
+    }
+    let first = parse_csi_u64(bs, start, colon1)
+    if colon1 >= end {
+        return (first, .None)
+    }
+    let colon2 = end
+    let j = colon1 + 1u64
+    while j < end {
+        if bs[j] == ':' {
+            colon2 = j
+            break
+        }
+        j += 1u64
+    }
+    let second = parse_csi_u64(bs, colon1 + 1u64, colon2)
+    (first, second)
+}
+
+// Splits `bs[start..end]` by `;` into up to 4 parameter spans `(s, e)`.
+priv fn split_csi_params(bs: [u8], start: u64, end: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let cur = start
+    let i = start
+    while i <= end {
+        if i == end || bs[i] == ';' {
+            out.push((cur, i))
+            cur = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn decode_modified_key_code(key_code: u64, shifted_opt: Option<u64>, mod_val: u64) -> Key {
+    let bits = if mod_val > 0u64 { mod_val - 1u64 } else { 0u64 }
+    let shift = (bits & 1u64) != 0u64
+    let alt = (bits & 2u64) != 0u64
+    let ctrl = (bits & 4u64) != 0u64
+    let other_mods = (bits & 0xFFFFFFFFFFFFFFF8u64) != 0u64
+    if other_mods {
+        return .Unknown
+    }
+    if key_code == 13u64 || key_code == 10u64 {
+        if shift && !alt && !ctrl { return .ShiftEnter }
+        if alt && !shift && !ctrl { return .Alt(key_code.to_u32()) }
+        if ctrl && !shift && !alt {
+            return if key_code == 10u64 { .Ctrl('j') } else { .Ctrl('m') }
+        }
+        if bits == 0u64 { return .Enter }
+        return .Unknown
+    }
+    if key_code == 9u64 {
+        if shift && !alt && !ctrl { return .BackTab }
+        if alt && !shift && !ctrl { return .Alt(0x09u32) }
+        if bits == 0u64 { return .Tab }
+        return .Unknown
+    }
+    if key_code == 27u64 {
+        if bits == 0u64 { return .Esc }
+        return .Unknown
+    }
+    if key_code == 127u64 || key_code == 8u64 {
+        if alt && !ctrl && !shift { return .Alt(key_code.to_u32()) }
+        if bits == 0u64 { return .Backspace }
+        return .Unknown
+    }
+    if ctrl && !alt {
+        if key_code >= 0x61u64 && key_code <= 0x7Au64 {
+            return .Ctrl(key_code.to_u8())
+        }
+        if key_code >= 0x41u64 && key_code <= 0x5Au64 {
+            return .Ctrl((key_code + 32u64).to_u8())
+        }
+        if key_code == 0x20u64 || key_code == 0x40u64 {
+            return .Ctrl(' ')
+        }
+        if key_code == 0x5Fu64 || key_code == 0x2Fu64 {
+            return .Ctrl('_')
+        }
+        return .Unknown
+    }
+    if key_code > 0x10FFFFu64 {
+        return .Unknown
+    }
+    let eff_cp = if shift {
+        match shifted_opt {
+            .Some(sc) if sc <= 0x10FFFFu64 => sc,
+            _ => if key_code >= 0x61u64 && key_code <= 0x7Au64 {
+                key_code - 32u64
+            } else {
+                key_code
+            },
+        }
+    } else {
+        key_code
+    }
+    if alt && !ctrl {
+        return .Alt(eff_cp.to_u32())
+    }
+    if !alt && !ctrl {
+        return .Char(eff_cp.to_u32())
+    }
+    .Unknown
+}
+
+/// Decodes CSI parameters `pending[start..end_idx]` with final byte `pending[end_idx]`.
+/// Supports VT100/xterm nav keys, bracketed paste, Kitty `CSI u` (modifiers + `:1/:2/:3`),
+/// `modifyOtherKeys` (`CSI 27;<mod>;<key>~`), and rxvt/xterm modified arrows.
+pub fn decode_csi_key(pending: Vec<u8>, start: u64, end_idx: u64) -> Key {
+    let final_b = pending[end_idx]
+    let plen = end_idx - start
+    if plen == 0u64 {
+        return match final_b {
+            'A' => .Up,
+            'B' => .Down,
+            'C' => .Right,
+            'D' => .Left,
+            'H' => .Home,
+            'F' => .End,
+            'Z' => .BackTab,
+            _ => .Unknown,
+        }
+    }
+    let bs = pending.view_of()
+    let fields = split_csi_params(bs, start, end_idx)
+    if final_b == 'u' {
+        if fields.len() == 0u64 || fields.len() > 2u64 { return .Unknown }
+        let (key_opt, shifted_opt) = parse_csi_subparts(bs, fields[0u64].0, fields[0u64].1)
+        let key_code = match key_opt {
+            .Some(kc) => kc,
+            .None => return .Unknown,
+        }
+        let mod_val = 1u64
+        let ev_type = 1u64
+        if fields.len() == 2u64 {
+            let (m_opt, ev_opt) = parse_csi_subparts(bs, fields[1u64].0, fields[1u64].1)
+            if m_opt is .Some(m) { mod_val = m }
+            if ev_opt is .Some(ev) { ev_type = ev }
+        }
+        if ev_type == 3u64 { return .Unknown }
+        return decode_modified_key_code(key_code, shifted_opt, mod_val)
+    }
+    if final_b == '~' {
+        if fields.len() == 1u64 {
+            let (n_opt, ev_opt) = parse_csi_subparts(bs, fields[0u64].0, fields[0u64].1)
+            if ev_opt is .Some(3u64) { return .Unknown }
+            return match n_opt {
+                .Some(1u64) => .Home,
+                .Some(3u64) => .Delete,
+                .Some(4u64) => .End,
+                .Some(5u64) => .PageUp,
+                .Some(6u64) => .PageDown,
+                .Some(7u64) => .Home,
+                .Some(8u64) => .End,
+                .Some(200u64) => .PasteStart,
+                .Some(201u64) => .PasteEnd,
+                _ => .Unknown,
+            }
+        }
+        if fields.len() == 2u64 {
+            let (n_opt, _) = parse_csi_subparts(bs, fields[0u64].0, fields[0u64].1)
+            let (m_opt, ev_opt) = parse_csi_subparts(bs, fields[1u64].0, fields[1u64].1)
+            if ev_opt is .Some(3u64) { return .Unknown }
+            let mod_val = m_opt ?? 1u64
+            if mod_val == 1u64 {
+                return match n_opt {
+                    .Some(1u64) => .Home,
+                    .Some(3u64) => .Delete,
+                    .Some(4u64) => .End,
+                    .Some(5u64) => .PageUp,
+                    .Some(6u64) => .PageDown,
+                    .Some(7u64) => .Home,
+                    .Some(8u64) => .End,
+                    _ => .Unknown,
+                }
+            }
+            return .Unknown
+        }
+        if fields.len() == 3u64 {
+            let (tag_opt, tag_ev) = parse_csi_subparts(bs, fields[0u64].0, fields[0u64].1)
+            let (mod_opt, ev_opt) = parse_csi_subparts(bs, fields[1u64].0, fields[1u64].1)
+            let (key_opt, key_ev) = parse_csi_subparts(bs, fields[2u64].0, fields[2u64].1)
+            if tag_ev is .Some(3u64) || ev_opt is .Some(3u64) || key_ev is .Some(3u64) {
+                return .Unknown
+            }
+            if tag_opt is .Some(27u64) {
+                if mod_opt is .Some(mv) && key_opt is .Some(kc) {
+                    return decode_modified_key_code(kc, .None, mv)
+                }
+            }
+            return .Unknown
+        }
+        return .Unknown
+    }
+    if fields.len() == 1u64 {
+        let (n_opt, _) = parse_csi_subparts(bs, fields[0u64].0, fields[0u64].1)
+        if final_b == 'C' && n_opt is .Some(5u64) { return .CtrlRight }
+        if final_b == 'D' && n_opt is .Some(5u64) { return .CtrlLeft }
+        return .Unknown
+    }
+    if fields.len() == 2u64 {
+        let (n_opt, _) = parse_csi_subparts(bs, fields[0u64].0, fields[0u64].1)
+        let (m_opt, ev_opt) = parse_csi_subparts(bs, fields[1u64].0, fields[1u64].1)
+        if ev_opt is .Some(3u64) { return .Unknown }
+        if n_opt is .Some(1u64) {
+            let mod_val = m_opt ?? 1u64
+            if final_b == 'C' {
+                if mod_val == 5u64 { return .CtrlRight }
+                if mod_val == 3u64 { return .Alt('f') }
+                if mod_val == 1u64 { return .Right }
+                return .Unknown
+            }
+            if final_b == 'D' {
+                if mod_val == 5u64 { return .CtrlLeft }
+                if mod_val == 3u64 { return .Alt('b') }
+                if mod_val == 1u64 { return .Left }
+                return .Unknown
+            }
+            if mod_val == 1u64 {
+                return match final_b {
+                    'A' => .Up,
+                    'B' => .Down,
+                    'H' => .Home,
+                    'F' => .End,
+                    _ => .Unknown,
+                }
+            }
+        }
+    }
+    .Unknown
+}
