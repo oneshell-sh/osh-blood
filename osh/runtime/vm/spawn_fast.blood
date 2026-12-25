@@ -1,0 +1,313 @@
+namespace osh.vm
+
+pub fn close_fd_quiet(fd: i32) needs { osh.sys.FdIo } {
+    if fd >= 0 && (try { osh.sys.FdIo.close(fd)? }).is_err() {}
+}
+
+priv fn pipe_param_is_pure(u: osh.hir.HirUnit, pid: osh.hir.ParamId) -> bool {
+    let pe = u.params[pid.idx()]
+    (pe.op is .Plain) && pe.subscript.is_none() && !pe.indirect
+}
+
+priv fn pipe_param_may_unset_abort(pe: osh.hir.ParamExpand, st: osh.state.ShellState) -> bool {
+    if !st.core.options.nounset { return false }
+    let nm = pe.name.as_slice()
+    if nm.len == 0u64 { return true }
+    if nm.len == 1u64 {
+        let c = nm[0]
+        if c == '?' || c == '$' || c == '!' || c == '#' || c == '-' || c == '@' || c == '*' { return false }
+    }
+    if osh.core.is_valid_name(nm) {
+        if st.core.scopes.lookup_cell(pe.name) is .Some(c) && c.attrs.is_set {
+            return false
+        }
+        return true
+    }
+    true
+}
+
+priv fn pipe_parts_are_pure(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>, st: osh.state.ShellState) -> bool {
+    for p in parts {
+        match p {
+            .Literal(_) | .Quoted(_) => (),
+            .Param(pid) if pipe_param_is_pure(u, pid) && !pipe_param_may_unset_abort(u.params[pid.idx()], st) => (),
+            .DoubleQuoted(inner) => {
+                for ip in inner {
+                    match ip {
+                        .Literal(_) | .Quoted(_) => (),
+                        .Param(pid) if pipe_param_is_pure(u, pid) && !pipe_param_may_unset_abort(u.params[pid.idx()], st) => (),
+                        _ => return false,
+                    }
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Returns `true` when every word expands without side effects, subshells, globs under fail-on-empty modes, or `nounset` aborts.
+pub fn pipe_words_are_pure(u: osh.hir.HirUnit, words: Vec<osh.hir.WordId>, st: osh.state.ShellState) -> bool {
+    let check_glob_fail = !st.core.options.noglob && (if st.core.options.dialect is .Zsh {
+        st.session.zsh.opt_bit(osh.state.ZOPT_NOMATCH) || st.session.zsh.opt_bit(osh.state.ZOPT_CSHNULLGLOB)
+    } else {
+        (st.core.shopt.extra_bits & (1u64 << 13u64)) != 0u64
+    })
+    for wid in words {
+        let ps = u.words[wid.idx()].parts
+        if !pipe_parts_are_pure(u, ps, st) { return false }
+        if check_glob_fail {
+            for p in ps {
+                if p is .Literal(lb) && (lb.contains_byte('*') || lb.contains_byte('?') || lb.contains_byte('[')) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn classify_simple_posix_spawn_redirs(
+    u: osh.hir.HirUnit,
+    redirs: Vec<osh.hir.RedirId>,
+    mut st: osh.state.ShellState,
+) -> Option<(Option<osh.core.ByteStr>, bool, bool, bool)> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let here_str: Option<osh.core.ByteStr> = .None
+    let in_null = false
+    let out_null = false
+    let err_null = false
+    for rid in redirs {
+        let r = u.redirs[rid.idx()]
+        if r.var_name is .Some(_) { return .None }
+        if r.op is .HereString {
+            if !(r.fd is .None | .Some(0)) || here_str.is_some() || in_null { return .None }
+            let tps = u.words[r.target.idx()].parts
+            if !pipe_parts_are_pure(u, tps, st) { return .None }
+            let expanded = expand_word_scalar(u, r.target, mut st)?
+            if expanded.len() > 32768u64 { return .None }
+            here_str = .Some(move expanded)
+            continue
+        }
+        let parts = u.words[r.target.idx()].parts
+        if parts.len() != 1u64 { return .None }
+        let lit_opt: Option<osh.core.ByteStr> = match parts[0] {
+            .Literal(lb) => .Some(lb.clone()),
+            .Quoted(qb) => .Some(qb.clone()),
+            _ => .None,
+        }
+        let lit = lit_opt?
+        match r.op {
+            .Read => {
+                if !(r.fd is .None | .Some(0)) || !lit.eq_str("/dev/null") || here_str.is_some() {
+                    return .None
+                }
+                in_null = true
+            },
+            .Write | .Clobber => {
+                if !lit.eq_str("/dev/null") { return .None }
+                match r.fd {
+                    .None | .Some(1) => out_null = true,
+                    .Some(2) => err_null = true,
+                    _ => return .None,
+                }
+            },
+            .WriteBoth => {
+                if !lit.eq_str("/dev/null") || r.fd is .Some(_) { return .None }
+                out_null = true
+                err_null = true
+            },
+            .DupOut => {
+                if r.fd == .Some(2) && lit.eq_str("1") && out_null {
+                    err_null = true
+                } else if r.fd is .None | .Some(1) && lit.eq_str("2") && err_null {
+                    out_null = true
+                } else {
+                    return .None
+                }
+            },
+            _ => return .None,
+        }
+    }
+    .Some((move here_str, in_null, out_null, err_null))
+}
+
+pub fn open_posix_spawn_stdin_fd(
+    here_str: Option<osh.core.ByteStr>,
+    in_null: bool,
+) -> (bool, i32) needs { osh.sys.FdIo } {
+    if here_str is .Some(hs) {
+        let pf = match try { osh.sys.FdIo.pipe(false)? } {
+            .Ok(p) => p,
+            .Err(_) => return (false, -1),
+        }
+        let payload = osh.core.ByteStr.with_capacity(hs.len() + 1u64)
+        payload.push_other(hs)
+        payload.push_byte('\n')
+        let wr = try { osh.sys.write_all(pf.write_fd, payload.as_slice())? }
+        close_fd_quiet(pf.write_fd)
+        if wr.is_err() {
+            close_fd_quiet(pf.read_fd)
+            return (false, -1)
+        }
+        return (true, pf.read_fd)
+    }
+    if in_null {
+        let fd = match try { osh.sys.FdIo.open("/dev/null", osh.sys.O_RDONLY, 0u32)? } {
+            .Ok(f) => f,
+            .Err(_) => return (false, -1),
+        }
+        return (true, fd)
+    }
+    (true, -1)
+}
+
+priv fn has_readonly_extra_env(
+    extra_env: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> bool {
+    if (st.core.options.dialect is .Zsh) || extra_env.len() == 0u64 {
+        return false
+    }
+    for kv in extra_env {
+        match kv.find_byte('=', 0u64) {
+            .Some(eq) if eq > 0u64 => {
+                if st.core.scopes.is_readonly_raw(kv.slice(0u64, eq)) {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Zero-fork `posix_spawn` fast path for simple external pipeline stages.
+pub fn try_spawn_external_pipe_stage(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    prev_read: Option<i32>,
+    next_pipe: Option<osh.sys.PipeFds>,
+    mut st: osh.state.ShellState,
+) -> Option<i32> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if st.core.options.monitor || st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.options.restricted {
+        return .None
+    }
+    if (st.core.options.dialect is .Zsh) && st.session.zsh.hidden_private_env.len() > 0u64 { return .None }
+    let .Simple { words, assigns, redirs, .. } = u.stmts[sid.idx()] else { return .None }
+    if words.len() == 0u64 || !pipe_words_are_pure(u, words, st) { return .None }
+    for a in assigns {
+        if a.is_append || a.subscript.is_some() || a.array_items.is_some() { return .None }
+        if !pipe_parts_are_pure(u, u.words[a.value.idx()].parts, st) { return .None }
+    }
+    let (here_str, in_null, out_null, err_null) = classify_simple_posix_spawn_redirs(u, redirs, mut st)?
+    let prev_in_fd = match prev_read { .Some(pr) => pr, .None => -1 }
+    if prev_in_fd >= 0 && (here_str.is_some() || in_null) { return .None }
+    let out_fd = match next_pipe { .Some(np) => np.write_fd, .None => -1 }
+    let close_fd = match next_pipe { .Some(np) => np.read_fd, .None => -1 }
+    if out_fd >= 0 && out_null { return .None }
+    if prev_in_fd >= 0 && prev_in_fd < 3 { return .None }
+    if out_fd >= 0 && out_fd < 3 { return .None }
+    let raw_extra: Vec<osh.core.ByteStr> = []
+    for a in assigns {
+        let val = expand_word_scalar(u, a.value, mut st)?
+        let kv = a.name.clone()
+        kv.push_byte('=')
+        kv.push_other(val)
+        raw_extra.push(move kv)
+    }
+    if has_readonly_extra_env(raw_extra, st) { return .None }
+    let argv: Vec<osh.core.ByteStr> = []
+    for wid in words {
+        if expand_word_to_fields(u, wid, mut st) is .Some(fs) {
+            for f in fs { argv.push(f.clone()) }
+        } else {
+            return .None
+        }
+    }
+    if argv.len() == 0u64 { return .None }
+    if lookup_enabled_builtin(argv[0].as_slice(), st) is .Some(_) { return .None }
+    if !(st.core.options.dialect is .Zsh) && osh.builtins.lookup_loaded_builtin_handle(st, argv[0].as_slice()).is_some() { return .None }
+    if st.core.functions.contains(argv[0]) { return .None }
+    if (st.core.options.dialect is .Zsh) && st.session.zsh.autoloads.contains(argv[0]) { return .None }
+    let path = resolve_exec_path_cached(argv[0], raw_extra, mut st, false)?
+    let (in_ok, local_in_fd) = open_posix_spawn_stdin_fd(here_str, in_null)
+    if !in_ok { return .None }
+    let spawn_in_fd = if local_in_fd >= 0 { local_in_fd } else { prev_in_fd }
+    let envp = if raw_extra.len() == 0u64 {
+        st.core.scopes.exported_env_pairs()
+    } else {
+        merge_env_pairs(st.core.scopes.exported_env_pairs(), raw_extra)
+    }
+    append_exported_funcs_env(mut envp, st)
+    append_lazy_exported_funcs_env(mut envp, st)
+    let mask = compute_reset_sig_mask(st)
+    let spawn_res = try {
+        osh.sys.ShellExtOps.posix_spawn_simple(path.as_slice(), argv, envp, spawn_in_fd, out_fd, close_fd, out_null, err_null, mask)?
+    }
+    close_fd_quiet(local_in_fd)
+    match spawn_res {
+        .Ok(pid) => .Some(pid),
+        .Err(_) => .None,
+    }
+}
+
+/// Zero-fork foreground `posix_spawn` fast path.
+/// Returns exit code `>= 0` on completion, `-2` when executable lookup failed, or `-1` to fall back to `fork()`.
+pub fn try_posix_spawn_fg_ext_status(
+    u: osh.hir.HirUnit,
+    argv: Vec<osh.core.ByteStr>,
+    extra_env: Vec<osh.core.ByteStr>,
+    redirs: Vec<osh.hir.RedirId>,
+    use_default_path: bool,
+    mut st: osh.state.ShellState,
+) -> i32 needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if st.core.options.monitor || st.core.options.restricted || argv.len() == 0u64 {
+        return -1
+    }
+    if (st.core.options.dialect is .Zsh) && st.session.zsh.hidden_private_env.len() > 0u64 {
+        return -1
+    }
+    if has_readonly_extra_env(extra_env, st) {
+        return -1
+    }
+    let (here_str, in_null, out_null, err_null) = match classify_simple_posix_spawn_redirs(u, redirs, mut st) {
+        .Some(v) => v,
+        .None => return -1,
+    }
+    let path = match resolve_exec_path_cached(argv[0], extra_env, mut st, use_default_path) {
+        .Some(p) => p,
+        .None => return -2,
+    }
+    let (in_ok, local_in_fd) = open_posix_spawn_stdin_fd(here_str, in_null)
+    if !in_ok { return -1 }
+    let envp = if extra_env.len() == 0u64 {
+        st.core.scopes.exported_env_pairs()
+    } else {
+        merge_env_pairs(st.core.scopes.exported_env_pairs(), extra_env)
+    }
+    append_exported_funcs_env(mut envp, st)
+    append_lazy_exported_funcs_env(mut envp, st)
+    let mask = compute_reset_sig_mask(st)
+    let spawn_res = try {
+        osh.sys.ShellExtOps.posix_spawn_simple(path.as_slice(), argv, envp, local_in_fd, -1, -1, out_null, err_null, mask)?
+    }
+    close_fd_quiet(local_in_fd)
+    let pid = match spawn_res {
+        .Ok(p) => p,
+        .Err(_) => return -1,
+    }
+    let wres = osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
+    loop {
+        match try { osh.sys.ProcessOps.waitpid(pid, false)? } {
+            .Ok(r) => { wres = r; break },
+            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+            .Err(_) => break,
+        }
+    }
+    let fg_code = wait_status_code(wres.status)
+    if wres.pid > 0 && (st.core.options.dialect is .Bash) && has_active_chld_trap(st) {
+        st.core.last_status = fg_code
+        let _ = dispatch_pending_traps_with_chld(mut st, .Some(1u64))
+    }
+    fg_code.to_i32()
+}

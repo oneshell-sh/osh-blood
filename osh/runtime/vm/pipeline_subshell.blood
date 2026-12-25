@@ -1,5 +1,62 @@
 namespace osh.vm
 
+priv fn try_eval_inproc_pipe_stage0(
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) -> Option<(u8, osh.core.ByteStr)> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if st.core.options.monitor || st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec {
+        return .None
+    }
+    if (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("multios") {
+        return .None
+    }
+    let .Simple { assigns, words, redirs, .. } = u.stmts[sid.idx()] else { return .None }
+    if assigns.len() > 0u64 || redirs.len() > 0u64 || words.len() == 0u64 { return .None }
+    if !pipe_words_are_pure(u, words, st) { return .None }
+    let argv: Vec<osh.core.ByteStr> = []
+    for wid in words {
+        if expand_word_to_fields(u, wid, mut st) is .Some(fs) {
+            for f in fs { argv.push(f.clone()) }
+        } else {
+            return .None
+        }
+    }
+    if argv.len() == 0u64 { return .None }
+    if st.core.functions.contains(argv[0]) { return .None }
+    if (st.core.options.dialect is .Zsh) && st.session.zsh.autoloads.contains(argv[0]) { return .None }
+    let bk = lookup_enabled_builtin(argv[0].as_slice(), st)?
+    match bk {
+        .Colon | .True => .Some((0u8, osh.core.ByteStr.empty())),
+        .False => .Some((1u8, osh.core.ByteStr.empty())),
+        .Echo => {
+            if argv.len() == 1u64 {
+                return .Some((0u8, osh.core.ByteStr.from_str("\n")))
+            }
+            if (st.core.options.dialect is .Zsh) || ((st.core.shopt.extra_bits & (1u64 << 49u64)) != 0u64) {
+                return .None
+            }
+            let no_nl = false
+            let start_i: u64 = 1u64
+            if argv[1].eq_str("-n") && (argv.len() == 2u64 || !argv[2].starts_with_bytes("-")) {
+                no_nl = true
+                start_i = 2u64
+            } else if argv[1].starts_with_bytes("-") {
+                return .None
+            }
+            let out = osh.core.ByteStr.with_capacity(64u64)
+            for j in start_i..argv.len() {
+                if j > start_i { out.push_byte(' ') }
+                out.push_other(argv[j])
+                if out.len() > 16384u64 { return .None }
+            }
+            if !no_nl { out.push_byte('\n') }
+            .Some((0u8, move out))
+        },
+        _ => .None,
+    }
+}
+
 /// Runs a multi-stage pipeline with proper pipe FD closure and optional negation / pipefail.
 pub fn exec_pipeline(
     u: osh.hir.HirUnit,
@@ -16,7 +73,7 @@ pub fn exec_pipeline(
             let old = st.core.suppress_errexit
             st.core.suppress_errexit = true
             let chunk = compile_hir(u, stages[0])
-            let cf = exec_bytecode(u, chunk, mut st)
+            let cf = exec_bytecode_inner(u, chunk, mut st, false)
             st.core.suppress_errexit = old
             st.core.last_status = if st.core.last_status == 0u8 { 1u8 } else { 0u8 }
             return cf
@@ -30,10 +87,25 @@ pub fn exec_pipeline(
     let pipe_pgid: i32 = 0
     let took_tty = false
     let prev_read: Option<i32> = .None
-    for i in 0..fork_end {
+    let inproc_head: Option<u8> = .None
+    let loop_start: u64 = 0u64
+    if fork_end >= 1u64 {
+        if try_eval_inproc_pipe_stage0(u, stages[0], mut st) is .Some((s0_rc, s0_out)) {
+            if (try { osh.sys.FdIo.pipe(false)? }).ok() is .Some(np0) {
+                if s0_out.len() > 0u64 {
+                    if (try { osh.sys.write_all(np0.write_fd, s0_out.as_slice())? }).is_err() {}
+                }
+                if (try { osh.sys.FdIo.close(np0.write_fd)? }).is_err() {}
+                prev_read = .Some(np0.read_fd)
+                inproc_head = .Some(s0_rc)
+                loop_start = 1u64
+            }
+        }
+    }
+    for i in loop_start..fork_end {
         let is_last = i + 1 == n
         let next_pipe: Option<osh.sys.PipeFds> = if !is_last {
-            try { .Some(osh.sys.FdIo.pipe(false)?) } catch { _ => .None }
+            (try { osh.sys.FdIo.pipe(false)? }).ok()
         } else {
             .None
         }
@@ -45,18 +117,19 @@ pub fn exec_pipeline(
         let pid = match fast_pid {
             .Some(fp) => fp,
             .None => {
-                let p = try { osh.sys.ProcessOps.fork()? } catch { _ => -1 }
+                let p = (try { osh.sys.ProcessOps.fork()? }).ok() ?? -1
                 if p == 0 {
+                    st.session.procsub_tmpfiles.clear()
                     prepare_child_jobctl(st, pipe_pgid)
                     if prev_read is .Some(pr) && pr != 0 {
-                        let _ = try { osh.sys.FdIo.dup2(pr, 0)? } catch { _ => () }
-                        let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+                        let _ = (try { osh.sys.FdIo.dup2(pr, 0)? }).ok()
+                        let _ = (try { osh.sys.FdIo.close(pr)? }).ok()
                         st.core.pipe_stdin = true
                     }
                     if next_pipe is .Some(np) {
-                        let _ = try { osh.sys.FdIo.close(np.read_fd)? } catch { _ => () }
-                        let _ = try { osh.sys.FdIo.dup2(np.write_fd, 1)? } catch { _ => () }
-                        let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
+                        let _ = (try { osh.sys.FdIo.close(np.read_fd)? }).ok()
+                        let _ = (try { osh.sys.FdIo.dup2(np.write_fd, 1)? }).ok()
+                        let _ = (try { osh.sys.FdIo.close(np.write_fd)? }).ok()
                     }
                     if !(u.stmts[stages[i].idx()] is .Subshell) { st.core.subshell_depth += 1 }
                     reset_os_traps_for_subshell(mut st)
@@ -82,11 +155,11 @@ pub fn exec_pipeline(
             },
         }
         if prev_read is .Some(pr) {
-            let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+            let _ = (try { osh.sys.FdIo.close(pr)? }).ok()
         }
         prev_read = match next_pipe {
             .Some(np) => {
-                let _ = try { osh.sys.FdIo.close(np.write_fd)? } catch { _ => () }
+                let _ = (try { osh.sys.FdIo.close(np.write_fd)? }).ok()
                 .Some(np.read_fd)
             },
             .None => .None,
@@ -105,9 +178,9 @@ pub fn exec_pipeline(
         let old_lp_pipe_stdin = st.core.pipe_stdin
         if prev_read is .Some(pr) {
             if pr != 0 {
-                let _ = try { save_target_fd(mut lp_frame, 0, mut st)? } catch { _ => () }
-                let _ = try { osh.sys.FdIo.dup2(pr, 0)? } catch { _ => () }
-                let _ = try { osh.sys.FdIo.close(pr)? } catch { _ => () }
+                let _ = (try { save_target_fd(mut lp_frame, 0, mut st)? }).ok()
+                let _ = (try { osh.sys.FdIo.dup2(pr, 0)? }).ok()
+                let _ = (try { osh.sys.FdIo.close(pr)? }).ok()
             } else {
                 lp_close_0 = true
             }
@@ -120,7 +193,7 @@ pub fn exec_pipeline(
             lp_mcf
         } else {
             let chunk = compile_hir(u, stages[n - 1])
-            exec_bytecode(u, chunk, mut st)
+            exec_bytecode_inner(u, chunk, mut st, false)
         }
         st.core.pipe_stdin = old_lp_pipe_stdin
         st.core.suppress_errexit = old_lp_sup
@@ -131,12 +204,12 @@ pub fn exec_pipeline(
         }
         lp_cf = cf
         if lp_close_0 {
-            let _ = try { osh.sys.FdIo.close(0)? } catch { _ => () }
+            let _ = (try { osh.sys.FdIo.close(0)? }).ok()
         } else {
             lp_frame.restore(mut st)
         }
     }
-    finish_pipeline(pids, use_lastpipe, lp_code, negated, mut st)
+    finish_pipeline_with_head(inproc_head, pids, use_lastpipe, lp_code, negated, mut st)
     if took_tty { reclaim_fg_tty(st) }
     lp_cf
 }
@@ -148,10 +221,9 @@ pub fn exec_subshell(
 ) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let .Subshell { body, redirs, end_line } = u.stmts[sid.idx()] else { return }
     if try_exec_pure_subshell(u, body, redirs, mut st) { return }
-    let pid = try { osh.sys.ProcessOps.fork()? } catch {
-        _ => { st.core.last_status = 1u8; return },
-    }
+    let pid = match (try { osh.sys.ProcessOps.fork()? }) { .Ok(v) => v, .Err(_) => { st.core.last_status = 1u8; return } }
     if pid == 0 {
+        st.session.procsub_tmpfiles.clear()
         prepare_child_jobctl(st, 0)
         st.core.options.monitor = false
         reset_os_traps_for_subshell(mut st)
@@ -174,9 +246,7 @@ pub fn exec_subshell(
         osh.sys.ProcessOps.exit_raw(run_exit_trap(mut st, code).to_i32())
     }
     let took_tty = handover_fg_tty(st, pid)
-    let wres = try { osh.sys.ProcessOps.waitpid(pid, false)? } catch {
-        _ => osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
-    }
+    let wres = (try { osh.sys.ProcessOps.waitpid(pid, false)? }).ok() ?? osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
     if took_tty { reclaim_fg_tty(st) }
     st.core.last_status = wait_status_code(wres.status)
 }

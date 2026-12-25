@@ -1,26 +1,24 @@
 namespace osh.vm
 
 pub fn csf_open_stdout_pipe() -> Option<(i32, bool, i32)> needs { osh.sys.FdIo } {
-    let p = try { osh.sys.FdIo.pipe(true)? } catch { _ => return .None }
+    let p = match (try { osh.sys.FdIo.pipe(true)? }) { .Ok(v) => v, .Err(_) => return .None }
     let had_fd1 = osh.sys.FdIo.fd_valid(1)
     let saved_fd1: i32 = -1
     if had_fd1 {
-        saved_fd1 = try { osh.sys.FdIo.dup_above(1, 100, true)? } catch {
-            _ => {
-                let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-                let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+        saved_fd1 = match (try { osh.sys.FdIo.dup_above(1, 100, true)? }) { .Ok(v) => v, .Err(_) => {
+                let _ = (try { osh.sys.FdIo.close(p.read_fd)? }).ok()
+                let _ = (try { osh.sys.FdIo.close(p.write_fd)? }).ok()
                 return .None
-            },
-        }
+            } }
     }
     let dup_ok = true
-    try { osh.sys.FdIo.dup2(p.write_fd, 1)? } catch { _ => dup_ok = false }
-    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+    if (try { osh.sys.FdIo.dup2(p.write_fd, 1)? }).is_err() { dup_ok = false }
+    let _ = (try { osh.sys.FdIo.close(p.write_fd)? }).ok()
     if !dup_ok {
         if had_fd1 && saved_fd1 >= 0 {
-            let _ = try { osh.sys.FdIo.close(saved_fd1)? } catch { _ => () }
+            let _ = (try { osh.sys.FdIo.close(saved_fd1)? }).ok()
         }
-        let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+        let _ = (try { osh.sys.FdIo.close(p.read_fd)? }).ok()
         return .None
     }
     .Some((p.read_fd, had_fd1, saved_fd1))
@@ -28,56 +26,335 @@ pub fn csf_open_stdout_pipe() -> Option<(i32, bool, i32)> needs { osh.sys.FdIo }
 
 pub fn csf_finish_stdout_pipe(read_fd: i32, had_fd1: bool, saved_fd1: i32) -> osh.core.ByteStr needs { osh.sys.FdIo } {
     if had_fd1 && saved_fd1 >= 0 {
-        let _ = try { osh.sys.FdIo.dup2(saved_fd1, 1)? } catch { _ => () }
-        let _ = try { osh.sys.FdIo.close(saved_fd1)? } catch { _ => () }
+        let _ = (try { osh.sys.FdIo.dup2(saved_fd1, 1)? }).ok()
+        let _ = (try { osh.sys.FdIo.close(saved_fd1)? }).ok()
     } else {
-        let _ = try { osh.sys.FdIo.close(1)? } catch { _ => () }
+        let _ = (try { osh.sys.FdIo.close(1)? }).ok()
     }
-    let out = try { osh.sys.read_all(read_fd)? } catch { _ => osh.core.ByteStr.empty() }
-    let _ = try { osh.sys.FdIo.close(read_fd)? } catch { _ => () }
+    let out = (try { osh.sys.read_all(read_fd)? }).ok() ?? osh.core.ByteStr.empty()
+    let _ = (try { osh.sys.FdIo.close(read_fd)? }).ok()
     out
 }
 
-/// Zero-fork `posix_spawn` fast path for simple external command substitutions
-/// (e.g. `$(git rev-parse HEAD)`, `$(dircolors -b)`). Returns `.None` to fall back to `fork()`.
-pub fn try_exec_posix_spawn_cmd_subst(
+priv fn csf_spawn_has_glob_meta(bs: [u8]) -> bool {
+    for b in bs {
+        if b == '*' || b == '?' || b == '[' { return true }
+    }
+    false
+}
+
+priv fn csf_spawn_has_any_byte_in(val: [u8], ifs: [u8]) -> bool {
+    for vb in val {
+        for ib in ifs {
+            if vb == ib { return true }
+        }
+    }
+    false
+}
+
+priv fn csf_spawn_lookup_param(
+    pe: osh.hir.ParamExpand,
+    in_dq: bool,
+    is_scalar_target: bool,
+    st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> {
+    if !(pe.op is .Plain) || pe.subscript.is_some() || pe.indirect { return .None }
+    let is_zsh = st.core.options.dialect is .Zsh
+    let nb = pe.name.as_slice()
+    if nb.len == 1u64 && nb[0] >= '1' && nb[0] <= '9' {
+        let pp = st.core.scopes.current_pos_params()
+        let idx = (nb[0] - '1').to_u64()
+        if idx >= pp.len() {
+            if st.core.options.nounset || (!in_dq && !is_scalar_target) { return .None }
+            return .Some(osh.core.ByteStr.empty())
+        }
+        let pv = pp[idx]
+        if !in_dq && !is_scalar_target {
+            if pv.is_empty() || csf_spawn_has_glob_meta(pv.as_slice()) { return .None }
+            if !is_zsh || st.session.zsh.opt_bit(osh.state.ZOPT_SHWORDSPLIT) {
+                let ifs = st.get_ifs()
+                if csf_spawn_has_any_byte_in(pv.as_slice(), ifs.as_slice()) { return .None }
+            }
+        } else if is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_POSIXSTRINGS) && pv.contains_byte(0u8) {
+            return .None
+        }
+        return .Some(pv.clone())
+    }
+    if !osh.core.is_valid_name(nb) || !is_plain_scalar_fast_name(pe.name) { return .None }
+    if is_zsh && !is_fast_scalar_zsh_name(pe.name) { return .None }
+    match st.core.scopes.lookup_cell(pe.name) {
+        .None => {
+            if st.core.options.nounset || (!in_dq && !is_scalar_target) { return .None }
+            .Some(osh.core.ByteStr.empty())
+        },
+        .Some(cell) => {
+            if cell.attrs.indexed || cell.attrs.assoc || cell.attrs.nameref || cell.attrs.pad_mode != 0u8 || cell.attrs.lazy_case {
+                return .None
+            }
+            if !cell.attrs.is_set {
+                if st.core.options.nounset || (!in_dq && !is_scalar_target) { return .None }
+                return .Some(osh.core.ByteStr.empty())
+            }
+            if !in_dq && !is_scalar_target {
+                if cell.value.is_empty() || csf_spawn_has_glob_meta(cell.value.as_slice()) { return .None }
+                if !is_zsh || st.session.zsh.opt_bit(osh.state.ZOPT_SHWORDSPLIT) {
+                    let ifs = st.get_ifs()
+                    if csf_spawn_has_any_byte_in(cell.value.as_slice(), ifs.as_slice()) { return .None }
+                }
+            } else if is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_POSIXSTRINGS) && cell.value.contains_byte(0u8) {
+                return .None
+            }
+            .Some(cell.value.clone())
+        },
+    }
+}
+
+priv fn csf_spawn_expand_word(
+    u: osh.hir.HirUnit,
+    wid: osh.hir.WordId,
+    is_scalar_target: bool,
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> {
+    let out = osh.core.ByteStr.empty()
+    let check_glob = !is_scalar_target && !st.core.options.noglob
+    for p in u.words[wid.idx()].parts {
+        match p {
+            .Literal(b) => {
+                if check_glob && csf_spawn_has_glob_meta(b.as_slice()) { return .None }
+                out.push_other(b)
+            },
+            .Quoted(b) => out.push_other(b),
+            .Param(pid) => {
+                let pv = csf_spawn_lookup_param(u.params[pid.idx()], false, is_scalar_target, st)?
+                out.push_other(pv)
+            },
+            .Arith(aid) if !(st.core.options.dialect is .Zsh) && csf_arith_is_pure(u, aid, st, 0u32) => {
+                let av = (try { eval_arith(u, aid, mut st)? }).ok()?
+                let ab = osh.core.ByteStr.empty()
+                ab.push_i64(av)
+                if !is_scalar_target {
+                    let ifs = st.get_ifs()
+                    if csf_spawn_has_any_byte_in(ab.as_slice(), ifs.as_slice()) { return .None }
+                }
+                out.push_other(ab)
+            },
+            .DoubleQuoted(inner) => {
+                for ip in inner {
+                    match ip {
+                        .Literal(b) | .Quoted(b) => out.push_other(b),
+                        .Param(pid) => {
+                            let pv = csf_spawn_lookup_param(u.params[pid.idx()], true, is_scalar_target, st)?
+                            out.push_other(pv)
+                        },
+                        .Arith(aid) if !(st.core.options.dialect is .Zsh) && csf_arith_is_pure(u, aid, st, 0u32) => {
+                            let av = (try { eval_arith(u, aid, mut st)? }).ok()?
+                            out.push_i64(av)
+                        },
+                        _ => return .None,
+                    }
+                }
+            },
+            _ => return .None,
+        }
+    }
+    .Some(move out)
+}
+
+pub struct CsfSpawnStageSpec {
+    pub argv: Vec<osh.core.ByteStr>
+    pub extra_env: Vec<osh.core.ByteStr>
+    pub here_str: Option<osh.core.ByteStr>
+    pub in_null: bool
+    pub err_devnull: bool
+}
+
+pub enum CsfSpawnPlan {
+    Single(CsfSpawnStageSpec)
+    AndOr {
+        op_is_and: bool
+        lhs: CsfSpawnStageSpec
+        rhs: CsfSpawnStageSpec
+    }
+}
+
+priv fn csf_extract_spawn_stage(
+    unit: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) -> Option<CsfSpawnStageSpec> {
+    let eff_sid = match unit.stmts[sid.idx()] {
+        .Pipeline { stages, negated } if !negated && stages.len() == 1u64 => stages[0],
+        .Simple { .. } => sid,
+        _ => return .None,
+    }
+    let .Simple { assigns, words, redirs, .. } = unit.stmts[eff_sid.idx()] else { return .None }
+    if words.len() == 0u64 { return .None }
+    let is_zsh = st.core.options.dialect is .Zsh
+    let extra_env: Vec<osh.core.ByteStr> = []
+    for a in assigns {
+        if a.is_append || a.subscript.is_some() || a.array_items.is_some() { return .None }
+        if !osh.core.is_valid_name(a.name.as_slice()) || !is_plain_scalar_fast_name(a.name) { return .None }
+        if is_zsh && (a.name.eq_str("ARGV0") || !is_fast_scalar_zsh_name(a.name)) { return .None }
+        if !is_zsh && st.core.scopes.is_readonly_raw(a.name) { return .None }
+        let val = csf_spawn_expand_word(unit, a.value, true, mut st)?
+        let kv = osh.core.ByteStr.with_capacity(a.name.len() + 1u64 + val.len())
+        kv.push_other(a.name)
+        kv.push_byte('=')
+        kv.push_other(val)
+        extra_env.push(move kv)
+    }
+    let here_str: Option<osh.core.ByteStr> = .None
+    let in_null = false
+    let err_devnull = false
+    for rid in redirs {
+        let r = unit.redirs[rid.idx()]
+        if r.var_name.is_some() { return .None }
+        if r.op is .HereString {
+            if !(r.fd is .None | .Some(0)) || here_str.is_some() || in_null { return .None }
+            let hs = csf_spawn_expand_word(unit, r.target, true, mut st)?
+            if hs.len() > 32768u64 { return .None }
+            here_str = .Some(move hs)
+            continue
+        }
+        let tw = unit.words[r.target.idx()]
+        if tw.parts.len() != 1u64 { return .None }
+        let is_dn = match tw.parts[0] {
+            .Literal(b) | .Quoted(b) => b.eq_str("/dev/null"),
+            _ => false,
+        }
+        if !is_dn { return .None }
+        if (r.fd is .None | .Some(0)) && (r.op is .Read) && here_str.is_none() && !in_null {
+            in_null = true
+        } else if (r.fd is .Some(2)) && (r.op is .Write | .Clobber) {
+            err_devnull = true
+        } else {
+            return .None
+        }
+    }
+    let argv: Vec<osh.core.ByteStr> = []
+    let total_bytes: u64 = 0u64
+    let w0 = csf_spawn_expand_word(unit, words[0], false, mut st)?
+    let wi: u64 = 1u64
+    if w0.eq_str("command") && words.len() >= 2u64 {
+        if st.core.aliases.contains(w0) || st.core.functions.contains(w0) || st.session.disabled_builtins.contains(w0) {
+            return .None
+        }
+        let w1 = csf_spawn_expand_word(unit, words[1], false, mut st)?
+        if w1.eq_str("--") {
+            wi = 2u64
+            if wi >= words.len() { return .None }
+            let w2 = csf_spawn_expand_word(unit, words[2], false, mut st)?
+            if w2.starts_with_bytes("-") { return .None }
+            total_bytes += w2.len()
+            argv.push(move w2)
+            wi = 3u64
+        } else {
+            if w1.starts_with_bytes("-") { return .None }
+            total_bytes += w1.len()
+            argv.push(move w1)
+            wi = 2u64
+        }
+    } else {
+        total_bytes += w0.len()
+        argv.push(move w0)
+    }
+    while wi < words.len() {
+        let w = csf_spawn_expand_word(unit, words[wi], false, mut st)?
+        total_bytes += w.len()
+        if total_bytes > 1048576u64 { return .None }
+        argv.push(move w)
+        if argv.len() > 64u64 { return .None }
+        wi += 1u64
+    }
+    if argv.len() == 0u64 || total_bytes > 1048576u64 { return .None }
+    .Some(CsfSpawnStageSpec { argv: move argv, extra_env: move extra_env, here_str: move here_str, in_null, err_devnull })
+}
+
+pub fn csf_parse_spawn_plan(
     src: [u8],
     mut st: osh.state.ShellState,
-) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.ShellExtOps } {
-    if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.options.restricted {
-        return .None
-    }
-    if st.core.traps.len() > 0u64 { return .None }
+) -> Option<CsfSpawnPlan> {
+    if src.len == 0u64 || src.len > 4096u64 { return .None }
+    let has_redir = osh.parse.bytes_contains(src, "<") || osh.parse.bytes_contains(src, ">")
+    let has_andor = osh.parse.bytes_contains(src, "||") || osh.parse.bytes_contains(src, "&&")
+    let has_eq = osh.parse.bytes_contains(src, "=")
+    let has_arith = osh.parse.bytes_contains(src, "$((")
+    let has_cmd = osh.parse.bytes_contains(src, "command ")
+    if !has_redir && !has_andor && !has_eq && !has_arith && !has_cmd { return .None }
     let is_zsh = st.core.options.dialect is .Zsh
-    if is_zsh && (st.session.zsh.global_aliases.len() > 0u64 || st.session.zsh.hidden_private_env.len() > 0u64) {
+    if is_zsh && (st.session.zsh.zgdbm_bindings.len() > 0u64 || st.session.zsh.autoload_params.len() > 0u64) {
         return .None
     }
-    let (trimmed, err_devnull) = csf_strip_trailing_err_devnull(src)
-    let words = csf_split_simple_args(trimmed, st)?
-    let cmd = words[0]
+    let unit = (try { parse_script_for_state(src, st)? }).ok()?
+    match unit.stmts[unit.root.idx()] {
+        .AndOr { lhs, rhs, is_and } => {
+            let ls = csf_extract_spawn_stage(unit, lhs, mut st)?
+            let rs = csf_extract_spawn_stage(unit, rhs, mut st)?
+            .Some(.AndOr { op_is_and: is_and, lhs: move ls, rhs: move rs })
+        },
+        _ => .Some(.Single(csf_extract_spawn_stage(unit, unit.root, mut st)?)),
+    }
+}
+
+pub fn csf_parse_spawn_simple(
+    src: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<(Vec<osh.core.ByteStr>, Option<osh.core.ByteStr>, bool, bool)> {
+    match csf_parse_spawn_plan(src, mut st)? {
+        .Single(sp) if sp.extra_env.len() == 0u64 => .Some((sp.argv, sp.here_str, sp.in_null, sp.err_devnull)),
+        _ => .None,
+    }
+}
+
+priv fn csf_stage_resolve_ext_path(
+    stage: CsfSpawnStageSpec,
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    let cmd = stage.argv[0]
     if lookup_enabled_builtin(cmd.to_str_lossy(), st) is .Some(_) { return .None }
     if st.core.aliases.contains(cmd) { return .None }
     if st.core.functions.contains(cmd) { return .None }
-    if is_zsh && st.session.zsh.autoloads.contains(cmd) { return .None }
-    let path = resolve_exec_path(cmd, st, false)?
-    let p = try { osh.sys.FdIo.pipe(true)? } catch { _ => return .None }
-    let envp = st.core.scopes.exported_env_pairs()
-    append_exported_funcs_env(mut envp, st)
-    append_lazy_exported_funcs_env(mut envp, st)
-    let mask = compute_reset_sig_mask(st)
-    let pid = match try {
-        osh.sys.ShellExtOps.posix_spawn_simple(path.as_slice(), words, envp, -1, p.write_fd, p.read_fd, false, err_devnull, mask)?
-    } {
-        .Ok(c) => c,
+    if (st.core.options.dialect is .Zsh) && st.session.zsh.autoloads.contains(cmd) { return .None }
+    resolve_exec_path_cached(cmd, stage.extra_env, mut st, false)
+}
+
+priv fn csf_exec_spawn_stage(
+    stage: CsfSpawnStageSpec,
+    path: osh.core.ByteStr,
+    st: osh.state.ShellState,
+) -> Option<(u8, osh.core.ByteStr)> needs { osh.sys.FdIo, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    let (in_ok, in_fd) = open_posix_spawn_stdin_fd(stage.here_str, stage.in_null)
+    if !in_ok { return .None }
+    let p = match (try { osh.sys.FdIo.pipe(true)? }) {
+        .Ok(v) => v,
         .Err(_) => {
-            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+            close_fd_quiet(in_fd)
             return .None
         },
     }
-    let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-    let out = try { osh.sys.read_all(p.read_fd)? } catch { _ => osh.core.ByteStr.empty() }
-    let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+    let envp = if stage.extra_env.len() > 0u64 {
+        merge_env_pairs(st.core.scopes.exported_env_pairs(), stage.extra_env)
+    } else {
+        st.core.scopes.exported_env_pairs()
+    }
+    append_exported_funcs_env(mut envp, st)
+    append_lazy_exported_funcs_env(mut envp, st)
+    let mask = compute_reset_sig_mask(st)
+    let spawn_res = try {
+        osh.sys.ShellExtOps.posix_spawn_simple(path.as_slice(), stage.argv, envp, in_fd, p.write_fd, p.read_fd, false, stage.err_devnull, mask)?
+    }
+    close_fd_quiet(in_fd)
+    let pid = match spawn_res {
+        .Ok(c) => c,
+        .Err(_) => {
+            let _ = (try { osh.sys.FdIo.close(p.read_fd)? }).ok()
+            let _ = (try { osh.sys.FdIo.close(p.write_fd)? }).ok()
+            return .None
+        },
+    }
+    let _ = (try { osh.sys.FdIo.close(p.write_fd)? }).ok()
+    let out = (try { osh.sys.read_all(p.read_fd)? }).ok() ?? osh.core.ByteStr.empty()
+    let _ = (try { osh.sys.FdIo.close(p.read_fd)? }).ok()
     let wres = osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
     loop {
         match try { osh.sys.ProcessOps.waitpid(pid, false)? } {
@@ -86,6 +363,54 @@ pub fn try_exec_posix_spawn_cmd_subst(
             .Err(_) => break,
         }
     }
-    st.core.last_status = wait_status_code(wres.status)
-    .Some(out.strip_trailing_newlines())
+    .Some((wait_status_code(wres.status), move out))
+}
+
+/// Zero-fork `posix_spawn` fast path for simple external command substitutions
+/// (e.g. `$(git rev-parse HEAD)`, `$(tput ... || tput ...)`, `$(sed ... <<< "$PWD")`).
+/// Returns `.None` to fall back to `fork()`.
+pub fn try_exec_posix_spawn_cmd_subst(
+    src: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.options.restricted {
+        return .None
+    }
+    if st.core.traps.len() > 0u64 { return .None }
+    let is_zsh = st.core.options.dialect is .Zsh
+    if is_zsh && (st.session.zsh.global_aliases.len() > 0u64 || st.session.zsh.hidden_private_env.len() > 0u64) {
+        return .None
+    }
+    let (trimmed, fast_err_devnull) = csf_strip_trailing_err_devnull(src)
+    let plan: CsfSpawnPlan = match csf_split_simple_args(trimmed, st) {
+        .Some(ws) if !ws[0].eq_str("command") => .Single(CsfSpawnStageSpec {
+            argv: move ws,
+            extra_env: [],
+            here_str: .None,
+            in_null: false,
+            err_devnull: fast_err_devnull,
+        }),
+        _ => csf_parse_spawn_plan(src, mut st)?,
+    }
+    match plan {
+        .Single(stage) => {
+            let path = csf_stage_resolve_ext_path(stage, mut st)?
+            let (rc, out) = csf_exec_spawn_stage(stage, path, st)?
+            st.core.last_status = rc
+            .Some(out.strip_trailing_newlines())
+        },
+        .AndOr { op_is_and, lhs, rhs } => {
+            let p1 = csf_stage_resolve_ext_path(lhs, mut st)?
+            let p2 = csf_stage_resolve_ext_path(rhs, mut st)?
+            let (rc1, out1) = csf_exec_spawn_stage(lhs, p1, st)?
+            if (op_is_and && rc1 != 0u8) || (!op_is_and && rc1 == 0u8) {
+                st.core.last_status = rc1
+                return .Some(out1.strip_trailing_newlines())
+            }
+            let (rc2, out2) = csf_exec_spawn_stage(rhs, p2, st)?
+            out1.push_other(out2)
+            st.core.last_status = rc2
+            .Some(out1.strip_trailing_newlines())
+        },
+    }
 }

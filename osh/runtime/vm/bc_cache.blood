@@ -1,6 +1,6 @@
 namespace osh.vm
 
-pub const MIN_BC_CACHE_LEN: u64 = 128u64
+pub const MIN_BC_CACHE_LEN: u64 = 2048u64
 
 /// Returns dialect & parse-option bitflags affecting `HirUnit` shape.
 pub fn compute_dialect_flags(st: osh.state.ShellState) -> u64 {
@@ -278,9 +278,8 @@ pub fn try_exec_cached_file(
         return .None
     }
     if !(st.core.options.dialect is .Zsh) {
-        if has_alias_def_cmd(content)
-            || (alias_expansion_active(st) && st.core.aliases.len() > 0u64)
-            || osh.parse.bytes_contains(content, "shopt")
+        if (st.core.shopt.expand_aliases || osh.parse.bytes_contains(content, "expand_aliases"))
+            && file_has_self_used_alias(content)
         {
             return .None
         }
@@ -443,7 +442,7 @@ pub fn append_lazy_exported_funcs_env(
     mut envp: Vec<osh.core.ByteStr>,
     st: osh.state.ShellState,
 ) needs { osh.sys.ShellExtOps } {
-    if !st.session.bc_cache.has_lazy_funcs { return }
+    if st.core.exported_func_count == 0u32 || !st.session.bc_cache.has_lazy_funcs { return }
     for nm in st.core.functions.keys_view() {
         if st.core.functions.get_view(nm) is .Some(fe) {
             if fe.exported && fe.body_src.is_empty() && is_safe_export_func_name(nm.as_slice()) {
@@ -572,6 +571,55 @@ pub fn try_load_cached_autoload_func(
         return .None
     }
     let blob = osh.state.CachedMmapBlob { addr: reg.addr, len: reg.len }
+    if reg.len <= 262144u64 {
+        let all_buf = match read_mmap_bytes(blob, 0u64, reg.len) {
+            .Some(b) => b,
+            .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },
+        }
+        osh.sys.MmapRoRegion.unmap(move reg)
+        let av = all_buf.view_of()
+        let hdr = decode_obc1_header(av[0u64..OBC1_HEADER_LEN])?
+        if hdr.dialect_flags != autoload_dflags || hdr.alias_fp != 0u64 || hdr.func_dir_count != 1u32
+            || !obc1_header_matches(hdr, autoload_dflags, 0u64, meta)
+        {
+            return .None
+        }
+        let dir_off = hdr.func_dir_off.to_u64()
+        let dir_end = dir_off + OBC1_FUNC_ENTRY_LEN
+        if dir_off > av.len || dir_end > av.len { return .None }
+        let dir_entries = decode_func_dir(av[dir_off..dir_end], 1u32, 0u32, av.len)?
+        if dir_entries.len() != 1u64 { return .None }
+        let ld = dir_entries[0].1
+        let src_off = ld.src_off.to_u64()
+        let src_end = src_off + ld.src_len.to_u64()
+        let blob_off = ld.blob_off.to_u64()
+        let blob_end = blob_off + ld.blob_len.to_u64()
+        if src_end > av.len || blob_end > av.len { return .None }
+        let src_sl = av[src_off..src_end]
+        let slab_sl = av[blob_off..blob_end]
+        if obc_fnv1a32_pair(src_sl, slab_sl) != ld.slab_checksum {
+            return .None
+        }
+        let (fn_unit, fn_bc) = decode_unit_and_chunk(slab_sl)?
+        let fn_root = fn_unit.root
+        let fid = st.alloc_func_id()
+        st.bump_func_epoch()
+        st.mark_if_trap_fn(name)
+        st.session.bc_cache.hits += 1u64
+        return .Some(osh.state.FuncEntry {
+            name: name.clone(),
+            unit: move fn_unit,
+            body: fn_root,
+            body_src: osh.core.ByteStr.from_bytes(src_sl),
+            source_file: src_path.clone(),
+            exported: false,
+            is_multiline_brace: ld.is_multiline_brace,
+            body_open_line: ld.open_line,
+            func_id: fid,
+            cached_bc: .Some(move fn_bc),
+            lazy_ref: .None,
+        })
+    }
     let hdr_buf = match read_mmap_bytes(blob, 0u64, OBC1_HEADER_LEN) {
         .Some(b) => b,
         .None => { osh.sys.MmapRoRegion.unmap(move reg); return .None },

@@ -55,28 +55,18 @@ priv fn ascii_lower_bytes(xs: [u8]) -> osh.core.ByteStr {
 }
 
 priv fn path_exists_lstat(path: [u8]) -> bool needs { osh.sys.FsOps } {
-    try {
+    (try {
         let _ = osh.sys.FsOps.lstat(path)?
         true
-    } catch {
-        _ => false,
-    }
+    }).ok() ?? false
 }
 
 priv fn is_real_dir_lstat(path: [u8]) -> bool needs { osh.sys.FsOps } {
-    try {
-        osh.sys.FsOps.lstat(path)?.is_dir()
-    } catch {
-        _ => false,
-    }
+    (try { osh.sys.FsOps.lstat(path)?.is_dir() }).ok() ?? false
 }
 
 priv fn is_dir_stat(path: [u8]) -> bool needs { osh.sys.FsOps } {
-    try {
-        osh.sys.FsOps.stat(path)?.is_dir()
-    } catch {
-        _ => false,
-    }
+    (try { osh.sys.FsOps.stat(path)?.is_dir() }).ok() ?? false
 }
 
 priv fn join_glob_path(prefix: [u8], is_abs: bool, name: [u8]) -> osh.core.ByteStr {
@@ -255,6 +245,98 @@ priv fn split_glob_segs(
     (move segs, is_abs, trailing_slash, any_meta)
 }
 
+priv fn globignore_seg_match(pat_s: [u8], cand_s: [u8], shopt: osh.state.ShoptOptions) -> bool {
+    if shopt.extglob {
+        osh.pattern.extglob_match(pat_s, [], cand_s, shopt.nocaseglob)
+    } else if shopt.nocaseglob {
+        let lp = ascii_lower_bytes(pat_s)
+        let le = ascii_lower_bytes(cand_s)
+        let pat = osh.pattern.compile_raw(lp.as_slice())
+        osh.pattern.glob_match(pat, le.as_slice())
+    } else {
+        let pat = osh.pattern.compile_raw(pat_s)
+        osh.pattern.glob_match(pat, cand_s)
+    }
+}
+
+priv fn globignore_pat_matches_pathname(pat_s: [u8], candidate: [u8], shopt: osh.state.ShoptOptions) -> bool {
+    let p_segs: Vec<osh.core.ByteStr> = []
+    let p_start: u64 = 0u64
+    let pi: u64 = 0u64
+    let in_br = false
+    let br_start = false
+    let ext_d: u32 = 0u32
+    let seg_has_ext_slash = false
+    while pi < pat_s.len {
+        let b = pat_s[pi]
+        if b == '\\' && pi + 1u64 < pat_s.len {
+            pi += 2u64
+            br_start = false
+            continue
+        }
+        if in_br {
+            if b == '[' && pi + 1u64 < pat_s.len && (pat_s[pi + 1u64] == ':' || pat_s[pi + 1u64] == '=' || pat_s[pi + 1u64] == '.') {
+                let delim = pat_s[pi + 1u64]
+                let j = pi + 2u64
+                while j + 1u64 < pat_s.len && !(pat_s[j] == delim && pat_s[j + 1u64] == ']') { j += 1u64 }
+                if j + 1u64 < pat_s.len { pi = j + 2u64; br_start = false; continue }
+            }
+            if br_start && (b == '!' || b == '^') { pi += 1u64; continue }
+            if !br_start && b == ']' { in_br = false }
+            br_start = false
+            pi += 1u64
+            continue
+        }
+        if b == '[' { in_br = true; br_start = true; pi += 1u64; continue }
+        if shopt.extglob && (b == '?' || b == '*' || b == '+' || b == '@' || b == '!') && pi + 1u64 < pat_s.len && pat_s[pi + 1u64] == '(' {
+            ext_d += 1u32
+            pi += 2u64
+            continue
+        }
+        if ext_d > 0u32 {
+            if b == '(' { ext_d += 1u32 }
+            else if b == ')' { ext_d -= 1u32 }
+            else if b == '/' { seg_has_ext_slash = true }
+            pi += 1u64
+            continue
+        }
+        if b == '/' {
+            p_segs.push(osh.core.ByteStr.from_bytes(pat_s[p_start..pi]))
+            p_start = pi + 1u64
+        }
+        pi += 1u64
+    }
+    p_segs.push(osh.core.ByteStr.from_bytes(pat_s[p_start..pat_s.len]))
+    if seg_has_ext_slash {
+        let si: u64 = 0u64
+        while si < pat_s.len {
+            let sb = pat_s[si]
+            if sb == '*' || sb == '?' || sb == '[' { break }
+            if (sb == '@' || sb == '+' || sb == '!') && si + 1u64 < pat_s.len && pat_s[si + 1u64] == '(' {
+                return osh.pattern.extglob_match(pat_s, [], candidate, shopt.nocaseglob)
+            }
+            si += 1u64
+        }
+        return false
+    }
+    let c_segs: Vec<osh.core.ByteStr> = []
+    let cs: u64 = 0u64
+    for ci in 0u64..candidate.len {
+        if candidate[ci] == '/' {
+            c_segs.push(osh.core.ByteStr.from_bytes(candidate[cs..ci]))
+            cs = ci + 1u64
+        }
+    }
+    c_segs.push(osh.core.ByteStr.from_bytes(candidate[cs..candidate.len]))
+    if p_segs.len() != c_segs.len() { return false }
+    for idx in 0u64..p_segs.len() {
+        if !globignore_seg_match(p_segs[idx].as_slice(), c_segs[idx].as_slice(), shopt) {
+            return false
+        }
+    }
+    true
+}
+
 pub fn match_globignore(candidate: [u8], globignore: [u8], shopt: osh.state.ShoptOptions) -> bool {
     let i: u64 = 0u64
     let n = globignore.len
@@ -301,19 +383,9 @@ pub fn match_globignore(candidate: [u8], globignore: [u8], shopt: osh.state.Shop
             i += 1u64
         }
         if i > start {
-            let pat_s = globignore[start..i]
-            let matched = if shopt.extglob {
-                osh.pattern.extglob_match(pat_s, [], candidate, shopt.nocaseglob)
-            } else if shopt.nocaseglob {
-                let lp = ascii_lower_bytes(pat_s)
-                let le = ascii_lower_bytes(candidate)
-                let pat = osh.pattern.compile_raw(lp.as_slice())
-                osh.pattern.glob_match(pat, le.as_slice())
-            } else {
-                let pat = osh.pattern.compile_raw(pat_s)
-                osh.pattern.glob_match(pat, candidate)
+            if globignore_pat_matches_pathname(globignore[start..i], candidate, shopt) {
+                return true
             }
-            if matched { return true }
         }
         i += 1u64
     }
@@ -374,7 +446,7 @@ priv fn walk_glob(
         }
         if depth >= MAX_GLOBSTAR_DEPTH { return }
         let fs_dir = fs_dir_for_prefix(prefix, is_abs)
-        let entries = try { osh.sys.FsOps.readdir(fs_dir.as_slice())? } catch { _ => return }
+        let entries = match (try { osh.sys.FsOps.readdir(fs_dir.as_slice())? }) { .Ok(v) => v, .Err(_) => return }
         for ent in entries {
             let es = ent.as_slice()
             if is_dot_or_dotdot(es) { continue }
@@ -416,7 +488,7 @@ priv fn walk_glob(
         return
     }
     let fs_dir = fs_dir_for_prefix(prefix, is_abs)
-    let entries = try { osh.sys.FsOps.readdir(fs_dir.as_slice())? } catch { _ => return }
+    let entries = match (try { osh.sys.FsOps.readdir(fs_dir.as_slice())? }) { .Ok(v) => v, .Err(_) => return }
     for ent in entries {
         let es = ent.as_slice()
         if !seg_matches(seg, es, shopt, eff_dotglob) { continue }
@@ -478,12 +550,12 @@ priv fn sort_glob_matches(
     let keys_hi: Vec<i64> = []
     let keys_lo: Vec<i64> = []
     for i in 0..n {
-        let (khi, klo) = try {
+        let (khi, klo) = (try {
             let st = osh.sys.FsOps.stat(dedup[i].as_slice())?
             if kind == 1u8 { (st.size, 0i64) }
             else if kind == 2u8 { (st.mtime_sec, st.mtime_nsec) }
             else { (st.atime_sec, st.atime_nsec) }
-        } catch { _ => (0i64, 0i64) }
+        }).ok() ?? (0i64, 0i64)
         keys_hi.push(khi)
         keys_lo.push(klo)
     }

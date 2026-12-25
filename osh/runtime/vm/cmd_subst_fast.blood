@@ -14,10 +14,18 @@ priv fn csf_is_meta(b: u8) -> bool {
 priv fn csf_is_allowed_builtin(cmd: osh.core.ByteStr, is_zsh: bool) -> bool {
     let s = cmd.to_str_lossy()
     match s {
-        "echo" | "true" | "false" | ":" | "pwd" | "type" => true,
+        "echo" | "true" | "false" | ":" | "pwd" | "type" | "exit" => true,
         "print" | "whence" | "which" => is_zsh,
         _ => false,
     }
+}
+
+priv fn csf_parse_safe_exit_code(args: Vec<osh.core.ByteStr>) -> Option<u8> {
+    if args.len() == 0u64 { return .Some(0u8) }
+    if args.len() > 1u64 { return .None }
+    let v = parse_fast_decimal_i64(args[0].as_slice())?
+    if v < 0i64 || v > 255i64 { return .None }
+    .Some(v.to_u8())
 }
 
 priv fn csf_has_unsafe_whence_flag(args: Vec<osh.core.ByteStr>) -> bool {
@@ -203,7 +211,7 @@ pub fn csf_split_simple_args(src: [u8], st: osh.state.ShellState) -> Option<Vec<
 pub fn try_exec_pure_builtin_cmd_subst(
     src: [u8],
     mut st: osh.state.ShellState,
-) -> Option<osh.core.ByteStr> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+) -> Option<osh.core.ByteStr> needs { osh.sys.ShellVmSys } {
     if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec {
         return .None
     }
@@ -236,6 +244,9 @@ pub fn try_exec_pure_builtin_cmd_subst(
         st.core.last_status = 1u8
         return .Some(osh.core.ByteStr.empty())
     }
+    if cmd.eq_str("exit") {
+        return .None
+    }
     if cmd.eq_str("print") && csf_has_unsafe_print_flag(args) { return .None }
     if cmd.eq_str("printf") && csf_has_unsafe_printf_flag(args) { return .None }
     if (cmd.eq_str("whence") || cmd.eq_str("which") || cmd.eq_str("type")) && csf_has_unsafe_whence_flag(args) { return .None }
@@ -255,7 +266,7 @@ pub fn try_exec_pure_builtin_cmd_subst(
     if err_devnull {
         had_fd2 = osh.sys.FdIo.fd_valid(2)
         if had_fd2 {
-            saved_fd2 = try { osh.sys.FdIo.dup_above(2, 100, true)? } catch { _ => -1 }
+            saved_fd2 = (try { osh.sys.FdIo.dup_above(2, 100, true)? }).ok() ?? -1
         }
         let _ = open_and_dup(2, osh.core.ByteStr.from_str("/dev/null"), osh.sys.O_WRONLY)
     }
@@ -280,10 +291,10 @@ pub fn try_exec_pure_builtin_cmd_subst(
 
     if err_devnull {
         if had_fd2 && saved_fd2 >= 0 {
-            let _ = try { osh.sys.FdIo.dup2(saved_fd2, 2)? } catch { _ => () }
-            let _ = try { osh.sys.FdIo.close(saved_fd2)? } catch { _ => () }
+            let _ = (try { osh.sys.FdIo.dup2(saved_fd2, 2)? }).ok()
+            let _ = (try { osh.sys.FdIo.close(saved_fd2)? }).ok()
         } else {
-            let _ = try { osh.sys.FdIo.close(2)? } catch { _ => () }
+            let _ = (try { osh.sys.FdIo.close(2)? }).ok()
         }
     }
 
@@ -387,7 +398,7 @@ priv fn csf_arith_var_is_pure(name: osh.core.ByteStr, st: osh.state.ShellState) 
     }
 }
 
-priv fn csf_arith_is_pure(u: osh.hir.HirUnit, aid: osh.hir.ArithId, st: osh.state.ShellState, depth: u32) -> bool {
+pub fn csf_arith_is_pure(u: osh.hir.HirUnit, aid: osh.hir.ArithId, st: osh.state.ShellState, depth: u32) -> bool {
     if depth > 16u32 { return false }
     match u.ariths[aid.idx()] {
         .Num(_) => true,
@@ -418,8 +429,9 @@ priv fn csf_redirs_are_pure(u: osh.hir.HirUnit, redirs: Vec<osh.hir.RedirId>) ->
     for rid in redirs {
         let r = u.redirs[rid.idx()]
         if r.var_name.is_some() { return false }
-        let is_fd2 = r.fd is .Some(2)
-        if !is_fd2 || !(r.op is .Write | .Clobber) { return false }
+        let is_in_devnull = (r.fd is .None | .Some(0)) && (r.op is .Read)
+        let is_err_devnull = (r.fd is .Some(2)) && (r.op is .Write | .Clobber)
+        if !is_in_devnull && !is_err_devnull { return false }
         let tw = u.words[r.target.idx()]
         if tw.parts.len() != 1u64 { return false }
         match tw.parts[0] {
@@ -494,6 +506,7 @@ priv fn csf_simple_is_pure(
     if cmd.eq_str("print") && csf_has_unsafe_print_flag(args) { return false }
     if cmd.eq_str("printf") && csf_has_unsafe_printf_flag(args) { return false }
     if (cmd.eq_str("whence") || cmd.eq_str("which") || cmd.eq_str("type")) && csf_has_unsafe_whence_flag(args) { return false }
+    if cmd.eq_str("exit") && csf_parse_safe_exit_code(args).is_none() { return false }
     true
 }
 
@@ -586,9 +599,17 @@ pub fn try_exec_pure_subshell(
     let prev_zsh_abort = st.core.zsh_err_abort
     let prev_signed = st.session.zsh.last_signed_status
     let prev_math = st.session.zsh.last_math_val
+    st.core.exit_requested = .None
     let chunk = compile_hir(u, body)
-    let _ = exec_bytecode(u, chunk, mut st)
-    let sub_rc = st.core.last_status
+    let cf = exec_bytecode(u, chunk, mut st)
+    let sub_rc = match cf {
+        .Some(.Exit(c)) => c,
+        .Some(.Return(c)) => c,
+        _ => match st.core.exit_requested {
+            .Some(ec) => ec,
+            .None => st.core.last_status,
+        },
+    }
     st.core.cur_line = prev_line
     st.core.cur_command = move prev_cmd
     st.core.suppress_errexit = prev_sup_e
@@ -635,17 +656,25 @@ pub fn try_exec_pure_subshell_cmd_subst(
     let prev_zsh_abort = st.core.zsh_err_abort
     let prev_signed = st.session.zsh.last_signed_status
     let prev_math = st.session.zsh.last_math_val
+    st.core.exit_requested = .None
     if !st.core.options.posix && !st.core.shopt.inherit_errexit {
         st.core.options.errexit = false
     }
     let chunk = compile_hir(unit, unit.root)
-    let _ = exec_bytecode(unit, chunk, mut st)
+    let cf = exec_bytecode(unit, chunk, mut st)
     let out = if use_mem_cap {
         osh.sys.ShellExtOps.mem_cap_pop()
     } else {
         csf_finish_stdout_pipe(pipe_cap.0, pipe_cap.1, pipe_cap.2)
     }
-    let sub_rc = st.core.last_status
+    let sub_rc = match cf {
+        .Some(.Exit(c)) => c,
+        .Some(.Return(c)) => c,
+        _ => match st.core.exit_requested {
+            .Some(ec) => ec,
+            .None => st.core.last_status,
+        },
+    }
     st.core.cur_line = prev_line
     st.core.cur_command = move prev_cmd
     st.core.options.errexit = prev_errexit

@@ -99,8 +99,8 @@ pub fn run_debug_trap(mut st: osh.state.ShellState) -> bool needs { osh.sys.Shel
     if st.core.in_debug_trap { return false }
     if st.core.options.dialect is .Zsh {
         if st.core.has_trap_debug_fn {
-            let _ = run_zsh_trapdebug_fn(mut st)
-            return false
+            if run_zsh_trapdebug_fn(mut st) { return false }
+            st.core.has_trap_debug_fn = false
         }
         if st.core.traps.len() == 0u64 { return false }
     } else {
@@ -120,7 +120,8 @@ pub fn run_debug_trap(mut st: osh.state.ShellState) -> bool needs { osh.sys.Shel
     }
     let saved_status = st.core.last_status
     let saved_line = st.core.cur_line
-    let trap_line = if (st.core.options.dialect is .Zsh) && st.core.func_depth > 0u32 && st.core.func_start_line > 0u32 && saved_line > st.core.func_start_line {
+    let no_fsl_off = (st.core.options.dialect is .Zsh) && zsh_func_file_has_no_offset(st)
+    let trap_line = if !no_fsl_off && (st.core.options.dialect is .Zsh) && st.core.func_depth > 0u32 && st.core.func_start_line > 0u32 && saved_line > st.core.func_start_line {
         let rel = saved_line - st.core.func_start_line
         if !st.session.zsh.opt_bit(osh.state.ZOPT_DEBUGBEFORECMD) && rel > 1u32 { rel - 1u32 } else { rel }
     } else {
@@ -134,6 +135,27 @@ pub fn run_debug_trap(mut st: osh.state.ShellState) -> bool needs { osh.sys.Shel
     st.core.cur_command = move saved_cmd
     st.core.last_status = saved_status
     ((st.core.shopt.extra_bits & (1u64 << 21u64)) != 0u64) && rc == 2u8
+}
+
+priv fn zsh_autoloaded_math_func_defined(
+    mod_bs: osh.core.ByteStr,
+    fn_bs: osh.core.ByteStr,
+    st: osh.state.ShellState,
+) -> bool {
+    let eff_mod = match st.session.zsh.module_aliases.get_view(mod_bs) {
+        .Some(v) => v.to_str_lossy(),
+        .None => mod_bs.to_str_lossy(),
+    }
+    if eff_mod == "zsh/example" {
+        return (fn_bs.eq_str("sum") || fn_bs.eq_str("length")) && zsh_mod_feature_on(st, "zsh/example", "f:${fn_bs.to_str_lossy()}")
+    }
+    if eff_mod == "zsh/system" {
+        return fn_bs.eq_str("systell") && zsh_mod_feature_on(st, "zsh/system", "f:systell")
+    }
+    if eff_mod == "zsh/mathfunc" {
+        return is_zsh_mathfunc_name(fn_bs.as_slice()) && zsh_mod_feature_on(st, "zsh/mathfunc", "f:${fn_bs.to_str_lossy()}")
+    }
+    false
 }
 
 /// Evaluates `(( expr ))` command: exit status 0 if non-zero, 1 if zero.
@@ -160,7 +182,23 @@ pub fn exec_arith_cmd(
                 if sep < rest.len {
                     let mod_bs = osh.core.ByteStr.from_bytes(rest[0u64..sep])
                     let fn_bs = osh.core.ByteStr.from_bytes(rest[sep + 1u64..rest.len])
-                    let _ = osh.builtins.zm_validate_autoloads(mut st, st.core.arg0.to_str_lossy(), mod_bs)
+                    let mod_ok = osh.builtins.zm_autoload_module(mod_bs.clone(), mut st)
+                    let fn_defined = st.session.zsh.math_funcs.contains(fn_bs)
+                        || (mod_ok && zsh_autoloaded_math_func_defined(mod_bs, fn_bs, st))
+                    if fn_defined {
+                        match try { eval_arith_io(u, expr, mut st)? } {
+                            .Ok(rv) => {
+                                st.session.zsh.last_math_val = .Some(rv.to_f64())
+                                st.core.last_status = if rv != 0 { 0u8 } else { 1u8 }
+                                return .None
+                            },
+                            .Err(ArithErr { msg: msg2 }) => {
+                                osh.sys.write_stderr(format_arith_cmd_err_checked(u, expr, msg2, st))
+                                st.core.last_status = 2u8
+                                return .None
+                            },
+                        }
+                    }
                     osh.sys.write_stderr("${diag_line_prefix(st)}autoloading module ${mod_bs.to_str_lossy()} failed to define math function: ${fn_bs.to_str_lossy()}\n")
                     st.core.last_status = 2u8
                     return .None
@@ -262,7 +300,7 @@ pub fn lookup_enabled_builtin(name: [u8], st: osh.state.ShellState) -> Option<os
             if !keep_zsh_resword { return .None }
         }
     }
-    if (st.core.options.dialect is .Zsh) && !zsh_builtin_enabled(name, st) { return .None }
+    if (st.core.options.dialect is .Zsh) && !osh.builtins.is_zsh_module_builtin_enabled(name, st) { return .None }
     .Some(bk)
 }
 
@@ -329,6 +367,14 @@ pub fn exec_external_opts(
                 let pfx = zsh_script_line_prefix(st)
                 let disp = zsh_nice_invalid_utf8(exec_argv[0].as_slice())
                 if exec_argv[0].contains_byte('/') {
+                    if (try { osh.sys.FsOps.stat(exec_argv[0].as_slice())? }).ok() is .Some(info) {
+                        if info.is_dir() {
+                            osh.sys.write_stderr("${pfx}${disp}: Is a directory\n")
+                        } else {
+                            osh.sys.write_stderr("${pfx}permission denied: ${disp}\n")
+                        }
+                        return 126u8
+                    }
                     osh.sys.write_stderr("${pfx}no such file or directory: ${disp}\n")
                 } else {
                     osh.sys.write_stderr("${pfx}command not found: ${disp}\n")

@@ -168,7 +168,7 @@ pub fn assign_default_var(
         move val
     }
     let fallback = to_set.clone()
-    let _ = try { st.core.scopes.set_var(name.clone(), move to_set, st.core.options.allexport)? } catch { _ => () }
+    let _ = (try { st.core.scopes.set_var(name.clone(), move to_set, st.core.options.allexport)? }).ok()
     st.core.scopes.get_value(name) ?? fallback
 }
 
@@ -246,6 +246,7 @@ priv fn eval_cond_v_test(arg: [u8], mut st: osh.state.ShellState) -> bool {
         return idx == 0i64 && is_set
     }
     let nm = osh.core.ByteStr.from_bytes(arg)
+    if !(st.core.options.dialect is .Zsh) && (nm.eq_str("SRANDOM") || nm.eq_str("BASHPID")) { return true }
     match st.core.scopes.lookup_cell(nm) {
         .Some(c) => {
             if c.attrs.indexed { st.core.scopes.get_indexed_elem(nm, 0i64).is_some() }
@@ -324,10 +325,10 @@ pub fn eval_cond_unary_ext(
         }),
         "-t" => {
             let trimmed = std.text.from_utf8_lossy(arg).trim()
-            let valid_int = trimmed.len() > 0u64 && try {
+            let valid_int = trimmed.len() > 0u64 && ((try {
                 let _ = std.num.parse_i64(trimmed)?
                 true
-            } catch { _ => false }
+            }).ok() ?? false)
             if !valid_int {
                 osh.sys.write_stderr("${diag_line_prefix(st)}[[: ${trimmed}: integer expected\n")
                 return .None
@@ -335,21 +336,58 @@ pub fn eval_cond_unary_ext(
             .Some(false)
         },
         "-o" => .Some(eval_cond_shell_opt(std.text.from_utf8_lossy(arg), st)),
-        "-a" => .Some(try { let _ = osh.sys.FsOps.stat(arg)?; true } catch { _ => false }),
-        "-N" => .Some(try {
+        "-a" => .Some((try { let _ = osh.sys.FsOps.stat(arg)? }).is_ok()),
+        "-N" => .Some((try {
             let s = osh.sys.FsOps.stat(arg)?
             s.mtime_sec >= s.atime_sec
-        } catch { _ => false }),
-        "-O" => .Some(try {
+        }).ok() ?? false),
+        "-O" => .Some((try {
             let s = osh.sys.FsOps.stat(arg)?
             s.uid == osh.sys.ProcessOps.geteuid()
-        } catch { _ => false }),
+        }).ok() ?? false),
         "-G" => .None,
-        "-g" => .Some(try { (osh.sys.FsOps.stat(arg)?.mode & 0o2000u32) != 0u32 } catch { _ => false }),
-        "-u" => .Some(try { (osh.sys.FsOps.stat(arg)?.mode & 0o4000u32) != 0u32 } catch { _ => false }),
-        "-k" => .Some(try { (osh.sys.FsOps.stat(arg)?.mode & 0o1000u32) != 0u32 } catch { _ => false }),
+        "-g" => .Some((try { (osh.sys.FsOps.stat(arg)?.mode & 0o2000u32) != 0u32 }).ok() ?? false),
+        "-u" => .Some((try { (osh.sys.FsOps.stat(arg)?.mode & 0o4000u32) != 0u32 }).ok() ?? false),
+        "-k" => .Some((try { (osh.sys.FsOps.stat(arg)?.mode & 0o1000u32) != 0u32 }).ok() ?? false),
         _ => .None,
     }
+}
+
+/// Checks whether a Zsh module condition (`-len`, `-ex`, `-pcre-match`, `-regex-match`)
+/// is enabled, triggering autoload via `st.session.zsh.autoload_conds` when registered.
+pub fn ensure_zsh_module_cond_enabled(
+    cname: [u8],
+    is_infix: bool,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    if osh.builtins.is_zsh_cond_enabled(cname, is_infix, st) { return true }
+    let key = osh.core.ByteStr.from_bytes(cname)
+    let mod_opt: Option<osh.core.ByteStr> = match st.session.zsh.autoload_conds.get_view(key) {
+        .Some(mv) => .Some(mv.to_owned()),
+        .None => .None,
+    }
+    if mod_opt is .Some(mod_arg) {
+        let _ = osh.builtins.zm_autoload_module(mod_arg, mut st)
+        return osh.builtins.is_zsh_cond_enabled(cname, is_infix, st)
+    }
+    false
+}
+
+/// Parses a Zsh `strtol` prefix (`[ws][+-]digits`), returning `0` on non-numeric input.
+pub fn parse_zsh_strtol_prefix(bytes: [u8]) -> i64 {
+    let i: u64 = 0u64
+    while i < bytes.len && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\n') { i += 1u64 }
+    let neg = false
+    if i < bytes.len && bytes[i] == '-' { neg = true; i += 1u64 }
+    else if i < bytes.len && bytes[i] == '+' { i += 1u64 }
+    let start = i
+    let acc: i64 = 0i64
+    while i < bytes.len && bytes[i] >= '0' && bytes[i] <= '9' {
+        acc = acc * 10i64 + (bytes[i] - '0').to_i64()
+        i += 1u64
+    }
+    if i == start { return 0i64 }
+    if neg { 0i64 - acc } else { acc }
 }
 
 /// Looks up a Bash `assoc[raw_key]` or `indexed[expr]` operand directly inside `[[ ... ]]`
@@ -382,7 +420,7 @@ priv fn try_eval_cond_array_int(
                 let tmp = osh.hir.HirUnit.new()
                 let sp = osh.core.Span.new(0u32, raw_sub.len.to_u32(), 1u32, 1u32)
                 match try { osh.parse.parse_arith_expr(mut tmp, raw_sub, sp)? } {
-                    .Ok(aid) => try { eval_arith_io(tmp, aid, mut st)? } catch { _ => return .None },
+                    .Ok(aid) => match (try { eval_arith_io(tmp, aid, mut st)? }) { .Ok(v) => v, .Err(_) => return .None },
                     .Err(_) => return .None,
                 }
             },

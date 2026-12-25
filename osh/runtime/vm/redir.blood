@@ -102,6 +102,21 @@ pub fn close_procsub_since(
     }
 }
 
+/// Unlinks and removes any `=(...)` process-substitution tempfiles recorded at or after `mark`.
+pub fn cleanup_procsub_tmpfiles_since(
+    mut st: osh.state.ShellState,
+    mark: u64,
+) needs { osh.sys.ShellExtOps } {
+    while st.session.procsub_tmpfiles.len() > mark {
+        match try { st.session.procsub_tmpfiles.pop()? } {
+            .Ok(path) => {
+                let _ = (try { osh.sys.ShellExtOps.unlink(path.as_slice())? }).ok()
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
 pub fn apply_redirs(
     u: osh.hir.HirUnit,
     redir_ids: Vec<osh.hir.RedirId>,
@@ -263,7 +278,7 @@ priv fn push_raw_redir_parts(u: osh.hir.HirUnit, parts: Vec<osh.hir.WordPart>, m
             .Arith(_) => out.push_str("$((...))"),
             .ProcSubst(pb) => {
                 let pd = pb.view()
-                out.push_str(if pd.is_write { ">(" } else { "<(" }); out.push_other(pd.cmd); out.push_byte(')')
+                out.push_str(if pd.is_tempfile { "=(" } else if pd.is_write { ">(" } else { "<(" }); out.push_other(pd.cmd); out.push_byte(')')
             },
             .UnclosedCmdSubst(ub) => { out.push_str("$("); out.push_other(ub.view().cmd) },
         }
@@ -599,4 +614,51 @@ pub fn resolve_exec_path(
         }
     }
     find_in_path(argv0.as_slice(), st, use_default_path)
+}
+
+/// Resolves an external executable via `$PATH` while updating `st.session.cmd_hash` on misses
+/// and validating `$PATH` changes (`sync_cmd_hash_for_path`).
+pub fn resolve_exec_path_cached(
+    argv0: osh.core.ByteStr,
+    extra_env: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+    use_default_path: bool,
+) -> Option<osh.core.ByteStr> needs { osh.sys.FsOps } {
+    if !use_default_path && !argv0.contains_byte('/') {
+        let has_path_override = false
+        for ev in extra_env {
+            let es = ev.as_slice()
+            if es.len >= 5u64 && osh.core.bytes_eq(es[0u64..5u64], "PATH=") {
+                has_path_override = true
+                break
+            }
+        }
+        if !has_path_override {
+            let path_str = st.core.scopes.get_value_sym(osh.core.SYM_PATH) ?? osh.core.ByteStr.from_str("/bin:/usr/bin")
+            st.session.sync_cmd_hash_for_path(path_str.as_slice())
+            if st.core.options.hashall && !st.core.options.restricted {
+                let checkhash = !(st.core.options.dialect is .Zsh) && (st.core.shopt.extra_bits & (1u64 << 6u64)) != 0u64
+                if st.session.cmd_hash.get_view(argv0) is .Some(hp) {
+                    if !checkhash || osh.sys.FsOps.access(hp.as_slice(), osh.sys.X_OK) {
+                        let cur_h = match st.core.cmd_hash_hits.get_view(argv0) {
+                            .Some(v) => v.to_owned(),
+                            .None => 0u64,
+                        }
+                        st.core.cmd_hash_hits.insert(argv0.clone(), cur_h + 1u64)
+                        return .Some(hp.to_owned())
+                    }
+                    let _ = st.session.cmd_hash.remove(argv0)
+                }
+                if find_in_path(argv0.as_slice(), st, false) is .Some(found) {
+                    if found.len() > 0u64 && found.byte_at(0u64) == '/' {
+                        st.session.cmd_hash.insert(argv0.clone(), found.clone())
+                        st.core.cmd_hash_hits.insert(argv0.clone(), 1u64)
+                    }
+                    return .Some(move found)
+                }
+                return .None
+            }
+        }
+    }
+    resolve_exec_path_env(argv0, extra_env, st, use_default_path)
 }

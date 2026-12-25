@@ -354,39 +354,119 @@ pub fn apply_here_string(target_fd: i32, text: osh.core.ByteStr) -> bool needs {
     write_fd_bytes(target_fd, payload.as_slice(), "herestring")
 }
 
-/// Evaluates `<(cmd)` / `>(cmd)` process substitution, returning `/dev/fd/<N>`.
+/// Evaluates `<(cmd)` / `>(cmd)` / `=(cmd)` process substitution, returning `/dev/fd/<N>` or temp file path.
 pub fn expand_proc_subst(
     is_write: bool,
     cmd: [u8],
     mut st: osh.state.ShellState,
 ) -> Option<osh.core.ByteStr> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
-    let p = try { osh.sys.FdIo.pipe(false)? } catch { _ => return .None }
-    let pid = try { osh.sys.ProcessOps.fork()? } catch {
-        _ => {
-            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+    expand_proc_subst_ex(is_write, false, cmd, mut st)
+}
+
+priv fn expand_proc_subst_tempfile(
+    cmd: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let pfx = match st.core.scopes.get_value(osh.core.ByteStr.from_str("TMPPREFIX")) {
+        .Some(v) if !v.is_empty() => v,
+        _ => osh.core.ByteStr.from_str("/tmp/zsh"),
+    }
+    let pfx_bytes = pfx.as_slice()
+    let cwd_opt: Option<osh.core.ByteStr> = if pfx_bytes.len > 0u64 && pfx_bytes[0] != '/' {
+        .Some((try { osh.sys.FsOps.getcwd()? }).ok() ?? st.session.logical_cwd.clone())
+    } else {
+        .None
+    }
+    let pid_i = st.core.shell_pid.to_i64()
+    let tfd: i32 = -1
+    let ret_path = osh.core.ByteStr.empty()
+    let attempt: u64 = 0u64
+    while attempt < 64u64 {
+        let r = next_random(mut st)
+        let cand = osh.core.ByteStr.with_capacity(pfx_bytes.len + 32u64)
+        cand.push_slice(pfx_bytes)
+        cand.push_i64(pid_i)
+        cand.push_byte('-')
+        cand.push_i64(r.to_i64())
+        cand.push_byte('-')
+        cand.push_i64(attempt.to_i64())
+        match try { osh.sys.FdIo.open(cand.as_slice(), osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_EXCL | osh.sys.O_CLOEXEC, 0o600u32)? } {
+            .Ok(fd) => {
+                tfd = fd
+                ret_path = move cand
+                break
+            },
+            .Err(_) => attempt += 1u64,
+        }
+    }
+    if tfd < 0 { return .None }
+    let unlink_path = match cwd_opt {
+        .Some(cwd) => {
+            let abs = osh.core.ByteStr.with_capacity(cwd.len() + 1u64 + ret_path.len())
+            abs.push_other(cwd)
+            if cwd.len() == 0u64 || cwd.byte_at(cwd.len() - 1u64) != '/' { abs.push_byte('/') }
+            abs.push_other(ret_path)
+            move abs
+        },
+        .None => ret_path.clone(),
+    }
+    let pid = match (try { osh.sys.ProcessOps.fork()? }) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let _ = (try { osh.sys.FdIo.close(tfd)? }).ok()
+            let _ = (try { osh.sys.ShellExtOps.unlink(unlink_path.as_slice())? }).ok()
             return .None
         },
     }
     if pid == 0 {
+        st.session.procsub_tmpfiles.clear()
+        let _ = (try { osh.sys.FdIo.dup2(tfd, 1)? }).ok()
+        let _ = (try { osh.sys.FdIo.close(tfd)? }).ok()
+        let _ = (try { osh.sys.FdIo.set_cloexec(1, false)? }).ok()
+        st.core.subshell_depth += 1
+        let rc = eval_script_at_line(mut st, cmd, st.core.cur_line)
+        osh.sys.ProcessOps.exit_raw(rc.to_i32())
+    }
+    let _ = (try { osh.sys.FdIo.close(tfd)? }).ok()
+    let _ = (try { osh.sys.ProcessOps.waitpid(pid, false)? }).ok()
+    st.session.procsub_tmpfiles.push(move unlink_path)
+    .Some(move ret_path)
+}
+
+/// Evaluates `<(cmd)`, `>(cmd)`, or `=(cmd)` process substitution.
+pub fn expand_proc_subst_ex(
+    is_write: bool,
+    is_tempfile: bool,
+    cmd: [u8],
+    mut st: osh.state.ShellState,
+) -> Option<osh.core.ByteStr> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if is_tempfile { return expand_proc_subst_tempfile(cmd, mut st) }
+    let p = match (try { osh.sys.FdIo.pipe(false)? }) { .Ok(v) => v, .Err(_) => return .None }
+    let pid = match (try { osh.sys.ProcessOps.fork()? }) { .Ok(v) => v, .Err(_) => {
+            let _ = (try { osh.sys.FdIo.close(p.read_fd)? }).ok()
+            let _ = (try { osh.sys.FdIo.close(p.write_fd)? }).ok()
+            return .None
+        } }
+    if pid == 0 {
+        st.session.procsub_tmpfiles.clear()
         if is_write {
-            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
-            let _ = try { osh.sys.FdIo.dup2(p.read_fd, 0)? } catch { _ => () }
-            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+            let _ = (try { osh.sys.FdIo.close(p.write_fd)? }).ok()
+            let _ = (try { osh.sys.FdIo.dup2(p.read_fd, 0)? }).ok()
+            let _ = (try { osh.sys.FdIo.close(p.read_fd)? }).ok()
         } else {
-            let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
-            let _ = try { osh.sys.FdIo.dup2(p.write_fd, 1)? } catch { _ => () }
-            let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+            let _ = (try { osh.sys.FdIo.close(p.read_fd)? }).ok()
+            let _ = (try { osh.sys.FdIo.dup2(p.write_fd, 1)? }).ok()
+            let _ = (try { osh.sys.FdIo.close(p.write_fd)? }).ok()
         }
         st.core.subshell_depth += 1
         let rc = eval_script_at_line(mut st, cmd, st.core.cur_line)
         osh.sys.ProcessOps.exit_raw(rc.to_i32())
     }
     let keep_fd = if is_write {
-        let _ = try { osh.sys.FdIo.close(p.read_fd)? } catch { _ => () }
+        let _ = (try { osh.sys.FdIo.close(p.read_fd)? }).ok()
         p.write_fd
     } else {
-        let _ = try { osh.sys.FdIo.close(p.write_fd)? } catch { _ => () }
+        let _ = (try { osh.sys.FdIo.close(p.write_fd)? }).ok()
         p.read_fd
     }
     st.core.last_bg_pid = pid
@@ -419,7 +499,7 @@ pub fn apply_zsh_neg_offstart(
     for i in 0i64..len {
         items.push(st.core.scopes.get_indexed_elem(name, i) ?? osh.core.ByteStr.empty())
     }
-    let _ = try { st.core.scopes.set_indexed_array(name.clone(), items, false, false)? } catch { _ => return false }
+    let _ = match (try { st.core.scopes.set_indexed_array(name.clone(), items, false, false)? }) { .Ok(v) => v, .Err(_) => return false }
     sync_zsh_tied_var(name, mut st)
     true
 }
