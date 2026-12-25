@@ -38,11 +38,13 @@ pub fn Symbol.from_raw(id: u32) -> Symbol {
     Symbol { id }
 }
 
+priv const INIT_FLAT_CAP: u64 = 256u64
+
 @overflow(wrap)
 @inline(always)
 priv fn pack_short_sym_key(bytes: [u8]) -> u64 {
     let n = bytes.len
-    let k: u64 = n << 56u64
+    let k: u64 = (n + 1u64) << 56u64
     let i: u64 = 0u64
     while i < n {
         k = k | (bytes[i].to_u64() << (i * 8u64))
@@ -51,20 +53,57 @@ priv fn pack_short_sym_key(bytes: [u8]) -> u64 {
     k
 }
 
+@overflow(wrap)
+@inline(always)
+priv fn hash_flat_tag(k: u64) -> u64 {
+    let h = (k ^ (k >> 33u64)) * 0xff51afd7ed558ccdu64
+    h ^ (h >> 33u64)
+}
+
+@inline(always)
+priv fn long_sym_tag(bytes: [u8]) -> u64 {
+    (fxhash_bytes(bytes) & 0x00FF_FFFF_FFFF_FFFFu64) | 0x8000_0000_0000_0000u64
+}
+
 /// Session-scoped string interner mapping binary-safe `ByteStr` keys to dense `Symbol`s.
 pub struct Interner {
     priv items: Vec<ByteStr>
-    priv index: Map<ByteStr, Symbol>
-    priv short_index: Map<u64, Symbol>
+    priv flat_tags: Vec<u64>
+    priv flat_syms: Vec<u32>
 }
 
 pub fn Interner.new() -> Interner {
-    Interner { items: [], index: Map.new(), short_index: Map.new() }
+    Interner { items: [], flat_tags: [], flat_syms: [] }
+}
+
+priv fn Interner.rehash_flat(mut it: Interner, new_cap: u64) {
+    let new_tags: Vec<u64> = Vec.with_capacity(new_cap)
+    let new_syms: Vec<u32> = Vec.with_capacity(new_cap)
+    for _ in 0u64..new_cap {
+        new_tags.push(0u64)
+        new_syms.push(0u32)
+    }
+    let mask = new_cap - 1u64
+    let old_cap = it.flat_tags.len()
+    for oi in 0u64..old_cap {
+        let tag = it.flat_tags[oi]
+        if tag != 0u64 {
+            let slot = hash_flat_tag(tag) & mask
+            while new_tags[slot] != 0u64 {
+                slot = (slot + 1u64) & mask
+            }
+            new_tags[slot] = tag
+            new_syms[slot] = it.flat_syms[oi]
+        }
+    }
+    it.flat_tags = move new_tags
+    it.flat_syms = move new_syms
 }
 
 /// Creates a shell variable interner pre-populated with fixed `SYM_*` constants (`0..=20`).
 pub fn Interner.new_shell() -> Interner {
-    let it = Interner { items: Vec.with_capacity(64u64), index: Map.new(), short_index: Map.new() }
+    let it = Interner { items: Vec.with_capacity(64u64), flat_tags: [], flat_syms: [] }
+    it.rehash_flat(INIT_FLAT_CAP)
     let _ = it.intern_str("_")
     let _ = it.intern_str("OPTIND")
     let _ = it.intern_str("OPTERR")
@@ -94,73 +133,121 @@ pub fn Interner.len(it: Interner) -> u64 {
 }
 
 pub fn Interner.lookup(it: Interner, bytes: [u8]) -> Option<Symbol> {
+    let cap = it.flat_tags.len()
+    if cap == 0u64 { return .None }
+    let mask = cap - 1u64
     if bytes.len <= 7u64 {
-        let k = pack_short_sym_key(bytes)
-        return match it.short_index.get_view(k) {
-            .Some(existing) => .Some(existing.to_owned()),
-            .None => .None,
+        let tag = pack_short_sym_key(bytes)
+        let slot = hash_flat_tag(tag) & mask
+        while true {
+            let cur = it.flat_tags[slot]
+            if cur == tag {
+                return .Some(Symbol { id: it.flat_syms[slot] })
+            }
+            if cur == 0u64 { return .None }
+            slot = (slot + 1u64) & mask
         }
+        return .None
     }
-    let key = ByteStr.from_bytes(bytes)
-    match it.index.get_view(key) {
-        .Some(existing) => .Some(existing.to_owned()),
-        .None => .None,
+    let tag = long_sym_tag(bytes)
+    let slot = hash_flat_tag(tag) & mask
+    while true {
+        let cur = it.flat_tags[slot]
+        if cur == tag {
+            let sym_id = it.flat_syms[slot]
+            if bytes_eq(it.items[sym_id.to_u64()].as_slice(), bytes) {
+                return .Some(Symbol { id: sym_id })
+            }
+        } else if cur == 0u64 {
+            return .None
+        }
+        slot = (slot + 1u64) & mask
     }
+    .None
 }
 
+@inline(always)
 pub fn Interner.lookup_bytestr(it: Interner, bs: ByteStr) -> Option<Symbol> {
-    if bs.len() <= 7u64 {
-        let k = pack_short_sym_key(bs.as_slice())
-        return match it.short_index.get_view(k) {
-            .Some(existing) => .Some(existing.to_owned()),
-            .None => .None,
-        }
-    }
-    match it.index.get_view(bs) {
-        .Some(existing) => .Some(existing.to_owned()),
-        .None => .None,
-    }
+    it.lookup(bs.as_slice())
 }
 
 pub fn Interner.intern(mut it: Interner, bytes: [u8]) -> Symbol {
-    if bytes.len <= 7u64 {
-        let k = pack_short_sym_key(bytes)
-        if it.short_index.get_view(k) is .Some(existing) {
-            return existing.to_owned()
+    let cap = it.flat_tags.len()
+    if cap == 0u64 {
+        it.rehash_flat(INIT_FLAT_CAP)
+        cap = INIT_FLAT_CAP
+    }
+    let mask = cap - 1u64
+    let is_short = bytes.len <= 7u64
+    let tag = if is_short { pack_short_sym_key(bytes) } else { long_sym_tag(bytes) }
+    let slot = hash_flat_tag(tag) & mask
+    while true {
+        let cur = it.flat_tags[slot]
+        if cur == 0u64 { break }
+        if cur == tag {
+            let sym_id = it.flat_syms[slot]
+            if is_short || bytes_eq(it.items[sym_id.to_u64()].as_slice(), bytes) {
+                return Symbol { id: sym_id }
+            }
         }
-        let sym = Symbol { id: it.items.len().to_u32() }
-        it.items.push(ByteStr.from_bytes(bytes))
-        it.short_index.insert(k, sym)
-        return sym
+        slot = (slot + 1u64) & mask
     }
-    let key = ByteStr.from_bytes(bytes)
-    if it.index.get_view(key) is .Some(existing) {
-        return existing.to_owned()
+    let id = it.items.len().to_u32()
+    it.items.push(ByteStr.from_bytes(bytes))
+    if (it.items.len() * 2u64) > cap {
+        it.rehash_flat(cap * 2u64)
+        let new_mask = it.flat_tags.len() - 1u64
+        let nslot = hash_flat_tag(tag) & new_mask
+        while it.flat_tags[nslot] != 0u64 {
+            nslot = (nslot + 1u64) & new_mask
+        }
+        it.flat_tags[nslot] = tag
+        it.flat_syms[nslot] = id
+    } else {
+        it.flat_tags[slot] = tag
+        it.flat_syms[slot] = id
     }
-    let sym = Symbol { id: it.items.len().to_u32() }
-    it.items.push(key.clone())
-    it.index.insert(move key, sym)
-    sym
+    Symbol { id }
 }
 
 pub fn Interner.intern_bytestr(mut it: Interner, bs: ByteStr) -> Symbol {
-    if bs.len() <= 7u64 {
-        let k = pack_short_sym_key(bs.as_slice())
-        if it.short_index.get_view(k) is .Some(existing) {
-            return existing.to_owned()
+    let bytes = bs.as_slice()
+    let cap = it.flat_tags.len()
+    if cap == 0u64 {
+        it.rehash_flat(INIT_FLAT_CAP)
+        cap = INIT_FLAT_CAP
+    }
+    let mask = cap - 1u64
+    let is_short = bytes.len <= 7u64
+    let tag = if is_short { pack_short_sym_key(bytes) } else { long_sym_tag(bytes) }
+    let slot = hash_flat_tag(tag) & mask
+    while true {
+        let cur = it.flat_tags[slot]
+        if cur == 0u64 { break }
+        if cur == tag {
+            let sym_id = it.flat_syms[slot]
+            if is_short || bytes_eq(it.items[sym_id.to_u64()].as_slice(), bytes) {
+                return Symbol { id: sym_id }
+            }
         }
-        let sym = Symbol { id: it.items.len().to_u32() }
-        it.items.push(bs.clone())
-        it.short_index.insert(k, sym)
-        return sym
+        slot = (slot + 1u64) & mask
     }
-    if it.index.get_view(bs) is .Some(existing) {
-        return existing.to_owned()
-    }
-    let sym = Symbol { id: it.items.len().to_u32() }
+    let id = it.items.len().to_u32()
     it.items.push(bs.clone())
-    it.index.insert(bs.clone(), sym)
-    sym
+    if (it.items.len() * 2u64) > cap {
+        it.rehash_flat(cap * 2u64)
+        let new_mask = it.flat_tags.len() - 1u64
+        let nslot = hash_flat_tag(tag) & new_mask
+        while it.flat_tags[nslot] != 0u64 {
+            nslot = (nslot + 1u64) & new_mask
+        }
+        it.flat_tags[nslot] = tag
+        it.flat_syms[nslot] = id
+    } else {
+        it.flat_tags[slot] = tag
+        it.flat_syms[slot] = id
+    }
+    Symbol { id }
 }
 
 pub fn Interner.intern_str(mut it: Interner, s: str) -> Symbol {

@@ -233,6 +233,124 @@ pub fn expand_bash_param(
     }
 }
 
+pub enum DeclAssignDirect {
+    NotAssign
+    Err
+    Ok { word: osh.core.ByteStr, not_compound: bool }
+}
+
+/// Directly expands a declaration builtin assignment word (`local x=val`, `typeset x=$y`)
+/// without splitting into a temporary `prefix` and cloned `Vec<WordPart>` on scalar words.
+pub fn expand_decl_assign_word_direct(
+    u: osh.hir.HirUnit,
+    parts: Vec<osh.hir.WordPart>,
+    is_assoc_decl: bool,
+    mut st: osh.state.ShellState,
+) -> DeclAssignDirect needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.JobCtlOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.FileLockTimeoutOps, osh.sys.ZselectOps, osh.sys.StrftimeBytesOps, osh.sys.ShellExtOps, osh.jit.JitRuntime } {
+    let n = parts.len()
+    if n == 0u64 { return .NotAssign }
+    let first = match parts[0] { .Literal(b) => b, _ => return .NotAssign }
+    let bs = first.as_slice()
+    let eq = std.bytes.find_byte(bs, 0u64, bs.len, '=')
+    if eq >= bs.len { return .NotAssign }
+    let name_end = if eq > 0u64 && bs[eq - 1u64] == '+' { eq - 1u64 } else { eq }
+    if !osh.core.is_valid_name(bs[0..name_end]) { return .NotAssign }
+    let rhs0_off = eq + 1u64
+    let is_compound = if rhs0_off < bs.len {
+        bs[rhs0_off] == '(' && if n == 1u64 {
+            bs.len >= rhs0_off + 2u64 && bs[bs.len - 1u64] == ')'
+        } else {
+            parts[n - 1u64] is .Literal(bn) && bn.len() > 0u64 && bn.byte_at(bn.len() - 1u64) == ')'
+        }
+    } else if n >= 2u64 {
+        (parts[1] is .Literal(b1) && b1.len() > 0u64 && b1.byte_at(0u64) == '(')
+            && (parts[n - 1u64] is .Literal(bn) && bn.len() > 0u64 && bn.byte_at(bn.len() - 1u64) == ')')
+            && (n > 2u64 || (parts[1] is .Literal(b2) && b2.len() >= 2u64))
+    } else {
+        false
+    }
+    if is_compound {
+        let prefix = osh.core.ByteStr.from_bytes(bs[0..rhs0_off])
+        let rhs: Vec<osh.hir.WordPart> = Vec.with_capacity(n - 1u64 + (if rhs0_off < bs.len { 1u64 } else { 0u64 }))
+        if rhs0_off < bs.len { rhs.push(.Literal(osh.core.ByteStr.from_bytes(bs[rhs0_off..bs.len]))) }
+        for pi in 1u64..n { rhs.push(osh.hir.clone_word_part(parts[pi])) }
+        let exp_opt = if is_assoc_decl {
+            expand_assoc_decl_assign_word(u, move prefix, rhs, mut st)
+        } else {
+            expand_decl_assign_word(u, move prefix, rhs, mut st)
+        }
+        return match exp_opt {
+            .Some(word) => .Ok { word: move word, not_compound: false },
+            .None => .Err,
+        }
+    }
+    let is_zsh = st.core.options.dialect is .Zsh
+    if n == 1u64 {
+        let rhs_s = bs[rhs0_off..bs.len]
+        let has_tilde = std.bytes.find_byte(rhs_s, 0u64, rhs_s.len, '~') < rhs_s.len
+        let has_zsh_eq = is_zsh && rhs_s.len > 1u64 && rhs_s[0] == '='
+        if !has_tilde && !has_zsh_eq {
+            return .Ok { word: first.clone(), not_compound: true }
+        }
+        let prefix = osh.core.ByteStr.from_bytes(bs[0..rhs0_off])
+        let rhs_parts: Vec<osh.hir.WordPart> = [.Literal(osh.core.ByteStr.from_bytes(rhs_s))]
+        return match expand_assign_parts(u, rhs_parts, mut st) {
+            .Some(rhs) => { prefix.push_other(rhs); .Ok { word: move prefix, not_compound: true } },
+            .None => .Err,
+        }
+    }
+    if rhs0_off == bs.len {
+        if n == 2u64 {
+            match parts[1] {
+                .Quoted(qb) if !(st.core.options.dialect is .Bash) && (!is_zsh || !st.session.zsh.opt_bit(osh.state.ZOPT_POSIXSTRINGS) || !qb.contains_byte(0u8)) => {
+                    let out = osh.core.ByteStr.with_capacity(bs.len + qb.len())
+                    out.push_slice(bs)
+                    out.push_other(qb)
+                    return .Ok { word: move out, not_compound: true }
+                },
+                .Param(pe) if pe.op is .Plain && pe.arg.is_none() && pe.subscript.is_none() && !pe.indirect
+                    && is_plain_scalar_fast_name(pe.name)
+                    && (!is_zsh || (st.session.zsh.zgdbm_bindings.len() == 0u64 && st.session.zsh.autoload_params.len() == 0u64)) => {
+                    if st.core.scopes.lookup_cell(pe.name) is .Some(cell)
+                        && cell.attrs.is_set && !cell.attrs.indexed && !cell.attrs.assoc
+                        && !cell.attrs.nameref && cell.attrs.pad_mode == 0u8 && !cell.attrs.lazy_case {
+                        let out = osh.core.ByteStr.with_capacity(bs.len + cell.value.len())
+                        out.push_slice(bs)
+                        out.push_other(cell.value)
+                        return .Ok { word: move out, not_compound: true }
+                    }
+                },
+                .DoubleQuoted(inner) => {
+                    if try_expand_dquote_plain(inner, is_zsh, st) is .Some(fast) {
+                        let out = osh.core.ByteStr.with_capacity(bs.len + fast.len())
+                        out.push_slice(bs)
+                        out.push_other(fast)
+                        return .Ok { word: move out, not_compound: true }
+                    }
+                },
+                _ => (),
+            }
+        }
+        return match expand_assign_parts_from(u, parts, 1u64, mut st) {
+            .Some(rhs) => {
+                let out = osh.core.ByteStr.with_capacity(bs.len + rhs.len())
+                out.push_slice(bs)
+                out.push_other(rhs)
+                .Ok { word: move out, not_compound: true }
+            },
+            .None => .Err,
+        }
+    }
+    let prefix = osh.core.ByteStr.from_bytes(bs[0..rhs0_off])
+    let rhs: Vec<osh.hir.WordPart> = Vec.with_capacity(n)
+    rhs.push(.Literal(osh.core.ByteStr.from_bytes(bs[rhs0_off..bs.len])))
+    for pi in 1u64..n { rhs.push(osh.hir.clone_word_part(parts[pi])) }
+    match expand_assign_parts(u, rhs, mut st) {
+        .Some(exp_rhs) => { prefix.push_other(exp_rhs); .Ok { word: move prefix, not_compound: true } },
+        .None => .Err,
+    }
+}
+
 /// Expands a declaration builtin assignment word (`local b=("${!2}")`, `declare a=([k]="v 1")`),
 /// preserving POSIX quoting around quoted compound array elements so `builtin_local`/`builtin_declare`
 /// do not word-split them.

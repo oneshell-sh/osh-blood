@@ -68,11 +68,18 @@ pub fn compile_x64(f: MirFunc) -> std.bytes.Bytes {
         }
     }
 
+    let (imm32_const, unfolded_uses) = precompute_imm32_consts(f)
+
     // Emit basic blocks.
     for bi in 0..f.blocks.len() {
         asm.bind(bb_labels[bi])
+        let rax_vreg: Option<VReg> = .None
         for inst in f.blocks[bi].insts {
-            emit_inst_x64(mut asm, inst, f.str_lits, slot_reg, deopt_sig_lbl, deopt_div_lbl)
+            emit_inst_x64(
+                mut asm, inst, f.str_lits, slot_reg,
+                imm32_const, unfolded_uses, mut rax_vreg,
+                deopt_sig_lbl, deopt_div_lbl,
+            )
         }
         match f.blocks[bi].term {
             .Br { target } => {
@@ -81,7 +88,7 @@ pub fn compile_x64(f: MirFunc) -> std.bytes.Bytes {
                 }
             },
             .CondBr { cond, then_bb, else_bb } => {
-                load_vreg(mut asm, .Rax, cond)
+                load_rax(mut asm, mut rax_vreg, cond)
                 asm.test_rr(.Rax, .Rax)
                 asm.jcc(.Ne, bb_labels[then_bb.idx()])
                 if else_bb.idx() != bi + 1 {
@@ -151,41 +158,218 @@ priv fn emit_epilogue(
     asm.ret()
 }
 
+priv fn load_rax(mut asm: X64Asm, mut rax_vreg: Option<VReg>, v: VReg) {
+    if rax_vreg is .Some(rv) && rv == v { return }
+    load_vreg(mut asm, .Rax, v)
+    rax_vreg = .Some(v)
+}
+
+priv fn flip_cmp_or_comm(op: MirBinOp) -> Option<MirBinOp> {
+    match op {
+        .Add => .Some(.Add),
+        .BitAnd => .Some(.BitAnd),
+        .BitOr => .Some(.BitOr),
+        .BitXor => .Some(.BitXor),
+        .CmpEq => .Some(.CmpEq),
+        .CmpNe => .Some(.CmpNe),
+        .CmpLt => .Some(.CmpGt),
+        .CmpLe => .Some(.CmpGe),
+        .CmpGt => .Some(.CmpLt),
+        .CmpGe => .Some(.CmpLe),
+        _ => .None,
+    }
+}
+
+priv fn precompute_imm32_consts(f: MirFunc) -> (Vec<Option<i32>>, Vec<u32>) {
+    let nv = f.num_vregs.to_u64()
+    let def_count: Vec<u32> = Vec.with_capacity(nv)
+    let const_vals: Vec<Option<i64>> = Vec.with_capacity(nv)
+    let unfolded: Vec<u32> = Vec.with_capacity(nv)
+    for _ in 0u64..nv {
+        def_count.push(0u32)
+        const_vals.push(.None)
+        unfolded.push(0u32)
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .ConstI64 { dst, val } => {
+                    def_count[dst.idx()] += 1u32
+                    const_vals[dst.idx()] = .Some(val)
+                },
+                .Copy { dst, .. } | .LoadSlot { dst, .. } | .BinOp { dst, .. }
+                | .DivMod { dst, .. } | .UnaryOp { dst, .. } | .StrMatchLit { dst, .. } => {
+                    def_count[dst.idx()] += 1u32
+                },
+                .StrTrimPrefixLit { dst_ptr, dst_len, .. } | .StrTrimSuffixLit { dst_ptr, dst_len, .. } => {
+                    def_count[dst_ptr.idx()] += 1u32
+                    def_count[dst_len.idx()] += 1u32
+                },
+                _ => (),
+            }
+        }
+    }
+    let imm32_const: Vec<Option<i32>> = Vec.with_capacity(nv)
+    for i in 0u64..nv {
+        if def_count[i] == 1u32 && const_vals[i] is .Some(v) && v >= -2_147_483_648i64 && v <= 2_147_483_647i64 {
+            imm32_const.push(.Some(v.to_i32()))
+        } else {
+            imm32_const.push(.None)
+        }
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .Copy { src, .. } | .UnaryOp { src, .. } => unfolded[src.idx()] += 1u32,
+                .StoreSlot { src, .. } => {
+                    if imm32_const[src.idx()].is_none() { unfolded[src.idx()] += 1u32 }
+                },
+                .DivMod { lhs, rhs, .. } => {
+                    unfolded[lhs.idx()] += 1u32
+                    unfolded[rhs.idx()] += 1u32
+                },
+                .StrTrimPrefixLit { src_ptr, src_len, .. }
+                | .StrTrimSuffixLit { src_ptr, src_len, .. }
+                | .StrMatchLit { src_ptr, src_len, .. } => {
+                    unfolded[src_ptr.idx()] += 1u32
+                    unfolded[src_len.idx()] += 1u32
+                },
+                .BinOp { op, lhs, rhs, .. } => {
+                    if !(op is .Mul) && imm32_const[rhs.idx()].is_some() {
+                        if imm32_const[lhs.idx()].is_none() { unfolded[lhs.idx()] += 1u32 }
+                    } else if imm32_const[lhs.idx()].is_some() && flip_cmp_or_comm(op).is_some() {
+                        unfolded[rhs.idx()] += 1u32
+                    } else {
+                        unfolded[lhs.idx()] += 1u32
+                        unfolded[rhs.idx()] += 1u32
+                    }
+                },
+                _ => (),
+            }
+        }
+        if b.term is .CondBr { cond, .. } {
+            unfolded[cond.idx()] += 1u32
+        }
+    }
+    (move imm32_const, move unfolded)
+}
+
+priv fn emit_rax_alu_ri32(mut asm: X64Asm, ext: u8, imm: i32) {
+    asm.buf.push_byte(0x48u8)
+    if imm >= -128i32 && imm <= 127i32 {
+        asm.buf.push_byte(0x83u8)
+        asm.buf.push_byte(0xC0u8 | (ext << 3u8))
+        asm.buf.push_byte((imm & 0xffi32).to_u8())
+    } else {
+        asm.buf.push_byte(0x81u8)
+        asm.buf.push_byte(0xC0u8 | (ext << 3u8))
+        asm.buf.push_u32_le(imm.to_u32())
+    }
+}
+
+priv fn emit_rax_shift_ri8(mut asm: X64Asm, ext: u8, sh: u8) {
+    asm.buf.push_byte(0x48u8)
+    asm.buf.push_byte(0xC1u8)
+    asm.buf.push_byte(0xC0u8 | (ext << 3u8))
+    asm.buf.push_byte(sh)
+}
+
+priv fn emit_cmp_imm32_set(mut asm: X64Asm, cc: Cond, imm: i32) {
+    asm.cmp_ri32(.Rax, imm)
+    asm.setcc_r8(cc, .Rax)
+    asm.movzx_r64_r8(.Rax, .Rax)
+}
+
+priv fn emit_binop_rax_imm32(mut asm: X64Asm, op: MirBinOp, imm: i32) {
+    match op {
+        .Add => if imm != 0i32 { asm.add_ri32(.Rax, imm) },
+        .Sub => if imm != 0i32 { asm.sub_ri32(.Rax, imm) },
+        .BitOr => if imm != 0i32 { asm.or_ri32(.Rax, imm) },
+        .BitAnd => if imm != -1i32 { emit_rax_alu_ri32(mut asm, 4u8, imm) },
+        .BitXor => if imm != 0i32 { emit_rax_alu_ri32(mut asm, 6u8, imm) },
+        .Shl => {
+            let sh = (imm.to_i64() & 63i64).to_u8()
+            if sh != 0u8 { emit_rax_shift_ri8(mut asm, 4u8, sh) }
+        },
+        .Shr => {
+            let sh = (imm.to_i64() & 63i64).to_u8()
+            if sh != 0u8 { emit_rax_shift_ri8(mut asm, 7u8, sh) }
+        },
+        .CmpEq => emit_cmp_imm32_set(mut asm, .E, imm),
+        .CmpNe => emit_cmp_imm32_set(mut asm, .Ne, imm),
+        .CmpLt => emit_cmp_imm32_set(mut asm, .L, imm),
+        .CmpLe => emit_cmp_imm32_set(mut asm, .Le, imm),
+        .CmpGt => emit_cmp_imm32_set(mut asm, .G, imm),
+        .CmpGe => emit_cmp_imm32_set(mut asm, .Ge, imm),
+        .Mul => (),
+    }
+}
+
 priv fn emit_inst_x64(
     mut asm: X64Asm,
     inst: MirInst,
     str_lits: Vec<osh.core.ByteStr>,
     slot_reg: Vec<Option<Reg64>>,
+    imm32_const: Vec<Option<i32>>,
+    unfolded_uses: Vec<u32>,
+    mut rax_vreg: Option<VReg>,
     deopt_sig_lbl: Label,
     deopt_div_lbl: Label,
 ) {
     match inst {
         .ConstI64 { dst, val } => {
+            if imm32_const[dst.idx()].is_some() && unfolded_uses[dst.idx()] == 0u32 {
+                if rax_vreg is .Some(rv) && rv == dst { rax_vreg = .None }
+                return
+            }
             asm.mov_ri64(.Rax, val)
             store_vreg(mut asm, dst, .Rax)
+            rax_vreg = .Some(dst)
         },
         .Copy { dst, src } => {
-            load_vreg(mut asm, .Rax, src)
+            load_rax(mut asm, mut rax_vreg, src)
             store_vreg(mut asm, dst, .Rax)
+            rax_vreg = .Some(dst)
         },
         .LoadSlot { dst, slot } => {
             let si = slot.to_u64()
             match slot_reg[si] {
-                .Some(r) => store_vreg(mut asm, dst, r),
+                .Some(r) => {
+                    store_vreg(mut asm, dst, r)
+                    if rax_vreg is .Some(rv) && rv == dst { rax_vreg = .None }
+                },
                 .None => {
                     asm.mov_rm(.Rax, .R12, (si * 8u64).to_i32())
                     store_vreg(mut asm, dst, .Rax)
+                    rax_vreg = .Some(dst)
                 },
             }
         },
         .StoreSlot { slot, src } => {
             let si = slot.to_u64()
-            match slot_reg[si] {
-                .Some(r) => load_vreg(mut asm, r, src),
-                .None => {
-                    load_vreg(mut asm, .Rax, src)
-                    asm.mov_mr(.R12, (si * 8u64).to_i32(), .Rax)
-                },
+            if imm32_const[src.idx()] is .Some(c) {
+                match slot_reg[si] {
+                    .Some(r) => asm.mov_ri64(r, c.to_i64()),
+                    .None => {
+                        asm.mov_ri64(.Rax, c.to_i64())
+                        rax_vreg = .None
+                        asm.mov_mr(.R12, (si * 8u64).to_i32(), .Rax)
+                    },
+                }
+            } else {
+                match slot_reg[si] {
+                    .Some(r) => {
+                        if rax_vreg is .Some(rv) && rv == src {
+                            asm.mov_rr(r, .Rax)
+                        } else {
+                            load_vreg(mut asm, r, src)
+                        }
+                    },
+                    .None => {
+                        load_rax(mut asm, mut rax_vreg, src)
+                        asm.mov_mr(.R12, (si * 8u64).to_i32(), .Rax)
+                    },
+                }
             }
             if si < 31u64 {
                 asm.or_ri32(.Rbx, (1u64 << si).to_i32())
@@ -195,7 +379,7 @@ priv fn emit_inst_x64(
             }
         },
         .UnaryOp { dst, op, src } => {
-            load_vreg(mut asm, .Rax, src)
+            load_rax(mut asm, mut rax_vreg, src)
             match op {
                 .Neg => asm.neg_r(.Rax),
                 .BitNot => asm.not_r(.Rax),
@@ -206,9 +390,29 @@ priv fn emit_inst_x64(
                 },
             }
             store_vreg(mut asm, dst, .Rax)
+            rax_vreg = .Some(dst)
         },
         .BinOp { dst, op, lhs, rhs } => {
-            load_vreg(mut asm, .Rax, lhs)
+            if !(op is .Mul) && imm32_const[rhs.idx()] is .Some(rc) {
+                if imm32_const[lhs.idx()] is .Some(lc) {
+                    asm.mov_ri64(.Rax, lc.to_i64())
+                    rax_vreg = .None
+                } else {
+                    load_rax(mut asm, mut rax_vreg, lhs)
+                }
+                emit_binop_rax_imm32(mut asm, op, rc)
+                store_vreg(mut asm, dst, .Rax)
+                rax_vreg = .Some(dst)
+                return
+            }
+            if imm32_const[lhs.idx()] is .Some(lc) && flip_cmp_or_comm(op) is .Some(fop) {
+                load_rax(mut asm, mut rax_vreg, rhs)
+                emit_binop_rax_imm32(mut asm, fop, lc)
+                store_vreg(mut asm, dst, .Rax)
+                rax_vreg = .Some(dst)
+                return
+            }
+            load_rax(mut asm, mut rax_vreg, lhs)
             load_vreg(mut asm, .Rcx, rhs)
             match op {
                 .Add => asm.add_rr(.Rax, .Rcx),
@@ -227,11 +431,12 @@ priv fn emit_inst_x64(
                 .CmpGe => emit_cmp_set(mut asm, .Ge),
             }
             store_vreg(mut asm, dst, .Rax)
+            rax_vreg = .Some(dst)
         },
         .DivMod { dst, is_mod, lhs, rhs } => {
             let normal_lbl = asm.new_label()
             let done_lbl = asm.new_label()
-            load_vreg(mut asm, .Rax, lhs)
+            load_rax(mut asm, mut rax_vreg, lhs)
             load_vreg(mut asm, .Rcx, rhs)
             // Guard rhs == 0 -> deopt_div_zero
             asm.test_rr(.Rcx, .Rcx)
@@ -254,11 +459,12 @@ priv fn emit_inst_x64(
             }
             asm.bind(done_lbl)
             store_vreg(mut asm, dst, .Rax)
+            rax_vreg = .Some(dst)
         },
         .StrTrimPrefixLit { dst_ptr, dst_len, src_ptr, src_len, lit_idx } => {
             let lit = str_lits[lit_idx.to_u64()].as_slice()
             let k = lit.len
-            load_vreg(mut asm, .Rax, src_ptr)
+            load_rax(mut asm, mut rax_vreg, src_ptr)
             load_vreg(mut asm, .Rcx, src_len)
             if k > 0u64 {
                 let no_match_lbl = asm.new_label()
@@ -276,11 +482,12 @@ priv fn emit_inst_x64(
             }
             store_vreg(mut asm, dst_ptr, .Rax)
             store_vreg(mut asm, dst_len, .Rcx)
+            rax_vreg = .Some(dst_ptr)
         },
         .StrTrimSuffixLit { dst_ptr, dst_len, src_ptr, src_len, lit_idx } => {
             let lit = str_lits[lit_idx.to_u64()].as_slice()
             let k = lit.len
-            load_vreg(mut asm, .Rax, src_ptr)
+            load_rax(mut asm, mut rax_vreg, src_ptr)
             load_vreg(mut asm, .Rcx, src_len)
             if k > 0u64 {
                 let no_match_lbl = asm.new_label()
@@ -300,11 +507,12 @@ priv fn emit_inst_x64(
             }
             store_vreg(mut asm, dst_ptr, .Rax)
             store_vreg(mut asm, dst_len, .Rcx)
+            rax_vreg = .Some(dst_ptr)
         },
         .StrMatchLit { dst, src_ptr, src_len, lit_idx, mode } => {
             let lit = str_lits[lit_idx.to_u64()].as_slice()
             let k = lit.len
-            load_vreg(mut asm, .Rax, src_ptr)
+            load_rax(mut asm, mut rax_vreg, src_ptr)
             load_vreg(mut asm, .Rcx, src_len)
             let miss_lbl = asm.new_label()
             let done_lbl = asm.new_label()
@@ -369,6 +577,7 @@ priv fn emit_inst_x64(
                 },
             }
             store_vreg(mut asm, dst, .Rax)
+            rax_vreg = .Some(dst)
         },
         .Safepoint => {
             let ok_lbl = asm.new_label()
