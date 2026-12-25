@@ -67,9 +67,75 @@ pub fn build_hidden_private_extra_env(
     move out
 }
 
-priv fn is_zsh_trap_fn_name(name: osh.core.ByteStr) -> bool {
+pub fn is_zsh_trap_fn_name(name: osh.core.ByteStr) -> bool {
     let s = name.as_slice()
     s.len > 4u64 && s[0] == 'T' && s[1] == 'R' && s[2] == 'A' && s[3] == 'P' && !name.eq_str("TRAPEXIT")
+}
+
+/// Records a non-`EXIT` signal modified in the active function while `LOCALTRAPS` is off
+/// so a subsequent `setopt localtraps` in the same function does not undo that global change on exit.
+pub fn zsh_record_global_trap_sig(mut st: osh.state.ShellState, sig: i32) {
+    let d = st.core.func_depth
+    if d == 0u32 || sig == 0 { return }
+    for pair in st.session.zsh.trap_global_touch_sigs {
+        if pair.0 == d && pair.1 == sig { return }
+    }
+    st.session.zsh.trap_global_touch_sigs.push((d, sig))
+}
+
+/// Records a `TRAP*` function defined/modified in the active function while `LOCALTRAPS` is off.
+pub fn zsh_record_global_trap_fn(mut st: osh.state.ShellState, name: osh.core.ByteStr) {
+    let d = st.core.func_depth
+    if d == 0u32 || !is_zsh_trap_fn_name(name) { return }
+    for pair in st.session.zsh.trap_global_touch_fns {
+        if pair.0 == d && osh.core.bytes_eq(pair.1.as_slice(), name.as_slice()) { return }
+    }
+    st.session.zsh.trap_global_touch_fns.push((d, name.clone()))
+}
+
+priv fn zsh_take_global_trap_touches(mut st: osh.state.ShellState) -> (Set<i32>, Set<osh.core.ByteStr>) {
+    let ts: Set<i32> = Set.new()
+    let tf: Set<osh.core.ByteStr> = Set.new()
+    let d = st.core.func_depth
+    if !st.session.zsh.trap_global_touch_sigs.is_empty() {
+        let keep_sigs: Vec<(u32, i32)> = []
+        for pair in st.session.zsh.trap_global_touch_sigs {
+            if pair.0 < d {
+                keep_sigs.push(pair)
+            } else if pair.0 == d {
+                let _ = ts.insert(pair.1)
+            }
+        }
+        st.session.zsh.trap_global_touch_sigs = move keep_sigs
+    }
+    if !st.session.zsh.trap_global_touch_fns.is_empty() {
+        let keep_fns: Vec<(u32, osh.core.ByteStr)> = []
+        for pair in st.session.zsh.trap_global_touch_fns {
+            if pair.0 < d {
+                keep_fns.push((pair.0, pair.1.clone()))
+            } else if pair.0 == d {
+                let _ = tf.insert(pair.1.clone())
+            }
+        }
+        st.session.zsh.trap_global_touch_fns = move keep_fns
+    }
+    (move ts, move tf)
+}
+
+priv fn remove_func_counted(mut st: osh.state.ShellState, name: osh.core.ByteStr) -> Option<osh.state.FuncEntry> {
+    let removed = st.core.functions.remove(name)
+    if removed is .Some(fe) {
+        st.core.set_func_exported(fe.exported, false)
+        return .Some(move fe)
+    }
+    .None
+}
+
+priv fn insert_func_counted(mut st: osh.state.ShellState, name: osh.core.ByteStr, move fe: osh.state.FuncEntry) {
+    let was_exp = match st.core.functions.get_view(name) { .Some(old) => old.exported, .None => false }
+    let now_exp = fe.exported
+    st.core.functions.insert(name.clone(), move fe)
+    st.core.set_func_exported(was_exp, now_exp)
 }
 
 /// Snapshots options (`localoptions`), traps (`localtraps`), and hides caller `private` vars.
@@ -157,7 +223,7 @@ priv fn zsh_push_func_exit_trap_cold(mut st: osh.state.ShellState) -> ZshSavedEx
     let tf: Option<osh.state.FuncEntry> = if (localtraps_entry && keep_exit) || (!localtraps_entry && posixtraps_entry) || !st.core.has_trap_fns {
         .None
     } else {
-        st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT"))
+        remove_func_counted(mut st, osh.core.ByteStr.from_str("TRAPEXIT"))
     }
     let active = if localtraps_entry { true } else { !posixtraps_entry }
     let exit_only = !localtraps_entry
@@ -172,6 +238,7 @@ pub fn zsh_pop_func_exit_trap_cf(
     status: u8,
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     if saved.data.len() == 0u64 {
+        let (touched_sigs, touched_fns) = zsh_take_global_trap_touches(mut st)
         let localtraps_now = saved.has_opt_snap_slot && st.session.zsh.opt_bit(osh.state.ZOPT_LOCALTRAPS)
         let posixtraps_now = st.session.zsh.opt_bit(osh.state.ZOPT_POSIXTRAPS)
         let run_exit = (saved.active || (localtraps_now && !posixtraps_now)) && (!st.core.traps.is_empty() || st.core.has_trap_fns)
@@ -184,14 +251,16 @@ pub fn zsh_pop_func_exit_trap_cf(
             if !st.core.traps.is_empty() {
                 let cur_sigs: Vec<i32> = st.core.traps.keys()
                 for sig in cur_sigs {
-                    if !posixtraps_now || sig != 0 { let _ = st.core.traps.remove(sig) }
+                    if (!posixtraps_now || sig != 0) && !touched_sigs.contains(sig) {
+                        let _ = st.core.traps.remove(sig)
+                    }
                 }
             }
             if st.core.has_trap_fns {
                 let cur_fns: Vec<osh.core.ByteStr> = st.core.functions.keys()
                 for fk in cur_fns {
-                    if (!posixtraps_now && fk.eq_str("TRAPEXIT")) || is_zsh_trap_fn_name(fk) {
-                        let _ = st.core.functions.remove(fk)
+                    if (!posixtraps_now && fk.eq_str("TRAPEXIT")) || (is_zsh_trap_fn_name(fk) && !touched_fns.contains(fk)) {
+                        let _ = remove_func_counted(mut st, fk)
                     }
                 }
                 st.bump_func_epoch()
@@ -227,7 +296,7 @@ priv fn zsh_pop_local_exit_trap_cold(
         match st.core.traps.remove(0) { .Some(a) if !a.is_empty() => .Some(move a), _ => .None }
     } else { .None }
     let local_tf: Option<osh.state.FuncEntry> = if st.core.has_trap_fns {
-        st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT"))
+        remove_func_counted(mut st, osh.core.ByteStr.from_str("TRAPEXIT"))
     } else { .None }
     if local_t0.is_some() || local_tf.is_some() {
         let saved_status = st.core.last_status
@@ -240,15 +309,15 @@ priv fn zsh_pop_local_exit_trap_cold(
             }
         } else if local_tf is .Some(fe) {
             let k = osh.core.ByteStr.from_str("TRAPEXIT")
-            st.core.functions.insert(k.clone(), move fe)
+            insert_func_counted(mut st, k.clone(), move fe)
             let dummy = osh.hir.HirUnit.new()
             let _ = run_function_with_redirs(dummy, [k.clone()], [], [], mut st)
-            let _ = st.core.functions.remove(k)
+            let _ = remove_func_counted(mut st, k)
         }
         st.core.in_debug_trap = saved_in_dbg
         st.core.last_status = saved_status
         if !st.core.traps.is_empty() { let _ = st.core.traps.remove(0) }
-        if st.core.has_trap_fns { let _ = st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT")) }
+        if st.core.has_trap_fns { let _ = remove_func_counted(mut st, osh.core.ByteStr.from_str("TRAPEXIT")) }
         st.bump_func_epoch()
     }
     forced_cf
@@ -265,6 +334,7 @@ priv fn zsh_pop_func_exit_trap_cold(
         .Some(v) => move v,
         .None => return .None,
     }
+    let (touched_sigs, touched_fns) = zsh_take_global_trap_touches(mut st)
     let localtraps_now = saved.has_opt_snap_slot && st.session.zsh.opt_bit(osh.state.ZOPT_LOCALTRAPS)
     let posixtraps_now = st.session.zsh.opt_bit(osh.state.ZOPT_POSIXTRAPS)
     let eff_localtraps = !saved.exit_only || localtraps_now
@@ -290,7 +360,7 @@ priv fn zsh_pop_func_exit_trap_cold(
             let local_tf: Option<osh.state.FuncEntry> = if eff_keep_exit || !st.core.has_trap_fns {
                 .None
             } else {
-                st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT"))
+                remove_func_counted(mut st, osh.core.ByteStr.from_str("TRAPEXIT"))
             }
             let saved_status = st.core.last_status
             st.core.last_status = status
@@ -305,46 +375,54 @@ priv fn zsh_pop_func_exit_trap_cold(
                 let saved_in_dbg = st.core.in_debug_trap
                 st.core.in_debug_trap = true
                 let k = osh.core.ByteStr.from_str("TRAPEXIT")
-                st.core.functions.insert(k.clone(), move fe)
+                insert_func_counted(mut st, k.clone(), move fe)
                 let dummy = osh.hir.HirUnit.new()
                 let _ = run_function_with_redirs(dummy, [k.clone()], [], [], mut st)
-                let _ = st.core.functions.remove(k)
+                let _ = remove_func_counted(mut st, k)
                 st.core.in_debug_trap = saved_in_dbg
             }
             st.core.last_status = saved_status
             if eff_exit_only {
                 if !st.core.traps.is_empty() { let _ = st.core.traps.remove(0) }
                 if d.trap0 is .Some(prev0) { st.core.traps.insert(0, move prev0) }
-                if st.core.has_trap_fns { let _ = st.core.functions.remove(osh.core.ByteStr.from_str("TRAPEXIT")) }
+                if st.core.has_trap_fns { let _ = remove_func_counted(mut st, osh.core.ByteStr.from_str("TRAPEXIT")) }
                 if d.trap_fn is .Some(prev_fn) {
                     st.core.has_trap_fns = true
-                    st.core.functions.insert(osh.core.ByteStr.from_str("TRAPEXIT"), move prev_fn)
+                    insert_func_counted(mut st, osh.core.ByteStr.from_str("TRAPEXIT"), move prev_fn)
                 }
                 st.bump_func_epoch()
             } else if eff_localtraps {
                 if !st.core.traps.is_empty() {
                     let cur_sigs: Vec<i32> = st.core.traps.keys()
                     for sig in cur_sigs {
-                        if !eff_keep_exit || sig != 0 { let _ = st.core.traps.remove(sig) }
+                        if (!eff_keep_exit || sig != 0) && !touched_sigs.contains(sig) {
+                            let _ = st.core.traps.remove(sig)
+                        }
                     }
                 }
                 if !eff_keep_exit && d.trap0 is .Some(prev0) { st.core.traps.insert(0, move prev0) }
-                for pair in d.saved_traps { st.core.traps.insert(pair.0, pair.1.clone()) }
+                for pair in d.saved_traps {
+                    if !touched_sigs.contains(pair.0) {
+                        st.core.traps.insert(pair.0, pair.1.clone())
+                    }
+                }
                 if st.core.has_trap_fns {
                     let cur_fns: Vec<osh.core.ByteStr> = st.core.functions.keys()
                     for fk in cur_fns {
-                        if (!eff_keep_exit && fk.eq_str("TRAPEXIT")) || is_zsh_trap_fn_name(fk) {
-                            let _ = st.core.functions.remove(fk)
+                        if (!eff_keep_exit && fk.eq_str("TRAPEXIT")) || (is_zsh_trap_fn_name(fk) && !touched_fns.contains(fk)) {
+                            let _ = remove_func_counted(mut st, fk)
                         }
                     }
                 }
                 if !eff_keep_exit && d.trap_fn is .Some(prev_fn) {
                     st.core.has_trap_fns = true
-                    st.core.functions.insert(osh.core.ByteStr.from_str("TRAPEXIT"), move prev_fn)
+                    insert_func_counted(mut st, osh.core.ByteStr.from_str("TRAPEXIT"), move prev_fn)
                 }
                 for fpair in d.saved_trap_fns {
-                    st.mark_if_trap_fn(fpair.0)
-                    st.core.functions.insert(fpair.0.clone(), fpair.1.clone())
+                    if !touched_fns.contains(fpair.0) {
+                        st.mark_if_trap_fn(fpair.0)
+                        insert_func_counted(mut st, fpair.0.clone(), fpair.1.clone())
+                    }
                 }
                 st.bump_func_epoch()
             }
