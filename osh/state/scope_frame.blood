@@ -1,0 +1,518 @@
+namespace osh.state
+
+pub const DENSE_INDEX_CAP: u64 = 8192u64
+pub const SLOT_SENTINEL: u32 = 0xFFFF_FFFFu32
+
+/// Variable attribute flags.
+@derive(Copy, Eq, Show)
+pub struct VarAttrs {
+    pub exported: bool = false
+    pub readonly: bool = false
+    pub is_set: bool = true
+    pub integer: bool = false
+    pub lower: bool = false
+    pub upper: bool = false
+    pub capcase: bool = false
+    pub nameref: bool = false
+    pub indexed: bool = false
+    pub assoc: bool = false
+    pub is_temp: bool = false
+    pub float_fmt: u8 = 0u8
+    pub float_prec: u8 = 0u8
+    pub unique: bool = false
+    pub pad_mode: u8 = 0u8
+    pub pad_width: u32 = 0u32
+    pub int_base: u8 = 0u8
+    pub hideval: bool = false
+    pub tagged: bool = false
+    pub lazy_case: bool = false
+}
+
+/// One shell variable binding.
+pub struct VarCell {
+    pub value: osh.core.ByteStr
+    pub attrs: VarAttrs
+    pub indexed_elems: Option<Map<u64, osh.core.ByteStr>>
+    pub assoc_elems: Option<Map<osh.core.ByteStr, osh.core.ByteStr>>
+}
+
+pub fn VarCell.empty(attrs: VarAttrs) -> VarCell {
+    VarCell {
+        value: osh.core.ByteStr.empty(),
+        attrs,
+        indexed_elems: .None,
+        assoc_elems: .None,
+    }
+}
+
+pub fn VarCell.scalar(move value: osh.core.ByteStr, attrs: VarAttrs) -> VarCell {
+    VarCell {
+        value: move value,
+        attrs,
+        indexed_elems: .None,
+        assoc_elems: .None,
+    }
+}
+
+/// Error returned when mutating a readonly variable.
+@derive(Eq, Show)
+pub struct VarError {
+    pub name: str
+    pub msg: str
+}
+
+/// Single variable slot inside a `ScopeFrame`.
+pub struct ScopeSlot {
+    pub sym: osh.core.Symbol
+    pub cell: VarCell
+    pub active: bool = true
+}
+
+/// One lexical/dynamic variable frame (`scopes.frames[0]` is global, top is active function).
+pub struct ScopeFrame {
+    pub slots: Vec<ScopeSlot>
+    pub dense_index: Vec<u32>
+    pub sym_index: Option<Map<u32, u32>>
+    pub pos_params: Vec<osh.core.ByteStr>
+    pub getopts_char_idx: u64 = 0u64
+    pub unset_locals: Vec<u32> = []
+    pub has_locale_var: bool = false
+    pub bloom_lo: u64 = 0u64
+    pub bloom_hi: u64 = 0u64
+    pub active_count: u64 = 0u64
+    pub is_global: bool = false
+}
+
+pub fn ScopeFrame.new() -> ScopeFrame {
+    ScopeFrame {
+        slots: [],
+        dense_index: [],
+        sym_index: .None,
+        pos_params: [],
+        getopts_char_idx: 0u64,
+        unset_locals: [],
+        has_locale_var: false,
+        bloom_lo: 0u64,
+        bloom_hi: 0u64,
+        active_count: 0u64,
+        is_global: false,
+    }
+}
+
+pub fn ScopeFrame.new_global() -> ScopeFrame {
+    let di: Vec<u32> = Vec.with_capacity(64u64)
+    for _ in 0u64..64u64 { di.push(SLOT_SENTINEL) }
+    ScopeFrame {
+        slots: Vec.with_capacity(32u64),
+        dense_index: move di,
+        sym_index: .None,
+        pos_params: [],
+        getopts_char_idx: 0u64,
+        unset_locals: [],
+        has_locale_var: false,
+        bloom_lo: 0u64,
+        bloom_hi: 0u64,
+        active_count: 0u64,
+        is_global: true,
+    }
+}
+
+/// Computes a 128-bit Bloom signature pair `(bloom_lo, bloom_hi)` from a `Symbol`.
+@overflow(wrap)
+@inline(always)
+pub fn sym_bloom_pair(sym: osh.core.Symbol) -> (u64, u64) {
+    let h = osh.core.Symbol.raw(sym).to_u64() * 0x9E3779B185EBCA87u64
+    (1u64 << (h & 63u64), 1u64 << ((h >> 32u64) & 63u64))
+}
+
+@inline(always)
+pub fn ScopeFrame.bloom_may_contain(f: ScopeFrame, blo: u64, bhi: u64) -> bool {
+    (f.bloom_lo & blo) != 0u64 && (f.bloom_hi & bhi) != 0u64
+}
+
+pub fn ScopeFrame.slot_index_of(f: ScopeFrame, sym: osh.core.Symbol) -> Option<u64> {
+    let sid = osh.core.Symbol.raw(sym)
+    if f.is_global {
+        let su = sid.to_u64()
+        if su < f.dense_index.len() {
+            let idx = f.dense_index[su]
+            return if idx != SLOT_SENTINEL { .Some(idx.to_u64()) } else { .None }
+        }
+        if su < DENSE_INDEX_CAP { return .None }
+    }
+    if f.sym_index is .Some(m) {
+        if m.get_view(sid) is .Some(idx) {
+            return .Some(idx.to_owned().to_u64())
+        }
+        return .None
+    }
+    let slots = f.slots.view_of()
+    let i: u64 = 0u64
+    while i < slots.len {
+        if slots[i].active && osh.core.Symbol.raw(slots[i].sym) == sid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@inline(always)
+pub fn ScopeFrame.contains_sym(f: ScopeFrame, sym: osh.core.Symbol) -> bool {
+    f.slot_index_of(sym).is_some()
+}
+
+pub fn ScopeFrame.get_view_sym(f: ScopeFrame, sym: osh.core.Symbol) -> Option<view VarCell> {
+    match f.slot_index_of(sym) {
+        .Some(idx) => .Some(f.slots[idx].cell),
+        .None => .None,
+    }
+}
+
+pub fn ScopeFrame.has_unset_local(f: ScopeFrame, sym: osh.core.Symbol) -> bool {
+    let sid = osh.core.Symbol.raw(sym)
+    for u in f.unset_locals {
+        if u == sid { return true }
+    }
+    false
+}
+
+pub fn ScopeFrame.mark_unset_local(mut f: ScopeFrame, sym: osh.core.Symbol) {
+    let sid = osh.core.Symbol.raw(sym)
+    for u in f.unset_locals {
+        if u == sid { return }
+    }
+    f.unset_locals.push(sid)
+}
+
+pub fn ScopeFrame.clear_unset_local(mut f: ScopeFrame, sym: osh.core.Symbol) -> bool {
+    let sid = osh.core.Symbol.raw(sym)
+    let i: u64 = 0u64
+    let n = f.unset_locals.len()
+    while i < n {
+        if f.unset_locals[i] == sid {
+            let last = n - 1u64
+            if i < last { f.unset_locals[i] = f.unset_locals[last] }
+            let _ = (try { f.unset_locals.pop()? }).ok()
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn ScopeFrame.put_sym(mut f: ScopeFrame, sym: osh.core.Symbol, move cell: VarCell) {
+    let sid = osh.core.Symbol.raw(sym)
+    let (blo, bhi) = sym_bloom_pair(sym)
+    f.bloom_lo = f.bloom_lo | blo
+    f.bloom_hi = f.bloom_hi | bhi
+    if !f.is_global && f.unset_locals.len() > 0u64 {
+        let _ = f.clear_unset_local(sym)
+    }
+    if f.slot_index_of(sym) is .Some(existing) {
+        f.slots[existing].cell = move cell
+        f.slots[existing].active = true
+        return
+    }
+    let new_idx = f.slots.len().to_u32()
+    f.slots.push(ScopeSlot { sym, cell: move cell, active: true })
+    f.active_count += 1u64
+    if f.is_global {
+        let su = sid.to_u64()
+        if su < DENSE_INDEX_CAP {
+            if su >= f.dense_index.len() {
+                let new_cap = if f.dense_index.len() == 0u64 { 64u64 } else { f.dense_index.len() }
+                while new_cap <= su { new_cap = new_cap * 2u64 }
+                if new_cap > DENSE_INDEX_CAP { new_cap = DENSE_INDEX_CAP }
+                while f.dense_index.len() < new_cap { f.dense_index.push(SLOT_SENTINEL) }
+            }
+            f.dense_index[su] = new_idx
+            return
+        }
+        let m: Map<u32, u32> = match std.mem.replace(mut f.sym_index, .None) {
+            .Some(om) => move om,
+            .None => Map.new(),
+        }
+        m.insert(sid, new_idx)
+        f.sym_index = .Some(move m)
+        return
+    }
+    if f.sym_index is .Some(_) {
+        let m: Map<u32, u32> = match std.mem.replace(mut f.sym_index, .None) {
+            .Some(om) => move om,
+            .None => Map.new(),
+        }
+        m.insert(sid, new_idx)
+        f.sym_index = .Some(move m)
+    } else if f.slots.len() > 8u64 {
+        let m: Map<u32, u32> = Map.new()
+        for si in 0u64..f.slots.len() {
+            if f.slots[si].active {
+                m.insert(osh.core.Symbol.raw(f.slots[si].sym), si.to_u32())
+            }
+        }
+        f.sym_index = .Some(move m)
+    }
+}
+
+pub fn ScopeFrame.remove_sym(mut f: ScopeFrame, sym: osh.core.Symbol) -> Option<VarCell> {
+    let idx = match f.slot_index_of(sym) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let last = f.slots.len() - 1u64
+    let removed = std.mem.replace(mut f.slots[idx].cell, VarCell.empty(VarAttrs { is_set: false }))
+    if idx < last {
+        if (try { f.slots.pop()? }).ok() is .Some(popped) {
+            let moved_sym = popped.sym
+            f.slots[idx] = move popped
+            let msid = osh.core.Symbol.raw(moved_sym)
+            if f.is_global && msid.to_u64() < DENSE_INDEX_CAP {
+                f.dense_index[msid.to_u64()] = idx.to_u32()
+            } else if f.sym_index is .Some(_) {
+                let m: Map<u32, u32> = match std.mem.replace(mut f.sym_index, .None) {
+                    .Some(om) => move om,
+                    .None => Map.new(),
+                }
+                m.insert(msid, idx.to_u32())
+                f.sym_index = .Some(move m)
+            }
+        }
+    } else {
+        let _ = (try { f.slots.pop()? }).ok()
+    }
+    let sid = osh.core.Symbol.raw(sym)
+    if f.is_global && sid.to_u64() < DENSE_INDEX_CAP {
+        if sid.to_u64() < f.dense_index.len() {
+            f.dense_index[sid.to_u64()] = SLOT_SENTINEL
+        }
+    } else if f.sym_index is .Some(_) {
+        let m: Map<u32, u32> = match std.mem.replace(mut f.sym_index, .None) {
+            .Some(om) => move om,
+            .None => Map.new(),
+        }
+        let _ = m.remove(sid)
+        f.sym_index = .Some(move m)
+    }
+    if f.active_count > 0u64 { f.active_count -= 1u64 }
+    .Some(move removed)
+}
+
+pub fn ScopeFrame.clear_vars(mut f: ScopeFrame) {
+    f.slots.clear()
+    f.sym_index = .None
+    if f.is_global {
+        for i in 0u64..f.dense_index.len() {
+            f.dense_index[i] = SLOT_SENTINEL
+        }
+    }
+    f.unset_locals.clear()
+    f.bloom_lo = 0u64
+    f.bloom_hi = 0u64
+    f.active_count = 0u64
+    f.getopts_char_idx = 0u64
+}
+
+/// Stacked shell variable scopes with global + function-local frames and positional params.
+pub struct ScopeStack {
+    pub interner: osh.core.Interner
+    pub frames: Vec<ScopeFrame>
+    pub frame_pool: Vec<ScopeFrame> = []
+    pub has_nameref: bool = false
+    pub has_float_vars: bool = false
+    pub is_utf8_locale_cached: bool = false
+    pub has_funcnest: bool = false
+    pub optind_dirty: bool = false
+    pub has_temp_vars: bool = false
+    pub underscore_slot: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+}
+
+pub fn ScopeStack.new() -> ScopeStack {
+    ScopeStack {
+        interner: osh.core.Interner.new_shell(),
+        frames: [ScopeFrame.new_global()],
+        frame_pool: [],
+        has_nameref: false,
+        has_float_vars: false,
+        is_utf8_locale_cached: false,
+        has_funcnest: false,
+        optind_dirty: false,
+        has_temp_vars: false,
+    }
+}
+
+pub fn ScopeStack.push_frame(mut st: ScopeStack, move pos_params: Vec<osh.core.ByteStr>) {
+    let f = take_recycled_frame(mut st, move pos_params)
+    st.frames.push(move f)
+}
+
+pub fn ScopeStack.pop_frame(mut st: ScopeStack) {
+    if st.frames.len() > 1u64 {
+        if (try { st.frames.pop()? }).ok() is .Some(f) {
+            let had_loc = f.has_locale_var
+            recycle_scope_frame(mut st, move f)
+            if had_loc { st.recompute_utf8_locale() }
+        }
+    }
+}
+
+/// Clears the top non-global scope frame in place while preserving `has_locale_var` for `pop_frame`.
+pub fn ScopeStack.clear_top_frame(mut st: ScopeStack) {
+    if st.frames.len() <= 1u64 { return }
+    let top = st.frames.len() - 1u64
+    st.frames[top].clear_vars()
+    st.frames[top].pos_params.clear()
+}
+
+pub fn recycle_scope_frame(mut st: ScopeStack, move f: ScopeFrame) {
+    if st.frame_pool.len() >= 16u64 { return }
+    f.clear_vars()
+    f.pos_params.clear()
+    f.has_locale_var = false
+    st.frame_pool.push(move f)
+}
+
+pub fn take_recycled_frame(mut st: ScopeStack, move pos_params: Vec<osh.core.ByteStr>) -> ScopeFrame {
+    if st.frame_pool.len() > 0u64 {
+        if (try { st.frame_pool.pop()? }).ok() is .Some(f) {
+            f.pos_params = move pos_params
+            return move f
+        }
+    }
+    let nf = ScopeFrame.new()
+    nf.pos_params = move pos_params
+    move nf
+}
+
+@inline(always)
+pub fn is_locale_var_sym(sym: osh.core.Symbol) -> bool {
+    let id = osh.core.Symbol.raw(sym)
+    id == osh.core.Symbol.raw(osh.core.SYM_LANG)
+        || id == osh.core.Symbol.raw(osh.core.SYM_LC_ALL)
+        || id == osh.core.Symbol.raw(osh.core.SYM_LC_CTYPE)
+}
+
+pub fn is_locale_var_name(name: osh.core.ByteStr) -> bool {
+    let n = name.len()
+    if n != 4u64 && n != 6u64 && n != 8u64 { return false }
+    name.eq_str("LANG") || name.eq_str("LC_ALL") || name.eq_str("LC_CTYPE")
+}
+
+@inline(always)
+pub fn is_noassign_sym(sym: osh.core.Symbol) -> bool {
+    osh.core.Symbol.raw(sym) == osh.core.Symbol.raw(osh.core.SYM_GROUPS)
+}
+
+pub fn is_noassign_var(name: osh.core.ByteStr) -> bool {
+    if name.len() < 6u64 { return false }
+    name.eq_str("GROUPS")
+}
+
+@inline(always)
+pub fn mark_tracked_sym(mut st: ScopeStack, sym: osh.core.Symbol) {
+    let id = osh.core.Symbol.raw(sym)
+    if id == osh.core.Symbol.raw(osh.core.SYM_OPTIND) { st.optind_dirty = true }
+    else if id == osh.core.Symbol.raw(osh.core.SYM_FUNCNEST) { st.has_funcnest = true }
+}
+
+@inline
+pub fn mark_tracked_var(mut st: ScopeStack, name: osh.core.ByteStr) {
+    let n = name.len()
+    if n == 6u64 && name.eq_str("OPTIND") { st.optind_dirty = true }
+    else if n == 8u64 && name.eq_str("FUNCNEST") { st.has_funcnest = true }
+}
+
+pub fn find_frame_index_sym(st: ScopeStack, sym: osh.core.Symbol) -> Option<u64> {
+    let (blo, bhi) = sym_bloom_pair(sym)
+    let i = st.frames.len()
+    while i > 0u64 {
+        i -= 1u64
+        if i > 0u64 && !st.frames[i].bloom_may_contain(blo, bhi) { continue }
+        if st.frames[i].contains_sym(sym) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn find_frame_index(st: ScopeStack, name: osh.core.ByteStr) -> Option<u64> {
+    match st.interner.lookup_bytestr(name) {
+        .Some(sym) => find_frame_index_sym(st, sym),
+        .None => .None,
+    }
+}
+
+pub fn ScopeStack.frame_len(st: ScopeStack, fi: u64) -> u64 {
+    st.frames[fi].active_count
+}
+
+pub fn ScopeStack.frame_keys(st: ScopeStack, fi: u64) -> Vec<osh.core.ByteStr> {
+    let out: Vec<osh.core.ByteStr> = Vec.with_capacity(st.frames[fi].active_count)
+    for slot in st.frames[fi].slots {
+        if slot.active {
+            out.push(st.interner.resolve(slot.sym).to_owned())
+        }
+    }
+    out
+}
+
+pub fn ScopeStack.frame_slot_of_sym(st: ScopeStack, fi: u64, sym: osh.core.Symbol) -> Option<u64> {
+    st.frames[fi].slot_index_of(sym)
+}
+
+pub fn ScopeStack.frame_slot_of(st: ScopeStack, fi: u64, name: osh.core.ByteStr) -> Option<u64> {
+    match st.interner.lookup_bytestr(name) {
+        .Some(sym) => st.frames[fi].slot_index_of(sym),
+        .None => .None,
+    }
+}
+
+pub fn ScopeStack.frame_contains(st: ScopeStack, fi: u64, name: osh.core.ByteStr) -> bool {
+    st.frame_slot_of(fi, name).is_some()
+}
+
+pub fn ScopeStack.frame_get_view_sym(st: ScopeStack, fi: u64, sym: osh.core.Symbol) -> Option<view VarCell> {
+    st.frames[fi].get_view_sym(sym)
+}
+
+pub fn ScopeStack.frame_get_view(st: ScopeStack, fi: u64, name: osh.core.ByteStr) -> Option<view VarCell> {
+    match st.interner.lookup_bytestr(name) {
+        .Some(sym) => st.frames[fi].get_view_sym(sym),
+        .None => .None,
+    }
+}
+
+pub fn ScopeStack.frame_put_sym(mut st: ScopeStack, fi: u64, sym: osh.core.Symbol, move cell: VarCell) {
+    if cell.attrs.is_temp { st.has_temp_vars = true }
+    st.frames[fi].put_sym(sym, move cell)
+}
+
+pub fn ScopeStack.frame_put(mut st: ScopeStack, fi: u64, name: osh.core.ByteStr, move cell: VarCell) {
+    if cell.attrs.is_temp { st.has_temp_vars = true }
+    let sym = st.interner.intern_bytestr(name)
+    st.frames[fi].put_sym(sym, move cell)
+}
+
+pub fn ScopeStack.frame_remove(mut st: ScopeStack, fi: u64, name: osh.core.ByteStr) -> Option<VarCell> {
+    match st.interner.lookup_bytestr(name) {
+        .Some(sym) => st.frames[fi].remove_sym(sym),
+        .None => .None,
+    }
+}
+
+pub fn ScopeStack.frame_has_unset_local(st: ScopeStack, fi: u64, name: osh.core.ByteStr) -> bool {
+    match st.interner.lookup_bytestr(name) {
+        .Some(sym) => st.frames[fi].has_unset_local(sym),
+        .None => false,
+    }
+}
+
+pub fn ScopeStack.recompute_has_temp_vars(mut st: ScopeStack) {
+    for f in st.frames {
+        for slot in f.slots {
+            if slot.active && slot.cell.attrs.is_temp {
+                st.has_temp_vars = true
+                return
+            }
+        }
+    }
+    st.has_temp_vars = false
+}

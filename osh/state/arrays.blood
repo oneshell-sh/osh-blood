@@ -121,19 +121,6 @@ priv fn attrs_for_kind(base: VarAttrs, indexed: bool, assoc: bool) -> VarAttrs {
     }
 }
 
-pub fn find_frame_index(st: ScopeStack, name: osh.core.ByteStr) -> Option<u64> {
-    let (blo, bhi) = scope_name_bloom_pair(name)
-    let i = st.frames.len()
-    while i > 0 {
-        i -= 1
-        if i > 0u64 && !st.frames[i].bloom_may_contain(blo, bhi) { continue }
-        if st.frames[i].vars.contains(name) {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
 /// Assigns or appends an indexed array (`name=(...)` or `name+=(...)`).
 pub fn ScopeStack.set_indexed_array(
     mut st: ScopeStack,
@@ -144,23 +131,24 @@ pub fn ScopeStack.set_indexed_array(
 ) fails { VarError } {
     let target = if local_only || !st.has_nameref { name.clone() } else { st.resolve_nameref(name) }
     if is_noassign_var(target) { return }
+    let sym = st.interner.intern_bytestr(target)
     let frame_idx: u64 = 0u64
     let existing_slot: Option<u64> = .None
     if local_only {
         let top = st.frames.len() - 1u64
         frame_idx = top
-        existing_slot = st.frames[top].vars.index_of_opt(target)
-        if existing_slot is .Some(slot) && st.frames[top].vars.values_view()[slot].attrs.readonly {
+        existing_slot = st.frames[top].slot_index_of(sym)
+        if existing_slot is .Some(slot) && st.frames[top].slots[slot].cell.attrs.readonly {
             fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
         }
     } else {
-        let (blo, bhi) = scope_name_bloom_pair(target)
+        let (blo, bhi) = sym_bloom_pair(sym)
         let fi = st.frames.len()
         while fi > 0u64 {
             fi -= 1u64
             if fi > 0u64 && !st.frames[fi].bloom_may_contain(blo, bhi) { continue }
-            if st.frames[fi].vars.index_of_opt(target) is .Some(slot) {
-                if st.frames[fi].vars.values_view()[slot].attrs.readonly {
+            if st.frames[fi].slot_index_of(sym) is .Some(slot) {
+                if st.frames[fi].slots[slot].cell.attrs.readonly {
                     fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
                 }
                 frame_idx = fi
@@ -178,7 +166,7 @@ pub fn ScopeStack.set_indexed_array(
         let was_scalar_set = false
         let scalar_val = osh.core.ByteStr.empty()
         {
-            let old = st.frames[frame_idx].vars.values_view()[slot]
+            let old = st.frames[frame_idx].slots[slot].cell
             base_attrs = old.attrs
             if old.attrs.indexed { was_indexed = true }
             else if append && old.attrs.is_set && !old.attrs.assoc {
@@ -187,8 +175,7 @@ pub fn ScopeStack.set_indexed_array(
             }
         }
         if was_indexed {
-            let vals = st.frames[frame_idx].vars.values_view_mut()
-            if std.mem.replace(mut vals[slot].indexed_elems, .None) is .Some(m) {
+            if std.mem.replace(mut st.frames[frame_idx].slots[slot].cell.indexed_elems, .None) is .Some(m) {
                 elems = move m
                 if !append { elems.clear() }
             }
@@ -209,14 +196,13 @@ pub fn ScopeStack.set_indexed_array(
     if new_attrs.unique { elems = dedup_indexed_map(elems) }
     if existing_slot is .Some(slot) {
         let zero_opt: Option<osh.core.ByteStr> = if keep_zero { .None } else { .Some(indexed_mirror_zero(elems)) }
-        let vals = st.frames[frame_idx].vars.values_view_mut()
-        if zero_opt is .Some(zero) { vals[slot].value = move zero }
-        vals[slot].attrs = new_attrs
-        vals[slot].indexed_elems = .Some(move elems)
-        vals[slot].assoc_elems = .None
+        if zero_opt is .Some(zero) { st.frames[frame_idx].slots[slot].cell.value = move zero }
+        st.frames[frame_idx].slots[slot].cell.attrs = new_attrs
+        st.frames[frame_idx].slots[slot].cell.indexed_elems = .Some(move elems)
+        st.frames[frame_idx].slots[slot].cell.assoc_elems = .None
     } else {
         let zero = indexed_mirror_zero(elems)
-        st.frames[frame_idx].put_var(target.clone(), VarCell {
+        st.frames[frame_idx].put_sym(sym, VarCell {
             value: move zero, attrs: new_attrs, indexed_elems: .Some(move elems), assoc_elems: .None,
         })
     }
@@ -232,15 +218,16 @@ pub fn ScopeStack.set_indexed_elem(
 ) fails { VarError } {
     let target = if st.has_nameref { st.resolve_nameref(name) } else { name.clone() }
     if is_noassign_var(target) { return }
-    let frame_idx = find_frame_index(st, target) ?? 0u64
-    let existing_slot = st.frames[frame_idx].vars.index_of_opt(target)
+    let sym = st.interner.intern_bytestr(target)
+    let frame_idx = find_frame_index_sym(st, sym) ?? 0u64
+    let existing_slot = st.frames[frame_idx].slot_index_of(sym)
     let base_attrs = VarAttrs {}
     let was_indexed = false
     let was_scalar_set = false
     let scalar_val = osh.core.ByteStr.empty()
     let key_opt: Option<u64> = if idx >= 0i64 { .Some(idx.to_u64()) } else { .None }
     if existing_slot is .Some(slot) {
-        let old = st.frames[frame_idx].vars.values_view()[slot]
+        let old = st.frames[frame_idx].slots[slot].cell
         base_attrs = old.attrs
         if old.attrs.indexed {
             was_indexed = true
@@ -262,15 +249,14 @@ pub fn ScopeStack.set_indexed_elem(
         .Some(k) => k,
         .None => fail VarError { name: "${target.to_str_lossy()}[${idx}]", msg: "bad array subscript" },
     }
-    if st.is_readonly_raw(target) {
+    if existing_slot is .Some(slot) && base_attrs.readonly {
         fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
     }
     let new_attrs = attrs_for_kind(base_attrs, true, false)
     let xformed = apply_case_transform(move val, new_attrs)
     if existing_slot is .Some(slot) {
-        let vals = st.frames[frame_idx].vars.values_view_mut()
         let elems: Map<u64, osh.core.ByteStr> = if was_indexed {
-            match std.mem.replace(mut vals[slot].indexed_elems, .None) {
+            match std.mem.replace(mut st.frames[frame_idx].slots[slot].cell.indexed_elems, .None) {
                 .Some(m) => move m,
                 .None => Map.new(),
             }
@@ -288,19 +274,19 @@ pub fn ScopeStack.set_indexed_elem(
             xformed
         }
         if key == 0u64 {
-            vals[slot].value = stored.clone()
+            st.frames[frame_idx].slots[slot].cell.value = stored.clone()
         } else if !was_indexed && !was_scalar_set {
-            vals[slot].value = osh.core.ByteStr.empty()
+            st.frames[frame_idx].slots[slot].cell.value = osh.core.ByteStr.empty()
         }
         elems.insert(key, move stored)
-        vals[slot].attrs = new_attrs
-        vals[slot].indexed_elems = .Some(move elems)
-        vals[slot].assoc_elems = .None
+        st.frames[frame_idx].slots[slot].cell.attrs = new_attrs
+        st.frames[frame_idx].slots[slot].cell.indexed_elems = .Some(move elems)
+        st.frames[frame_idx].slots[slot].cell.assoc_elems = .None
     } else {
         let elems: Map<u64, osh.core.ByteStr> = Map.new()
         let zero = if key == 0u64 { xformed.clone() } else { osh.core.ByteStr.empty() }
         elems.insert(key, move xformed)
-        st.frames[frame_idx].put_var(target.clone(), VarCell {
+        st.frames[frame_idx].put_sym(sym, VarCell {
             value: move zero,
             attrs: new_attrs,
             indexed_elems: .Some(move elems),
@@ -391,33 +377,34 @@ pub fn ScopeStack.set_assoc_pairs(
 ) fails { VarError } {
     let target = if st.has_nameref { st.resolve_nameref(name) } else { name.clone() }
     if is_noassign_var(target) { return }
-    let (blo, bhi) = scope_name_bloom_pair(target)
+    let sym = st.interner.intern_bytestr(target)
+    let (blo, bhi) = sym_bloom_pair(sym)
     let found_fi: Option<u64> = .None
     let found_slot: u64 = 0u64
     let fi = st.frames.len()
     while fi > 0u64 {
         fi -= 1u64
         if fi > 0u64 && !st.frames[fi].bloom_may_contain(blo, bhi) { continue }
-        if st.frames[fi].vars.index_of_opt(target) is .Some(slot) { found_fi = .Some(fi); found_slot = slot; break }
+        if st.frames[fi].slot_index_of(sym) is .Some(slot) { found_fi = .Some(fi); found_slot = slot; break }
     }
     if found_fi is .Some(frame_idx) {
-        let vals = st.frames[frame_idx].vars.values_view_mut()
-        if vals[found_slot].attrs.readonly { fail VarError { name: target.to_str_lossy(), msg: "readonly variable" } }
-        let was_assoc = vals[found_slot].attrs.assoc
-        let new_attrs = attrs_for_kind(vals[found_slot].attrs, false, true)
+        let old_attrs = st.frames[frame_idx].slots[found_slot].cell.attrs
+        if old_attrs.readonly { fail VarError { name: target.to_str_lossy(), msg: "readonly variable" } }
+        let was_assoc = old_attrs.assoc
+        let new_attrs = attrs_for_kind(old_attrs, false, true)
         let elems: Map<osh.core.ByteStr, osh.core.ByteStr> = if was_assoc {
-            match std.mem.replace(mut vals[found_slot].assoc_elems, .None) { .Some(m) => move m, .None => Map.new() }
+            match std.mem.replace(mut st.frames[frame_idx].slots[found_slot].cell.assoc_elems, .None) { .Some(m) => move m, .None => Map.new() }
         } else { Map.new() }
         let (saw_zero, zero_val) = apply_assoc_pairs_into(mut elems, pairs, new_attrs)
-        if saw_zero { vals[found_slot].value = move zero_val } else if !was_assoc { vals[found_slot].value = osh.core.ByteStr.empty() }
-        vals[found_slot].attrs = new_attrs
-        vals[found_slot].indexed_elems = .None
-        vals[found_slot].assoc_elems = .Some(move elems)
+        if saw_zero { st.frames[frame_idx].slots[found_slot].cell.value = move zero_val } else if !was_assoc { st.frames[frame_idx].slots[found_slot].cell.value = osh.core.ByteStr.empty() }
+        st.frames[frame_idx].slots[found_slot].cell.attrs = new_attrs
+        st.frames[frame_idx].slots[found_slot].cell.indexed_elems = .None
+        st.frames[frame_idx].slots[found_slot].cell.assoc_elems = .Some(move elems)
     } else {
         let new_attrs = attrs_for_kind(VarAttrs {}, false, true)
         let elems: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
         let (saw_zero, zero_val) = apply_assoc_pairs_into(mut elems, pairs, new_attrs)
-        st.frames[0].put_var(target.clone(), VarCell {
+        st.frames[0].put_sym(sym, VarCell {
             value: if saw_zero { move zero_val } else { osh.core.ByteStr.empty() },
             attrs: new_attrs, indexed_elems: .None, assoc_elems: .Some(move elems),
         })
@@ -434,19 +421,19 @@ pub fn ScopeStack.set_assoc_elem(
 ) fails { VarError } {
     let target = if st.has_nameref { st.resolve_nameref(name) } else { name.clone() }
     if is_noassign_var(target) { return }
-    if st.is_readonly_raw(target) {
-        fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
-    }
-    let frame_idx = find_frame_index(st, target) ?? 0u64
+    let sym = st.interner.intern_bytestr(target)
+    let frame_idx = find_frame_index_sym(st, sym) ?? 0u64
     let is_zero_key = key.len() == 1u64 && key.byte_at(0u64) == '0'
-    if st.frames[frame_idx].vars.index_of_opt(target) is .Some(slot) {
-        let vals = st.frames[frame_idx].vars.values_view_mut()
-        let base_attrs = vals[slot].attrs
+    if st.frames[frame_idx].slot_index_of(sym) is .Some(slot) {
+        let base_attrs = st.frames[frame_idx].slots[slot].cell.attrs
+        if base_attrs.readonly {
+            fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+        }
         let was_assoc = base_attrs.assoc
         let new_attrs = attrs_for_kind(base_attrs, false, true)
         let xformed = apply_case_transform(move val, new_attrs)
         let elems: Map<osh.core.ByteStr, osh.core.ByteStr> = if was_assoc {
-            match std.mem.replace(mut vals[slot].assoc_elems, .None) {
+            match std.mem.replace(mut st.frames[frame_idx].slots[slot].cell.assoc_elems, .None) {
                 .Some(m) => move m,
                 .None => Map.new(),
             }
@@ -462,21 +449,21 @@ pub fn ScopeStack.set_assoc_elem(
             xformed
         }
         if is_zero_key {
-            vals[slot].value = stored.clone()
+            st.frames[frame_idx].slots[slot].cell.value = stored.clone()
         } else if !was_assoc {
-            vals[slot].value = osh.core.ByteStr.empty()
+            st.frames[frame_idx].slots[slot].cell.value = osh.core.ByteStr.empty()
         }
         elems.insert(key.clone(), move stored)
-        vals[slot].attrs = new_attrs
-        vals[slot].indexed_elems = .None
-        vals[slot].assoc_elems = .Some(move elems)
+        st.frames[frame_idx].slots[slot].cell.attrs = new_attrs
+        st.frames[frame_idx].slots[slot].cell.indexed_elems = .None
+        st.frames[frame_idx].slots[slot].cell.assoc_elems = .Some(move elems)
     } else {
         let new_attrs = attrs_for_kind(VarAttrs {}, false, true)
         let xformed = apply_case_transform(move val, new_attrs)
         let zero = if is_zero_key { xformed.clone() } else { osh.core.ByteStr.empty() }
         let elems: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
         elems.insert(key.clone(), move xformed)
-        st.frames[frame_idx].put_var(target.clone(), VarCell {
+        st.frames[frame_idx].put_sym(sym, VarCell {
             value: move zero,
             attrs: new_attrs,
             indexed_elems: .None,
@@ -647,14 +634,15 @@ pub fn ScopeStack.unset_elem(
     key: osh.core.ByteStr,
 ) fails { VarError } {
     let target = if st.has_nameref { st.resolve_nameref(name) } else { name.clone() }
-    if st.is_readonly_raw(target) {
-        fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+    let sym = match st.interner.lookup_bytestr(target) {
+        .Some(s) => s,
+        .None => return,
     }
-    let frame_idx = match find_frame_index(st, target) {
+    let frame_idx = match find_frame_index_sym(st, sym) {
         .Some(fi) => fi,
         .None => return,
     }
-    let slot = match st.frames[frame_idx].vars.index_of_opt(target) {
+    let slot = match st.frames[frame_idx].slot_index_of(sym) {
         .Some(s) => s,
         .None => return,
     }
@@ -662,7 +650,10 @@ pub fn ScopeStack.unset_elem(
     let is_indexed = false
     let resolved_idx: u64 = 0u64
     {
-        let old = st.frames[frame_idx].vars.values_view()[slot]
+        let old = st.frames[frame_idx].slots[slot].cell
+        if old.attrs.readonly {
+            fail VarError { name: target.to_str_lossy(), msg: "readonly variable" }
+        }
         if old.attrs.assoc {
             is_assoc = true
         } else if old.attrs.indexed {
@@ -682,33 +673,31 @@ pub fn ScopeStack.unset_elem(
         }
     }
     if is_assoc {
-        let vals = st.frames[frame_idx].vars.values_view_mut()
-        let elems: Map<osh.core.ByteStr, osh.core.ByteStr> = match std.mem.replace(mut vals[slot].assoc_elems, .None) {
+        let elems: Map<osh.core.ByteStr, osh.core.ByteStr> = match std.mem.replace(mut st.frames[frame_idx].slots[slot].cell.assoc_elems, .None) {
             .Some(m) => move m,
             .None => Map.new(),
         }
         let _ = elems.remove(key)
         if key.len() == 1u64 && key.byte_at(0u64) == '0' {
-            vals[slot].value = osh.core.ByteStr.empty()
+            st.frames[frame_idx].slots[slot].cell.value = osh.core.ByteStr.empty()
         }
-        vals[slot].indexed_elems = .None
-        vals[slot].assoc_elems = .Some(move elems)
+        st.frames[frame_idx].slots[slot].cell.indexed_elems = .None
+        st.frames[frame_idx].slots[slot].cell.assoc_elems = .Some(move elems)
     } else if is_indexed {
-        let vals = st.frames[frame_idx].vars.values_view_mut()
-        let elems: Map<u64, osh.core.ByteStr> = match std.mem.replace(mut vals[slot].indexed_elems, .None) {
+        let elems: Map<u64, osh.core.ByteStr> = match std.mem.replace(mut st.frames[frame_idx].slots[slot].cell.indexed_elems, .None) {
             .Some(m) => move m,
             .None => Map.new(),
         }
         let _ = elems.remove(resolved_idx)
         if resolved_idx == 0u64 {
-            vals[slot].value = osh.core.ByteStr.empty()
+            st.frames[frame_idx].slots[slot].cell.value = osh.core.ByteStr.empty()
         }
-        vals[slot].indexed_elems = .Some(move elems)
-        vals[slot].assoc_elems = .None
+        st.frames[frame_idx].slots[slot].cell.indexed_elems = .Some(move elems)
+        st.frames[frame_idx].slots[slot].cell.assoc_elems = .None
     } else {
         match parse_subscript_i64(key) {
             .Some(idx) if idx == 0i64 || idx == -1i64 => {
-                let _ = st.frames[frame_idx].vars.remove(target)
+                let _ = st.frames[frame_idx].remove_sym(sym)
             },
             _ => (),
         }
