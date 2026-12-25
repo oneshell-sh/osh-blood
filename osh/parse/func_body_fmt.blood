@@ -20,15 +20,34 @@ pub fn format_func_body_src_impl(raw: [u8]) -> osh.core.ByteStr {
         if find_matching_delim(trimmed, '(', ')') is .Some(close_p) {
             let inner = trim_ascii_ws(trimmed[1..close_p])
             let suffix = normalize_func_line_ex(trim_ascii_ws(trimmed[close_p + 1..trimmed.len]))
+            let sub_lines: Vec<osh.core.ByteStr> = []
+            push_split_stmt(mut sub_lines, inner)
             let out = osh.core.ByteStr.from_str("{ \n    ( ")
-            out.push_slice(inner)
+            if sub_lines.len() <= 1u64 {
+                out.push_other(normalize_func_line_ex(inner))
+            } else {
+                for si in 0u64..sub_lines.len() {
+                    if si > 0u64 { out.push_str(";\n    ") }
+                    out.push_other(normalize_func_line_ex(sub_lines[si].as_slice()))
+                }
+            }
             out.push_str(" )")
             if !suffix.is_empty() { out.push_byte(' '); out.push_other(suffix) }
             out.push_str("\n}")
             return move out
         }
     }
-    if trimmed.len < 2 || trimmed[0] != '{' { return osh.core.ByteStr.from_bytes(trimmed) }
+    if trimmed.len >= 2 && trimmed[0] != '{' {
+        if is_kw_line(trimmed, "if") || is_kw_line(trimmed, "while") || is_kw_line(trimmed, "until") ||
+           is_kw_line(trimmed, "for") || is_kw_line(trimmed, "select") || is_kw_line(trimmed, "case") ||
+           is_kw_line(trimmed, "coproc") || bytes_starts_with(trimmed, "[[") || bytes_starts_with(trimmed, "((") {
+            let wrapped = osh.core.ByteStr.from_str("{ ")
+            wrapped.push_slice(trimmed)
+            wrapped.push_str(" }")
+            return format_func_body_src_impl(wrapped.as_slice())
+        }
+        return osh.core.ByteStr.from_bytes(trimmed)
+    }
     let close_b = match find_matching_delim(trimmed, '{', '}') { .Some(c) => c, .None => return osh.core.ByteStr.from_bytes(trimmed) }
     let lines = collect_func_lines(trimmed[1..close_b])
     let suffix = normalize_func_line_ex(trim_ascii_ws(trimmed[close_b + 1..trimmed.len]))
@@ -83,7 +102,18 @@ pub fn format_func_body_src_impl(raw: [u8]) -> osh.core.ByteStr {
         if case_depth > 0u32 && !is_kw_line(ls, "esac") {
             if split_case_arm_line(ls) is .Some((pat, cmd, term)) {
                 push_indent(mut out, indent); out.push_other(pat); out.push_byte('\n')
-                push_indent(mut out, indent + 1u32); out.push_other(normalize_func_line_ex(cmd.as_slice())); out.push_byte('\n')
+                if cmd.is_empty() {
+                    out.push_byte('\n')
+                } else {
+                    let arm_cmds: Vec<osh.core.ByteStr> = []
+                    push_split_stmt(mut arm_cmds, cmd.as_slice())
+                    for ci in 0u64..arm_cmds.len() {
+                        push_indent(mut out, indent + 1u32)
+                        out.push_other(normalize_func_line_ex(arm_cmds[ci].as_slice()))
+                        if ci + 1u64 < arm_cmds.len() { out.push_byte(';') }
+                        out.push_byte('\n')
+                    }
+                }
                 push_indent(mut out, indent); out.push_other(term); out.push_byte('\n')
                 i += 1; continue
             }
@@ -117,7 +147,7 @@ pub fn format_func_body_src_impl(raw: [u8]) -> osh.core.ByteStr {
         let fmt = normalize_func_line_ex(ls)
         if is_kw_line(ls, "coproc") {
             let cj = trim_ascii_ws(ls[6..ls.len])
-            if cj.len > 0 && cj[0] == '(' {
+            if cj.len > 0 && (cj[0] == '(' || cj[0] == '{') {
                 let nf = osh.core.ByteStr.from_str("coproc COPROC ")
                 nf.push_slice(cj)
                 fmt = normalize_func_line_ex(nf.as_slice())
@@ -126,7 +156,9 @@ pub fn format_func_body_src_impl(raw: [u8]) -> osh.core.ByteStr {
         out.push_other(fmt)
         let fslice = fmt.as_slice()
         if fmt.eq_str("time") || fmt.eq_str("{") || osh.core.bytes_eq(fslice, "( {") ||
-           (is_kw_line(ls, "coproc") && fslice.len > 0 && fslice[fslice.len - 1] == '{') { out.push_byte(' ') }
+           (fslice.len > 1 && fslice[fslice.len - 1] == '{' && is_brace_group_prefix(fslice[0..fslice.len - 1])) {
+            out.push_byte(' ')
+        }
         if is_kw_line(ls, "case") && ends_with_kw_word(trim_ascii_ws(ls), "in") {
             out.push_byte(' ')
             case_depth += 1u32
@@ -137,16 +169,30 @@ pub fn format_func_body_src_impl(raw: [u8]) -> osh.core.ByteStr {
             loop_hd_stack.push(false)
         }
         if line_opens_arith_subst(ls) { out.push_byte('\n'); in_arith_cont = true; i += 1; continue }
-        if find_func_line_heredoc(ls) is .Some((delim, _)) {
-            if loop_hd_stack.len() > 0 { loop_hd_stack[loop_hd_stack.len() - 1] = true }
+        let hds = find_func_line_heredocs(ls)
+        if hds.len() > 0 {
+            if loop_hd_stack.len() > 0 && !is_kw_line(ls, "while") && !is_kw_line(ls, "until") && !is_kw_line(ls, "for") {
+                loop_hd_stack[loop_hd_stack.len() - 1] = true
+            }
             out.push_byte('\n'); i += 1
-            while i < lines.len() {
-                let bl = lines[i].as_slice()
-                out.push_slice(bl); out.push_byte('\n'); i += 1
-                if osh.core.bytes_eq(bl, delim.as_slice()) { break }
+            for delim in hds {
+                while i < lines.len() {
+                    let bl = lines[i].as_slice()
+                    out.push_slice(bl); out.push_byte('\n'); i += 1
+                    if osh.core.bytes_eq(bl, delim.as_slice()) { break }
+                }
             }
             if i < lines.len() && osh.core.bytes_eq(lines[i].as_slice(), ")") {
-                out.push_str(" );\n"); i += 1; continue
+                if bytes_contains(ls, "$(") { out.push_str(");\n") } else { out.push_str(" );\n") }
+                i += 1; continue
+            }
+            if ls.len > 0 && ls[ls.len - 1] == '|' && i < lines.len() {
+                let rls = lines[i].as_slice()
+                out.push_str("  ")
+                out.push_other(normalize_func_line_ex(rls))
+                out.push_byte('\n')
+                i += 1
+                continue
             }
             if i >= lines.len() || !func_heredoc_skip_blank(lines[i].as_slice()) { out.push_byte('\n') }
             continue

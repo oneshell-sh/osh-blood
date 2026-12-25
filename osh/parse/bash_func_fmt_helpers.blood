@@ -1,0 +1,662 @@
+namespace osh.parse
+
+priv fn trim_ascii_start_ws(s: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < s.len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') { i += 1 }
+    s[i..s.len]
+}
+
+/// Formats `for ((...))` headers for Bash `declare -f`, preserving trailing
+/// spaces inside non-empty raw clauses (matching Bash 5.3 `c_print`).
+pub fn fmt_arith_for_line(ls: [u8]) -> Option<osh.core.ByteStr> {
+    if !is_kw_line(ls, "for") { return .None }
+    let i: u64 = 3
+    while i < ls.len && (ls[i] == ' ' || ls[i] == '\t') { i += 1 }
+    if i + 1 >= ls.len || ls[i] != '(' || ls[i + 1] != '(' { return .None }
+    let body_start = i + 2
+    let close = match find_double_paren_end(ls, body_start, true) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let header = ls[body_start..close]
+    let s1: u64 = 0; let e1: u64 = 0; let s2: u64 = 0; let e2: u64 = 0; let s3: u64 = 0
+    let found: u32 = 0; let p: u64 = 0; let pd: u32 = 0
+    while p < header.len {
+        let ch = header[p]
+        if ch == '\'' || ch == '"' { p += 1; while p < header.len && header[p] != ch { if ch == '"' && header[p] == '\\' && p + 1 < header.len { p += 2 } else { p += 1 } }; if p < header.len { p += 1 } }
+        else if ch == '\\' && p + 1 < header.len { p += 2 }
+        else if ch == '(' { pd += 1; p += 1 }
+        else if ch == ')' { if pd > 0 { pd -= 1 }; p += 1 }
+        else if ch == ';' && pd == 0 {
+            if found == 0 { e1 = p; s2 = p + 1; found = 1 }
+            else if found == 1 { e2 = p; s3 = p + 1; found = 2 }
+            else { return .None }
+            p += 1
+        } else { p += 1 }
+    }
+    if found != 2 { return .None }
+    let c1 = trim_ascii_start_ws(header[s1..e1])
+    let c2 = trim_ascii_start_ws(header[s2..e2])
+    let c3 = trim_ascii_start_ws(header[s3..header.len])
+    let out = osh.core.ByteStr.from_str("for ((")
+    if c1.len == 0 { out.push_byte('1') } else { out.push_slice(c1) }
+    out.push_str("; ")
+    if c2.len == 0 { out.push_byte('1') } else { out.push_slice(c2) }
+    out.push_str("; ")
+    if c3.len == 0 { out.push_byte('1') } else { out.push_slice(c3) }
+    out.push_str("))")
+    let rest = trim_ascii_ws(ls[close + 2..ls.len])
+    if rest.len > 0 { out.push_byte(' '); out.push_slice(rest) }
+    .Some(move out)
+}
+
+priv fn format_bash_case_pat_inner(raw: [u8]) -> osh.core.ByteStr {
+    let p = trim_ascii_ws(raw)
+    if p.len >= 2 && p[0] == '(' && p[p.len - 1] == ')' {
+        if find_matching_delim(p, '(', ')') is .Some(cp) && cp + 1 == p.len {
+            let inner = trim_ascii_ws(p[1..cp])
+            if !osh.core.bytes_eq(inner, "esac") { p = inner }
+        }
+    }
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0; let in_sq = false; let in_dq = false; let pd: u32 = 0u32
+    while i < p.len {
+        let ch = p[i]
+        if in_sq { out.push_byte(ch); if ch == '\'' { in_sq = false }; i += 1 }
+        else if in_dq {
+            if ch == '\\' && i + 1 < p.len { out.push_byte(ch); out.push_byte(p[i + 1]); i += 2 }
+            else { out.push_byte(ch); if ch == '"' { in_dq = false }; i += 1 }
+        } else if ch == '\\' && i + 1 < p.len { out.push_byte(ch); out.push_byte(p[i + 1]); i += 2 }
+        else if ch == '\'' { in_sq = true; out.push_byte(ch); i += 1 }
+        else if ch == '"' { in_dq = true; out.push_byte(ch); i += 1 }
+        else if ch == '(' { pd += 1u32; out.push_byte(ch); i += 1 }
+        else if ch == ')' { if pd > 0u32 { pd -= 1u32 }; out.push_byte(ch); i += 1 }
+        else if ch == '|' && pd == 0u32 {
+            while !out.is_empty() && (out.as_slice()[out.len() - 1] == ' ' || out.as_slice()[out.len() - 1] == '\t') {
+                let b = out.as_slice()
+                out = osh.core.ByteStr.from_bytes(b[0..b.len - 1])
+            }
+            out.push_str(" | ")
+            i += 1
+            while i < p.len && (p[i] == ' ' || p[i] == '\t') { i += 1 }
+        } else {
+            out.push_byte(ch); i += 1
+        }
+    }
+    move out
+}
+
+pub fn split_case_arm_line(ls: [u8]) -> Option<(osh.core.ByteStr, osh.core.ByteStr, osh.core.ByteStr)> {
+    if ls.len < 3 || is_kw_line(ls, "case") || is_kw_line(ls, "esac") || ls[0] == '$' { return .None }
+    let pat_start: u64 = 0
+    let outer_paren = false
+    if ls[0] == '(' {
+        if find_matching_delim(ls, '(', ')') is .Some(_) {
+            outer_paren = true
+        }
+        if !outer_paren { return .None }
+        pat_start = 1
+    }
+    let rp = match find_top_rparen_outside_quotes(ls, pat_start) { .Some(p) => p, .None => return .None }
+    let pat_raw = trim_ascii_ws(ls[pat_start..rp])
+    let pat = format_bash_case_pat_inner(pat_raw)
+    if outer_paren && osh.core.bytes_eq(pat.as_slice(), "esac") {
+        let wrapped = osh.core.ByteStr.from_str("(esac)")
+        pat = move wrapped
+    } else {
+        pat.push_byte(')')
+    }
+    let after = trim_ascii_ws(ls[rp + 1..ls.len])
+    if after.len < 2 { return .None }
+    let term: osh.core.ByteStr = if after.len >= 3 && osh.core.bytes_eq(after[after.len - 3..after.len], ";;&") {
+        osh.core.ByteStr.from_str(";;&")
+    } else if osh.core.bytes_eq(after[after.len - 2..after.len], ";;") {
+        osh.core.ByteStr.from_str(";;")
+    } else if osh.core.bytes_eq(after[after.len - 2..after.len], ";&") {
+        osh.core.ByteStr.from_str(";&")
+    } else { return .None }
+    let cmd = trim_ascii_ws(after[0..after.len - term.len()])
+    .Some((move pat, osh.core.ByteStr.from_bytes(cmd), move term))
+}
+
+priv fn find_kw_in_case_line(ls: [u8], start: u64, kw: [u8]) -> Option<u64> {
+    let i = start; let in_sq = false; let in_dq = false; let pd: u32 = 0u32
+    while i + kw.len <= ls.len {
+        let ch = ls[i]
+        if in_sq { if ch == '\'' { in_sq = false }; i += 1 }
+        else if in_dq {
+            if ch == '\\' && i + 1 < ls.len { i += 2 }
+            else { if ch == '"' { in_dq = false }; i += 1 }
+        } else if ch == '\\' && i + 1 < ls.len { i += 2 }
+        else if ch == '\'' { in_sq = true; i += 1 }
+        else if ch == '"' { in_dq = true; i += 1 }
+        else if ch == '(' { pd += 1u32; i += 1 }
+        else if ch == ')' { if pd > 0u32 { pd -= 1u32 }; i += 1 }
+        else if pd == 0u32 && osh.core.bytes_eq(ls[i..i + kw.len], kw) &&
+                (i == 0 || ls[i - 1] == ' ' || ls[i - 1] == '\t' || ls[i - 1] == ';') &&
+                (i + kw.len == ls.len || ls[i + kw.len] == ' ' || ls[i + kw.len] == '\t' || ls[i + kw.len] == ';' || ls[i + kw.len] == '>' || ls[i + kw.len] == '<') {
+            return .Some(i)
+        } else { i += 1 }
+    }
+    .None
+}
+
+pub fn try_split_inline_case(mut out: Vec<osh.core.ByteStr>, ls: [u8]) -> bool {
+    if !is_kw_line(ls, "case") { return false }
+    let in_pos = match find_kw_in_case_line(ls, 4u64, "in") {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let body_start = in_pos + 2u64
+    let rest_after_in = trim_ascii_ws(ls[body_start..ls.len])
+    if rest_after_in.len == 0 { return false }
+    let esac_pos: Option<u64> = .None
+    let depth: u32 = 1u32
+    let p = body_start
+    let in_sq = false; let in_dq = false
+    while p < ls.len {
+        let ch = ls[p]
+        if in_sq { if ch == '\'' { in_sq = false }; p += 1; continue }
+        if in_dq {
+            if ch == '\\' && p + 1 < ls.len { p += 2 }
+            else { if ch == '"' { in_dq = false }; p += 1 }
+            continue
+        }
+        if ch == '\\' && p + 1 < ls.len { p += 2; continue }
+        if ch == '\'' { in_sq = true; p += 1; continue }
+        if ch == '"' { in_dq = true; p += 1; continue }
+        let at_b = p == body_start || ls[p - 1] == ' ' || ls[p - 1] == '\t' || ls[p - 1] == ';'
+        if at_b && p + 4 <= ls.len && osh.core.bytes_eq(ls[p..p + 4], "case") && (p + 4 == ls.len || ls[p + 4] == ' ' || ls[p + 4] == '\t') {
+            depth += 1u32; p += 4; continue
+        }
+        if at_b && p + 4 <= ls.len && osh.core.bytes_eq(ls[p..p + 4], "esac") &&
+           (p + 4 == ls.len || ls[p + 4] == ' ' || ls[p + 4] == '\t' || ls[p + 4] == ';' || ls[p + 4] == '>' || ls[p + 4] == '<') {
+            depth -= 1u32
+            if depth == 0u32 { esac_pos = .Some(p); break }
+            p += 4; continue
+        }
+        p += 1
+    }
+    let ep = match esac_pos { .Some(v) => v, .None => return false }
+    out.push(osh.core.ByteStr.from_bytes(trim_ascii_ws(ls[0..body_start])))
+    let arms_s = trim_ascii_ws(ls[body_start..ep])
+    let q: u64 = 0; let arm_start: u64 = 0; let iq_s = false; let iq_d = false
+    let cdepth: u32 = 0u32
+    while q < arms_s.len {
+        let ch = arms_s[q]
+        if iq_s { if ch == '\'' { iq_s = false }; q += 1; continue }
+        if iq_d {
+            if ch == '\\' && q + 1 < arms_s.len { q += 2 }
+            else { if ch == '"' { iq_d = false }; q += 1 }
+            continue
+        }
+        if ch == '\\' && q + 1 < arms_s.len { q += 2; continue }
+        if ch == '\'' { iq_s = true; q += 1; continue }
+        if ch == '"' { iq_d = true; q += 1; continue }
+        if (q == 0 || arms_s[q - 1] == ' ' || arms_s[q - 1] == '\t' || arms_s[q - 1] == ';') &&
+           q + 4 <= arms_s.len && osh.core.bytes_eq(arms_s[q..q + 4], "case") && (q + 4 == arms_s.len || arms_s[q + 4] == ' ' || arms_s[q + 4] == '\t') {
+            cdepth += 1u32; q += 4; continue
+        }
+        if (q == 0 || arms_s[q - 1] == ' ' || arms_s[q - 1] == '\t' || arms_s[q - 1] == ';') &&
+           cdepth > 0u32 && q + 4 <= arms_s.len && osh.core.bytes_eq(arms_s[q..q + 4], "esac") && (q + 4 == arms_s.len || arms_s[q + 4] == ' ' || arms_s[q + 4] == '\t' || arms_s[q + 4] == ';') {
+            cdepth -= 1u32; q += 4; continue
+        }
+        if cdepth == 0u32 && ch == ';' && q + 1 < arms_s.len {
+            if q + 2 < arms_s.len && arms_s[q + 1] == ';' && arms_s[q + 2] == '&' {
+                out.push(osh.core.ByteStr.from_bytes(trim_ascii_ws(arms_s[arm_start..q + 3])))
+                q += 3; arm_start = q; continue
+            }
+            if arms_s[q + 1] == ';' || arms_s[q + 1] == '&' {
+                out.push(osh.core.ByteStr.from_bytes(trim_ascii_ws(arms_s[arm_start..q + 2])))
+                q += 2; arm_start = q; continue
+            }
+        }
+        q += 1
+    }
+    let tail_arm = trim_ascii_ws(arms_s[arm_start..arms_s.len])
+    if tail_arm.len > 0 { out.push(osh.core.ByteStr.from_bytes(tail_arm)) }
+    let after_esac = trim_ascii_ws(ls[ep + 4..ls.len])
+    if find_top_semi(after_esac, 0) is .Some(si) {
+        let ep_part = trim_ascii_ws(after_esac[0..si])
+        let el = osh.core.ByteStr.from_str("esac")
+        if ep_part.len > 0 { el.push_byte(' '); el.push_slice(ep_part) }
+        out.push(move el)
+        let rem = trim_ascii_ws(after_esac[si + 1..after_esac.len])
+        if rem.len > 0 { push_split_stmt(mut out, rem) }
+    } else {
+        let el = osh.core.ByteStr.from_str("esac")
+        if after_esac.len > 0 { el.push_byte(' '); el.push_slice(after_esac) }
+        out.push(move el)
+    }
+    true
+}
+
+pub fn try_split_subshell_stmt(mut out: Vec<osh.core.ByteStr>, ls: [u8]) -> bool {
+    if ls.len < 3 || ls[0] != '(' || ls[1] == '(' { return false }
+    let cp = match find_matching_delim(ls, '(', ')') {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let inner = trim_ascii_ws(ls[1..cp])
+    if inner.len >= 1 && inner[0] == '{' { return false }
+    let tail = trim_ascii_ws(ls[cp + 1..ls.len])
+    let redir_part = tail
+    let rest: [u8] = []
+    if find_top_semi(tail, 0) is .Some(si) {
+        redir_part = trim_ascii_ws(tail[0..si])
+        rest = trim_ascii_ws(tail[si + 1..tail.len])
+    }
+    let sub: Vec<osh.core.ByteStr> = []
+    push_split_stmt(mut sub, inner)
+    if sub.len() <= 1u64 {
+        let line = osh.core.ByteStr.from_str("( ")
+        if sub.len() == 1u64 { line.push_other(sub[0].clone()) } else { line.push_slice(inner) }
+        line.push_str(" )")
+        if redir_part.len > 0 { line.push_byte(' '); line.push_slice(redir_part) }
+        out.push(move line)
+    } else {
+        for si in 0u64..sub.len() {
+            let line = osh.core.ByteStr.empty()
+            if si == 0u64 { line.push_str("( ") }
+            line.push_other(sub[si].clone())
+            if si + 1u64 < sub.len() {
+                line.push_byte(';')
+            } else {
+                line.push_str(" )")
+                if redir_part.len > 0 { line.push_byte(' '); line.push_slice(redir_part) }
+            }
+            out.push(move line)
+        }
+    }
+    if rest.len > 0 { push_split_stmt(mut out, rest) }
+    true
+}
+
+/// Normalizes single-operand `[[ $x ]]` -> `[[ -n $x ]]` for Bash `declare -f`.
+pub fn normalize_bash_cond_single(s: [u8], i: u64) -> Option<(osh.core.ByteStr, u64)> {
+    if i + 4 >= s.len || s[i] != '[' || s[i + 1] != '[' || (s[i + 2] != ' ' && s[i + 2] != '\t') { return .None }
+    let j = i + 2
+    while j < s.len && (s[j] == ' ' || s[j] == '\t') { j += 1 }
+    let op_s = j
+    while j < s.len && s[j] != ' ' && s[j] != '\t' && !(s[j] == ']' && j + 1 < s.len && s[j + 1] == ']') {
+        if s[j] == '\'' || s[j] == '"' { return .None }
+        j += 1
+    }
+    if j == op_s { return .None }
+    let op = s[op_s..j]
+    while j < s.len && (s[j] == ' ' || s[j] == '\t') { j += 1 }
+    if j + 1 >= s.len || s[j] != ']' || s[j + 1] != ']' { return .None }
+    let res = osh.core.ByteStr.from_str("[[ -n ")
+    res.push_slice(op)
+    res.push_str(" ]]")
+    .Some((move res, j + 2))
+}
+
+/// Checks whether a prefix before `{ ... }` starts a Bash compound brace group
+/// (`&& {`, `|| {`, `! {`, `time {`, `coproc [name] {`, `until {`, `while {`, `if {`, `elif {`).
+pub fn is_brace_group_prefix(raw_prefix: [u8]) -> bool {
+    let p = trim_ascii_ws(raw_prefix)
+    if p.len == 0 { return false }
+    if is_kw_line(p, "coproc") || is_kw_line(p, "time") || is_kw_line(p, "until") ||
+       is_kw_line(p, "while") || is_kw_line(p, "if") || is_kw_line(p, "elif") {
+        return true
+    }
+    if osh.core.bytes_eq(p, "!") || ends_with_kw_word(p, "time") || ends_with_kw_word(p, "then") ||
+       ends_with_kw_word(p, "do") || ends_with_kw_word(p, "else") {
+        return true
+    }
+    p.len >= 2 && (osh.core.bytes_eq(p[p.len - 2..p.len], "&&") || osh.core.bytes_eq(p[p.len - 2..p.len], "||"))
+}
+
+/// Splits `<prefix> { body; } [suffix]` (e.g. `a && { b; c; } || ( d )`,
+/// `coproc { x; }`, `time { a; }`, `! { b; }`, `until { a; b; }; do c; done`).
+pub fn try_split_inline_brace_group(mut out: Vec<osh.core.ByteStr>, ls: [u8]) -> bool {
+    let i: u64 = 0; let in_sq = false; let in_dq = false; let pd: u32 = 0u32
+    while i < ls.len {
+        let ch = ls[i]
+        if in_sq { if ch == '\'' { in_sq = false }; i += 1 }
+        else if in_dq {
+            if ch == '\\' && i + 1 < ls.len { i += 2 }
+            else { if ch == '"' { in_dq = false }; i += 1 }
+        } else if ch == '\\' && i + 1 < ls.len { i += 2 }
+        else if ch == '\'' { in_sq = true; i += 1 }
+        else if ch == '"' { in_dq = true; i += 1 }
+        else if ch == '(' { pd += 1u32; i += 1 }
+        else if ch == ')' { if pd > 0u32 { pd -= 1u32 }; i += 1 }
+        else if pd == 0u32 && ch == '{' && i > 0 &&
+                (ls[i - 1] == ' ' || ls[i - 1] == '\t' || ls[i - 1] == ';') &&
+                i + 1 < ls.len && (ls[i + 1] == ' ' || ls[i + 1] == '\t') &&
+                is_brace_group_prefix(ls[0..i]) {
+            if find_matching_delim(ls[i..ls.len], '{', '}') is .Some(off) {
+                let close = i + off
+                let body = trim_ascii_ws(ls[i + 1..close])
+                let after = trim_ascii_ws(ls[close + 1..ls.len])
+                out.push(osh.core.ByteStr.from_bytes(trim_ascii_ws(ls[0..i + 1])))
+                if body.len > 0 { push_split_stmt(mut out, body) }
+                if after.len > 0 && after[0] == ';' {
+                    let tail_after = trim_ascii_ws(after[1..after.len])
+                    if is_kw_line(tail_after, "do") {
+                        out.push(osh.core.ByteStr.from_str("}; do"))
+                        let rem = trim_ascii_ws(tail_after[2..tail_after.len])
+                        if rem.len > 0 { push_split_stmt(mut out, rem) }
+                        return true
+                    }
+                    if is_kw_line(tail_after, "then") {
+                        out.push(osh.core.ByteStr.from_str("}; then"))
+                        let rem = trim_ascii_ws(tail_after[4..tail_after.len])
+                        if rem.len > 0 { push_split_stmt(mut out, rem) }
+                        return true
+                    }
+                }
+                if find_top_semi(after, 0) is .Some(si) {
+                    let pre_semi = trim_ascii_ws(after[0..si])
+                    let cl = osh.core.ByteStr.from_str("}")
+                    if pre_semi.len > 0 { cl.push_byte(' '); cl.push_slice(pre_semi) }
+                    out.push(move cl)
+                    let rem = trim_ascii_ws(after[si + 1..after.len])
+                    if rem.len > 0 { push_split_stmt(mut out, rem) }
+                } else {
+                    let cl = osh.core.ByteStr.from_str("}")
+                    if after.len > 0 { cl.push_byte(' '); cl.push_slice(after) }
+                    out.push(move cl)
+                }
+                return true
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+/// Splits `<cmd> <<HD | <rhs>` into `<cmd> <<HD |` and `<rhs>` for Bash `declare -f`.
+pub fn try_split_heredoc_pipe(mut out: Vec<osh.core.ByteStr>, ls: [u8]) -> bool {
+    if find_func_line_heredocs(ls).len() == 0u64 { return false }
+    let i: u64 = 0; let in_sq = false; let in_dq = false; let pd: u32 = 0u32
+    let saw_hd = false
+    while i < ls.len {
+        let ch = ls[i]
+        if in_sq { if ch == '\'' { in_sq = false }; i += 1 }
+        else if in_dq {
+            if ch == '\\' && i + 1 < ls.len { i += 2 }
+            else { if ch == '"' { in_dq = false }; i += 1 }
+        } else if ch == '\\' && i + 1 < ls.len { i += 2 }
+        else if ch == '\'' { in_sq = true; i += 1 }
+        else if ch == '"' { in_dq = true; i += 1 }
+        else if ch == '(' { pd += 1u32; i += 1 }
+        else if ch == ')' { if pd > 0u32 { pd -= 1u32 }; i += 1 }
+        else if pd == 0u32 && ch == '<' && i + 1 < ls.len && ls[i + 1] == '<' {
+            if i + 2 < ls.len && ls[i + 2] == '<' { i += 3 } else { saw_hd = true; i += 2 }
+        } else if saw_hd && pd == 0u32 && ch == '|' && (i == 0 || ls[i - 1] != '>') && (i + 1 >= ls.len || ls[i + 1] != '|') {
+            if i + 1 < ls.len && ls[i + 1] == '&' {
+                let rhs = trim_ascii_ws(ls[i + 2..ls.len])
+                if rhs.len == 0 { return false }
+                let hdr = osh.core.ByteStr.from_bytes(trim_ascii_ws(ls[0..i]))
+                hdr.push_str(" 2>&1 |")
+                out.push(move hdr)
+                push_split_stmt(mut out, rhs)
+                return true
+            }
+            let rhs = trim_ascii_ws(ls[i + 1..ls.len])
+            if rhs.len == 0 { return false }
+            out.push(osh.core.ByteStr.from_bytes(trim_ascii_ws(ls[0..i + 1])))
+            push_split_stmt(mut out, rhs)
+            return true
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+/// Decodes simple printable+newline `$'...'` ANSI-C words (and single octal `\001`..`\037` bytes) to `'...'`.
+pub fn normalize_ansi_c_printable(s: [u8], i: u64) -> Option<(osh.core.ByteStr, u64)> {
+    if i + 2 >= s.len || s[i] != '$' || s[i + 1] != '\'' { return .None }
+    if i + 6 < s.len && s[i + 2] == '\\' && s[i + 3] >= '0' && s[i + 3] <= '3' &&
+       s[i + 4] >= '0' && s[i + 4] <= '7' && s[i + 5] >= '0' && s[i + 5] <= '7' && s[i + 6] == '\'' {
+        let val: u8 = (s[i + 3] - '0') * 64u8 + (s[i + 4] - '0') * 8u8 + (s[i + 5] - '0')
+        if val >= 1u8 && val <= 31u8 && val != '\n' && val != '\t' && val != '\r' {
+            let out = osh.core.ByteStr.empty()
+            out.push_byte('\''); out.push_byte(val); out.push_byte('\'')
+            return .Some((move out, i + 7))
+        }
+        return .None
+    }
+    let body = osh.core.ByteStr.empty()
+    let has_nl = false
+    let j = i + 2
+    while j < s.len {
+        let ch = s[j]
+        if ch == '\'' {
+            if !has_nl { return .None }
+            let out = osh.core.ByteStr.empty()
+            out.push_byte('\''); out.push_other(body); out.push_byte('\'')
+            return .Some((move out, j + 1))
+        }
+        if ch == '\\' && j + 1 < s.len {
+            let esc = s[j + 1]
+            if esc == 'n' { body.push_byte('\n'); has_nl = true; j += 2 }
+            else if esc == '\\' { body.push_byte('\\'); j += 2 }
+            else { return .None }
+        } else if ch >= 0x20u8 && ch < 0x7fu8 && ch != '\'' {
+            body.push_byte(ch); j += 1
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Inserts a single space after top-level `;` inside `$(...)` when omitted (e.g. `a b;c` -> `a b; c`).
+pub fn space_after_semi(s: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0; let in_sq = false; let in_dq = false
+    while i < s.len {
+        let ch = s[i]
+        out.push_byte(ch)
+        if in_sq { if ch == '\'' { in_sq = false }; i += 1 }
+        else if in_dq {
+            if ch == '\\' && i + 1 < s.len { out.push_byte(s[i + 1]); i += 2 }
+            else { if ch == '"' { in_dq = false }; i += 1 }
+        } else if ch == '\\' && i + 1 < s.len {
+            out.push_byte(s[i + 1]); i += 2
+        } else if ch == '\'' { in_sq = true; i += 1 }
+        else if ch == '"' { in_dq = true; i += 1 }
+        else if ch == ';' && i + 1 < s.len && s[i + 1] != ' ' && s[i + 1] != '\t' && s[i + 1] != ';' && s[i + 1] != '&' && s[i + 1] != ')' && s[i + 1] != '\n' {
+            out.push_byte(' '); i += 1
+        } else {
+            i += 1
+        }
+    }
+    move out
+}
+
+priv fn strip_cmdsubst_hws_after_nl(s: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0
+    while i < s.len {
+        let ch = s[i]
+        out.push_byte(ch)
+        i += 1
+        if ch == '\n' {
+            while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+        }
+    }
+    move out
+}
+
+priv fn strip_func_body_outer_indent(body_s: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let s = body_s
+    if bytes_starts_with(s, "{ \n") { s = s[3..s.len] }
+    else if bytes_starts_with(s, "{\n") { s = s[2..s.len] }
+    if bytes_ends_with(s, "\n}") { s = s[0..s.len - 2] }
+    let i: u64 = 0
+    while i < s.len {
+        if (i == 0 || s[i - 1] == '\n') && i + 4 <= s.len && osh.core.bytes_eq(s[i..i + 4], "    ") {
+            i += 4
+            continue
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+    move out
+}
+
+/// Formats the trimmed contents inside Bash `$(...)` to match `declare -f`.
+pub fn format_bash_cmdsubst_inner(raw_inner: [u8]) -> osh.core.ByteStr {
+    let ti = trim_ascii_ws(raw_inner)
+    if ti.len >= 3 && ti[0] == '(' && ti[1] != '(' &&
+       find_matching_delim(ti, '(', ')') is .Some(cp) && cp + 1 == ti.len {
+        let sub = trim_ascii_ws(ti[1..cp])
+        if !bytes_contains(sub, ";") && !bytes_contains(sub, "\n") {
+            let out = osh.core.ByteStr.from_str(" ( ")
+            out.push_other(normalize_func_line_ex(sub))
+            out.push_str(" )")
+            return move out
+        }
+    }
+    if is_kw_line(ti, "case") && !bytes_contains(ti, "\n") {
+        let clines: Vec<osh.core.ByteStr> = []
+        if try_split_inline_case(mut clines, ti) && clines.len() >= 3 &&
+           is_kw_line(clines[0].as_slice(), "case") && is_kw_line(clines[clines.len() - 1].as_slice(), "esac") {
+            let out = clines[0].clone()
+            for ai in 1u64..(clines.len() - 1u64) {
+                if split_case_arm_line(clines[ai].as_slice()) is .Some((pat, cmd, term)) {
+                    if ai == 1u64 { out.push_byte(' ') } else { out.push_str("    ") }
+                    out.push_other(pat); out.push_byte('\n')
+                    if !cmd.is_empty() {
+                        let acs: Vec<osh.core.ByteStr> = []
+                        push_split_stmt(mut acs, cmd.as_slice())
+                        for ci in 0u64..acs.len() {
+                            out.push_str("        ")
+                            out.push_other(normalize_func_line_ex(acs[ci].as_slice()))
+                            if ci + 1u64 < acs.len() { out.push_byte(';') }
+                            out.push_byte('\n')
+                        }
+                    } else { out.push_byte('\n') }
+                    out.push_str("    "); out.push_other(term); out.push_byte('\n')
+                } else {
+                    out.push_other(clines[ai].clone()); out.push_byte('\n')
+                }
+            }
+            out.push_other(clines[clines.len() - 1u64].clone())
+            return move out
+        }
+    }
+    if find_top_semi(ti, 0) is .Some(si) {
+        let lhs = trim_ascii_ws(ti[0..si])
+        let rhs = trim_ascii_ws(ti[si + 1..ti.len])
+        if rhs.len > 0 {
+            let ftmp: Vec<osh.core.ByteStr> = []
+            if try_split_inline_func_def(mut ftmp, lhs) {
+                let wrapped = osh.core.ByteStr.from_str("{ ")
+                wrapped.push_slice(lhs); wrapped.push_str(" }")
+                let inner_fmt = strip_func_body_outer_indent(format_func_body_src_impl(wrapped.as_slice()).as_slice())
+                inner_fmt.push_str("; ")
+                inner_fmt.push_other(format_bash_cmdsubst_inner(rhs))
+                return move inner_fmt
+            }
+        }
+    }
+    if is_kw_line(ti, "if") && bytes_contains(ti, "\n") {
+        let nl = std.bytes.find_byte(ti, 0u64, ti.len, '\n')
+        if nl < ti.len {
+            let lhs = trim_ascii_ws(ti[0..nl])
+            let rhs = trim_ascii_ws(ti[nl + 1..ti.len])
+            let wrapped = osh.core.ByteStr.from_str("{ ")
+            wrapped.push_slice(lhs); wrapped.push_str(" }")
+            let inner_fmt = strip_func_body_outer_indent(format_func_body_src_impl(wrapped.as_slice()).as_slice())
+            inner_fmt.push_byte('\n')
+            inner_fmt.push_other(format_bash_cmdsubst_inner(rhs))
+            return move inner_fmt
+        }
+    }
+    let nti = normalize_func_line_ex(ti)
+    let ns = space_after_semi(nti.as_slice())
+    strip_cmdsubst_hws_after_nl(ns.as_slice())
+}
+
+/// If a Bash function body `src[body_start..body_end]` ends with `}` while leaving
+/// heredoc(s) unclosed (because their bodies follow the function definition line, as
+/// in `q() { ... if a <<E; then b; fi; }\n$x\nE`), injects those heredoc lines before `}`.
+pub fn inject_trailing_heredocs_in_func_body(src: [u8], body_start: u64, body_end: u64) -> Option<osh.core.ByteStr> {
+    if body_start >= body_end || body_end > src.len { return .None }
+    let raw = src[body_start..body_end]
+    let pending: Vec<(osh.core.ByteStr, bool)> = []
+    let hd_idx: u64 = 0
+    let pos: u64 = 0; let in_sq = false; let in_dq = false; let in_arith = false
+    let cur = osh.core.ByteStr.empty()
+    while pos < raw.len {
+        let ch = raw[pos]
+        if hd_idx < pending.len() {
+            if ch == '\n' {
+                let ln = if pending[hd_idx].1 { trim_ascii_ws(cur.as_slice()) } else { cur.as_slice() }
+                if osh.core.bytes_eq(ln, pending[hd_idx].0.as_slice()) {
+                    hd_idx += 1
+                    if hd_idx >= pending.len() { pending = []; hd_idx = 0 }
+                }
+                cur = osh.core.ByteStr.empty(); pos += 1
+            } else { cur.push_byte(ch); pos += 1 }
+            continue
+        }
+        if in_sq { cur.push_byte(ch); if ch == '\'' { in_sq = false }; pos += 1 }
+        else if in_dq {
+            if ch == '\\' && pos + 1 < raw.len { cur.push_byte(ch); cur.push_byte(raw[pos + 1]); pos += 2 }
+            else { cur.push_byte(ch); if ch == '"' { in_dq = false }; pos += 1 }
+        } else if ch == '\\' && pos + 1 < raw.len { cur.push_byte(ch); cur.push_byte(raw[pos + 1]); pos += 2 }
+        else if ch == '\n' {
+            let lt = trim_ascii_ws(cur.as_slice())
+            if lt.len > 0 && lt[0] != '#' {
+                if line_opens_arith_subst(lt) { in_arith = true }
+                else if line_closes_arith_subst(lt) { in_arith = false }
+                else if !in_arith {
+                    let hds = find_func_line_heredoc_specs(lt)
+                    for sp in hds { pending.push((sp.0.clone(), sp.1)) }
+                }
+            }
+            cur = osh.core.ByteStr.empty(); pos += 1
+        } else {
+            if ch == '\'' { in_sq = true } else if ch == '"' { in_dq = true }
+            cur.push_byte(ch); pos += 1
+        }
+    }
+    if hd_idx >= pending.len() {
+        let lt = trim_ascii_ws(cur.as_slice())
+        if lt.len > 0 && !in_arith {
+            let hds = find_func_line_heredoc_specs(lt)
+            for sp in hds { pending.push((sp.0.clone(), sp.1)) }
+        }
+    }
+    if hd_idx >= pending.len() { return .None }
+    let close_brace = body_end
+    let k = body_end
+    while k > body_start {
+        k -= 1
+        if src[k] == '}' { close_brace = k; break }
+    }
+    if close_brace >= body_end { return .None }
+    let nl = std.bytes.find_byte(src, body_end, src.len, '\n')
+    if nl >= src.len { return .None }
+    let p = nl + 1u64
+    let hd_start = p
+    let hd_end = p
+    let cur_hd = hd_idx
+    while p < src.len && cur_hd < pending.len() {
+        let ls = p
+        while p < src.len && src[p] != '\n' { p += 1 }
+        let le = p
+        let ln = if pending[cur_hd].1 { trim_ascii_ws(src[ls..le]) } else { src[ls..le] }
+        hd_end = le
+        if p < src.len && src[p] == '\n' { p += 1 }
+        if osh.core.bytes_eq(ln, pending[cur_hd].0.as_slice()) { cur_hd += 1 }
+    }
+    if cur_hd < pending.len() || hd_end <= hd_start { return .None }
+    let out = osh.core.ByteStr.from_bytes(src[body_start..close_brace])
+    out.push_byte('\n')
+    out.push_slice(src[hd_start..hd_end])
+    out.push_str("\n}")
+    if close_brace + 1u64 < body_end { out.push_slice(src[close_brace + 1u64..body_end]) }
+    .Some(move out)
+}
