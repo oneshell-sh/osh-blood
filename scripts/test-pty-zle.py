@@ -14,7 +14,9 @@ import argparse
 import fcntl
 import os
 import pty
+import re
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -81,6 +83,7 @@ def run_pty_zle_check(shell_path: str, mode: str, expect_ghost: bool = False) ->
         env["PS1"] = "ZLE> "
         env["HOME"] = tmpdir
         env["OSH_NO_RCS"] = "1"
+        env["KEYTIMEOUT"] = "1"
         args = [os.path.abspath(shell_path), mode, "-f", "-i"] if mode == "zsh" else [os.path.abspath(shell_path), mode, "-i"]
         proc = subprocess.Popen(
             args,
@@ -186,7 +189,92 @@ def run_pty_zle_check(shell_path: str, mode: str, expect_ghost: bool = False) ->
             if b"bp_safe_ok" not in out7b:
                 return False, f"shell did not recover after bracketed paste: got {out7b!r}"
 
-            # 8. Clean exit
+            # 8. SSH/Mosh fragmented bracketed paste across keytimeout gaps + 1 MiB paste cap.
+            for frag in (b"\x1b[200~echo frag_one", b"\n#frag_two", b"\x1b[", b"201~"):
+                os.write(master, frag)
+                time.sleep(0.06)
+            out8a = read_until_quiet(master, timeout=0.5, quiet=0.15)
+            transcript.extend(out8a)
+            if b"echo frag_one\r\n#frag_two" not in out8a or b"\r\nfrag_one\r\n" in out8a:
+                return False, f"fragmented bracketed paste flushed or executed early: got {out8a!r}"
+            os.write(master, b"\r")
+            out8b = wait_for_bytes(master, b"frag_one\r\n", timeout=2.0)
+            transcript.extend(out8b)
+            if b"frag_one\r\n" not in out8b:
+                return False, f"fragmented bracketed paste did not submit cleanly: got {out8b!r}"
+
+            payload = b"\x1b[200~pcap='" + (b"a" * (1_048_576 + 4096)) + b"\x1b[201~'"
+            off = 0
+            while off < len(payload):
+                r, w, _ = select.select([master], [master], [], 0.05)
+                if r:
+                    try:
+                        transcript.extend(os.read(master, 65536))
+                    except OSError:
+                        break
+                if w:
+                    off += os.write(master, payload[off:off + 16384])
+            transcript.extend(read_until_quiet(master, timeout=0.6, quiet=0.15))
+            os.write(master, b"\recho PCAP_LEN=${#pcap}\r")
+            out8c = wait_for_bytes(master, b"PCAP_LEN=", timeout=3.0)
+            transcript.extend(out8c)
+            out8c_tail = read_until_quiet(master, timeout=0.4, quiet=0.1)
+            transcript.extend(out8c_tail)
+            m_cap = re.search(rb"PCAP_LEN=(\d+)", out8c + out8c_tail)
+            if not m_cap or int(m_cap.group(1)) > 1_048_576 or int(m_cap.group(1)) < 1_048_500:
+                return False, f"1 MiB paste cap mismatch: got {(out8c + out8c_tail)[-200:]!r}"
+
+            # 9. Long CSI (>= 64 bytes DA1) + OSC 11 + DCS drain without leaking into buffer.
+            long_da1 = b"\x1b[?62;" + b";".join(str(i).encode("ascii") for i in range(1, 25)) + b"c"
+            assert len(long_da1) >= 64
+            os.write(
+                master,
+                long_da1 + b"\x1b]11;rgb:0000/0000/0000\x07\x1bP1+r5443=0\x1b\\echo csi_drain_ok\r",
+            )
+            out9 = wait_for_bytes(master, b"csi_drain_ok\r\n", timeout=2.0)
+            transcript.extend(out9)
+            if b"csi_drain_ok\r\n" not in out9:
+                return False, f"long CSI/OSC/DCS drain leaked or corrupted input: got {out9!r}"
+
+            # 10. Kitty CSI u and modifyOtherKeys matrix + :3 release ignore.
+            kitty_cases = [
+                (b"echo abc\x1b[D\x1b[D\x1b[D1\x1b[101;5u2\r", b"1abc2\r\n", "kitty Ctrl+E"),
+                (b"echo abc\x1b[D\x1b[D\x1b[D1\x1b[27;5;101~2\r", b"1abc2\r\n", "modifyOtherKeys Ctrl+E"),
+                (b"abc\x1b[97;5uecho X\r", b"Xabc\r\n", "kitty Ctrl+A"),
+                (b"echo aa bb\x1b[98;3uX\r", b"aa Xbb\r\n", "kitty Alt+b"),
+                (b"echo se_one\x1b[13;2u#se_two\r", b"se_one\r\n", "kitty Shift+Enter multiline"),
+                (b"echo ce_ok\x1b[13;5u", b"ce_ok\r\n", "kitty Ctrl+Enter submit"),
+                (b"echo rel_\x1b[120;1:3u\x1b[101;5:3uok\r", b"rel_ok\r\n", "kitty :3 release ignored"),
+            ]
+            for seq, want, label in kitty_cases:
+                os.write(master, seq)
+                out_k = wait_for_bytes(master, want, timeout=2.0)
+                transcript.extend(out_k)
+                if want not in out_k:
+                    return False, f"{label} failed: want {want!r}, got {out_k!r}"
+
+            # 11. Ctrl-O (operate-and-get-next) in zsh mode.
+            if mode == "zsh":
+                os.write(master, b"echo opn_one\r")
+                transcript.extend(wait_for_bytes(master, b"opn_one\r\n", timeout=2.0))
+                os.write(master, b"echo opn_two\r")
+                transcript.extend(wait_for_bytes(master, b"opn_two\r\n", timeout=2.0))
+                os.write(master, b"echo opn_three\r")
+                transcript.extend(wait_for_bytes(master, b"opn_three\r\n", timeout=2.0))
+                os.write(master, b"\x1b[A\x1b[A\x0f")
+                out11a = wait_for_bytes(master, b"echo opn_three", timeout=2.0)
+                transcript.extend(out11a)
+                if b"opn_two\r\n" not in out11a:
+                    return False, f"Ctrl-O did not submit recalled line: got {out11a!r}"
+                if b"echo opn_three" not in out11a:
+                    return False, f"Ctrl-O did not prefill next history line: got {out11a!r}"
+                os.write(master, b"\r")
+                out11c = wait_for_bytes(master, b"opn_three\r\n", timeout=2.0)
+                transcript.extend(out11c)
+                if b"opn_three\r\n" not in out11c:
+                    return False, f"Ctrl-O prefilled line did not submit on Enter: got {out11c!r}"
+
+            # 12. Clean exit
             os.write(master, b"exit\r")
             out4 = read_until_quiet(master, timeout=1.0, quiet=0.2)
             transcript.extend(out4)
@@ -198,9 +286,114 @@ def run_pty_zle_check(shell_path: str, mode: str, expect_ghost: bool = False) ->
                 return False, "shell did not exit cleanly after exit"
 
             raw = bytes(transcript)
+            if b"\r\r\n" in raw:
+                return False, "ONLCR regression: raw PTY transcript contains \\r\\r\\n"
             if b"\x1b[2J" in raw or b"\x1b[H" in raw:
                 return False, "inline redisplay emitted forbidden clear-screen ESC[2J/ESC[H"
-            return True, "ok (prompt, arrows, ctrl-a/e/u/l/k/y, backspace, bracketed-paste, live tab menu nav+accept, inline no-clear)"
+            return True, "ok (prompt, arrows, ctrl-a/e/u/l/k/y/o, backspace, fragmented/1MiB paste, long CSI/DA1, Kitty CSI u, ONLCR, tab menu)"
+        finally:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=1.0)
+
+
+def run_starship_width_check(shell_path: str) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory(prefix="osh-pty-starship-") as tmpdir:
+        master, slave = pty.openpty()
+        set_winsize(slave, 24, 80)
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        env["PS1"] = "❯ "
+        env["HOME"] = tmpdir
+        env["OSH_NO_RCS"] = "1"
+        proc = subprocess.Popen(
+            [os.path.abspath(shell_path), "zsh", "-f", "-i"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            cwd=tmpdir,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        os.close(slave)
+        try:
+            p0 = wait_for_bytes(master, "❯ ".encode("utf-8"), timeout=3.0)
+            if "❯ ".encode("utf-8") not in p0:
+                return False, f"Starship prompt did not render: {p0!r}"
+            os.write(master, b"abc\x01")
+            out_a = wait_for_bytes(master, b"\r\x1b[2C", timeout=2.0)
+            if b"\r\x1b[3C" in out_a or b"\r\x1b[2C" not in out_a:
+                return False, f"Starship U+276F Ctrl+A cursor col mismatch (expected ESC[2C): {out_a!r}"
+            os.write(master, b"\x05")
+            out_e = wait_for_bytes(master, b"\r\x1b[5C", timeout=2.0)
+            if b"\r\x1b[5C" not in out_e:
+                return False, f"Starship U+276F Ctrl+E cursor col mismatch (expected ESC[5C): {out_e!r}"
+            os.write(master, b"\x15exit\r")
+            proc.wait(timeout=2.0)
+            return True, "ok (Starship U+276F Ctrl+A col 2, Ctrl+E col 5)"
+        finally:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=1.0)
+
+
+def run_default_bindkey_check(shell_path: str) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory(prefix="osh-pty-bindkey-") as tmpdir:
+        with open(os.path.join(tmpdir, ".zshrc"), "w", encoding="utf-8") as f:
+            f.write("PROMPT='BK> '\n")
+        master, slave = pty.openpty()
+        set_winsize(slave, 24, 100)
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        env["ZDOTDIR"] = tmpdir
+        env.pop("OSH_NO_RCS", None)
+        proc = subprocess.Popen(
+            [os.path.abspath(shell_path), "zsh", "-i"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            cwd=tmpdir,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        os.close(slave)
+        try:
+            p0 = wait_for_bytes(master, b"BK> ", timeout=3.0)
+            if b"BK> " not in p0:
+                return False, f"bindkey prompt timeout: {p0!r}"
+            os.write(
+                master,
+                b'bindkey "^E"; bindkey "^A"; bindkey "^R"; bindkey "^K"; bindkey "^U"; bindkey "^W"; echo __BK_DONE__\r',
+            )
+            out = wait_for_bytes(master, b"__BK_DONE__\r\n", timeout=3.0)
+            out += read_until_quiet(master, timeout=0.3, quiet=0.1)
+            text = out.decode("utf-8", errors="replace")
+            if "undefined-key" in text:
+                return False, f"default bindkey returned undefined-key: {text!r}"
+            expected = [
+                ('"^E"', "end-of-line"),
+                ('"^A"', "beginning-of-line"),
+                ('"^R"', "history-incremental-search-backward"),
+                ('"^K"', "kill-line"),
+                ('"^U"', "kill-whole-line"),
+                ('"^W"', "backward-kill-word"),
+            ]
+            for key_label, widget in expected:
+                if widget not in text:
+                    return False, f"missing default binding {key_label} -> {widget}: {text!r}"
+            os.write(master, b"exit\r")
+            proc.wait(timeout=2.0)
+            return True, "ok (default ^E/^A/^R/^K/^U/^W bindkey queries)"
         finally:
             try:
                 os.close(master)
@@ -223,7 +416,19 @@ def main() -> int:
     ok, msg = run_pty_zle_check(args.shell, args.mode, expect_ghost=args.expect_ghost)
     tag = "PASS" if ok else "FAIL"
     print(f"{tag} [pty-zle {args.mode}]: {msg}")
-    return 0 if ok else 1
+    if not ok:
+        return 1
+    if args.mode == "zsh":
+        for label, fn in (
+            ("starship-width", run_starship_width_check),
+            ("default-bindkey", run_default_bindkey_check),
+        ):
+            ok2, msg2 = fn(args.shell)
+            tag2 = "PASS" if ok2 else "FAIL"
+            print(f"{tag2} [pty-zle {label}]: {msg2}")
+            if not ok2:
+                return 1
+    return 0
 
 
 if __name__ == "__main__":
