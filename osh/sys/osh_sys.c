@@ -206,9 +206,80 @@ int32_t osh_sys_read(int32_t fd, uint8_t *buf, uint64_t len, int64_t *out_n) {
     return 0;
 }
 
+#define OSH_MAX_MEM_CAP_DEPTH 16
+
+typedef struct {
+    uint8_t *buf;
+    uint64_t len;
+    uint64_t cap;
+    int bypassed;
+} OshMemCapFrame;
+
+static _Thread_local OshMemCapFrame g_mem_cap_stack[OSH_MAX_MEM_CAP_DEPTH];
+static _Thread_local int g_mem_cap_depth = 0;
+
+int32_t osh_sys_mem_cap_push(void) {
+    if (g_mem_cap_depth < 0 || g_mem_cap_depth >= OSH_MAX_MEM_CAP_DEPTH) {
+        return 0;
+    }
+    OshMemCapFrame *f = &g_mem_cap_stack[g_mem_cap_depth];
+    f->buf = NULL;
+    f->len = 0;
+    f->cap = 0;
+    f->bypassed = 0;
+    g_mem_cap_depth++;
+    return 1;
+}
+
+uint64_t osh_sys_mem_cap_pop_len(void) {
+    if (g_mem_cap_depth <= 0) return 0;
+    return g_mem_cap_stack[g_mem_cap_depth - 1].len;
+}
+
+void osh_sys_mem_cap_pop_copy(uint8_t *dst, uint64_t cap) {
+    if (g_mem_cap_depth <= 0) return;
+    OshMemCapFrame *f = &g_mem_cap_stack[g_mem_cap_depth - 1];
+    if (f->buf != NULL && f->len > 0 && dst != NULL && cap > 0) {
+        uint64_t n = f->len < cap ? f->len : cap;
+        memcpy(dst, f->buf, (size_t)n);
+    }
+    free(f->buf);
+    f->buf = NULL;
+    f->len = 0;
+    f->cap = 0;
+    f->bypassed = 0;
+    g_mem_cap_depth--;
+}
+
 int32_t osh_sys_write(int32_t fd, const uint8_t *buf, uint64_t len, int64_t *out_n) {
     if (out_n == NULL) return EINVAL;
     *out_n = 0;
+    if (fd == 1 && g_mem_cap_depth > 0 && !g_mem_cap_stack[g_mem_cap_depth - 1].bypassed) {
+        OshMemCapFrame *f = &g_mem_cap_stack[g_mem_cap_depth - 1];
+        if (len > 0) {
+            if (buf == NULL) return EINVAL;
+            if (len > UINT64_MAX - f->len) return ENOMEM;
+            uint64_t need = f->len + len;
+            if (need > f->cap) {
+                uint64_t next_cap = (f->cap > 0) ? f->cap : 256u;
+                while (next_cap < need) {
+                    if (next_cap > UINT64_MAX / 2u) {
+                        next_cap = need;
+                        break;
+                    }
+                    next_cap *= 2u;
+                }
+                uint8_t *nb = (uint8_t *)realloc(f->buf, (size_t)next_cap);
+                if (nb == NULL) return ENOMEM;
+                f->buf = nb;
+                f->cap = next_cap;
+            }
+            memcpy(f->buf + f->len, buf, (size_t)len);
+            f->len = need;
+        }
+        *out_n = (int64_t)len;
+        return 0;
+    }
     if (len == 0) return 0;
     ssize_t n;
     do {
@@ -240,6 +311,9 @@ int32_t osh_sys_dup(int32_t fd, int32_t min_fd, int32_t cloexec, int32_t *out_fd
 }
 
 int32_t osh_sys_dup2(int32_t oldfd, int32_t newfd) {
+    if (newfd == 1 && g_mem_cap_depth > 0) {
+        g_mem_cap_stack[g_mem_cap_depth - 1].bypassed = 1;
+    }
     int rc;
     do {
         rc = dup2(oldfd, newfd);
@@ -421,6 +495,9 @@ int32_t osh_sys_fork(int32_t *out_pid) {
     *out_pid = -1;
     pid_t pid = fork();
     if (pid < 0) return errno;
+    if (pid == 0) {
+        g_mem_cap_depth = 0;
+    }
     *out_pid = (int32_t)pid;
     return 0;
 }
