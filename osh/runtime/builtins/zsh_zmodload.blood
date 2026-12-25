@@ -3,7 +3,7 @@ namespace osh.builtins
 /// Zsh `zmodload` builtin backed by `st.session.zsh.{loaded_modules, module_aliases, autoload_*, enabled_features}`.
 pub fn builtin_zmodload(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.ProcessOps } {
     let unload = false; let check_only = false; let silent = false
-    let is_auto = false; let is_alias = false
+    let is_auto = false; let is_alias = false; let is_infix = false
     let is_b = false; let is_c = false; let is_p = false; let is_f = false
     let is_feat = false; let is_list = false; let is_flist = false; let is_dep = false
     let out_arr: Option<osh.core.ByteStr> = .None
@@ -41,7 +41,9 @@ pub fn builtin_zmodload(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellStat
                     break
                 },
                 'd' => is_dep = true,
-                's' | 'm' | 'B' | 'C' => (),
+                's' => silent = true,
+                'I' => is_infix = true,
+                'm' | 'B' | 'C' => (),
                 _ => (),
             }
             j += 1u64
@@ -56,7 +58,10 @@ pub fn builtin_zmodload(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellStat
         while idx < args.len() {
             let nm = args[idx]
             let hit = if is_b { st.session.zsh.autoload_builtins.remove(nm).is_some() }
-                else if is_c { st.session.zsh.autoload_conds.remove(nm).is_some() }
+                else if is_c {
+                    let _ = st.session.zsh.autoload_conds.remove(zm_infix_cond_key(nm))
+                    st.session.zsh.autoload_conds.remove(nm).is_some()
+                }
                 else if is_p { st.session.zsh.autoload_params.remove(nm).is_some() }
                 else if is_f { st.session.zsh.autoload_mathfuncs.remove(nm).is_some() }
                 else { st.session.zsh.module_aliases.remove(nm).is_some() }
@@ -71,7 +76,10 @@ pub fn builtin_zmodload(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellStat
     }
     // `zmodload -aF mod feats...` or `-ab`/`-ac`/`-ap`/`-af` registration.
     if is_auto && idx < args.len() {
-        let mod_name = args[idx].clone()
+        let mod_name = match st.session.zsh.module_aliases.get_view(args[idx]) {
+            .Some(v) => v.to_owned(),
+            .None => args[idx].clone(),
+        }
         if is_feat {
             if !zsh_module_known(mod_name.as_slice()) {
                 osh.sys.write_stderr("${arg0}: zmodload: no such module ${mod_name.to_str_lossy()}\n")
@@ -119,7 +127,14 @@ pub fn builtin_zmodload(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellStat
                     let fname = osh.core.ByteStr.from_bytes(ft[2..ft.len])
                     match ft[0] {
                         'b' => st.session.zsh.autoload_builtins.insert(fname, mod_name.clone()),
-                        'c' => st.session.zsh.autoload_conds.insert(fname, mod_name.clone()),
+                        'c' => {
+                            let _ = st.session.zsh.autoload_conds.remove(zm_infix_cond_key(fname))
+                            st.session.zsh.autoload_conds.insert(fname, mod_name.clone())
+                        },
+                        'C' => {
+                            st.session.zsh.autoload_conds.insert(zm_infix_cond_key(fname), osh.core.ByteStr.empty())
+                            st.session.zsh.autoload_conds.insert(fname, mod_name.clone())
+                        },
                         'p' => st.session.zsh.autoload_params.insert(fname, mod_name.clone()),
                         'f' => st.session.zsh.autoload_mathfuncs.insert(fname, mod_name.clone()),
                         _ => (),
@@ -131,17 +146,17 @@ pub fn builtin_zmodload(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellStat
         }
         let fi = idx + 1u64
         if fi >= args.len() && (is_b || is_c || is_p || is_f) {
-            let nm = mod_name
-            if is_b { st.session.zsh.autoload_builtins.insert(nm.clone(), nm) }
-            else if is_c { st.session.zsh.autoload_conds.insert(nm.clone(), nm) }
-            else if is_p { st.session.zsh.autoload_params.insert(nm.clone(), nm) }
-            else { st.session.zsh.autoload_mathfuncs.insert(nm.clone(), nm) }
+            let nm = args[idx].clone()
+            if is_b { st.session.zsh.autoload_builtins.insert(nm, mod_name) }
+            else if is_c { zm_reg_autoload_cond(mut st, nm, mod_name, is_infix) }
+            else if is_p { st.session.zsh.autoload_params.insert(nm, mod_name) }
+            else { st.session.zsh.autoload_mathfuncs.insert(nm, mod_name) }
             return 0u8
         }
         while fi < args.len() {
             let nm = args[fi].clone()
             if is_b { st.session.zsh.autoload_builtins.insert(nm, mod_name.clone()) }
-            else if is_c { st.session.zsh.autoload_conds.insert(nm, mod_name.clone()) }
+            else if is_c { zm_reg_autoload_cond(mut st, nm, mod_name, is_infix) }
             else if is_p { st.session.zsh.autoload_params.insert(nm, mod_name.clone()) }
             else if is_f { st.session.zsh.autoload_mathfuncs.insert(nm, mod_name.clone()) }
             fi += 1u64
@@ -238,7 +253,13 @@ pub fn builtin_zmodload(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellStat
             if mod_arg.eq_str("zsh/db/gdbm") {
                 cleanup_zgdbm_on_unload(mut st)
             }
-            if !removed && !silent && !mod_arg.eq_str("zsh/parameter") && !zm_has_dep_entry(st, mod_arg) {
+            if mod_arg.eq_str("zsh/example") {
+                let ex_names = ["exint", "exstr", "exarr"]
+                for en in ex_names {
+                    let _ = st.core.scopes.frame_remove(0u64, osh.core.ByteStr.from_str(en))
+                }
+            }
+            if !removed && !silent && !mod_arg.eq_str("zsh/parameter") && !zm_has_dep_entry(st, mod_arg) && !zm_has_autoload_for(st, mod_arg) {
                 osh.sys.write_stderr("${arg0}:zmodload${zm_rel_line_sfx(st)}: no such module ${mod_arg.to_str_lossy()}\n")
                 rc = 1u8
             }
@@ -490,4 +511,131 @@ pub fn zsh_format_var_decl_p1_opts(name: osh.core.ByteStr, cell: osh.state.VarCe
     }
     out.push_str(")\n")
     out
+}
+
+/// Resolves module alias and loads an autoloaded Zsh module, validating registered autoloads.
+pub fn zm_autoload_module(mod_raw: osh.core.ByteStr, mut st: osh.state.ShellState) -> bool needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let mod_arg = match st.session.zsh.module_aliases.get_view(mod_raw) {
+        .Some(v) => v.to_owned(),
+        .None => mod_raw,
+    }
+    if !zsh_module_known(mod_arg.as_slice()) {
+        let _ = zm_validate_autoloads(mut st, st.core.arg0.to_str_lossy(), mod_arg)
+        return false
+    }
+    st.session.zsh.loaded_modules.insert(mod_arg.clone())
+    zm_enable_all_features(mut st, mod_arg.clone())
+    zsh_module_on_load(mod_arg.as_slice(), mut st)
+    !zm_validate_autoloads(mut st, st.core.arg0.to_str_lossy(), mod_arg)
+}
+
+/// Returns `true` when a Zsh module-provided `[[ ... ]]` condition (`-len`, `-ex`, `-pcre-match`, `-regex-match`) is loaded and enabled.
+pub fn is_zsh_cond_enabled(cond_name: [u8], is_infix: bool, st: osh.state.ShellState) -> bool {
+    let cname = std.text.from_utf8_lossy(cond_name)
+    let (mod_s, feat_s) = if !is_infix && cname == "len" {
+        ("zsh/example", "c:len")
+    } else if is_infix && cname == "ex" {
+        ("zsh/example", "C:ex")
+    } else if is_infix && cname == "pcre-match" {
+        ("zsh/pcre", "C:pcre-match")
+    } else if is_infix && cname == "regex-match" {
+        ("zsh/regex", "C:regex-match")
+    } else {
+        return false
+    }
+    let mk = osh.core.ByteStr.from_str(mod_s)
+    if !st.session.zsh.loaded_modules.contains(mk.clone()) { return false }
+    if st.session.zsh.enabled_features.get_view(mk) is .Some(feats) {
+        return feats.contains(osh.core.ByteStr.from_str(feat_s))
+    }
+    true
+}
+
+priv fn zm_autoload_map_has_mod(tbl: Map<osh.core.ByteStr, osh.core.ByteStr>, st: osh.state.ShellState, mod_arg: osh.core.ByteStr) -> bool {
+    for k in tbl.keys_view() {
+        if is_dl_builtin_key(k.as_slice()) { continue }
+        if tbl.get_view(k) is .Some(mv) {
+            if mv.is_empty() { continue }
+            let resolved = match st.session.zsh.module_aliases.get_view(mv.to_owned()) {
+                .Some(av) => av.to_owned(),
+                .None => mv.to_owned(),
+            }
+            if osh.core.bytes_eq(resolved.as_slice(), mod_arg.as_slice()) { return true }
+        }
+    }
+    false
+}
+
+fn zm_infix_cond_key(name: osh.core.ByteStr) -> osh.core.ByteStr {
+    let k = osh.core.ByteStr.from_str("C:")
+    k.push_other(name)
+    k
+}
+
+priv fn zm_reg_autoload_cond(mut st: osh.state.ShellState, nm: osh.core.ByteStr, mod_name: osh.core.ByteStr, is_infix: bool) {
+    let ik = zm_infix_cond_key(nm)
+    if is_infix {
+        st.session.zsh.autoload_conds.insert(ik, osh.core.ByteStr.empty())
+    } else {
+        let _ = st.session.zsh.autoload_conds.remove(ik)
+    }
+    st.session.zsh.autoload_conds.insert(nm.clone(), mod_name.clone())
+}
+
+fn zm_list_autoload_features(st: osh.state.ShellState, is_list: bool) -> u8 needs { osh.sys.FdIo } {
+    let by_mod: Map<osh.core.ByteStr, Vec<osh.core.ByteStr>> = Map.new()
+    for k in st.session.zsh.autoload_builtins.keys_view() {
+        if is_dl_builtin_key(k.as_slice()) { continue }
+        if st.session.zsh.autoload_builtins.get_view(k) is .Some(mn) {
+            let cur: Vec<osh.core.ByteStr> = match by_mod.get_view(mn) { .Some(l) => l.to_owned(), .None => [] }
+            let fe = osh.core.ByteStr.from_str("b:"); fe.push_other(k)
+            cur.push(move fe); by_mod.insert(mn.to_owned(), move cur)
+        }
+    }
+    for k in st.session.zsh.autoload_conds.keys_view() {
+        if st.session.zsh.autoload_conds.get_view(k) is .Some(mn) {
+            if mn.is_empty() { continue }
+            let cur: Vec<osh.core.ByteStr> = match by_mod.get_view(mn) { .Some(l) => l.to_owned(), .None => [] }
+            let pfx = if st.session.zsh.autoload_conds.get_view(zm_infix_cond_key(k)).is_some() { "C:" } else { "c:" }
+            let fe = osh.core.ByteStr.from_str(pfx); fe.push_other(k)
+            cur.push(move fe); by_mod.insert(mn.to_owned(), move cur)
+        }
+    }
+    for k in st.session.zsh.autoload_params.keys_view() {
+        if st.session.zsh.autoload_params.get_view(k) is .Some(mn) {
+            let cur: Vec<osh.core.ByteStr> = match by_mod.get_view(mn) { .Some(l) => l.to_owned(), .None => [] }
+            let fe = osh.core.ByteStr.from_str("p:"); fe.push_other(k)
+            cur.push(move fe); by_mod.insert(mn.to_owned(), move cur)
+        }
+    }
+    for k in st.session.zsh.autoload_mathfuncs.keys_view() {
+        if st.session.zsh.autoload_mathfuncs.get_view(k) is .Some(mn) {
+            let cur: Vec<osh.core.ByteStr> = match by_mod.get_view(mn) { .Some(l) => l.to_owned(), .None => [] }
+            let fe = osh.core.ByteStr.from_str("f:"); fe.push_other(k)
+            cur.push(move fe); by_mod.insert(mn.to_owned(), move cur)
+        }
+    }
+    let mkeys: Vec<osh.core.ByteStr> = []
+    for mk in by_mod.keys_view() { mkeys.push(mk.clone()) }
+    mkeys.sort()
+    let out = osh.core.ByteStr.empty()
+    for mk in mkeys {
+        if by_mod.get_view(mk) is .Some(fl) {
+            if is_list { out.push_str("zmodload -Fa ") }
+            out.push_other(mk)
+            let fli: u64 = 0u64
+            while fli < fl.len() { out.push_byte(' '); out.push_other(fl[fli]); fli += 1u64 }
+            out.push_byte('\n')
+        }
+    }
+    if !out.is_empty() { if !try { osh.sys.write_all(1, out.as_slice())?; true } catch { osh.sys.SysError { .. } => false } { return 1u8 } }
+    0u8
+}
+
+priv fn zm_has_autoload_for(st: osh.state.ShellState, mod_arg: osh.core.ByteStr) -> bool {
+    if st.session.zsh.disabled_mod_features.get_view(mod_arg).is_some() { return true }
+    if zm_autoload_map_has_mod(st.session.zsh.autoload_builtins, st, mod_arg) { return true }
+    if zm_autoload_map_has_mod(st.session.zsh.autoload_conds, st, mod_arg) { return true }
+    if zm_autoload_map_has_mod(st.session.zsh.autoload_params, st, mod_arg) { return true }
+    zm_autoload_map_has_mod(st.session.zsh.autoload_mathfuncs, st, mod_arg)
 }

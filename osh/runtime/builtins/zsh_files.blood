@@ -17,19 +17,93 @@ priv fn zf_basename(path: [u8]) -> [u8] {
     path[i..end]
 }
 
-priv fn zf_is_dir(path: [u8]) -> bool needs { osh.sys.FsOps } {
-    match try { osh.sys.FsOps.stat(path)? } {
+priv fn zf_is_dir_follow(path: [u8], follow: bool) -> bool needs { osh.sys.FsOps } {
+    let res = if follow { try { osh.sys.FsOps.stat(path)? } } else { try { osh.sys.FsOps.lstat(path)? } }
+    match res {
         .Ok(st) => st.is_dir(),
         .Err(_) => false,
     }
 }
 
-/// Zsh `zsh/files` `zf_rm` / `rm` builtin (`-f`, `-r`, `-s`, `--`).
+priv fn zf_is_dir(path: [u8]) -> bool needs { osh.sys.FsOps } {
+    zf_is_dir_follow(path, true)
+}
+
+priv fn zf_rm_tree(
+    path: osh.core.ByteStr,
+    force: bool,
+    recursive: bool,
+    dir_only: bool,
+    st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+    let pb = path.as_slice()
+    let info = match try { osh.sys.FsOps.lstat(pb)? } {
+        .Ok(v) => v,
+        .Err(e) => {
+            if force && e.code == 2 { return true }
+            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_rm: ${path.to_str_lossy()}: ${e.kind.message()}\n")
+            return false
+        },
+    }
+    if info.is_dir() {
+        if recursive {
+            let ok = true
+            match try { osh.sys.FsOps.readdir(pb)? } {
+                .Ok(entries) => {
+                    for ent in entries {
+                        if ent.eq_str(".") || ent.eq_str("..") { continue }
+                        let child = zf_join_path(pb, ent.as_slice())
+                        if !zf_rm_tree(child, force, true, false, st) { ok = false }
+                    }
+                },
+                .Err(e) => {
+                    if !(force && e.code == 2) {
+                        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_rm: ${path.to_str_lossy()}: ${e.kind.message()}\n")
+                        ok = false
+                    }
+                },
+            }
+            match try { osh.sys.ShellExtOps.rmdir(pb)?; true } {
+                .Ok(_) => ok,
+                .Err(e) => {
+                    if force && e.code == 2 { return ok }
+                    osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_rm: ${path.to_str_lossy()}: ${e.kind.message()}\n")
+                    false
+                },
+            }
+        } else if dir_only {
+            match try { osh.sys.ShellExtOps.rmdir(pb)?; true } {
+                .Ok(_) => true,
+                .Err(e) => {
+                    if force && e.code == 2 { return true }
+                    osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_rm: ${path.to_str_lossy()}: ${e.kind.message()}\n")
+                    false
+                },
+            }
+        } else {
+            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_rm: ${path.to_str_lossy()}: Is a directory\n")
+            false
+        }
+    } else {
+        match try { osh.sys.ShellExtOps.unlink(pb)? } {
+            .Ok(_) => true,
+            .Err(e) => {
+                if force && e.code == 2 { return true }
+                osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_rm: ${path.to_str_lossy()}: ${e.kind.message()}\n")
+                false
+            },
+        }
+    }
+}
+
+/// Zsh `zsh/files` `zf_rm` / `rm` core builtin (`-f`, `-r`, `-R`, `-d`, `-s`, `--`).
 pub fn builtin_zf_rm(
     args: Vec<osh.core.ByteStr>,
     st: osh.state.ShellState,
-) -> u8 needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
     let force = false
+    let recursive = false
+    let dir_only = false
     let idx: u64 = 0u64
     while idx < args.len() {
         let s = args[idx].as_slice()
@@ -38,26 +112,27 @@ pub fn builtin_zf_rm(
         let ok = for j in 1..s.len {
             let c = s[j]
             if c == 'f' { force = true }
-            else if c != 'r' && c != 'R' && c != 's' && c != 'd' && c != 'i' && c != 'v' { break false }
+            else if c == 'r' || c == 'R' { recursive = true }
+            else if c == 'd' { dir_only = true }
+            else if c != 's' && c != 'i' && c != 'v' { break false }
         } else { true }
         if !ok { break }
         idx += 1u64
     }
     let rc: u8 = 0u8
     while idx < args.len() {
-        let path = args[idx].as_slice()
+        if !zf_rm_tree(args[idx].clone(), force, recursive, dir_only, st) { rc = 1u8 }
         idx += 1u64
-        match try { osh.sys.ShellExtOps.unlink(path)? } {
-            .Ok(_) => (),
-            .Err(e) => {
-                // Ignore ENOENT (2) under -f.
-                if force && e.code == 2 { continue }
-                osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_rm: ${args[idx - 1u64].to_str_lossy()}: ${e.kind.message()}\n")
-                rc = 1u8
-            },
-        }
     }
     rc
+}
+
+/// Backwards-compatible alias for `builtin_zf_rm`.
+pub fn builtin_zf_rm_sys(
+    args: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+    builtin_zf_rm(args, st)
 }
 
 /// Zsh `zsh/files` `zf_mv` / `mv` builtin (`-f`, `-i`, `-n`, `--`).
@@ -121,7 +196,7 @@ priv fn zf_parse_octal_mode(raw: [u8]) -> Option<u32> {
 pub fn builtin_zf_mkdir(
     args: Vec<osh.core.ByteStr>,
     st: osh.state.ShellState,
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+) -> u8 needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
     let parents = false
     let mode: u32 = 0o777u32
     let idx: u64 = 0u64
@@ -144,8 +219,13 @@ pub fn builtin_zf_mkdir(
                 match zf_parse_octal_mode(mv.as_slice()) {
                     .Some(m) => mode = m,
                     .None => {
-                        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_mkdir: invalid mode: ${mv.to_str_lossy()}\n")
-                        return 1u8
+                        match zf_apply_symbolic_mode(mv.as_slice(), 0o777u32, true, 0u32) {
+                            .Some(m) => mode = m,
+                            .None => {
+                                osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_mkdir: invalid mode: ${mv.to_str_lossy()}\n")
+                                return 1u8
+                            },
+                        }
                     },
                 }
                 break
@@ -163,16 +243,45 @@ pub fn builtin_zf_mkdir(
     let rc: u8 = 0u8
     while idx < args.len() {
         let path = args[idx].as_slice()
-        if !parents && osh.sys.FsOps.access(path, osh.sys.F_OK) {
-            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_mkdir: ${args[idx].to_str_lossy()}: File exists\n")
-            rc = 1u8
-            idx += 1u64
-            continue
+        let res = if parents {
+            try { osh.sys.ShellExtOps.mkdir_p(path, mode)?; true }
+        } else {
+            try { osh.sys.ShellExtOps.mkdir(path, mode)?; true }
         }
-        match try { osh.sys.ShellExtOps.mkdir_p(path, mode)? } {
+        match res {
             .Ok(_) => (),
             .Err(e) => {
                 osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_mkdir: ${args[idx].to_str_lossy()}: ${e.kind.message()}\n")
+                rc = 1u8
+            },
+        }
+        idx += 1u64
+    }
+    rc
+}
+
+/// Backwards-compatible alias for `builtin_zf_mkdir`.
+pub fn builtin_zf_mkdir_sys(
+    args: Vec<osh.core.ByteStr>,
+    st: osh.state.ShellState,
+) -> u8 needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+    builtin_zf_mkdir(args, st)
+}
+
+/// Zsh `zsh/files` `zf_rmdir` / `rmdir` builtin backed by `ShellExtOps`.
+pub fn builtin_zf_rmdir(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+    let idx: u64 = 0u64
+    if args.len() > 0u64 && args[0].eq_str("--") { idx = 1u64 }
+    if idx >= args.len() {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_rmdir: not enough arguments\n")
+        return 1u8
+    }
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        match try { osh.sys.ShellExtOps.rmdir(args[idx].as_slice())?; true } {
+            .Ok(_) => (),
+            .Err(e) => {
+                osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_rmdir: ${args[idx].to_str_lossy()}: ${e.kind.message()}\n")
                 rc = 1u8
             },
         }
@@ -203,10 +312,11 @@ pub fn builtin_zf_rmdir_sys(args: Vec<osh.core.ByteStr>, st: osh.state.ShellStat
     rc
 }
 
-/// Zsh `zsh/files` `zf_ln` / `ln` backed by `ZshFilesOps`.
-pub fn builtin_zf_ln_sys(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ZshFilesOps, osh.sys.ShellExtOps } {
+/// Zsh `zsh/files` `zf_ln` / `ln` builtin (`-s`, `-f`, `-n`/`-h`) backed by `ShellExtOps`.
+pub fn builtin_zf_ln(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
     let symbolic = false
     let force = false
+    let no_deref = false
     let idx: u64 = 0u64
     while idx < args.len() {
         let s = args[idx].as_slice()
@@ -215,7 +325,8 @@ pub fn builtin_zf_ln_sys(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) 
         for j in 1..s.len {
             if s[j] == 's' { symbolic = true }
             else if s[j] == 'f' { force = true }
-            else if s[j] != 'n' && s[j] != 'h' && s[j] != 'i' {
+            else if s[j] == 'n' || s[j] == 'h' { no_deref = true }
+            else if s[j] != 'i' {
                 osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_ln: bad option: -${zsh_byte_str(s[j])}\n")
                 return 1u8
             }
@@ -227,7 +338,58 @@ pub fn builtin_zf_ln_sys(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) 
         return 1u8
     }
     let dst_raw = args[args.len() - 1u64].as_slice()
-    let dst_is_dir = zf_is_dir(dst_raw)
+    let dst_is_dir = zf_is_dir_follow(dst_raw, !no_deref)
+    let rc: u8 = 0u8
+    while idx + 1u64 < args.len() {
+        let src = args[idx].as_slice()
+        let dst = if dst_is_dir { zf_join_path(dst_raw, zf_basename(src)) } else { args[args.len() - 1u64].clone() }
+        if force {
+            if !try { osh.sys.ShellExtOps.unlink(dst.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
+        }
+        if symbolic {
+            match try { osh.sys.ShellExtOps.symlink(src, dst.as_slice())?; true } {
+                .Ok(_) => (),
+                .Err(e) => {
+                    osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_ln: ${args[idx].to_str_lossy()}: ${e.kind.message()}\n")
+                    rc = 1u8
+                },
+            }
+        } else {
+            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_ln: ${args[idx].to_str_lossy()}: Operation not supported\n")
+            rc = 1u8
+        }
+        idx += 1u64
+    }
+    rc
+}
+
+/// Zsh `zsh/files` `zf_ln` / `ln` backed by `ZshFilesOps`.
+pub fn builtin_zf_ln_sys(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ZshFilesOps, osh.sys.ShellExtOps } {
+    let symbolic = false
+    let force = false
+    let no_deref = false
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let s = args[idx].as_slice()
+        if args[idx].eq_str("--") { idx += 1u64; break }
+        if s.len < 2u64 || s[0] != '-' { break }
+        for j in 1..s.len {
+            if s[j] == 's' { symbolic = true }
+            else if s[j] == 'f' { force = true }
+            else if s[j] == 'n' || s[j] == 'h' { no_deref = true }
+            else if s[j] != 'i' {
+                osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_ln: bad option: -${zsh_byte_str(s[j])}\n")
+                return 1u8
+            }
+        }
+        idx += 1u64
+    }
+    if args.len() - idx < 2u64 {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_ln: not enough arguments\n")
+        return 1u8
+    }
+    let dst_raw = args[args.len() - 1u64].as_slice()
+    let dst_is_dir = zf_is_dir_follow(dst_raw, !no_deref)
     let rc: u8 = 0u8
     while idx + 1u64 < args.len() {
         let src = args[idx].as_slice()
@@ -252,25 +414,130 @@ pub fn builtin_zf_ln_sys(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) 
     rc
 }
 
-/// Zsh `zsh/files` `zf_chmod` / `chmod` backed by `ZshFilesOps`.
-pub fn builtin_zf_chmod_sys(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.ZshFilesOps } {
+priv fn zf_apply_symbolic_mode(spec: [u8], cur_mode: u32, is_dir: bool, umask: u32) -> Option<u32> {
+    if spec.len == 0u64 { return .None }
+    let mode = cur_mode & 0o7777u32
+    let i: u64 = 0u64
+    while i < spec.len {
+        let who_mask: u32 = 0u32
+        let has_who = false
+        while i < spec.len {
+            let b = spec[i]
+            if b == 'u' { who_mask = who_mask | 0o4700u32; has_who = true; i += 1u64 }
+            else if b == 'g' { who_mask = who_mask | 0o2070u32; has_who = true; i += 1u64 }
+            else if b == 'o' { who_mask = who_mask | 0o0007u32; has_who = true; i += 1u64 }
+            else if b == 'a' { who_mask = who_mask | 0o7777u32; has_who = true; i += 1u64 }
+            else { break }
+        }
+        if !has_who {
+            who_mask = 0o7777u32 ^ (umask & 0o7777u32)
+        }
+        let saw_op = false
+        while i < spec.len && spec[i] != ',' {
+            let op = spec[i]
+            if op != '+' && op != '-' && op != '=' { return .None }
+            saw_op = true
+            i += 1u64
+            let perm: u32 = 0u32
+            while i < spec.len && spec[i] != ',' && spec[i] != '+' && spec[i] != '-' && spec[i] != '=' {
+                let pb = spec[i]
+                if pb == 'r' { perm = perm | 0o444u32 }
+                else if pb == 'w' { perm = perm | 0o222u32 }
+                else if pb == 'x' { perm = perm | 0o111u32 }
+                else if pb == 'X' { if is_dir || (mode & 0o111u32) != 0u32 { perm = perm | 0o111u32 } }
+                else if pb == 's' { perm = perm | 0o6000u32 }
+                else if pb == 't' { perm = perm | 0o1000u32 }
+                else { return .None }
+                i += 1u64
+            }
+            let eff = perm & who_mask
+            if op == '+' { mode = mode | eff }
+            else if op == '-' { mode = mode & (eff ^ 0xFFFFFFFFu32) }
+            else { mode = (mode & (who_mask ^ 0xFFFFFFFFu32)) | eff }
+        }
+        if !saw_op { return .None }
+        if i < spec.len && spec[i] == ',' { i += 1u64 }
+    }
+    .Some(mode)
+}
+
+/// Zsh `zsh/files` `zf_chmod` / `chmod` backed by `ShellExtOps` (octal and symbolic modes).
+pub fn builtin_zf_chmod(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+    let idx: u64 = 0u64
+    if idx < args.len() && args[idx].eq_str("--") { idx += 1u64 }
+    if args.len() - idx < 2u64 {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_chmod: not enough arguments\n")
+        return 1u8
+    }
+    let mode_spec = args[idx]
+    let octal_opt = zf_parse_octal_mode(mode_spec.as_slice())
+    if octal_opt.is_none() && zf_apply_symbolic_mode(mode_spec.as_slice(), 0u32, false, st.session.umask).is_none() {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_chmod: invalid mode: ${mode_spec.to_str_lossy()}\n")
+        return 1u8
+    }
+    idx += 1u64
+    let rc: u8 = 0u8
+    while idx < args.len() {
+        let p = args[idx].as_slice()
+        let mode: u32 = match octal_opt {
+            .Some(m) => m,
+            .None => {
+                match try { osh.sys.FsOps.stat(p)? } {
+                    .Ok(info) => zf_apply_symbolic_mode(mode_spec.as_slice(), info.mode, info.is_dir(), st.session.umask) ?? 0u32,
+                    .Err(e) => {
+                        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_chmod: ${args[idx].to_str_lossy()}: ${e.kind.message()}\n")
+                        rc = 1u8
+                        idx += 1u64
+                        continue
+                    },
+                }
+            },
+        }
+        match try { osh.sys.ShellExtOps.chmod(p, mode)?; true } {
+            .Ok(_) => (),
+            .Err(e) => {
+                osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_chmod: ${args[idx].to_str_lossy()}: ${e.kind.message()}\n")
+                rc = 1u8
+            },
+        }
+        idx += 1u64
+    }
+    rc
+}
+
+/// Zsh `zsh/files` `zf_chmod` / `chmod` backed by `ZshFilesOps` (octal and symbolic modes).
+pub fn builtin_zf_chmod_sys(args: Vec<osh.core.ByteStr>, st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ZshFilesOps } {
     let idx: u64 = 0u64
     while idx < args.len() && args[idx].eq_str("--") { idx += 1u64; break }
     if args.len() - idx < 2u64 {
         osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_chmod: not enough arguments\n")
         return 1u8
     }
-    let mode = match zf_parse_octal_mode(args[idx].as_slice()) {
-        .Some(m) => m,
-        .None => {
-            osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_chmod: invalid mode: ${args[idx].to_str_lossy()}\n")
-            return 1u8
-        },
+    let mode_spec = args[idx]
+    let octal_opt = zf_parse_octal_mode(mode_spec.as_slice())
+    if octal_opt.is_none() && zf_apply_symbolic_mode(mode_spec.as_slice(), 0u32, false, st.session.umask).is_none() {
+        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_chmod: invalid mode: ${mode_spec.to_str_lossy()}\n")
+        return 1u8
     }
     idx += 1u64
     let rc: u8 = 0u8
     while idx < args.len() {
-        match try { osh.sys.ZshFilesOps.chmod(args[idx].as_slice(), mode)?; true } {
+        let p = args[idx].as_slice()
+        let mode: u32 = match octal_opt {
+            .Some(m) => m,
+            .None => {
+                match try { osh.sys.FsOps.stat(p)? } {
+                    .Ok(info) => zf_apply_symbolic_mode(mode_spec.as_slice(), info.mode, info.is_dir(), st.session.umask) ?? 0u32,
+                    .Err(e) => {
+                        osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_chmod: ${args[idx].to_str_lossy()}: ${e.kind.message()}\n")
+                        rc = 1u8
+                        idx += 1u64
+                        continue
+                    },
+                }
+            },
+        }
+        match try { osh.sys.ZshFilesOps.chmod(p, mode)?; true } {
             .Ok(_) => (),
             .Err(e) => {
                 osh.sys.write_stderr("${st.core.arg0.to_str_lossy()}:zf_chmod: ${args[idx].to_str_lossy()}: ${e.kind.message()}\n")

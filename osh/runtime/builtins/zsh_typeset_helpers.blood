@@ -156,3 +156,129 @@ pub fn zsh_prune_stale_tied_vars(mut st: osh.state.ShellState) {
         let _ = st.session.zsh.tied_vars.remove(sc)
     }
 }
+
+/// Returns `true` when `name` is one of Zsh's built-in colon-tied path variables.
+pub fn zsh_is_tied_var_name(name: [u8]) -> bool {
+    let n = name.len
+    if n < 4u64 || n > 7u64 { return false }
+    let c0 = name[0]
+    if c0 == 'p' { return osh.core.bytes_eq(name, "path") }
+    if c0 == 'P' { return osh.core.bytes_eq(name, "PATH") }
+    if c0 == 'f' { return osh.core.bytes_eq(name, "fpath") }
+    if c0 == 'F' { return osh.core.bytes_eq(name, "FPATH") }
+    if c0 == 'c' { return osh.core.bytes_eq(name, "cdpath") }
+    if c0 == 'C' { return osh.core.bytes_eq(name, "CDPATH") }
+    if c0 == 'm' { return osh.core.bytes_eq(name, "manpath") }
+    if c0 == 'M' { return osh.core.bytes_eq(name, "MANPATH") }
+    false
+}
+
+priv fn zsh_join_array_colon(st: osh.state.ShellState, name: osh.core.ByteStr) -> osh.core.ByteStr {
+    let idxs: Vec<i64> = []
+    for k in st.core.scopes.array_keys(name) {
+        if (try { std.num.parse_i64(k.to_str_lossy())? }).ok() is .Some(kv) {
+            idxs.push(kv)
+        }
+    }
+    idxs.sort()
+    let out = osh.core.ByteStr.empty()
+    let first = true
+    for idx in idxs {
+        if st.core.scopes.get_indexed_elem(name, idx) is .Some(v) {
+            if !first { out.push_byte(':') }
+            out.push_other(v)
+            first = false
+        }
+    }
+    out
+}
+
+priv fn zsh_split_scalar_colon(st: osh.state.ShellState, name: osh.core.ByteStr) -> Vec<osh.core.ByteStr> {
+    let items: Vec<osh.core.ByteStr> = []
+    if st.core.scopes.get_value(name) is .Some(val) {
+        let bs = val.as_slice()
+        if bs.len > 0u64 {
+            let s: u64 = 0u64
+            for i in 0..=bs.len {
+                if i == bs.len || bs[i] == ':' {
+                    items.push(osh.core.ByteStr.from_bytes(bs[s..i]))
+                    s = i + 1u64
+                }
+            }
+        }
+    }
+    items
+}
+
+priv fn zsh_write_tied_scalar_partner(
+    mut st: osh.state.ShellState,
+    is_local: bool,
+    top: u64,
+    partner: osh.core.ByteStr,
+    move out: osh.core.ByteStr,
+    force_export: bool,
+) {
+    if is_local {
+        let attrs = if st.core.scopes.frame_get_view(top, partner) is .Some(lc) {
+            let a = lc.attrs
+            a.is_set = true
+            a.indexed = false
+            a.assoc = false
+            if force_export { a.exported = true }
+            a
+        } else {
+            let g_exp = force_export || (st.core.scopes.lookup_cell_raw(partner) is .Some(gc) && gc.attrs.exported)
+            osh.state.VarAttrs { is_set: true, exported: g_exp }
+        }
+        st.core.scopes.frame_put(top, partner, osh.state.VarCell {
+            value: move out,
+            attrs,
+            indexed_elems: [],
+            assoc_elems: [],
+        })
+        return
+    }
+    let _ = (try { st.core.scopes.set_var(partner, move out, force_export)? }).ok()
+}
+
+/// Synchronizes Zsh tied scalar/array pairs (`path`<->`PATH`, `fpath`<->`FPATH`,
+/// `cdpath`<->`CDPATH`, `manpath`<->`MANPATH`, and `typeset -T` bindings in `tied_vars`)
+/// after builtin assignments (`export`, `readonly`, `typeset`, `declare`, `local`).
+pub fn zsh_sync_tied_builtin_var(name: osh.core.ByteStr, mut st: osh.state.ShellState) {
+    if !(st.core.options.dialect is .Zsh) { return }
+    let nb = name.as_slice()
+    if !zsh_is_tied_var_name(nb) && st.session.zsh.tied_vars.is_empty() { return }
+    let top = if st.core.scopes.frames.len() > 1u64 { st.core.scopes.frames.len() - 1u64 } else { 0u64 }
+    let is_local = top > 0u64 && st.core.scopes.frame_get_view(top, name).is_some()
+    if name.eq_str("path") || name.eq_str("fpath") || name.eq_str("cdpath") || name.eq_str("manpath") {
+        let target = if name.eq_str("path") { "PATH" }
+            else if name.eq_str("fpath") { "FPATH" }
+            else if name.eq_str("cdpath") { "CDPATH" }
+            else { "MANPATH" }
+        let out = zsh_join_array_colon(st, name)
+        zsh_write_tied_scalar_partner(mut st, is_local, top, osh.core.ByteStr.from_str(target), move out, name.eq_str("path"))
+        return
+    }
+    if name.eq_str("PATH") || name.eq_str("FPATH") || name.eq_str("CDPATH") || name.eq_str("MANPATH") {
+        let target = if name.eq_str("PATH") { "path" }
+            else if name.eq_str("FPATH") { "fpath" }
+            else if name.eq_str("CDPATH") { "cdpath" }
+            else { "manpath" }
+        let items = zsh_split_scalar_colon(st, name)
+        let _ = (try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str(target), items, false, is_local)? }).ok()
+        return
+    }
+    if st.session.zsh.tied_vars.get_view(name) is .Some(arr_v) {
+        let arr_name = arr_v.to_owned()
+        let items = zsh_split_scalar_colon(st, name)
+        let _ = (try { st.core.scopes.set_indexed_array(arr_name, items, false, is_local)? }).ok()
+        return
+    }
+    for sc in st.session.zsh.tied_vars.keys_view() {
+        if st.session.zsh.tied_vars.get_view(sc) is .Some(av) && osh.core.bytes_eq(av.as_slice(), nb) {
+            let out = zsh_join_array_colon(st, name)
+            zsh_write_tied_scalar_partner(mut st, is_local, top, sc.clone(), move out, false)
+            return
+        }
+    }
+}

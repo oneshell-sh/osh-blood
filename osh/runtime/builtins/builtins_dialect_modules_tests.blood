@@ -398,18 +398,34 @@ test "new zsh misc, sys_extra, rlimits, and module builtins" {
 
 test "dm interactive bash stderr prefix, assoc_default_buckets, and OMB deprecate/git_complete parity" {
     let m = Shared.new(std.sync.Mutex.new(DmCap.new()))
-    provide { DmCapFdIo(m) } {
+    provide { DmCapFdIo(m), osh.sys.ProcessOps.Null } {
         let st = osh.state.ShellState.new(.Bash, dm_bs("bash"), 910, dm_bs("/tmp"))
         st.core.options.interactive = true
 
-        // _omb_deprecate_declare sequence: declare -gA counter, unset -n/-v, declare -gn old='new[...]'.
+        // _omb_deprecate_declare sequence: declare -gA counter (1024 buckets -> !assoc_default_buckets), unset -n/-v, declare -gn old='new[...]'.
         assert builtin_declare([dm_bs("-gA"), dm_bs("_omb_deprecate_declare_counter=()")], mut st) == 0u8
-        assert st.core.scopes.lookup_cell_raw(dm_bs("_omb_deprecate_declare_counter")) is .Some(cnt_c) && cnt_c.attrs.assoc && cnt_c.attrs.assoc_default_buckets
+        assert st.core.scopes.lookup_cell_raw(dm_bs("_omb_deprecate_declare_counter")) is .Some(cnt_c) && cnt_c.attrs.assoc && !cnt_c.attrs.assoc_default_buckets
+        // Converting an already-set scalar to assoc sets assoc_default_buckets == true.
+        assert builtin_declare([dm_bs("conv_sc=val")], mut st) == 0u8
+        assert builtin_declare([dm_bs("-A"), dm_bs("conv_sc")], mut st) == 0u8
+        assert st.core.scopes.lookup_cell_raw(dm_bs("conv_sc")) is .Some(csc) && csc.attrs.assoc && csc.attrs.assoc_default_buckets
+        // Brand-new unset `declare -A fresh` stays at 1024 buckets (!assoc_default_buckets).
+        assert builtin_declare([dm_bs("-A"), dm_bs("fresh_a")], mut st) == 0u8
+        assert st.core.scopes.lookup_cell_raw(dm_bs("fresh_a")) is .Some(fa) && fa.attrs.assoc && !fa.attrs.assoc_default_buckets
         assert builtin_unset([dm_bs("-n"), dm_bs("POST_1_7_2_GIT")], mut st) == 0u8
         assert builtin_unset([dm_bs("-v"), dm_bs("POST_1_7_2_GIT")], mut st) == 0u8
         assert builtin_declare([dm_bs("-gn"), dm_bs("POST_1_7_2_GIT=_omb_git_post_1_7_2[_omb_deprecate_declare_counter[0,$$BASH_SOURCE,$$LINENO]+=$$(_omb_deprecate_declare__notify 0),0]")], mut st) == 0u8
         let e = ""; m.with { inner => e = dm_err(inner); dm_clear(inner) }
         assert e == ""
+
+        // Bash alias =x (eq==0 -> not found) and alias -- -x=1.
+        assert builtin_alias([dm_bs("=x")], mut st) == 1u8
+        m.with { inner => e = dm_err(inner); dm_clear(inner) }
+        assert e == "bash: alias: =x: not found\n"
+        assert builtin_alias([dm_bs("--"), dm_bs("-x=1")], mut st) == 0u8
+        assert builtin_alias([dm_bs("--"), dm_bs("-x")], mut st) == 0u8
+        let ao = ""; m.with { inner => ao = dm_out(inner); dm_clear(inner) }
+        assert ao == "alias -- -x='1'\n"
 
         // __git_complete sequence: declare -f -- missing (no stderr), complete -o bashdefault -o default -o nospace -F wrapper alias.
         assert builtin_declare([dm_bs("-f"), dm_bs("--"), dm_bs("_git_missing")], mut st) == 1u8
@@ -425,6 +441,147 @@ test "dm interactive bash stderr prefix, assoc_default_buckets, and OMB deprecat
         assert builtin_complete([dm_bs("-o"), dm_bs("bogus"), dm_bs("git")], mut st) == 2u8
         m.with { inner => e = dm_err(inner); dm_clear(inner) }
         assert e == "bash: complete: bogus: invalid option name\n"
+
+        // Zsh alias stops option parsing at first non-option (`-g` mid-arg -> not found, rc=1); `alias -g` sets global_aliases.
+        let zst = dm_state(.Zsh)
+        assert builtin_alias([dm_bs("ll=ls -l"), dm_bs("-g"), dm_bs("G=| cat")], mut zst) == 1u8
+        let ae = ""; m.with { inner => ae = dm_err(inner); dm_clear(inner) }
+        assert ae == ""
+        assert zst.core.aliases.get_view(dm_bs("ll")) is .Some(alv) && alv.eq_str("ls -l")
+        assert zst.core.aliases.get_view(dm_bs("G")) is .Some(agn) && agn.eq_str("| cat")
+        assert zst.session.zsh.global_aliases.get_view(dm_bs("G")).is_none()
+        assert builtin_alias([dm_bs("-g"), dm_bs("GG=| cat")], mut zst) == 0u8
+        assert zst.session.zsh.global_aliases.get_view(dm_bs("GG")) is .Some(agv) && agv.eq_str("| cat")
+        assert zsh_module_known("zsh/cap")
+        let mf = zsh_module_features("zsh/mathfunc")
+        assert mf.len() >= 47u64
+        assert try { zst.core.scopes.set_var(dm_bs("LC_TIME"), dm_bs("C"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert try { zst.core.scopes.set_var(dm_bs("TZ"), dm_bs("UTC+0"), false)?; true } catch { osh.state.VarError { .. } => false }
+        assert builtin_strftime([dm_bs("%^_10B|%#A|%-Oe"), dm_bs("0")], mut zst) == 0u8
+        let so = ""; m.with { inner => so = dm_out(inner); dm_clear(inner) }
+        assert so == "   JANUARY|THURSDAY|1\n"
+        assert builtin_strftime([dm_bs("%03Ey"), dm_bs("650000000")], mut zst) == 0u8
+        m.with { inner => so = dm_out(inner); dm_clear(inner) }
+        assert so == "090\n"
+        assert builtin_strftime([dm_bs("%400d"), dm_bs("0")], mut zst) == 1u8
+    }
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer DmZfMockFs: osh.sys.FsOps {
+    fn chdir(_path: [u8]) fails { osh.sys.SysError } {}
+    fn getcwd() -> osh.core.ByteStr fails { osh.sys.SysError } { osh.core.ByteStr.from_str("/tmp") }
+    fn stat(_path: [u8]) -> osh.sys.FileStat fails { osh.sys.SysError } {
+        osh.sys.FileStat { mode: 0o100644u32, size: 0i64, uid: 1000u32, gid: 1000u32, mtime_sec: 0i64, dev: 1u64, ino: 1u64 }
+    }
+    fn lstat(path: [u8]) -> osh.sys.FileStat fails { osh.sys.SysError } {
+        let is_dir = osh.core.ByteStr.from_bytes(path).eq_str("/tmp/osh_dm_zf_910")
+        let m: u32 = if is_dir { 0o040755u32 } else { 0o100644u32 }
+        osh.sys.FileStat { mode: m, size: 0i64, uid: 1000u32, gid: 1000u32, mtime_sec: 0i64, dev: 1u64, ino: 1u64 }
+    }
+    fn access(_path: [u8], _mode_mask: i32) -> bool { false }
+    fn readdir(_path: [u8]) -> Vec<osh.core.ByteStr> fails { osh.sys.SysError } { [dm_bs("f")] }
+    fn read_environ() -> Vec<osh.core.ByteStr> { [] }
+}
+
+test "zsh/files ShellExtOps dispatch" {
+    let m = Shared.new(std.sync.Mutex.new(DmCap.new()))
+    provide { DmCapFdIo(m), DmZfMockFs, osh.sys.ProcessOps.Null, osh.sys.ShellExtOps.Null } {
+        let zst = dm_state(.Zsh)
+        let zroot = "/tmp/osh_dm_zf_910"
+        assert builtin_zf_mkdir([dm_bs("-p"), dm_bs("/tmp/osh_dm_zf_910/a/b")], zst) == 0u8
+        assert builtin_zf_mkdir([dm_bs("-m"), dm_bs("bad"), dm_bs("/tmp/x")], zst) == 1u8
+        assert builtin_zf_chmod([dm_bs("u+x"), dm_bs("/tmp/osh_dm_zf_910/a/b")], zst) == 0u8
+        assert builtin_zf_chmod([dm_bs("badmode"), dm_bs("/tmp/x")], zst) == 1u8
+        assert builtin_zf_ln([dm_bs("-s"), dm_bs("b"), dm_bs("/tmp/osh_dm_zf_910/a/link")], zst) == 0u8
+        assert builtin_zf_ln([dm_bs("b"), dm_bs("/tmp/osh_dm_zf_910/a/link")], zst) == 1u8
+        assert builtin_zf_rmdir([dm_bs("/tmp/osh_dm_zf_910/a")], zst) == 0u8
+        assert builtin_zf_rmdir([], zst) == 1u8
+        assert builtin_zf_rm([dm_bs(zroot)], zst) == 1u8
+        let e = ""; m.with { inner => e = dm_err(inner); dm_clear(inner) }
+        assert e.contains("Is a directory")
+        assert builtin_zf_rm([dm_bs("-rf"), dm_bs(zroot)], zst) == 0u8
+
+        // lookup.bash diagnostics: export usage [-f], mapfile/pwd invalid option + usage
+        let bst = dm_state(.Bash)
+        bst.core.cur_line = 13u32
+        bst.core.arg0 = dm_bs("lookup.bash")
+        assert builtin_export([dm_bs("--zz")], mut bst) == 2u8
+        m.with { inner => e = dm_err(inner); dm_clear(inner) }
+        assert e.contains("export: usage: export [-fn] [name[=value] ...] or export -p [-f]\n")
+        bst.session.decl_cmd_is_typeset = true
+        assert builtin_declare([dm_bs("--zz")], mut bst) == 2u8
+        bst.session.decl_cmd_is_typeset = false
+        m.with { inner => e = dm_err(inner); dm_clear(inner) }
+        assert e.contains("typeset: usage: typeset [-aAfFgiIlnrtux] name[=value] ... or typeset -p [-aAfFilnrtux] [name ...]\n")
+        assert builtin_mapfile_outcome([dm_bs("--zz")], mut bst) is .Done(2u8)
+        m.with { inner => e = dm_err(inner); dm_clear(inner) }
+        assert e == "lookup.bash: line 13: mapfile: --: invalid option\nmapfile: usage: mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] [-c quantum] [array]\n"
+        assert builtin_pwd([dm_bs("--zz")], bst) == 2u8
+        m.with { inner => e = dm_err(inner); dm_clear(inner) }
+        assert e == "lookup.bash: line 13: pwd: --: invalid option\npwd: usage: pwd [-LP]\n"
+        assert builtin_pwd([dm_bs("-!")], bst) == 2u8
+        m.with { inner => e = dm_err(inner); dm_clear(inner) }
+        assert e == "lookup.bash: line 13: pwd: -!: invalid option\npwd: usage: pwd [-LP]\n"
+
+        // zsh/watch known + zsh/example gating, alias autoload, and -len/-ex cond helpers
+        assert zsh_module_known("zsh/watch")
+        assert !is_zsh_module_builtin_enabled("example", zst)
+        assert !is_zsh_cond_enabled("len", false, zst)
+        assert !is_zsh_cond_enabled("ex", true, zst)
+        assert builtin_zmodload([dm_bs("-A"), dm_bs("ex=zsh/example")], mut zst) == 0u8
+        assert zm_autoload_module(dm_bs("ex"), mut zst)
+        assert is_zsh_module_builtin_enabled("example", zst)
+        assert is_zsh_cond_enabled("len", false, zst)
+        assert is_zsh_cond_enabled("ex", true, zst)
+        assert zst.core.scopes.get_str("exint") is .Some(exi) && exi.eq_str("42")
+
+        // zmodload -u on unloaded module with pending autoload succeeds silently.
+        assert builtin_zmodload([dm_bs("-u"), dm_bs("zsh/example")], mut zst) == 0u8
+        assert builtin_zmodload([dm_bs("-ab"), dm_bs("zsh/example"), dm_bs("example")], mut zst) == 0u8
+        assert builtin_zmodload([dm_bs("-u"), dm_bs("zsh/example")], mut zst) == 0u8
+        m.with { inner => e = dm_err(inner); dm_clear(inner) }
+        assert e == ""
+
+        // Bash printf %q matches BashQuoter::backslash (, # @0, ~ @0/=/:/meta).
+        assert format_printf_q("a,b c").eq_str("a\\,b\\ c")
+        assert format_printf_q("#x#").eq_str("\\#x#")
+        assert format_printf_q("x=~").eq_str("x=\\~")
+        assert format_printf_q("x~").eq_str("x~")
+        assert format_printf_q("a:~").eq_str("a:\\~")
+        assert format_printf_q("[a]{b}").eq_str("\\[a\\]\\{b\\}")
+        assert format_printf_q("!=@%+").eq_str("\\!=@%+")
+
+        // V01 #3/#4/#5: zmodload -ac -I, alias 1-arg -ab, and zsh/example enabled_features
+        assert builtin_zmodload([dm_bs("-ac"), dm_bs("-I"), dm_bs("zsh/example"), dm_bs("ex")], mut zst) == 0u8
+        assert zm_autoload_module(dm_bs("zsh/example"), mut zst)
+        m.with { inner => e = dm_err(inner); dm_clear(inner) }
+        assert e == ""
+        assert !zst.session.zsh.math_funcs.contains(dm_bs("sum"))
+        assert zst.session.zsh.enabled_features.get_view(dm_bs("zsh/example")) is .Some(exf1) && exf1.contains(dm_bs("f:sum")) && exf1.contains(dm_bs("f:length"))
+        assert builtin_zmodload([dm_bs("-F"), dm_bs("zsh/example"), dm_bs("-f:sum")], mut zst) == 0u8
+        assert zst.session.zsh.enabled_features.get_view(dm_bs("zsh/example")) is .Some(exf2) && !exf2.contains(dm_bs("f:sum")) && exf2.contains(dm_bs("f:length"))
+        assert builtin_zmodload([dm_bs("-A"), dm_bs("example=zsh/example")], mut zst) == 0u8
+        assert builtin_zmodload([dm_bs("-u"), dm_bs("example")], mut zst) == 0u8
+        assert builtin_zmodload([dm_bs("-ab"), dm_bs("example")], mut zst) == 0u8
+        assert zst.session.zsh.autoload_builtins.get_view(dm_bs("example")) is .Some(abm) && abm.eq_str("zsh/example")
+        assert zm_autoload_module(dm_bs("example"), mut zst)
+        assert zst.session.zsh.loaded_modules.contains(dm_bs("zsh/example"))
+
+        // export -f / unset -f tracks exported_func_count
+        let fu2 = osh.hir.HirUnit.new()
+        let fb2 = fu2.push_stmt(.Simple { assigns: [], words: [], redirs: [], line: 1u32 })
+        bst.core.functions.insert(dm_bs("efn"), osh.state.FuncEntry {
+            name: dm_bs("efn"),
+            unit: move fu2,
+            body: fb2,
+            body_src: dm_bs("{ :; }"),
+        })
+        assert bst.core.exported_func_count == 0u64
+        assert builtin_export([dm_bs("-f"), dm_bs("efn")], mut bst) == 0u8
+        assert bst.core.exported_func_count == 1u64
+        assert builtin_unset([dm_bs("-f"), dm_bs("efn")], mut bst) == 0u8
+        assert bst.core.exported_func_count == 0u64
     }
     std.sync.Shared.release_mutex(move m)
 }
