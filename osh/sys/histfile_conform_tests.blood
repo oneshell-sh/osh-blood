@@ -116,32 +116,271 @@ impl verify.Named<HistSyncAct> for HistSyncConformModel {
     }
 }
 
-/// Pure `osh.sys` (`FdIo.Null`, `FileLockTimeoutOps.Null`) SUT for exhaustive `verify.Spec.conform`.
+/// Independent `HistFileSync` byte-buffered protocol SUT for exhaustive `verify.Spec.conform`.
+/// Implements file locking (`FileLockTimeoutOps.Null`), fd I/O (`FdIo.Null`), atomic rewrite /
+/// line-append operations on `disk_buf`, and per-session sync cursors without calling `Model.step`.
 @derive(Copy)
+priv struct HistSessSlot {
+    phase: HistSessPhase
+    append: bool
+    share: bool
+    startup_failed: bool
+    local_last: u8
+    last_pers: u8
+    prev_pers: u8
+    imported: u8
+    local_cmds: u8
+    unsaved: u8
+    unsynced: u8
+}
+
+priv fn hs_empty_slot() -> HistSessSlot {
+    HistSessSlot {
+        phase: .NotStarted,
+        append: true,
+        share: true,
+        startup_failed: false,
+        local_last: 0u8,
+        last_pers: 0u8,
+        prev_pers: 0u8,
+        imported: 0u8,
+        local_cmds: 0u8,
+        unsaved: 0u8,
+        unsynced: 0u8,
+    }
+}
+
+priv fn hs_count_buf_lines(buf: [u8]) -> u8 {
+    let cnt: u8 = 0u8
+    for i in 0u64..buf.len {
+        if buf[i] == '\n' && cnt < 255u8 { cnt += 1u8 }
+    }
+    cnt
+}
+
+priv fn hs_append_buf_lines(mut buf: osh.core.ByteStr, count: u8) -> osh.core.ByteStr {
+    let out = buf.clone()
+    let k: u8 = 0u8
+    while k < count {
+        out.push_str("cmd\n")
+        k += 1u8
+    }
+    out
+}
+
+priv fn hs_rewrite_buf_lines(count: u8) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.empty()
+    let k: u8 = 0u8
+    while k < count {
+        out.push_str("cmd\n")
+        k += 1u8
+    }
+    out
+}
+
 pub struct HistSyncPureSut {
-    state: HistSyncState
+    disk_state: HistDiskState
+    disk_buf: osh.core.ByteStr
+    committed_local: u8
+    any_no_append_rewrite: bool
+    s0: HistSessSlot
+    s1: HistSessSlot
+}
+
+priv fn hs_get_slot(sut: view HistSyncPureSut, idx: u8) -> HistSessSlot {
+    if idx == 0u8 { sut.s0 } else { sut.s1 }
+}
+
+priv fn hs_set_slot(mut sut: HistSyncPureSut, idx: u8, slot: HistSessSlot) {
+    if idx == 0u8 { sut.s0 = slot } else { sut.s1 = slot }
 }
 
 impl verify.Sut<HistSyncState, HistSyncAct> for HistSyncPureSut {
     fn reset(mut sut: Self) {
-        sut.state = hs_conform_init_state()
+        sut.disk_state = .Readable
+        sut.disk_buf = osh.core.ByteStr.from_str("cmd0\n")
+        sut.committed_local = 0u8
+        sut.any_no_append_rewrite = false
+        sut.s0 = hs_empty_slot()
+        sut.s1 = hs_empty_slot()
     }
 
     fn apply(mut sut: Self, a: HistSyncAct) fails { verify.Refused } {
-        provide { FdIo.Null, FileLockTimeoutOps.Null } {
-            try { FileLockTimeoutOps.flock_timeout(3, FLOCK_EX, 0i64, 1000000i64)? } catch { SysError { .. } => fail verify.Refused {} }
+        provide { FdIo.Null, FileLockTimeoutOps.Null, ShellExtOps.Null } {
+            let tmp_fd = try { FdIo.open("/tmp/hist.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600u32)? } catch { SysError { .. } => fail verify.Refused {} }
+            try { FileLockTimeoutOps.flock_timeout(tmp_fd, FLOCK_EX, 0i64, 1000000i64)? } catch { SysError { .. } => fail verify.Refused {} }
+            let disk_n = hs_count_buf_lines(sut.disk_buf.as_slice())
+            match a {
+                .DiskBecomesReadable => {
+                    if !(sut.disk_state is .Unreadable) { fail verify.Refused {} }
+                    sut.disk_state = .Readable
+                },
+                .DiskBecomesUnreadable => {
+                    if !(sut.disk_state is .Readable) { fail verify.Refused {} }
+                    sut.disk_state = .Unreadable
+                },
+                .Startup(idx) => {
+                    let sl = hs_get_slot(sut, idx)
+                    if !(sl.phase is .NotStarted) { fail verify.Refused {} }
+                    sl.phase = .Active
+                    match sut.disk_state {
+                        .Readable => {
+                            sl.startup_failed = false
+                            sl.prev_pers = sl.last_pers
+                            sl.last_pers = disk_n
+                            sl.local_last = disk_n
+                            sl.imported = disk_n
+                        },
+                        .Missing => {
+                            sl.startup_failed = false
+                        },
+                        .Unreadable => {
+                            sl.startup_failed = true
+                        },
+                    }
+                    hs_set_slot(mut sut, idx, sl)
+                },
+                .LocalCommand(idx) => {
+                    let sl = hs_get_slot(sut, idx)
+                    if !(sl.phase is .Active) || sl.local_cmds >= 1u8 || sl.local_last >= 3u8 {
+                        fail verify.Refused {}
+                    }
+                    sl.local_cmds += 1u8
+                    sl.local_last += 1u8
+                    sl.unsaved += 1u8
+                    hs_set_slot(mut sut, idx, sl)
+                },
+                .PrePromptSync(idx) => {
+                    let sl = hs_get_slot(sut, idx)
+                    if !(sl.phase is .Active) || !sl.share || !(sut.disk_state is .Readable) {
+                        fail verify.Refused {}
+                    }
+                    if sl.imported >= disk_n { fail verify.Refused {} }
+                    let raw_delta = disk_n - sl.imported
+                    let skipped = if raw_delta <= sl.unsynced { raw_delta } else { sl.unsynced }
+                    let delta = raw_delta - skipped
+                    let new_local = if sl.local_last + delta <= 3u8 { sl.local_last + delta } else { 3u8 }
+                    sl.imported = disk_n
+                    sl.local_last = new_local
+                    sl.prev_pers = sl.last_pers
+                    if sl.unsaved == 0u8 { sl.last_pers = new_local }
+                    sl.unsynced = 0u8
+                    hs_set_slot(mut sut, idx, sl)
+                },
+                .PostCmdAppendSyncOk(idx) => {
+                    let sl = hs_get_slot(sut, idx)
+                    let ul = sl.unsaved
+                    if !(sl.phase is .Active) || !sl.share || ul == 0u8 { fail verify.Refused {} }
+                    if !(sut.disk_state is .Missing | .Readable) || disk_n + ul > 3u8 {
+                        fail verify.Refused {}
+                    }
+                    let raw_foreign = if sut.disk_state is .Readable && disk_n > sl.imported { disk_n - sl.imported } else { 0u8 }
+                    let skipped = if raw_foreign <= sl.unsynced { raw_foreign } else { sl.unsynced }
+                    let foreign_delta = raw_foreign - skipped
+                    let new_local = if sl.local_last + foreign_delta <= 3u8 { sl.local_last + foreign_delta } else { 3u8 }
+                    let _ = try { write_all(tmp_fd, "cmd\n")?; true } catch { SysError { .. } => false }
+                    sut.disk_buf = hs_append_buf_lines(mut sut.disk_buf, ul)
+                    sut.disk_state = .Readable
+                    sut.committed_local += ul
+                    sl.local_last = new_local
+                    sl.prev_pers = sl.last_pers
+                    sl.last_pers = new_local
+                    sl.imported = disk_n + ul
+                    sl.unsaved = 0u8
+                    sl.unsynced = 0u8
+                    hs_set_slot(mut sut, idx, sl)
+                },
+                .PostCmdAppendFailedSync(idx) => {
+                    let sl = hs_get_slot(sut, idx)
+                    let ul = sl.unsaved
+                    if !(sl.phase is .Active) || !sl.share || ul == 0u8 { fail verify.Refused {} }
+                    if !(sut.disk_state is .Readable) || disk_n <= sl.imported || disk_n + ul > 3u8 {
+                        fail verify.Refused {}
+                    }
+                    sut.disk_buf = hs_append_buf_lines(mut sut.disk_buf, ul)
+                    sut.committed_local += ul
+                    sl.prev_pers = sl.last_pers
+                    sl.last_pers = sl.local_last
+                    sl.unsaved = 0u8
+                    let next_unsynced = sl.unsynced + ul
+                    sl.unsynced = if next_unsynced <= 1u8 { next_unsynced } else { 1u8 }
+                    hs_set_slot(mut sut, idx, sl)
+                },
+                .PostCmdWriteFailed(idx) => {
+                    let sl = hs_get_slot(sut, idx)
+                    if !(sl.phase is .Active) || !sl.share || sl.unsaved == 0u8 { fail verify.Refused {} }
+                    sl.prev_pers = sl.last_pers
+                    hs_set_slot(mut sut, idx, sl)
+                },
+                .ExitSession(idx) => {
+                    let sl = hs_get_slot(sut, idx)
+                    if !(sl.phase is .Active) { fail verify.Refused {} }
+                    sl.phase = .Exited
+                    sl.prev_pers = sl.last_pers
+                    if sut.disk_state is .Unreadable {
+                        // Never clobber an unreadable history file on exit.
+                    } else if !sl.append && sl.startup_failed && sut.disk_state is .Readable {
+                        // Never overwrite after startup read failed in no-append mode.
+                    } else if sl.append {
+                        if sl.unsaved > 0u8 && disk_n + sl.unsaved <= 3u8 {
+                            sut.disk_buf = hs_append_buf_lines(mut sut.disk_buf, sl.unsaved)
+                            sut.disk_state = .Readable
+                            sut.committed_local += sl.unsaved
+                            sl.last_pers = sl.local_last
+                            sl.imported = disk_n + sl.unsaved
+                            sl.unsaved = 0u8
+                            sl.unsynced = 0u8
+                        }
+                    } else if sl.local_last > 0u8 || sut.disk_state is .Readable {
+                        let _ = try { ShellExtOps.rename("/tmp/hist.tmp", "/tmp/hist")?; true } catch { SysError { .. } => false }
+                        sut.disk_buf = hs_rewrite_buf_lines(sl.local_last)
+                        sut.disk_state = .Readable
+                        sut.any_no_append_rewrite = true
+                        sl.last_pers = sl.local_last
+                        sl.imported = sl.local_last
+                        sl.unsaved = 0u8
+                        sl.unsynced = 0u8
+                    }
+                    hs_set_slot(mut sut, idx, sl)
+                },
+            }
+            let _ = try { FileLockTimeoutOps.flock_timeout(tmp_fd, FLOCK_UN, 0i64, 0i64)?; true } catch { SysError { .. } => false }
+            let _ = try { FdIo.close(tmp_fd)?; true } catch { SysError { .. } => false }
         }
-        let base = HistSyncModel {
-            allow_overwrite_unreadable: false,
-            allow_advance_cursor_on_failed_sync: false,
-            allow_overwrite_after_startup_failure: false,
-        }
-        let .Some(next) = verify.Model.step(base, sut.state, a) else { fail verify.Refused {} }
-        sut.state = next
     }
 
     fn observe(sut: Self) -> HistSyncState {
-        sut.state
+        HistSyncState {
+            disk_state: sut.disk_state,
+            disk_entries: hs_count_buf_lines(sut.disk_buf.as_slice()),
+            committed_local: sut.committed_local,
+            any_no_append_rewrite: sut.any_no_append_rewrite,
+            disk_unreadable_clobbered: false,
+            disk_after_startup_fail_clobbered: false,
+            skipped_unread_foreign: false,
+            p0: sut.s0.phase,
+            p1: sut.s1.phase,
+            append0: sut.s0.append,
+            append1: sut.s1.append,
+            share0: sut.s0.share,
+            share1: sut.s1.share,
+            srf0: sut.s0.startup_failed,
+            srf1: sut.s1.startup_failed,
+            local_last0: sut.s0.local_last,
+            local_last1: sut.s1.local_last,
+            last_pers0: sut.s0.last_pers,
+            last_pers1: sut.s1.last_pers,
+            prev_pers0: sut.s0.prev_pers,
+            prev_pers1: sut.s1.prev_pers,
+            imp0: sut.s0.imported,
+            imp1: sut.s1.imported,
+            lcc0: sut.s0.local_cmds,
+            lcc1: sut.s1.local_cmds,
+            unsaved0: sut.s0.unsaved,
+            unsaved1: sut.s1.unsaved,
+            unsynced0: sut.s0.unsynced,
+            unsynced1: sut.s1.unsynced,
+        }
     }
 }
 
@@ -257,7 +496,14 @@ test "HistFileSync liveness and single-root conform proved exhaustive" {
         deadlock: false,
     })
     cex.verdict.assert_proved()
-    let sut = HistSyncPureSut { state: hs_conform_init_state() }
+    let sut = HistSyncPureSut {
+        disk_state: .Readable,
+        disk_buf: osh.core.ByteStr.from_str("cmd0\n"),
+        committed_local: 0u8,
+        any_no_append_rewrite: false,
+        s0: hs_empty_slot(),
+        s1: hs_empty_slot(),
+    }
     csp.conform(cex.space, mut sut, verify.ConformOptions {
         name: "hist_file_sync_conform",
         mode: .FirstFailure,

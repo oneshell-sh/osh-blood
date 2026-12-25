@@ -1202,6 +1202,56 @@ int32_t osh_sys_tty_raw_restore(int32_t fd, const uint8_t *saved, uint64_t saved
     return tcsetattr_retry(fd, &orig);
 }
 
+int32_t osh_sys_tty_has_onlcr(int32_t fd) {
+    struct termios tio;
+    if (tcgetattr_retry(fd, &tio) != 0) return 1;
+#ifdef ONLCR
+    return (tio.c_oflag & ONLCR) != 0 ? 1 : 0;
+#else
+    return 1;
+#endif
+}
+
+int32_t osh_sys_clone_tty(const uint8_t *path, uint64_t path_len, int32_t *out_pid) {
+    if (out_pid == NULL || path == NULL || path_len == 0) return EINVAL;
+    *out_pid = -1;
+    char *cpath = dup_cstr(path, path_len);
+    if (cpath == NULL) return EINVAL;
+    int fd = -1;
+    for (int attempt = 0; attempt <= OSH_TERMIOS_MAX_RETRIES; ++attempt) {
+        fd = open(cpath, O_RDWR | O_NOCTTY);
+        if (fd >= 0) break;
+        if (errno != EINTR || attempt == OSH_TERMIOS_MAX_RETRIES) {
+            int err = errno;
+            free(cpath);
+            return err;
+        }
+    }
+    free(cpath);
+    pid_t pid = fork();
+    if (pid < 0) {
+        int err = errno;
+        close(fd);
+        return err;
+    }
+    if (pid > 0) {
+        close(fd);
+        *out_pid = (int32_t)pid;
+        return 0;
+    }
+    g_mem_cap_depth = 0;
+    (void)setsid();
+    (void)ioctl(fd, TIOCSCTTY, 0);
+    (void)dup2(fd, STDIN_FILENO);
+    (void)dup2(fd, STDOUT_FILENO);
+    (void)dup2(fd, STDERR_FILENO);
+    if (fd > STDERR_FILENO) {
+        close(fd);
+    }
+    *out_pid = 0;
+    return 0;
+}
+
 int32_t osh_sys_tty_set_echo(int32_t fd, int32_t echo_on, int32_t *out_prev) {
     struct termios tio;
     int err = tcgetattr_retry(fd, &tio);

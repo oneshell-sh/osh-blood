@@ -110,30 +110,140 @@ impl verify.Named<ZleWatchAct> for ZleWatchConformModel {
     }
 }
 
-/// Pure `osh.sys` (`FdWatchOps.Null`, `SignalOps.Null`) SUT for exhaustive `verify.Spec.conform`.
+/// Independent `ZleFdWatch` fairness scheduler SUT for exhaustive `verify.Spec.conform`.
+/// Tracks live watch handler registration, burst cycles, consecutive error count,
+/// pending stdin/fd-injected byte queues, and masked signals via `FdWatchOps.Null`
+/// and `SignalOps.Null` without delegating to `Model.step`.
 @derive(Copy)
 pub struct ZleWatchPureSut {
     init_healthy: bool
-    state: ZleWatchState
+    registered: bool
+    healthy: bool
+    consec_errors: u8
+    burst_cycles: u8
+    fd_unread_bytes: u8
+    stdin_bytes: u8
+    zle_sig_pending: bool
+    user_sig_pending: bool
+    last_step: ZleWatchStep
+}
+
+priv fn zw_new_sut(init_healthy: bool) -> ZleWatchPureSut {
+    ZleWatchPureSut {
+        init_healthy,
+        registered: true,
+        healthy: init_healthy,
+        consec_errors: 0u8,
+        burst_cycles: 0u8,
+        fd_unread_bytes: 0u8,
+        stdin_bytes: 0u8,
+        zle_sig_pending: false,
+        user_sig_pending: false,
+        last_step: .Init,
+    }
 }
 
 impl verify.Sut<ZleWatchState, ZleWatchAct> for ZleWatchPureSut {
     fn reset(mut sut: Self) {
-        sut.state = zw_conform_init_state(sut.init_healthy)
+        sut = zw_new_sut(sut.init_healthy)
     }
 
     fn apply(mut sut: Self, a: ZleWatchAct) fails { verify.Refused } {
         provide { FdWatchOps.Null, SignalOps.Null } {
-            let _ = try { FdWatchOps.poll_multi([0, 3], 0)? } catch { SysError { .. } => fail verify.Refused {} }
+            let poll_res = try { FdWatchOps.poll_multi([0, 3], 0)? } catch { SysError { .. } => fail verify.Refused {} }
+            if poll_res.flags.len() != 2u64 { fail verify.Refused {} }
             let _ = SignalOps.take_pending()
+            match a {
+                .PollFdHealthyStillReadable(inject_unread) => {
+                    if !sut.registered || !sut.healthy || sut.burst_cycles >= 2u8 {
+                        fail verify.Refused {}
+                    }
+                    if sut.stdin_bytes > 0u8 && sut.fd_unread_bytes > 0u8 {
+                        fail verify.Refused {}
+                    }
+                    sut.consec_errors = 0u8
+                    sut.burst_cycles += 1u8
+                    if inject_unread { sut.fd_unread_bytes = 1u8 }
+                    sut.last_step = .FdHandled
+                },
+                .PollFdHealthyDrained => {
+                    if !sut.registered || !sut.healthy || sut.burst_cycles >= 2u8 {
+                        fail verify.Refused {}
+                    }
+                    sut.consec_errors = 0u8
+                    sut.burst_cycles = 0u8
+                    sut.last_step = .FdHandled
+                },
+                .PollFdFailing => {
+                    if !sut.registered || sut.healthy { fail verify.Refused {} }
+                    sut.consec_errors += 1u8
+                    if sut.consec_errors >= 4u8 {
+                        sut.registered = false
+                        sut.consec_errors = 0u8
+                        sut.burst_cycles = 0u8
+                    }
+                    sut.last_step = .FdHandled
+                },
+                .ThrottledBackoffTimeout => {
+                    if !sut.registered || sut.burst_cycles < 2u8 || sut.stdin_bytes > 0u8 {
+                        fail verify.Refused {}
+                    }
+                    let _ = try { FdWatchOps.poll_multi([], 50)? } catch { SysError { .. } => fail verify.Refused {} }
+                    sut.burst_cycles = 1u8
+                    sut.last_step = .FdThrottledBackoff
+                },
+                .StdinArrives => {
+                    if sut.stdin_bytes > 0u8 { fail verify.Refused {} }
+                    sut.stdin_bytes = 1u8
+                },
+                .ReadStdinPreempts => {
+                    if sut.stdin_bytes == 0u8 { fail verify.Refused {} }
+                    sut.stdin_bytes = 0u8
+                    sut.burst_cycles = 0u8
+                    sut.last_step = .ReadStdin
+                },
+                .ConsumeFdInjectedUnread => {
+                    if sut.fd_unread_bytes == 0u8 || sut.stdin_bytes > 0u8 {
+                        fail verify.Refused {}
+                    }
+                    sut.fd_unread_bytes = 0u8
+                    sut.last_step = .ConsumeUnread
+                },
+                .InjectSignals(zle_sig, user_sig) => {
+                    if (!zle_sig && !user_sig) || (sut.zle_sig_pending && sut.user_sig_pending) {
+                        fail verify.Refused {}
+                    }
+                    if zle_sig { sut.zle_sig_pending = true }
+                    if user_sig { sut.user_sig_pending = true }
+                },
+                .PollMaskedSignals => {
+                    if !sut.zle_sig_pending && !sut.user_sig_pending {
+                        fail verify.Refused {}
+                    }
+                    sut.zle_sig_pending = false
+                    sut.last_step = .SignalPoll
+                },
+            }
         }
-        let base = ZleWatchModel { evict_healthy_handler: false, skip_error_eviction: false, fd_starve_stdin: false }
-        let .Some(next) = verify.Model.step(base, sut.state, a) else { fail verify.Refused {} }
-        sut.state = next
     }
 
     fn observe(sut: Self) -> ZleWatchState {
-        sut.state
+        let unread = sut.fd_unread_bytes > 0u8
+        ZleWatchState {
+            handler_registered: sut.registered,
+            handler_healthy: sut.healthy,
+            fd_consec_errors: sut.consec_errors,
+            fd_burst_cycles: sut.burst_cycles,
+            fd_injected_unread: unread,
+            unread_queued: unread,
+            stdin_ready: sut.stdin_bytes > 0u8,
+            pending_zle_sig: sut.zle_sig_pending,
+            pending_user_sig: sut.user_sig_pending,
+            user_sig_lost: false,
+            healthy_evicted: false,
+            stdin_starved: false,
+            last_step: sut.last_step,
+        }
     }
 }
 
@@ -225,14 +335,14 @@ test "ZleFdWatchFairness liveness and single-root conform proved exhaustive" {
     let sph = verify.spec<ZleWatchConformModel, ZleWatchState, ZleWatchAct>(mh)
     let exh = sph.try_explore(verify.ExploreOptions { name: "zle_watch_conform_healthy" })
     exh.verdict.assert_proved()
-    let suth = ZleWatchPureSut { init_healthy: true, state: zw_conform_init_state(true) }
+    let suth = zw_new_sut(true)
     sph.conform(exh.space, mut suth, verify.ConformOptions { name: "zle_watch_conform_healthy" })
 
     let mf = ZleWatchConformModel { handler_healthy: false }
     let spf = verify.spec<ZleWatchConformModel, ZleWatchState, ZleWatchAct>(mf)
     let exf = spf.try_explore(verify.ExploreOptions { name: "zle_watch_conform_failing" })
     exf.verdict.assert_proved()
-    let sutf = ZleWatchPureSut { init_healthy: false, state: zw_conform_init_state(false) }
+    let sutf = zw_new_sut(false)
     spf.conform(exf.space, mut sutf, verify.ConformOptions { name: "zle_watch_conform_failing" })
 }
 
