@@ -1181,12 +1181,8 @@ int32_t osh_sys_tty_raw_enter(
 
     struct termios raw = orig;
     cfmakeraw(&raw);
-    /* Preserve OPOST while clearing ONLCR so explicit \r\n from ZLE never becomes \r\r\n;
-     * orig retains the prior ONLCR setting for osh_sys_tty_raw_restore. */
+    /* Preserve output post-processing (OPOST/ONLCR) so \n translates to \r\n. */
     raw.c_oflag = orig.c_oflag;
-#ifdef ONLCR
-    raw.c_oflag &= ~((tcflag_t)ONLCR);
-#endif
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
 
@@ -1388,6 +1384,9 @@ int32_t osh_sys_zpty_spawn_env(
             (void)fcntl(slave, F_SETFD, 0);
         }
         if (c_err == 0) {
+            /* PTY setup succeeded: close erp_w so parent returns success without waiting
+             * on child execve/execvp failures (matching Zsh zpty child semantics). */
+            close(erp_w);
             char **use_env = (envp != NULL) ? envp : osh_environ();
             (void)osh_sys_sig_reset_child();
             if (argv[1] == NULL && strpbrk(argv[0], " \t\n;|&<>()$`\"'\\") != NULL && access(argv[0], X_OK) != 0) {
@@ -1436,10 +1435,11 @@ int32_t osh_sys_zpty_spawn_env(
             } else {
                 execvp(argv[0], argv);
             }
-            c_err = errno;
+            _exit(127);
         }
         ssize_t wr = write(erp_w, &c_err, sizeof(c_err));
         (void)wr;
+        close(erp_w);
         _exit(127);
     }
 
@@ -3475,10 +3475,13 @@ static int sm_collsym(const char *sym, size_t slen, unsigned char *out) {
 static const char *sm_parse_delim(const char *p, const char *p_end, char delim, int flags, int *saw_slash) {
     if (p_end - p < 2 || p[0] != '[' || p[1] != delim) return NULL;
     const char *j = p + 2;
-    if (delim == '=' && j < p_end && *j == ']') return NULL;
     while (p_end - j >= 2) {
         if ((flags & OSH_FNM_PATHNAME) != 0 && *j == '/') *saw_slash = 1;
-        if (j[0] == delim && j[1] == ']') return j + 2;
+        if (j[0] == delim && j[1] == ']') {
+            if (delim == '=' && j == p + 2) return NULL;
+            return j + 2;
+        }
+        if (delim != '.' && *j == ']') return NULL;
         j++;
     }
     return NULL;
@@ -3689,6 +3692,13 @@ static int sm_match_rec(
     int flags, int depth
 );
 
+static int sm_is_leading_period(const char *s, const char *s_orig, int flags) {
+    if ((flags & OSH_FNM_PERIOD) == 0 || *s != '.') return 0;
+    if (s == s_orig) return 1;
+    if ((flags & OSH_FNM_PATHNAME) != 0 && s > s_orig && s[-1] == '/') return 1;
+    return 0;
+}
+
 static int sm_match_extglob(
     char op,
     const char *group_start, const char *group_end,
@@ -3783,7 +3793,9 @@ static int sm_match_extglob(
     }
 
     /* op == '!' */
+    int leading_dot = (s < s_end && sm_is_leading_period(s, s_orig, flags));
     for (size_t k = 0; k <= max_len; ++k) {
+        if (k > 0 && leading_dot) break;
         const char *seg_end = s + k;
         int any_branch = 0;
         const char *b = group_start;
@@ -3815,13 +3827,6 @@ static int sm_match_extglob(
     return 1;
 }
 
-static int sm_is_leading_period(const char *s, const char *s_orig, int flags) {
-    if ((flags & OSH_FNM_PERIOD) == 0 || *s != '.') return 0;
-    if (s == s_orig) return 1;
-    if ((flags & OSH_FNM_PATHNAME) != 0 && s > s_orig && s[-1] == '/') return 1;
-    return 0;
-}
-
 static int sm_match_rec(
     const char *p, const char *p_end,
     const char *s, const char *s_end,
@@ -3844,7 +3849,7 @@ static int sm_match_rec(
         if (pc == '*') {
             while (p < p_end && *p == '*') p++;
             if (s < s_end && sm_is_leading_period(s, s_orig, flags)) {
-                return sm_match_rec(p, p_end, s, s_end, s_orig, flags, depth + 1);
+                return 1;
             }
             if (p == p_end) {
                 if (pathname && memchr(s, '/', (size_t)(s_end - s)) != NULL) return 1;

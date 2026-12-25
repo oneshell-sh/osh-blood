@@ -1,0 +1,240 @@
+namespace osh.zle
+
+/// Direction of an active incremental history search.
+@derive(Copy, Eq, Show)
+pub enum SearchDir {
+    Backward
+    Forward
+}
+
+/// State for interactive `Ctrl-R` / `Ctrl-S` incremental history search.
+pub struct SearchState {
+    pub active: bool
+    pub direction: SearchDir
+    pub failing: bool
+    pub query: osh.core.ByteStr
+    pub match_idx: Option<u64>
+    pub saved_line: osh.core.ByteStr
+    pub saved_cursor: u64
+}
+
+pub fn SearchState.new() -> SearchState {
+    SearchState {
+        active: false,
+        direction: .Backward,
+        failing: false,
+        query: osh.core.ByteStr.empty(),
+        match_idx: .None,
+        saved_line: osh.core.ByteStr.empty(),
+        saved_cursor: 0u64,
+    }
+}
+
+pub fn SearchState.start(mut s: SearchState, buf: LineBuffer) {
+    s.start_dir(buf, .Backward)
+}
+
+pub fn SearchState.start_dir(mut s: SearchState, buf: LineBuffer, dir: SearchDir) {
+    s.active = true
+    s.direction = dir
+    s.failing = false
+    s.query = osh.core.ByteStr.empty()
+    s.match_idx = .None
+    s.saved_line = buf.text_str()
+    s.saved_cursor = buf.cursor
+}
+
+pub fn SearchState.accept(mut s: SearchState) {
+    s.active = false
+    s.direction = .Backward
+    s.failing = false
+    s.query = osh.core.ByteStr.empty()
+    s.match_idx = .None
+    s.saved_line = osh.core.ByteStr.empty()
+    s.saved_cursor = 0u64
+}
+
+pub fn SearchState.cancel(mut s: SearchState, mut buf: LineBuffer) {
+    if s.active {
+        buf.set_text_and_cursor(s.saved_line.as_slice(), s.saved_cursor)
+    }
+    s.accept()
+}
+
+priv fn slice_contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 { return true }
+    if needle.len > hay.len { return false }
+    let i = 0u64
+    while i + needle.len <= hay.len {
+        let ok = true
+        let j = 0u64
+        while j < needle.len && ok {
+            if hay[i + j] != needle[j] { ok = false }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Searches `history` backward from `start_idx` (inclusive) for `s.query`.
+pub fn SearchState.find_prev(s: SearchState, history: HistoryList, start_idx: u64) -> Option<u64> {
+    let n = history.entries.len()
+    if n == 0u64 { return .None }
+    let idx = if start_idx >= n { n - 1u64 } else { start_idx }
+    let q = s.query.as_slice()
+    loop {
+        if slice_contains_bytes(history.entries[idx].as_slice(), q) {
+            return .Some(idx)
+        }
+        if idx == 0u64 { return .None }
+        idx -= 1u64
+    }
+}
+
+/// Searches `history` forward from `start_idx` (inclusive) for `s.query`.
+pub fn SearchState.find_next(s: SearchState, history: HistoryList, start_idx: u64) -> Option<u64> {
+    let n = history.entries.len()
+    if n == 0u64 || start_idx >= n { return .None }
+    let idx = start_idx
+    let q = s.query.as_slice()
+    while idx < n {
+        if slice_contains_bytes(history.entries[idx].as_slice(), q) {
+            return .Some(idx)
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+/// Formats Zsh-style inline incremental search prompt (`bck-i-search: <q>_` / `fwd-i-search: <q>_`).
+pub fn SearchState.prompt_str(s: SearchState) -> osh.core.ByteStr {
+    let prefix = match s.direction {
+        .Backward => if s.failing { "failing bck-i-search: " } else { "bck-i-search: " },
+        .Forward => if s.failing { "failing fwd-i-search: " } else { "fwd-i-search: " },
+    }
+    let out = osh.core.ByteStr.from_str(prefix)
+    out.push_other(s.query)
+    out.push_byte('_')
+    out
+}
+
+pub fn apply_search_match(mut buf: LineBuffer, history: HistoryList, mut search: SearchState, start_idx: u64) {
+    let found = match search.direction {
+        .Backward => search.find_prev(history, start_idx),
+        .Forward => search.find_next(history, start_idx),
+    }
+    match found {
+        .Some(idx) => {
+            search.failing = false
+            search.match_idx = .Some(idx)
+            let hit = history.entries[idx]
+            buf.set_text_and_cursor(hit.as_slice(), hit.len())
+        },
+        .None => {
+            search.failing = true
+        },
+    }
+}
+
+/// Processes a key event while incremental backward/forward history search is active.
+pub fn handle_search_mode_key(
+    key: Key,
+    mut buf: LineBuffer,
+    mut history: HistoryList,
+    mut search: SearchState,
+) -> Option<EditOutcome> {
+    match key {
+        .Ctrl('r') => {
+            search.direction = .Backward
+            let start = match search.match_idx {
+                .Some(idx) => if idx > 0u64 { idx - 1u64 } else { 0u64 },
+                .None => history.entries.len(),
+            }
+            if search.match_idx is .Some(0u64) {
+                search.failing = true
+            } else {
+                apply_search_match(mut buf, history, mut search, start)
+            }
+            .None
+        },
+        .Ctrl('s') => {
+            search.direction = .Forward
+            let start = match search.match_idx {
+                .Some(idx) => idx + 1u64,
+                .None => 0u64,
+            }
+            apply_search_match(mut buf, history, mut search, start)
+            .None
+        },
+        .Esc => { search.cancel(mut buf); .None },
+        .Ctrl('g') => { search.cancel(mut buf); .None },
+        .Ctrl('c') => {
+            search.cancel(mut buf)
+            history.clear_operate_next()
+            history.reset_nav()
+            buf.clear()
+            .Some(.Interrupted)
+        },
+        .Ctrl('o') => {
+            if search.match_idx is .Some(idx) {
+                history.cursor = .Some(idx)
+                history.mark_operate_next()
+            } else {
+                history.clear_operate_next()
+                history.reset_nav()
+            }
+            search.accept()
+            .Some(.Submit(buf.text_str()))
+        },
+        .Enter => {
+            search.accept()
+            history.clear_operate_next()
+            history.reset_nav()
+            .Some(.Submit(buf.text_str()))
+        },
+        .Ctrl('m') | .Ctrl('j') => {
+            search.accept()
+            history.clear_operate_next()
+            history.reset_nav()
+            .Some(.Submit(buf.text_str()))
+        },
+        .Backspace => {
+            if search.query.len() > 0u64 {
+                let qbs = search.query.as_slice()
+                let next_len = prev_char_boundary_slice(qbs, qbs.len)
+                search.query = osh.core.ByteStr.from_bytes(qbs[0..next_len])
+                apply_search_match(mut buf, history, mut search, history.entries.len())
+            } else {
+                search.cancel(mut buf)
+            }
+            .None
+        },
+        .Char(cp) => {
+            let tmp: Vec<u8> = []
+            encode_utf8_into(cp, mut tmp)
+            for b in tmp { search.query.push_byte(b) }
+            let start = match search.match_idx {
+                .Some(idx) => idx,
+                .None => history.entries.len(),
+            }
+            apply_search_match(mut buf, history, mut search, start)
+            .None
+        },
+        _ => {
+            search.accept()
+            .None
+        },
+    }
+}
+
+priv fn prev_char_boundary_slice(bs: [u8], pos: u64) -> u64 {
+    let p = if pos > bs.len { bs.len } else { pos }
+    if p == 0u64 { return 0u64 }
+    p -= 1u64
+    while p > 0u64 && is_utf8_cont(bs[p]) {
+        p -= 1u64
+    }
+    p
+}
