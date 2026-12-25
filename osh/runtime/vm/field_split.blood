@@ -82,25 +82,91 @@ pub fn has_unquoted_brace_pair(bs: [u8], qs: [bool]) -> bool {
     false
 }
 
-/// Fast path bypassing `split_fields`, brace expansion, and globbing when every segment is quoted.
-pub fn try_finalize_all_quoted_segs(segs: Vec<ExpSeg>, had_quoted: bool) -> Option<Vec<osh.core.ByteStr>> {
+priv fn has_field_meta_byte(bs: [u8]) -> bool {
+    for b in bs {
+        if b == '*' || b == '?' || b == '[' || b == '{' || b == '}' || b == '~'
+            || b == '=' || b == '^' || b == '#' || b == '(' || b == '|' || b == '\\'
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Fast path bypassing `split_fields`, `Vec<bool>` quote masks, brace expansion, and globbing
+/// when segments are either all quoted (including `field_break`s) or a single plain unsplit word.
+pub fn try_finalize_fast_segs(segs: Vec<ExpSeg>, had_quoted: bool, is_zsh: bool, noglob: bool) -> Option<Vec<osh.core.ByteStr>> {
+    if segs.len() == 0u64 {
+        return .Some(if had_quoted { [osh.core.ByteStr.empty()] } else { [] })
+    }
+    let all_quoted = true
+    let has_break = false
+    let has_unquoted_meta = false
     let total: u64 = 0u64
     for sg in segs {
-        if sg.split || sg.field_break || !sg.quoted { return .None }
+        if sg.split { return .None }
+        if sg.field_break {
+            has_break = true
+            continue
+        }
         total += sg.bytes.len()
+        if !sg.quoted {
+            all_quoted = false
+            if !noglob && has_field_meta_byte(sg.bytes.as_slice()) {
+                has_unquoted_meta = true
+            }
+        }
     }
-    if total == 0u64 && segs.len() == 0u64 && !had_quoted { return .Some([]) }
-    let out = osh.core.ByteStr.with_capacity(total)
-    for sg in segs { out.push_other(sg.bytes) }
-    .Some([move out])
+    if all_quoted {
+        if !has_break {
+            let out = osh.core.ByteStr.with_capacity(total)
+            for sg in segs { out.push_other(sg.bytes) }
+            return .Some([move out])
+        }
+        let out: Vec<osh.core.ByteStr> = []
+        let cur = osh.core.ByteStr.empty()
+        let cur_has_content = false
+        let cur_had_quoted = false
+        for sg in segs {
+            if sg.field_break {
+                if cur_has_content || cur_had_quoted {
+                    out.push(std.mem.replace(mut cur, osh.core.ByteStr.empty()))
+                    cur_has_content = false
+                    cur_had_quoted = false
+                }
+            } else {
+                cur_had_quoted = true
+                if !sg.bytes.is_empty() {
+                    cur.push_other(sg.bytes)
+                    cur_has_content = true
+                }
+            }
+        }
+        if cur_has_content || cur_had_quoted || (had_quoted && out.len() == 0u64) {
+            out.push(move cur)
+        }
+        return .Some(move out)
+    }
+    if !has_break && !has_unquoted_meta {
+        if is_zsh && segs[0].bytes.len() > 1u64 && segs[0].bytes.byte_at(0u64) == '=' && !segs[0].quoted {
+            return .None
+        }
+        if total == 0u64 && !had_quoted { return .Some([]) }
+        let out = osh.core.ByteStr.with_capacity(total)
+        for sg in segs { out.push_other(sg.bytes) }
+        return .Some([move out])
+    }
+    .None
 }
 
 pub fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellState) -> Vec<MaskedField> {
     let simple = true
+    let any_split = false
     let total: u64 = 0u64
     let any_q = had_quoted
     for sg in segs {
-        if sg.split || sg.field_break { simple = false; break }
+        if sg.split { any_split = true; simple = false; break }
+        if sg.field_break { simple = false }
         if sg.quoted { any_q = true }
         total += sg.bytes.len()
     }
@@ -115,10 +181,10 @@ pub fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellStat
         }
         return [MaskedField { bytes: move cur_bytes, quoted: move cur_q }]
     }
-    if is_utf8_locale(st) { return split_fields_utf8(segs, had_quoted, st) }
-    let ifs = st.get_ifs()
+    if any_split && is_utf8_locale(st) { return split_fields_utf8(segs, had_quoted, st) }
+    let ifs = if any_split { st.get_ifs() } else { osh.core.ByteStr.empty() }
     let ifs_s = ifs.as_slice()
-    let no_split = st.ifs_is_empty()
+    let no_split = if any_split { st.ifs_is_empty() } else { true }
 
     let out: Vec<MaskedField> = []
     let cur_bytes = osh.core.ByteStr.empty()
@@ -142,19 +208,20 @@ pub fn split_fields(segs: Vec<ExpSeg>, had_quoted: bool, st: osh.state.ShellStat
             after_nonws = false
             continue
         }
-        let seg_ifs = sg.ifs_snap ?? ifs
-        let seg_ifs_s = seg_ifs.as_slice()
         let seg_no_split = match sg.ifs_snap { .Some(s) => s.is_empty(), .None => no_split }
         if !sg.split || seg_no_split {
             if sg.quoted { cur_had_quoted = true }
             let bs = sg.bytes.as_slice()
-            for i in 0..bs.len {
-                cur_bytes.push_byte(bs[i])
-                cur_q.push(sg.quoted)
+            if bs.len > 0 {
+                cur_bytes.push_slice(bs)
+                for _ in 0u64..bs.len { cur_q.push(sg.quoted) }
                 cur_has_content = true
+                after_ws_flush = false
+                after_nonws = false
             }
-            if bs.len > 0 { after_ws_flush = false; after_nonws = false }
         } else {
+            let seg_ifs = sg.ifs_snap ?? ifs
+            let seg_ifs_s = seg_ifs.as_slice()
             let bs = sg.bytes.as_slice()
             for i in 0..bs.len {
                 let b = bs[i]
