@@ -191,6 +191,7 @@ assert_eq "pipestatus" "$(./osh-blood-release bash -c 'false | true; echo "${PIP
 python3 ./scripts/test-pty-zle.py --shell ./osh-blood-release --mode zsh --expect-ghost
 python3 ./scripts/test-pty-jobctl.py --shell ./osh-blood-release
 python3 ./scripts/test-pty-autosuggest.py --shell ./osh-blood-release
+python3 ./scripts/test-pty-atuin.py --shell ./osh-blood-release
 echo "ok: live smoke & PTY regressions passed"
 
 echo "=== [5/7] diff-posix.sh & run-rust-posix-tests.py (JIT ON & OFF) + 5/5 recorded scripts ==="

@@ -601,6 +601,71 @@ def test_async_autosuggest_pipeline(shell: str) -> list[str]:
     return failures
 
 
+def test_wrapped_tab_completion_no_comptest_markers(shell: str) -> list[str]:
+    failures: list[str] = []
+    d = tempfile.mkdtemp(prefix="osh-pty-tab-wrap-")
+    base = os.path.join(d, "fornirlabs")
+    for sub in ("crates", "docs", "examples", "scripts"):
+        os.makedirs(os.path.join(base, sub))
+    rc = (
+        "PROMPT='TB> '\n"
+        "autoload -Uz compinit && compinit -u\n"
+        "zstyle ':completion:*' list-colors 'di=01;34' 'ln=01;36'\n"
+        "_wrap_eoc() { zle .expand-or-complete \"$@\" }\n"
+        "zle -N expand-or-complete _wrap_eoc\n"
+    )
+    proc = None
+    master = -1
+    try:
+        with open(os.path.join(d, ".zshrc"), "w", encoding="utf-8") as f:
+            f.write(rc)
+        env = dict(os.environ, ZDOTDIR=d, TERM="xterm-256color")
+        env.pop("OSH_NO_RCS", None)
+        proc, master = _spawn_pty([shell, "zsh", "-i"], env, cwd=d)
+        buf = bytearray()
+        if not _wait_for(master, buf, b"TB> ", 6.0):
+            return [f"wrapped_tab: prompt timeout: {bytes(buf)!r}"]
+
+        # 1st Tab: single directory match `fornirlabs/`
+        mark1 = len(buf)
+        os.write(master, b"cd fornir\t")
+        if not _wait_for(master, buf, b"fornirlabs/", 4.0, start=mark1):
+            return [f"wrapped_tab: 1st Tab did not complete fornirlabs/: {bytes(buf[mark1:])!r}"]
+
+        # 2nd Tab: opens inline completion menu with ANSI list-colors and ZERO comptest markers.
+        mark2 = len(buf)
+        os.write(master, b"\t")
+        _drain(master, buf, 0.5)
+        menu_raw = bytes(buf[mark2:])
+        for tok in (b"<LC>", b"<DI>", b"<FI>", b"<NO>", b"<RC>", b"<EC>", b"<LBUFFER>", b"<RBUFFER>", b"<DESCRIPTION>"):
+            if tok in menu_raw:
+                failures.append(f"wrapped_tab: leaked comptest token {tok!r} in {menu_raw!r}")
+        for sub in (b"crates", b"docs", b"examples", b"scripts"):
+            if sub not in menu_raw:
+                failures.append(f"wrapped_tab: missing candidate {sub!r} in menu {menu_raw!r}")
+        if b"\x1b[01;34m" not in menu_raw:
+            failures.append(f"wrapped_tab: list-colors ANSI di=01;34 missing in {menu_raw!r}")
+
+        # Navigate (Tab -> crates/, Right -> docs/), Enter to accept menu, Enter to run cd, then verify pwd.
+        os.write(master, b"\t\x1b[C\r")
+        _drain(master, buf, 0.25)
+        mark3 = len(buf)
+        os.write(master, b"\r")
+        _wait_for(master, buf, b"TB> ", 3.0, start=mark3)
+        mark4 = len(buf)
+        os.write(master, b"pwd\r")
+        if not _wait_for(master, buf, b"fornirlabs/docs", 3.0, start=mark4):
+            failures.append(f"wrapped_tab: expected cd into fornirlabs/docs, got {bytes(buf[mark4:])!r}")
+
+        os.write(master, b"exit 0\r")
+        _drain(master, buf, 0.25)
+    finally:
+        if master >= 0:
+            _close_pty(proc, master)
+        shutil.rmtree(d, ignore_errors=True)
+    return failures
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shell", default="./osh-blood-release")
@@ -618,6 +683,7 @@ def main() -> int:
         ("builtin_autosuggest_preexec_clear", test_builtin_autosuggest_preexec_clear),
         ("async_autosuggest_pipeline", test_async_autosuggest_pipeline),
         ("autocd_dotdot", test_autocd_dotdot),
+        ("wrapped_tab_completion_no_comptest_markers", test_wrapped_tab_completion_no_comptest_markers),
     ]
     for label, fn in suites:
         errs = fn(shell)

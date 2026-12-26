@@ -1,5 +1,48 @@
 namespace osh_cli
 
+priv fn begin_zle_widget_display(editor: osh.zle.ZleEditor, mut st: osh.state.ShellState) {
+    st.session.zsh.zle_pending_action = 0u8
+    st.session.zsh.zle_out_fd = editor.config.out_fd
+    st.session.zsh.zle_down_rows = if editor.renderer.prev_end_row > editor.renderer.prev_cursor_row {
+        editor.renderer.prev_end_row - editor.renderer.prev_cursor_row
+    } else {
+        0u64
+    }
+    st.session.zsh.zle_invalidate_flags = (if editor.renderer.onlcr_active { 1u8 } else { 0u8 })
+        | (if editor.renderer.rendered { 8u8 } else { 0u8 })
+    st.session.zsh.zle_widget_active = true
+}
+
+priv fn end_zle_widget_display(mut st: osh.state.ShellState) -> (u8, u8) {
+    st.core.zsh_err_abort = false
+    st.session.zsh.zle_widget_active = false
+    let action = st.session.zsh.zle_pending_action
+    let inv_flags = st.session.zsh.zle_invalidate_flags
+    st.session.zsh.zle_pending_action = 0u8
+    st.session.zsh.zle_out_fd = -1
+    st.session.zsh.zle_invalidate_flags = 0u8
+    st.session.zsh.zle_down_rows = 0u64
+    (action, inv_flags)
+}
+
+priv fn apply_zle_display_flags(mut editor: osh.zle.ZleEditor, action: u8, inv_flags: u8) {
+    if (action & 4u8) != 0u8 {
+        editor.runtime.invalidate_display()
+        editor.renderer.reset()
+    } else if (inv_flags & 2u8) != 0u8 {
+        let _ = editor.runtime.take_display_invalidated()
+        editor.renderer.mark_trashed()
+        if (inv_flags & 4u8) != 0u8 {
+            editor.renderer.reclaim_trashed_for_reset()
+        }
+    } else if (inv_flags & 4u8) != 0u8 {
+        editor.renderer.last_prompt = .None
+    } else if (action & 2u8) != 0u8 {
+        editor.runtime.invalidate_display()
+        editor.renderer.reset()
+    }
+}
+
 priv fn run_zle_hook_widget(
     wname: str,
     mut editor: osh.zle.ZleEditor,
@@ -25,14 +68,13 @@ priv fn run_zle_hook_widget(
     }
     let saved_status = st.core.last_status
     let saved_vars = save_and_set_zle_params(editor, mut st, wbs, [])
-    st.session.zsh.zle_widget_active = true
+    begin_zle_widget_display(editor, mut st)
     let _ = osh.vm.run_function_with_redirs(osh.hir.HirUnit.new(), [fname], [], [], mut st)
-    st.core.zsh_err_abort = false
-    st.session.zsh.zle_widget_active = false
-    st.session.zsh.zle_pending_action = 0u8
+    let (action, inv_flags) = end_zle_widget_display(mut st)
     apply_and_restore_zle_params(mut editor, mut st, saved_vars)
     sync_zle_highlights(st, mut editor)
     sync_zsh_fd_watches(mut st, mut editor, false)
+    apply_zle_display_flags(mut editor, action, inv_flags)
     st.core.last_status = saved_status
 }
 
@@ -65,14 +107,13 @@ priv fn dispatch_fd_watch_items(
                 call_argv.push(osh.core.ByteStr.from_str("hup"))
             }
             let saved_vars = save_and_set_zle_params(editor, mut st, item.handler, [])
-            st.session.zsh.zle_widget_active = true
+            begin_zle_widget_display(editor, mut st)
             let _ = osh.vm.run_function_with_redirs(osh.hir.HirUnit.new(), call_argv, [], [], mut st)
-            st.core.zsh_err_abort = false
-            st.session.zsh.zle_widget_active = false
-            st.session.zsh.zle_pending_action = 0u8
+            let (action, inv_flags) = end_zle_widget_display(mut st)
             apply_and_restore_zle_params(mut editor, mut st, saved_vars)
             sync_zle_highlights(st, mut editor)
             sync_zsh_fd_watches(mut st, mut editor, false)
+            apply_zle_display_flags(mut editor, action, inv_flags)
             st.core.last_status = saved_status
             ran = true
         }
@@ -164,28 +205,25 @@ priv fn run_user_zle_widget(
     }
     editor.hooks.record_widget_call(wname.as_slice(), keys_raw)
     let saved_vars = save_and_set_zle_params(editor, mut st, wname, keys_raw)
-    st.session.zsh.zle_pending_action = 0u8
-    st.session.zsh.zle_widget_active = true
+    begin_zle_widget_display(editor, mut st)
     let _ = osh.vm.run_function_with_redirs(osh.hir.HirUnit.new(), [fname], [], [], mut st)
-    st.core.zsh_err_abort = false
-    st.session.zsh.zle_widget_active = false
-    let action = st.session.zsh.zle_pending_action
-    st.session.zsh.zle_pending_action = 0u8
+    let (action, inv_flags) = end_zle_widget_display(mut st)
     apply_and_restore_zle_params(mut editor, mut st, saved_vars)
     sync_zle_highlights(st, mut editor)
     sync_zsh_fd_watches(mut st, mut editor, false)
+    apply_pending_comp_menu(mut editor, mut st)
     editor.set_comp_auto_remove_space((action & 128u8) != 0u8)
     if (action & 64u8) != 0u8 {
         editor.buf.clear()
         clear_zsh_comp_menu_if_active(mut st)
     }
-    if (action & 6u8) != 0u8 { editor.runtime.invalidate_display(); editor.renderer.reset() }
+    apply_zle_display_flags(mut editor, action, inv_flags)
     if (action & 1u8) != 0u8 {
         clear_zsh_comp_menu_if_active(mut st)
         return (true, action, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })
     }
     if (action & 48u8) != 0u8 {
-        let (_, comp_tty) = run_zsh_compdef_bridge(mut editor, mut st, saved_tty, mut raw_active, (action & 16u8) != 0u8, true)
+        let (_, comp_tty) = run_zsh_compdef_bridge(mut editor, mut st, saved_tty, mut raw_active, (action & 16u8) != 0u8, osh.vm.zch_is_comptest_mode(st))
         return (false, action, comp_tty)
     }
     (false, action, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })
@@ -389,6 +427,7 @@ pub fn read_line_with_user_widgets(
                 let (step, items) = editor.poll_and_plan_fd_watches(wait_ms, 2u32)
                 if items.len() > 0u64 {
                     if dispatch_fd_watch_items(mut editor, mut st, items) {
+                        cols = active_zle_cols(editor)
                         let cb_frame = editor.render_inline_snapshot(cols)
                         osh.zle.write_all_fd(editor.config.out_fd, cb_frame.view_of())
                     }
@@ -506,6 +545,7 @@ pub fn read_line_with_user_widgets(
                 }
                 let (did_accept, wact, next_tty) = run_user_zle_widget(uw_name, dk.raw.as_slice(), mut editor, mut st, saved_tty, mut raw_active)
                 saved_tty = move next_tty
+                cols = active_zle_cols(editor)
                 if did_accept {
                     let line = editor.buf.text_str()
                     let has_zlf = (st.core.options.dialect is .Zsh) && st.session.zsh.widgets.get_view(osh.core.ByteStr.from_str("zle-line-finish")).is_some()
@@ -549,6 +589,7 @@ pub fn read_line_with_user_widgets(
                 )
                 let (did_accept, wact, next_tty) = run_user_zle_widget(wname, dk.raw.as_slice(), mut editor, mut st, saved_tty, mut raw_active)
                 saved_tty = move next_tty
+                cols = active_zle_cols(editor)
                 if did_accept {
                     let line = editor.buf.text_str()
                     let has_zlf = (st.core.options.dialect is .Zsh) && st.session.zsh.widgets.get_view(osh.core.ByteStr.from_str("zle-line-finish")).is_some()
