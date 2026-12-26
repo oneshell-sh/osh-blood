@@ -1,69 +1,53 @@
-# Parity Roadmap: `osh-blood` to Rust `osh` (`v0.1.2` / `876c806`)
+# Parity status and roadmap
 
-Measured source gap (excluding tests):
+This document tracks the measured codebase footprint of `osh-blood`, completed parity milestones, the upstream Zsh 5.9.3 baseline policy, and remaining work.
 
-| Subsystem | Rust `osh` (LOC) | Blood `osh-blood` (LOC) | Ratio |
-| --- | ---: | ---: | ---: |
-| `core` | 3,211 | 450 | 7.1x |
-| `sys` | 12,312 | 1,171 | 10.5x |
-| `hir` | 8,546 | 528 | 16.2x |
-| `pattern` | 9,228 | 338 | 27.3x |
-| `parse` | 16,771 | 1,896 | 8.8x |
-| `state` | 17,134 | 466 | 36.8x |
-| `jit` | 22,971 | 1,835 | 12.5x |
-| `builtins` | 49,278 | 1,484 | 33.2x |
-| `vm` | 57,556 | 2,224 | 25.9x |
-| `zle` | 13,995 | 0 | absent |
-| `app` / `osh` | 10,951 | 211 | 51.9x |
-| **Total** | **221,953** | **10,603** | **20.9x** |
+## Codebase footprint
 
-Closing a 21x scope gap requires 7 sequenced, verifiable waves. Each wave ends with a green release gate measured against the real Rust `osh` test suites and benchmarks.
+Measured from tracked source files under `app/` and `osh/` (`*.blood`, `*.c`, `*.h`; `*_tests.blood` counted separately).
 
-## Wave 1 (Current): POSIX Core Parity + VM Hotpath + JIT Function Inlining
-- **Scope**:
-  - `osh-core` / `osh-parse`: POSIX/Bash `set` quoting (`\'`, `#` at index 0), line continuation inside double quotes, `"${x:-...}"` quote-state handling, unquoted tilde parsing in assignments (`foo=bar:~`, `PATH=~/bin:~/tmp/bin`, `~ch\et`).
-  - `osh-pattern` / `osh-builtins`: POSIX.2 collating symbols (`[[.a.]]`, `[[.hyphen.]-9]`, invalid range handling), equivalence classes (`[[=b=]]`), `printf %q`, `set -o posix`.
-  - `osh-vm`: Function `HirUnit` compaction on `Stmt.FuncDef`, lazy `OsrCache` creation only for chunks containing `OsrCheck`, unquoted fast path for `case` and `${#}`/`${%}` trimming, assignment colon-tilde expansion.
-  - `osh-jit`: Pure-arithmetic shell function inlining inside `lower_hir.blood` (`analyze_while_loop_with_funcs`), unblocking `B4_func_calls_10k` native OSR execution.
-- **Gate**: `scripts/check-parity-gate.sh` green (`blood check`, `blood test`, `diff-posix.sh` 65/65, `run-rust-posix-tests.py` 33/33, improved Bash 5.3 POSIX subset, `B4` / `B5` / `B6` benchmarked with `err = 0`).
+| Layer | Production files | Production LOC | Test files | Test LOC |
+| --- | ---: | ---: | ---: | ---: |
+| `app` | `16` | `6,520` | `1` | `342` |
+| `osh` (package manifest) | `1` | `25` | `0` | `0` |
+| `osh/core` | `5` | `996` | `2` | `360` |
+| `osh/hir` | `3` | `964` | `1` | `35` |
+| `osh/jit` | `16` | `5,079` | `11` | `3,686` |
+| `osh/parse` | `31` | `13,514` | `23` | `5,036` |
+| `osh/pattern` | `7` | `2,428` | `3` | `599` |
+| `osh/runtime` (package manifest) | `1` | `20` | `0` | `0` |
+| `osh/runtime/builtins` | `81` | `34,194` | `29` | `9,113` |
+| `osh/runtime/vm` | `118` | `54,476` | `39` | `12,136` |
+| `osh/state` | `21` | `6,782` | `11` | `3,260` |
+| `osh/sys` | `34` | `7,897` | `38` | `5,853` |
+| `osh/zle` | `52` | `17,690` | `36` | `6,652` |
+| **Total** | **`386`** | **`150,585`** | **`194`** | **`47,072`** |
 
-## Wave 2: Bash 5.3 Data Model & Syntax
-- Indexed and associative arrays, `declare` / `typeset` / `local` attributes, namerefs (`local -n`).
-- `[[ ... ]]` with regex (`=~`), `(( ... ))`, `for (( ... ))`, brace expansion (`{a,b}`, `{1..10}`), extglob, process substitution (`<(...)` / `>(...)`), here-strings (`<<<`).
-- **Gate**: >= 50 / 86 GNU Bash 5.3 official tests passing.
+The largest `.blood` file is `osh/runtime/vm/assign_exec.blood` at `720` lines. Regenerate counts with `find app osh -type f \( -name '*.blood' -o -name '*.c' -o -name '*.h' \) -exec wc -l {} +`.
 
-## Wave 3: Bash 5.3 Builtins & Runtime
-- `shopt`, `mapfile` / `readarray`, `pushd` / `popd` / `dirs`, `complete` / `compgen`, `coproc`, `printf -v`, `read` flags (`-a`, `-d`, `-n`, `-t`, `-p`), `jobs` / `fg` / `bg`, `time` keyword.
-- `PIPESTATUS`, `FUNCNAME`, `BASH_SOURCE`, `PROMPT_COMMAND`, `BASH_EXECUTION_STRING`, `trap` subshell/EXIT/ERR/DEBUG/RETURN parity.
-- **Gate**: 86 / 86 GNU Bash 5.3 official tests passing (0 differing lines).
+## Completed parity milestones
 
-## Wave 4: Zsh 5.9.3 Dialect & Expansion
-- `DialectId.Zsh` multicall mode, 1-based arrays, parameter expansion flags (`${(f)...}`, `${(s)...}`, `${(j)...}`, `${(q)...}`), glob qualifiers.
-- `setopt` / `unsetopt`, `emulate`, `autoload`, `repeat`, `try` / `always`, `typeset -T`, `whence`, `print`, `zparseopts`.
-- **Gate**: >= 900 / 1,454 Zsh 5.9.3 `.ztst` cases passing.
+- **POSIX core.** `scripts/diff-posix.sh` passes `65 / 65` cases and `scripts/run-rust-posix-tests.py` passes `33 / 33` cases with both Tier-2 JIT ON and OFF.
+- **GNU Bash 5.3.** Official upstream suite passes `86 / 86` tests with `0` differing lines (`--timeout 90`), covering indexed and associative arrays, namerefs, `[[ =~ ]]`, `(( ... ))`, `for (( ... ))`, extglob, `shopt`, `mapfile`, `coproc`, `complete`/`compgen`/`compopt`, `histexpand`, traps, and `enable -f`.
+- **Zsh 5.9.3.** Differential `.ztst` suite executes `1,454 / 1,454` cases (`100.0%`, `0` failures, `384` env skips, `0` timeouts). Upstream `Test/ztst.zsh` passes `60` files with `1` allowed skip, `4` tracked baseline files, and `0` timeouts. Built-in Zsh modules and the OBC1 v5 bytecode cache are implemented.
+- **Interactive `osh.zle` and job control.** Emacs and Vi editing, bracketed paste, syntax highlighting, `zsh-autosuggestions`, `zsh-syntax-highlighting`, Atuin inline protocol (`zle -I`, multiline `zle reset-prompt`, `up-line`, `down-line`), multi-column completion overlay, Bash interactive `complete`/`compopt` and Readline `bind -x` macros, foreground and stopped job control (`fg`, `bg`, `jobs`, `wait`), Zsh `&|`/`&!` disown, and EINTR-safe I/O.
+- **Tier-2 OSR JIT.** Pure-Blood MIR, four optimization passes, live x86-64 codegen (`osh/jit/codegen_x64.blood`) covering `While`, `ForArith`, function inlining, and string-slice `case` loops, W^X `CodeArena`, plus an AArch64 encoder and codegen (`osh/jit/arm64.blood`, `osh/jit/codegen_arm64.blood`).
+- **Formal verification.** Five TLA+ specs (`docs/tla/`) and `11` negative-control mutants pass `everystate`, alongside `pkg/verify` state-machine models, `8` real-implementation `Spec.conform` suites, `23` `verify.breaks` mutants, `11` property tests, and 3-way JIT differential checks.
 
-## Wave 5: 26 Zsh Modules & Bytecode Cache
-- Built-in modules: `zsh/parameter`, `zsh/datetime`, `zsh/stat`, `zsh/system`, `zsh/mathfunc`, `zsh/regex`, `zsh/pcre`, `zsh/zutil`, `zsh/zprof`, `zsh/zpty`, `zsh/zselect`, `zsh/sched`, `zsh/net/tcp`, `zsh/net/socket`, `zsh/curses`, `zsh/zle`, `zsh/zleparameter`, `zsh/attr`, `zsh/clone`, `zsh/db/gdbm`, `zsh/nearcolor`, `zsh/param/private`, `zsh/termcap`, `zsh/terminfo`, `zsh/watch`, `zsh/zftp`.
-- On-disk bytecode cache (`.zwc` equivalent) respecting `OSH_NO_CACHE=1`.
-- **Gate**: 1,454 / 1,454 Zsh 5.9.3 `.ztst` executed; 59 / 65 upstream `Test/ztst.zsh` passing.
+## Upstream Zsh 5.9.3 baseline policy
 
-## Wave 6: Interactive Editor, Job Control & Formal Conformance
-- New `osh/zle` (raw mode, fd watch fairness, completion UI, syntax highlighting, history sync).
-  - **Known design constraints synced from Rust `osh`**:
-    - Under `alwayslastprompt` (default on), `compinit` / `_main_complete` must render through ZLE's structured multi-column/grouped overlay with arrow-key menu navigation instead of writing raw single-column stdout (only `setopt noalwayslastprompt` writes raw stdout; ref `osh/crates/osh-zle/src/completion/menu.rs`, `osh/crates/osh-builtins/src/comp/render.rs`, `osh/crates/osh/tests/pty_compinit_menu.rs`).
-    - `zle redisplay` must only redraw the prompt/line inline and must NOT clear the screen (`clear-screen`).
-- Full foreground/background job control and PTY test matrix.
-  - **Known gap synced from Rust `osh` (`herdr` `/proc/<pid>/stat` `tpgid` detection)**:
-    - Add `setpgid`/`getpgrp`/`tcsetpgrp`/`tcgetpgrp` to `osh/sys/osh_sys.c` and reset `SIGINT`/`SIGQUIT`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU` to `SIG_DFL` in `reset_signals_for_child()`.
-    - Initialize the interactive shell PGID and ignore job-control signals in `app/main.blood`'s interactive loop.
-    - Route normal external commands, `command <ext>`, `exec <ext>`, and `exec_pipeline` through a **single shared** foreground `setpgid` + `tcsetpgrp` handover + signal reset + TTY reclaim path (ref `osh/crates/osh-vm/src/vm/external.rs` `spawn_direct_fg`, `osh/crates/osh-builtins/src/system/lookup.rs`, `osh/crates/osh-vm/src/vm/step/exec_builtin.rs`, `osh/crates/osh/tests/pty_jobctl_tui.rs`).
-    - **`exec <external>` parity gaps synced from Rust `osh`**:
-      - Honor `shopt -s execfail` and interactive-mode non-exit on `execve` failure in `osh/runtime/vm/exec.blood` (currently unconditionally returns `.Some(.Exit(code))`).
-      - Save/restore `sigaction` on `execve` failure, roll back redirs via `f2.restore`, and rely on `O_CLOEXEC`/`FD_CLOEXEC` for private FDs instead of calling `close_private_fds` before `execve` (ref `osh/crates/osh-sys/src/unix/fork_exec.rs` `exec_replace_with_envp`, `osh/crates/osh-vm/src/vm/step/exec_builtin.rs`).
-      - Parse `exec -c`, `-l`, and `-a name` in `osh/runtime/builtins/meta.blood` (`builtin_exec`).
-- All 7 TLA+ state machines conformed via `verify.Spec.conform` (`HistFileSync`, `FgJobControl`, `OsrDeoptBridge`, `ZleFdWatchFairness`, `PipeAboveStdio`, `FdTableLifecycle`, `JitCodeArenaLifecycle`).
+- **`P01privileged.ztst` (allowed skip).** Requires root privileges and is skipped identically under `/usr/bin/zsh`.
+- **`A05execution.ztst` (1 pinned known gap).** Upstream Zsh 5.9.3 marks `wait %%` returning `0` as a `# TBD` bug. `osh-blood` intentionally keeps the POSIX-correct `127` exit status.
+- **`xpass_only` files.** `D03procsubst.ztst`, `D04parameter.ztst`, and `E03posix.ztst` pass upstream `XFail` cases and stay tracked in the upstream baseline so real regressions fail the gate.
 
-## Wave 7: ARM64 Tier-2 JIT & String/Glob/Array Lowering
-- Pure-Blood ARM64 encoder/codegen (`osh/jit/arm64.blood`).
-- Lower `${#}`, `${%}`, `case` glob (`B5`), and array indexing into native Tier-2 OSR loops.
-- **Gate**: Full release benchmark parity or lead across `B1`–`B6` vs Rust `osh` (`err = 0`).
+## Next milestones
+
+1. **Native ARM64 JIT execution.** Run `osh/jit/arm64.blood` and `osh/jit/codegen_arm64.blood` on ARM64 hardware and wire ARM64 tests into CI.
+2. **Broader OSR coverage.** Lower more string, glob, and array hot loops into Tier-2 MIR.
+3. **CI and release packaging.** Add GitHub Actions workflows running `scripts/check-parity-gate.sh`, `scripts/check-formal.sh`, and cross-platform release builds.
+4. **Interactive startup and plugin latency.** Keep tightening cold and warm startup for large Zsh plugin stacks.
+
+## Non-goals
+
+- **Fish shell dialect.** `osh-blood` targets Bourne and POSIX-family shells (`sh`, `dash`, `bash`, `rbash`, `zsh`, and `ksh`).
+- **Runtime LLVM dependency.** The Tier-2 JIT backend remains pure Blood with only the minimal C11 `CodeArena` trampoline.
