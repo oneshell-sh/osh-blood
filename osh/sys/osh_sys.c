@@ -3481,6 +3481,22 @@ int32_t osh_sys_lseek(int32_t fd, int64_t offset, int32_t whence, int64_t *out_o
     return 0;
 }
 
+int32_t osh_sys_ftruncate(int32_t fd, uint64_t len) {
+    if (ftruncate(fd, (off_t)len) < 0) return errno;
+    return 0;
+}
+
+int32_t osh_sys_set_alarm_ms(uint64_t ms) {
+    struct itimerval tv;
+    memset(&tv, 0, sizeof(tv));
+    if (ms > 0) {
+        tv.it_value.tv_sec = (time_t)(ms / 1000u);
+        tv.it_value.tv_usec = (suseconds_t)((ms % 1000u) * 1000u);
+    }
+    if (setitimer(ITIMER_REAL, &tv, NULL) < 0) return errno;
+    return 0;
+}
+
 /* Bash loadable builtins (`enable -f` / `enable -d`) and exported `strmatch` ABI. */
 
 #define OSH_FNM_PATHNAME (1 << 0)
