@@ -3,6 +3,7 @@ namespace osh.vm
 /// Normalizes a Zsh `region_highlight` element (`<start> <end> <style> [memo=<val>]`),
 /// truncating at the first NUL byte, dropping unknown trailing fields, and trimming
 /// `memo=<val>` at the first `,` or horizontal whitespace (`X04zlehighlight` tests 3-6).
+@overflow(wrap)
 priv fn is_normalized_region_highlight(raw: [u8]) -> bool {
     if raw.len < 5u64 { return false }
     let i: u64 = 0u64
@@ -39,6 +40,7 @@ priv fn is_normalized_region_highlight(raw: [u8]) -> bool {
     spaces == 2u8 && tok_len > 0u64
 }
 
+@cold
 priv fn normalize_zsh_region_highlight(raw: [u8]) -> Option<osh.core.ByteStr> {
     let end_nul = raw.len
     let ni = 0u64
@@ -276,6 +278,7 @@ pub fn maybe_warn_zsh_var_scope(name: osh.core.ByteStr, kind: str, st: osh.state
     }
 }
 
+@overflow(wrap)
 priv fn apply_compound_assign(
     u: osh.hir.HirUnit,
     a: osh.hir.Assign,
@@ -318,28 +321,55 @@ priv fn apply_compound_assign(
         }
     }
     if !has_keyed && !is_int && !is_assoc {
+        if a.is_append && item_wids.len() == 1u64 && asym != UNBOUND_SYM && !st.core.scopes.has_nameref && !(is_zsh && a.name.eq_str("argv")) {
+            let wps = u.words[item_wids[0].idx()].parts
+            if wps.len() == 1u64 {
+                if wps[0] is .DoubleQuoted(inner) && dq_parts_is_single_scalar(u, inner, false) {
+                    let val = expand_word_scalar(u, item_wids[0], mut st) ?? return false
+                    if st.core.zsh_err_abort { return false }
+                    let is_rh = is_zsh && asym == osh.core.Symbol.raw(osh.core.SYM_region_highlight)
+                    if is_rh && !is_normalized_region_highlight(val.as_slice()) {
+                        match normalize_zsh_region_highlight(val.as_slice()) {
+                            .Some(n) => val = move n,
+                            .None => return true,
+                        }
+                    }
+                    match st.core.scopes.append_indexed_single_sym(osh.core.Symbol.from_raw(asym), move val) {
+                        .None => {
+                            if !is_rh && is_zsh && (st.session.zsh.tied_vars.len() > 0u64 || is_builtin_zsh_tied_name(a.name)) {
+                                sync_zsh_tied_var(a.name, mut st)
+                            }
+                            return true
+                        },
+                        .Some(returned) => {
+                            let one: Vec<osh.core.ByteStr> = [move returned]
+                            try {
+                                st.core.scopes.set_indexed_array_sym_move(osh.core.Symbol.from_raw(asym), mut one, true)?
+                                if !is_rh && is_zsh && (st.session.zsh.tied_vars.len() > 0u64 || is_builtin_zsh_tied_name(a.name)) {
+                                    sync_zsh_tied_var(a.name, mut st)
+                                }
+                                return true
+                            } catch {
+                                osh.state.VarError { name, msg } => {
+                                    osh.sys.write_stderr("${diag_line_prefix(st)}${if is_zsh && msg == "readonly variable" { "read-only variable: ${name}" } else { "${name}: ${msg}" }}\n")
+                                    st.core.last_status = 1u8
+                                    return false
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+        }
         let items = take_argv_buf(mut st, item_wids.len())
         for wid in item_wids {
             if !expand_word_into(u, wid, mut st, mut items) { recycle_argv_buf(mut st, move items); return false }
         }
         try {
-            if (st.core.options.dialect is .Zsh) && a.name.eq_str("argv") {
-                if st.core.scopes.lookup_cell_raw(a.name) is .Some(c) && c.attrs.readonly {
-                    fail osh.state.VarError { name: "argv", msg: "readonly variable" }
-                }
-                if a.is_append {
-                    let merged: Vec<osh.core.ByteStr> = []
-                    let cur_ps = st.core.scopes.current_pos_params()
-                    for pi in 0u64..cur_ps.len() { merged.push(cur_ps[pi].clone()) }
-                    for it in items { merged.push(it.clone()) }
-                    st.core.scopes.set_pos_params(move merged)
-                    recycle_argv_buf(mut st, move items)
-                } else {
-                    st.core.scopes.set_pos_params(move items)
-                }
-                return true
+            if is_zsh && a.name.eq_str("argv") {
+                return apply_compound_assign_argv_cold(a.is_append, move items, mut st)
             }
-            if (st.core.options.dialect is .Zsh) && a.name.eq_str("region_highlight") {
+            if is_zsh && a.name.eq_str("region_highlight") {
                 let wi: u64 = 0u64
                 for ri in 0u64..items.len() {
                     let rsl = items[ri].as_slice()
@@ -377,28 +407,65 @@ priv fn apply_compound_assign(
         } catch {
             osh.state.VarError { name, msg } => {
                 recycle_argv_buf(mut st, move items)
-                osh.sys.write_stderr("${diag_line_prefix(st)}${if (st.core.options.dialect is .Zsh) && msg == "readonly variable" { "read-only variable: ${name}" } else { "${name}: ${msg}" }}\n")
+                osh.sys.write_stderr("${diag_line_prefix(st)}${if is_zsh && msg == "readonly variable" { "read-only variable: ${name}" } else { "${name}: ${msg}" }}\n")
                 st.core.last_status = 1u8
                 return false
             },
         }
     }
     if is_assoc && !has_keyed {
-        try {
-            if a.is_append { zgdbm_refresh_from_disk(a.name, mut st) }
-            else { clear_assoc_array(a.name.clone(), mut st)? }
-            let ok = apply_assoc_flat_pairs(u, a.name, asym, item_wids, is_int, mut st)
-            if ok { zgdbm_flush_to_disk(a.name, st) }
-            return ok
-        } catch {
-            osh.state.VarError { name, msg } => {
-                osh.sys.write_stderr("${diag_line_prefix(st)}${if (st.core.options.dialect is .Zsh) && msg == "readonly variable" { "read-only variable: ${name}" } else { "${name}: ${msg}" }}\n")
-                st.core.last_status = 1u8
-                return false
-            },
-        }
+        return apply_compound_assign_assoc_flat_cold(u, a, asym, item_wids, is_int, mut st)
     }
     apply_compound_assign_keyed_slow(u, a, item_wids, is_assoc, is_int, mut st)
+}
+
+@cold
+priv fn apply_compound_assign_argv_cold(
+    is_append: bool,
+    move items: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo } {
+    if st.core.scopes.lookup_cell_raw(osh.core.ByteStr.from_str("argv")) is .Some(c) && c.attrs.readonly {
+        recycle_argv_buf(mut st, move items)
+        osh.sys.write_stderr("${diag_line_prefix(st)}read-only variable: argv\n")
+        st.core.last_status = 1u8
+        return false
+    }
+    if is_append {
+        let merged: Vec<osh.core.ByteStr> = []
+        let cur_ps = st.core.scopes.current_pos_params()
+        for pi in 0u64..cur_ps.len() { merged.push(cur_ps[pi].clone()) }
+        for it in items { merged.push(it.clone()) }
+        st.core.scopes.set_pos_params(move merged)
+        recycle_argv_buf(mut st, move items)
+    } else {
+        st.core.scopes.set_pos_params(move items)
+    }
+    true
+}
+
+@cold
+priv fn apply_compound_assign_assoc_flat_cold(
+    u: osh.hir.HirUnit,
+    a: osh.hir.Assign,
+    asym: u32,
+    item_wids: Vec<osh.hir.WordId>,
+    is_int: bool,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    try {
+        if a.is_append { zgdbm_refresh_from_disk(a.name, mut st) }
+        else { clear_assoc_array(a.name.clone(), mut st)? }
+        let ok = apply_assoc_flat_pairs(u, a.name, asym, item_wids, is_int, mut st)
+        if ok { zgdbm_flush_to_disk(a.name, st) }
+        ok
+    } catch {
+        osh.state.VarError { name, msg } => {
+            osh.sys.write_stderr("${diag_line_prefix(st)}${if (st.core.options.dialect is .Zsh) && msg == "readonly variable" { "read-only variable: ${name}" } else { "${name}: ${msg}" }}\n")
+            st.core.last_status = 1u8
+            false
+        },
+    }
 }
 
 @cold

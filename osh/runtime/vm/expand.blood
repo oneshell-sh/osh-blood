@@ -7,7 +7,7 @@ pub struct ExpSeg {
     split: bool
     field_break: bool
     star_break: bool = false
-    ifs_snap: Vec<osh.core.ByteStr> = []
+    ifs_snap_id: u32 = 0u32
 }
 
 pub fn push_seg(mut segs: Vec<ExpSeg>, move bytes: osh.core.ByteStr, quoted: bool) {
@@ -32,7 +32,6 @@ priv fn push_scalar_part_direct(
 ) -> bool {
     match p {
         .Literal(b) => {
-            if !in_dq && !is_plain_literal_eq_word(b.as_slice(), true) { return false }
             out.push_other(b)
             true
         },
@@ -50,8 +49,7 @@ priv fn push_scalar_part_direct(
         .Param(pid) => {
             let pe = u.params[pid.idx()]
             if !(pe.op is .Plain) || pe.arg.is_some() || pe.subscript.is_some() || pe.indirect { return false }
-            if !(if pe.sym != UNBOUND_SYM { pe.fast_scalar } else { is_plain_scalar_fast_name(pe.name) }) { return false }
-            if is_zsh && !is_fast_scalar_zsh_name(pe.name) { return false }
+            if !(if pe.sym != UNBOUND_SYM { pe.fast_scalar } else if is_zsh { is_fast_scalar_zsh_name(pe.name) } else { is_plain_scalar_fast_name(pe.name) }) { return false }
             if is_zsh && (st.session.zsh.zgdbm_bindings.len() > 0u64 || st.session.zsh.autoload_params.len() > 0u64) { return false }
             let copt = if pe.sym != UNBOUND_SYM && !st.core.scopes.has_nameref { st.core.scopes.lookup_cell_raw_sym(osh.core.Symbol.from_raw(pe.sym)) } else { st.core.scopes.lookup_cell(pe.name) }
             match copt {
@@ -319,6 +317,7 @@ pub fn report_nounset(name: osh.core.ByteStr, mut st: osh.state.ShellState) need
     }
 }
 
+@overflow(wrap)
 pub fn expand_param(
     u: osh.hir.HirUnit,
     pe: osh.hir.ParamExpand,
@@ -332,14 +331,7 @@ pub fn expand_param(
     // Special handling for subscripted array expansions (`${a[i]}`, `${a[@]}`, `${#a[@]}`).
     if pe.subscript is .Some(sub_wid) {
         if (st.core.options.dialect is .Zsh) && st.session.zsh.opt_bit(osh.state.ZOPT_KSHARRAYS) && !pe.braced && (pe.op is .Plain) {
-            let sub_s = expand_word_scalar(u, sub_wid, mut st) ?? return false
-            let rpe = osh.hir.ParamExpand { name: pe.name.clone(), op: .Plain, arg: .None, subscript: .None, extra_arg: .None, braced: false, indirect: false }
-            if !expand_param(u, rpe, in_dquote, mut st, mut segs) { return false }
-            let lit = osh.core.ByteStr.from_str("[")
-            lit.push_other(sub_s)
-            lit.push_byte(']')
-            push_seg_exp(mut segs, move lit, true)
-            return true
+            return expand_param_zsh_ksh_sub_cold(u, pe, sub_wid, in_dquote, mut st, mut segs)
         }
         return expand_array_subscript(u, pe, sub_wid, in_dquote, mut st, mut segs)
     }
@@ -353,22 +345,8 @@ pub fn expand_param(
     if (st.core.options.dialect is .Zsh) && !pe.name.eq_str("@") && !pe.name.eq_str("*")
         && (pe.op is .TrimPrefix { .. } || pe.op is .TrimSuffix { .. })
     {
-        if zsh_bare_array_values(st, pe.name) is .Some(zvals) {
-            match compile_elem_op(u, pe, mut st) {
-                .None => return false,
-                .Some(.Some(cop)) => {
-                    let out: Vec<osh.core.ByteStr> = []
-                    for zv in zvals {
-                        out.push(apply_elem_op(cop, zv.clone()))
-                    }
-                    push_array_values(out, in_dquote, in_dquote, st, mut segs)
-                    return true
-                },
-                .Some(.None) => {
-                    push_array_values(zvals, in_dquote, in_dquote, st, mut segs)
-                    return true
-                },
-            }
+        if expand_param_zsh_bare_trim_cold(u, pe, in_dquote, mut st, mut segs) is .Some(ok) {
+            return ok
         }
     }
     if (pe.op is .Plain) && !pe.name.eq_str("@") && !pe.name.eq_str("*") && (st.core.options.dialect is .Zsh) {
@@ -396,14 +374,7 @@ pub fn expand_param(
         if zsh_dyn_assoc_active(st, pe.name)
             && st.core.scopes.lookup_cell(pe.name).is_none()
         {
-            if zsh_dyn_assoc_map_fs(st, pe.name) is .Some(dm) {
-                let vals: Vec<osh.core.ByteStr> = []
-                for k in dm.keys_view() {
-                    if dm.get_view(k) is .Some(v) { vals.push(v.to_owned()) }
-                }
-                push_array_values(vals, in_dquote, in_dquote, st, mut segs)
-                return true
-            }
+            if expand_param_zsh_dyn_assoc_cold(pe, in_dquote, st, mut segs) { return true }
         }
     }
     // Special handling for "$@" / unquoted "$*" / "${@/..}" / "${*..}" preserves element boundaries!
@@ -429,27 +400,11 @@ pub fn expand_param(
             _ => (),
         }
     }
-    if (st.core.options.dialect is .Zsh) && !(pe.op is .PrefixNames { .. }) {
-        let ap_mod: Option<osh.core.ByteStr> = if !st.session.zsh.autoload_params.is_empty() {
-            match st.session.zsh.autoload_params.get_view(pe.name) {
-                .Some(mv) => .Some(mv.to_owned()),
-                .None => .None,
-            }
-        } else {
-            .None
-        }
-        if ap_mod is .Some(mod_arg) {
-            let _ = osh.builtins.zm_autoload_module(mod_arg.clone(), mut st)
-            if st.session.zsh.autoload_params.get_view(pe.name).is_none() {
-                osh.sys.write_stderr("${diag_line_prefix(st)}autoloading module ${mod_arg.to_str_lossy()} failed to define parameter: ${pe.name.to_str_lossy()}\n")
-                st.core.last_status = 1u8
-                if !st.core.options.interactive { st.core.exit_requested = .Some(1u8) }
-                return false
-            }
-        } else if pe.name.eq_str("modules") {
-            let zp = osh.core.ByteStr.from_str("zsh/parameter")
-            let _ = osh.builtins.zm_validate_autoloads(mut st, st.core.arg0.to_str_lossy(), zp)
-        }
+    if (st.core.options.dialect is .Zsh) && !(pe.op is .PrefixNames { .. }) && !st.session.zsh.autoload_params.is_empty() {
+        if !expand_param_zsh_autoload_cold(pe, mut st) { return false }
+    } else if (st.core.options.dialect is .Zsh) && !(pe.op is .PrefixNames { .. }) && pe.name.eq_str("modules") {
+        let zp = osh.core.ByteStr.from_str("zsh/parameter")
+        let _ = osh.builtins.zm_validate_autoloads(mut st, st.core.arg0.to_str_lossy(), zp)
     }
     let val_opt: Option<osh.core.ByteStr> = if pe.op is .PrefixNames { .. } {
         .None
@@ -461,4 +416,91 @@ pub fn expand_param(
         lookup_param(mut st, pe.name)
     }
     apply_param_op_with_val(u, pe, val_opt, in_dquote, mut st, mut segs)
+}
+
+@cold
+priv fn expand_param_zsh_ksh_sub_cold(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    sub_wid: osh.hir.WordId,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let sub_s = expand_word_scalar(u, sub_wid, mut st) ?? return false
+    let rpe = osh.hir.ParamExpand { name: pe.name.clone(), op: .Plain, arg: .None, subscript: .None, extra_arg: .None, braced: false, indirect: false }
+    if !expand_param(u, rpe, in_dquote, mut st, mut segs) { return false }
+    let lit = osh.core.ByteStr.from_str("[")
+    lit.push_other(sub_s)
+    lit.push_byte(']')
+    push_seg_exp(mut segs, move lit, true)
+    true
+}
+
+@cold
+priv fn expand_param_zsh_bare_trim_cold(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> Option<bool> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let zvals = zsh_bare_array_values(st, pe.name)?
+    match compile_elem_op(u, pe, mut st) {
+        .None => .Some(false),
+        .Some(.Some(cop)) => {
+            let out: Vec<osh.core.ByteStr> = []
+            for zv in zvals {
+                out.push(apply_elem_op(cop, zv.clone()))
+            }
+            push_array_values(out, in_dquote, in_dquote, st, mut segs)
+            .Some(true)
+        },
+        .Some(.None) => {
+            push_array_values(zvals, in_dquote, in_dquote, st, mut segs)
+            .Some(true)
+        },
+    }
+}
+
+@cold
+priv fn expand_param_zsh_dyn_assoc_cold(
+    pe: osh.hir.ParamExpand,
+    in_dquote: bool,
+    st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.FsOps } {
+    if zsh_dyn_assoc_map_fs(st, pe.name) is .Some(dm) {
+        let vals: Vec<osh.core.ByteStr> = []
+        for k in dm.keys_view() {
+            if dm.get_view(k) is .Some(v) { vals.push(v.to_owned()) }
+        }
+        push_array_values(vals, in_dquote, in_dquote, st, mut segs)
+        return true
+    }
+    false
+}
+
+@cold
+priv fn expand_param_zsh_autoload_cold(
+    pe: osh.hir.ParamExpand,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let ap_mod: Option<osh.core.ByteStr> = match st.session.zsh.autoload_params.get_view(pe.name) {
+        .Some(mv) => .Some(mv.to_owned()),
+        .None => .None,
+    }
+    if ap_mod is .Some(mod_arg) {
+        let _ = osh.builtins.zm_autoload_module(mod_arg.clone(), mut st)
+        if st.session.zsh.autoload_params.get_view(pe.name).is_none() {
+            osh.sys.write_stderr("${diag_line_prefix(st)}autoloading module ${mod_arg.to_str_lossy()} failed to define parameter: ${pe.name.to_str_lossy()}\n")
+            st.core.last_status = 1u8
+            if !st.core.options.interactive { st.core.exit_requested = .Some(1u8) }
+            return false
+        }
+    } else if pe.name.eq_str("modules") {
+        let zp = osh.core.ByteStr.from_str("zsh/parameter")
+        let _ = osh.builtins.zm_validate_autoloads(mut st, st.core.arg0.to_str_lossy(), zp)
+    }
+    true
 }
