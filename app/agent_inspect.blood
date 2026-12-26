@@ -1,0 +1,690 @@
+namespace osh_cli
+
+/// Static command entry emitted in `osh.inspect.v1` / `osh.agent.v1` reports.
+pub struct InspectCommand {
+    pub head: Option<osh.core.ByteStr>
+    pub argv: Vec<Option<osh.core.ByteStr>>
+    pub assigns: Vec<osh.core.ByteStr>
+    pub dynamic_head: bool
+    pub dynamic_args: bool
+    pub in_subshell: bool
+    pub in_cmd_subst: bool
+}
+
+/// Static redirection entry emitted in inspection reports.
+pub struct InspectRedir {
+    pub fd: Option<i32>
+    pub op: str
+    pub target: Option<osh.core.ByteStr>
+    pub dynamic: bool
+}
+
+/// Aggregated structural and risk features of a parsed script.
+pub struct InspectFeatures {
+    pub has_subshell: bool = false
+    pub has_cmd_subst: bool = false
+    pub has_proc_subst: bool = false
+    pub has_pipeline: bool = false
+    pub has_background: bool = false
+    pub has_eval_or_source: bool = false
+    pub has_dynamic_command: bool = false
+    pub has_write_redir: bool = false
+    pub has_network_access: bool = false
+}
+
+/// Policy evaluation result for an inspected script.
+pub struct InspectPolicyResult {
+    pub allowed: bool = true
+    pub violations: Vec<osh.core.ByteStr> = []
+}
+
+/// Full structured inspection report.
+pub struct InspectReport {
+    pub dialect_name: str
+    pub ok: bool
+    pub commands: Vec<InspectCommand>
+    pub redirs: Vec<InspectRedir>
+    pub features: InspectFeatures
+    pub policy: InspectPolicyResult
+    pub error: Option<osh.core.ByteStr>
+}
+
+priv const INSPECT_MAX_DEPTH: u32 = 16u32
+
+/// Normalizes a `--dialect` string to `(DialectId, canonical_name)`.
+pub fn parse_dialect_arg(raw: [u8]) -> Option<(osh.core.DialectId, str)> {
+    let s = std.text.from_utf8_lossy(raw)
+    match s {
+        "zsh" => .Some((.Zsh, "zsh")),
+        "bash" => .Some((.Bash, "bash")),
+        "sh" => .Some((.Posix, "sh")),
+        "dash" => .Some((.Posix, "dash")),
+        _ => .None,
+    }
+}
+
+priv fn has_unquoted_glob_meta(bs: [u8]) -> bool {
+    for b in bs {
+        if b == '*' || b == '?' || b == '[' { return true }
+    }
+    false
+}
+
+priv fn extract_static_word_parts(parts: Vec<osh.hir.WordPart>, mut out: osh.core.ByteStr, in_dq: bool) -> bool {
+    for p in parts {
+        match p {
+            .Quoted(b) => out.push_other(b),
+            .Literal(b) => {
+                if !in_dq && has_unquoted_glob_meta(b.as_slice()) {
+                    return false
+                }
+                out.push_other(b)
+            },
+            .DoubleQuoted(inner) => {
+                if !extract_static_word_parts(inner, mut out, true) {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn extract_static_word(u: osh.hir.HirUnit, wid: osh.hir.WordId) -> Option<osh.core.ByteStr> {
+    let out = osh.core.ByteStr.empty()
+    if extract_static_word_parts(u.words[wid.idx()].parts, mut out, false) {
+        .Some(move out)
+    } else {
+        .None
+    }
+}
+
+priv fn is_write_redir_op_name(op: str) -> bool {
+    match op {
+        "write" | "clobber" | "append" | "read_write" | "write_both" | "append_both" => true,
+        _ => false,
+    }
+}
+
+priv fn redir_op_name(op: osh.hir.RedirOp, target_opt: Option<osh.core.ByteStr>) -> str {
+    match op {
+        .Read => "read",
+        .Write => "write",
+        .Clobber => "clobber",
+        .Append => "append",
+        .ReadWrite => "read_write",
+        .DupIn => match target_opt {
+            .Some(t) if t.eq_str("-") => "close",
+            _ => "dup_in",
+        },
+        .DupOut => match target_opt {
+            .Some(t) if t.eq_str("-") => "close",
+            _ => "dup_out",
+        },
+        .WriteBoth => "write_both",
+        .AppendBoth => "append_both",
+        .HereDoc { .. } => "heredoc",
+        .HereString => "herestring",
+    }
+}
+
+priv fn is_dialect_keyword(name: [u8], dialect: osh.core.DialectId) -> bool {
+    let s = std.text.from_utf8_lossy(name)
+    match s {
+        "!" | "{" | "}" | "case" | "do" | "done" | "elif" | "else" | "esac"
+        | "fi" | "for" | "if" | "in" | "then" | "until" | "while" => true,
+        "[[" | "]]" | "function" | "select" | "time" | "coproc" => !(dialect is .Posix),
+        "repeat" | "foreach" | "end" | "nocorrect" | "noglob" | "always" => dialect is .Zsh,
+        _ => false,
+    }
+}
+
+priv fn is_builtin_or_keyword(head: [u8], dialect: osh.core.DialectId) -> bool {
+    is_dialect_keyword(head, dialect)
+        || osh.builtins.lookup_builtin_for_dialect(head, dialect).is_some()
+}
+
+priv struct InspectCtx {
+    dialect: osh.core.DialectId
+    commands: Vec<InspectCommand>
+    redirs: Vec<InspectRedir>
+    features: InspectFeatures
+    defined_funcs: Set<osh.core.ByteStr>
+}
+
+priv fn push_unique_violation(mut list: Vec<osh.core.ByteStr>, msg: osh.core.ByteStr) {
+    for existing in list {
+        if osh.core.bytes_eq(existing.as_slice(), msg.as_slice()) {
+            return
+        }
+    }
+    list.push(msg.clone())
+}
+
+priv fn walk_nested_source(
+    mut ctx: InspectCtx,
+    src: [u8],
+    in_subshell: bool,
+    in_cmd_subst: bool,
+    depth: u32,
+) {
+    if depth >= INSPECT_MAX_DEPTH { return }
+    let nested = match try { osh.parse.parse_script_for_dialect(src, ctx.dialect)? } {
+        .Ok(u) => u,
+        .Err(_) => return,
+    }
+    walk_stmt(mut ctx, nested, nested.root, in_subshell, in_cmd_subst, depth + 1u32)
+}
+
+priv fn walk_word_parts(
+    mut ctx: InspectCtx,
+    parts: Vec<osh.hir.WordPart>,
+    in_subshell: bool,
+    in_cmd_subst: bool,
+    depth: u32,
+) {
+    for p in parts {
+        match p {
+            .DoubleQuoted(inner) => walk_word_parts(mut ctx, inner, in_subshell, in_cmd_subst, depth),
+            .CmdSubst(inner) | .NoForkCmdSubst(inner) => {
+                ctx.features.has_cmd_subst = true
+                walk_nested_source(mut ctx, inner.as_slice(), in_subshell, true, depth)
+            },
+            .ProcSubst(pb) => {
+                ctx.features.has_proc_subst = true
+                walk_nested_source(mut ctx, pb.view().cmd.as_slice(), true, in_cmd_subst, depth)
+            },
+            .UnclosedCmdSubst(ub) => {
+                ctx.features.has_cmd_subst = true
+                walk_nested_source(mut ctx, ub.view().cmd.as_slice(), in_subshell, true, depth)
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn walk_word(
+    mut ctx: InspectCtx,
+    u: osh.hir.HirUnit,
+    wid: osh.hir.WordId,
+    in_subshell: bool,
+    in_cmd_subst: bool,
+    depth: u32,
+) {
+    walk_word_parts(mut ctx, u.words[wid.idx()].parts, in_subshell, in_cmd_subst, depth)
+}
+
+priv fn walk_redirs(
+    mut ctx: InspectCtx,
+    u: osh.hir.HirUnit,
+    redir_ids: Vec<osh.hir.RedirId>,
+    in_subshell: bool,
+    in_cmd_subst: bool,
+    depth: u32,
+) {
+    for rid in redir_ids {
+        let r = u.redirs[rid.idx()]
+        let tgt = extract_static_word(u, r.target)
+        let dynamic = tgt.is_none()
+        let op_s = redir_op_name(r.op, tgt)
+        if is_write_redir_op_name(op_s) {
+            ctx.features.has_write_redir = true
+        }
+        if tgt is .Some(t) && osh.state.is_network_path(t.as_slice()) {
+            ctx.features.has_network_access = true
+        }
+        ctx.redirs.push(InspectRedir { fd: r.fd, op: op_s, target: move tgt, dynamic })
+        walk_word(mut ctx, u, r.target, in_subshell, in_cmd_subst, depth)
+    }
+}
+
+priv fn walk_cond(
+    mut ctx: InspectCtx,
+    u: osh.hir.HirUnit,
+    cid: osh.hir.CondId,
+    in_subshell: bool,
+    in_cmd_subst: bool,
+    depth: u32,
+) {
+    match u.conds[cid.idx()] {
+        .Word(w) => walk_word(mut ctx, u, w, in_subshell, in_cmd_subst, depth),
+        .Unary { arg, .. } => walk_word(mut ctx, u, arg, in_subshell, in_cmd_subst, depth),
+        .Binary { lhs, rhs, .. } => {
+            walk_word(mut ctx, u, lhs, in_subshell, in_cmd_subst, depth)
+            walk_word(mut ctx, u, rhs, in_subshell, in_cmd_subst, depth)
+        },
+        .Not(inner) => walk_cond(mut ctx, u, inner, in_subshell, in_cmd_subst, depth),
+        .And { lhs, rhs } | .Or { lhs, rhs } => {
+            walk_cond(mut ctx, u, lhs, in_subshell, in_cmd_subst, depth)
+            walk_cond(mut ctx, u, rhs, in_subshell, in_cmd_subst, depth)
+        },
+    }
+}
+
+priv fn walk_stmt(
+    mut ctx: InspectCtx,
+    u: osh.hir.HirUnit,
+    sid: osh.hir.StmtId,
+    in_subshell: bool,
+    in_cmd_subst: bool,
+    depth: u32,
+) {
+    match u.stmts[sid.idx()] {
+        .Empty => (),
+        .Simple { assigns, words, redirs, .. } => {
+            let assign_names: Vec<osh.core.ByteStr> = []
+            for a in assigns {
+                assign_names.push(a.name.clone())
+            }
+            let argv: Vec<Option<osh.core.ByteStr>> = []
+            for wid in words {
+                argv.push(extract_static_word(u, wid))
+            }
+            let head: Option<osh.core.ByteStr> = .None
+            let dynamic_head = false
+            let dynamic_args = false
+            if argv.len() > 0u64 {
+                match argv[0u64] {
+                    .Some(h) => head = .Some(h.clone()),
+                    .None => dynamic_head = true,
+                }
+                for ai in 1u64..argv.len() {
+                    if argv[ai].is_none() {
+                        dynamic_args = true
+                        break
+                    }
+                }
+            }
+            if dynamic_head {
+                ctx.features.has_dynamic_command = true
+            }
+            if head is .Some(h) {
+                let hs = h.as_slice()
+                if osh.core.bytes_eq(hs, "eval") || osh.core.bytes_eq(hs, "source") || osh.core.bytes_eq(hs, ".") {
+                    ctx.features.has_eval_or_source = true
+                }
+                if osh.core.bytes_eq(hs, "ztcp") || osh.core.bytes_eq(hs, "zsocket") || osh.core.bytes_eq(hs, "zftp") {
+                    ctx.features.has_network_access = true
+                } else if osh.core.bytes_eq(hs, "zmodload") {
+                    for ai in 1u64..argv.len() {
+                        if argv[ai] is .Some(arg_s) && osh.state.is_network_module(arg_s.as_slice()) {
+                            ctx.features.has_network_access = true
+                            break
+                        }
+                    }
+                }
+            }
+            if argv.len() > 0u64 || assign_names.len() > 0u64 {
+                ctx.commands.push(InspectCommand {
+                    head: move head,
+                    argv: move argv,
+                    assigns: move assign_names,
+                    dynamic_head,
+                    dynamic_args,
+                    in_subshell,
+                    in_cmd_subst,
+                })
+            }
+            for a in assigns {
+                walk_word(mut ctx, u, a.value, in_subshell, in_cmd_subst, depth)
+                if a.subscript is .Some(sw) {
+                    walk_word(mut ctx, u, sw, in_subshell, in_cmd_subst, depth)
+                }
+                if a.array_items is .Some(items) {
+                    for it in items {
+                        walk_word(mut ctx, u, it, in_subshell, in_cmd_subst, depth)
+                    }
+                }
+            }
+            for wid in words {
+                walk_word(mut ctx, u, wid, in_subshell, in_cmd_subst, depth)
+            }
+            walk_redirs(mut ctx, u, redirs, in_subshell, in_cmd_subst, depth)
+        },
+        .Pipeline { stages, .. } => {
+            if stages.len() >= 2u64 {
+                ctx.features.has_pipeline = true
+            }
+            for st_id in stages {
+                walk_stmt(mut ctx, u, st_id, in_subshell, in_cmd_subst, depth)
+            }
+        },
+        .AndOr { lhs, rhs, .. } => {
+            walk_stmt(mut ctx, u, lhs, in_subshell, in_cmd_subst, depth)
+            walk_stmt(mut ctx, u, rhs, in_subshell, in_cmd_subst, depth)
+        },
+        .List { items } => {
+            for item in items {
+                if item.background {
+                    ctx.features.has_background = true
+                }
+                walk_stmt(mut ctx, u, item.stmt, in_subshell, in_cmd_subst, depth)
+            }
+        },
+        .Subshell { body, redirs, .. } => {
+            ctx.features.has_subshell = true
+            walk_stmt(mut ctx, u, body, true, in_cmd_subst, depth)
+            walk_redirs(mut ctx, u, redirs, in_subshell, in_cmd_subst, depth)
+        },
+        .BraceGroup { body, redirs } => {
+            walk_stmt(mut ctx, u, body, in_subshell, in_cmd_subst, depth)
+            walk_redirs(mut ctx, u, redirs, in_subshell, in_cmd_subst, depth)
+        },
+        .If { branches, else_body, redirs } => {
+            for br in branches {
+                walk_stmt(mut ctx, u, br.cond, in_subshell, in_cmd_subst, depth)
+                walk_stmt(mut ctx, u, br.body, in_subshell, in_cmd_subst, depth)
+            }
+            if else_body is .Some(eb) {
+                walk_stmt(mut ctx, u, eb, in_subshell, in_cmd_subst, depth)
+            }
+            walk_redirs(mut ctx, u, redirs, in_subshell, in_cmd_subst, depth)
+        },
+        .While { cond, body, redirs, .. } => {
+            walk_stmt(mut ctx, u, cond, in_subshell, in_cmd_subst, depth)
+            walk_stmt(mut ctx, u, body, in_subshell, in_cmd_subst, depth)
+            walk_redirs(mut ctx, u, redirs, in_subshell, in_cmd_subst, depth)
+        },
+        .For(fb) => {
+            let fv = fb.view()
+            if fv.words is .Some(ws) {
+                for w in ws {
+                    walk_word(mut ctx, u, w, in_subshell, in_cmd_subst, depth)
+                }
+            }
+            walk_stmt(mut ctx, u, fv.body, in_subshell, in_cmd_subst, depth)
+            walk_redirs(mut ctx, u, fv.redirs, in_subshell, in_cmd_subst, depth)
+        },
+        .Case { subject, arms, redirs, .. } => {
+            walk_word(mut ctx, u, subject, in_subshell, in_cmd_subst, depth)
+            for aid in arms {
+                let arm = u.case_arms[aid.idx()]
+                for pat in arm.patterns {
+                    walk_word(mut ctx, u, pat, in_subshell, in_cmd_subst, depth)
+                }
+                walk_stmt(mut ctx, u, arm.body, in_subshell, in_cmd_subst, depth)
+            }
+            walk_redirs(mut ctx, u, redirs, in_subshell, in_cmd_subst, depth)
+        },
+        .FuncDef(fd) => {
+            let fv = fd.view()
+            ctx.defined_funcs.insert(fv.name.clone())
+            walk_stmt(mut ctx, u, fv.body, in_subshell, in_cmd_subst, depth)
+        },
+        .ArithCmd { redirs, .. } => {
+            walk_redirs(mut ctx, u, redirs, in_subshell, in_cmd_subst, depth)
+        },
+        .CondCmd { expr, redirs, .. } => {
+            walk_cond(mut ctx, u, expr, in_subshell, in_cmd_subst, depth)
+            walk_redirs(mut ctx, u, redirs, in_subshell, in_cmd_subst, depth)
+        },
+        .ArithFor(afb) => {
+            let av = afb.view()
+            walk_stmt(mut ctx, u, av.body, in_subshell, in_cmd_subst, depth)
+            walk_redirs(mut ctx, u, av.redirs, in_subshell, in_cmd_subst, depth)
+        },
+        .Select(sb) => {
+            let sv = sb.view()
+            if sv.words is .Some(ws) {
+                for w in ws {
+                    walk_word(mut ctx, u, w, in_subshell, in_cmd_subst, depth)
+                }
+            }
+            walk_stmt(mut ctx, u, sv.body, in_subshell, in_cmd_subst, depth)
+            walk_redirs(mut ctx, u, sv.redirs, in_subshell, in_cmd_subst, depth)
+        },
+        .Coproc { body, redirs, .. } => {
+            ctx.features.has_background = true
+            walk_stmt(mut ctx, u, body, in_subshell, in_cmd_subst, depth)
+            walk_redirs(mut ctx, u, redirs, in_subshell, in_cmd_subst, depth)
+        },
+    }
+}
+
+priv fn evaluate_static_policy(ctx: InspectCtx, policy: osh.state.ExecPolicy) -> InspectPolicyResult {
+    let violations: Vec<osh.core.ByteStr> = []
+    if policy.no_write_redir {
+        for r in ctx.redirs {
+            if is_write_redir_op_name(r.op) {
+                let op_bytes: [u8] = r.op
+                let lbl: [u8] = match r.target {
+                    .Some(t) => t.as_slice(),
+                    .None => op_bytes,
+                }
+                if policy.check_write_redir(lbl) is .Some(msg) {
+                    push_unique_violation(mut violations, msg)
+                }
+            }
+        }
+    }
+    if policy.no_network {
+        for r in ctx.redirs {
+            if r.target is .Some(t) && osh.state.is_network_path(t.as_slice()) {
+                if policy.check_network(t.as_slice()) is .Some(msg) {
+                    push_unique_violation(mut violations, msg)
+                }
+            }
+        }
+        for cmd in ctx.commands {
+            if cmd.head is .Some(h) {
+                let hs = h.as_slice()
+                if osh.core.bytes_eq(hs, "ztcp") || osh.core.bytes_eq(hs, "zsocket") || osh.core.bytes_eq(hs, "zftp") {
+                    let msg = osh.core.ByteStr.from_str("network builtin denied: ")
+                    msg.push_slice(hs)
+                    push_unique_violation(mut violations, msg)
+                } else if osh.core.bytes_eq(hs, "zmodload") {
+                    for ai in 1u64..cmd.argv.len() {
+                        if cmd.argv[ai] is .Some(arg_s) && osh.state.is_network_module(arg_s.as_slice()) {
+                            let msg = osh.core.ByteStr.from_str("network module denied: ")
+                            msg.push_other(arg_s)
+                            push_unique_violation(mut violations, msg)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for cmd in ctx.commands {
+        if cmd.head is .Some(h) {
+            let hs = h.as_slice()
+            let base = osh.state.policy_cmd_basename(hs)
+            let is_builtin = is_builtin_or_keyword(hs, ctx.dialect)
+            let is_fn = ctx.defined_funcs.contains(h)
+            if policy.deny_cmds.len() > 0u64 {
+                for d in policy.deny_cmds {
+                    let ds = d.as_slice()
+                    if osh.core.bytes_eq(ds, base) || osh.core.bytes_eq(ds, hs) {
+                        let msg = osh.core.ByteStr.from_str("command denied by policy: ")
+                        msg.push_slice(base)
+                        push_unique_violation(mut violations, msg)
+                        break
+                    }
+                }
+            }
+            if !is_builtin && !is_fn {
+                if policy.no_external {
+                    let msg = osh.core.ByteStr.from_str("external command denied: ")
+                    msg.push_slice(base)
+                    push_unique_violation(mut violations, msg)
+                } else if policy.allow_cmds.len() > 0u64 {
+                    let allowed = for a in policy.allow_cmds {
+                        let as_ = a.as_slice()
+                        if osh.core.bytes_eq(as_, base) || osh.core.bytes_eq(as_, hs) {
+                            break true
+                        }
+                    } else { false }
+                    if !allowed {
+                        let msg = osh.core.ByteStr.from_str("command not in allowlist: ")
+                        msg.push_slice(base)
+                        push_unique_violation(mut violations, msg)
+                    }
+                }
+            }
+        }
+    }
+    let ok = violations.len() == 0u64
+    InspectPolicyResult { allowed: ok, violations: move violations }
+}
+
+/// Parses `src` with `dialect` (without executing) and evaluates `policy`.
+pub fn inspect_source(
+    src: [u8],
+    dialect: osh.core.DialectId,
+    dialect_name: str,
+    policy: osh.state.ExecPolicy,
+) -> InspectReport {
+    let unit = match try { osh.parse.parse_script_for_dialect(src, dialect)? } {
+        .Ok(u) => u,
+        .Err(osh.parse.ParseError { diag, .. }) => {
+            return InspectReport {
+                dialect_name: dialect_name.clone(),
+                ok: false,
+                commands: [],
+                redirs: [],
+                features: InspectFeatures {},
+                policy: InspectPolicyResult { allowed: true, violations: [] },
+                error: .Some(osh.core.ByteStr.from_str(diag.format())),
+            }
+        },
+    }
+    let ctx = InspectCtx {
+        dialect,
+        commands: [],
+        redirs: [],
+        features: InspectFeatures {},
+        defined_funcs: Set.new(),
+    }
+    walk_stmt(mut ctx, unit, unit.root, false, false, 0u32)
+    let pol_res = evaluate_static_policy(ctx, policy)
+    InspectReport {
+        dialect_name: dialect_name.clone(),
+        ok: true,
+        commands: move ctx.commands,
+        redirs: move ctx.redirs,
+        features: ctx.features,
+        policy: move pol_res,
+        error: .None,
+    }
+}
+
+/// Returns the first static violation for definite pre-execution checks
+/// (`no_write_redir`, `no_network`, `deny_cmds`).
+pub fn check_static_fast_fail(
+    src: [u8],
+    dialect: osh.core.DialectId,
+    dialect_name: str,
+    policy: osh.state.ExecPolicy,
+) -> Option<osh.core.ByteStr> {
+    if !policy.no_write_redir && !policy.no_network && policy.deny_cmds.len() == 0u64 {
+        return .None
+    }
+    let dc: Vec<osh.core.ByteStr> = []
+    for c in policy.deny_cmds { dc.push(c.clone()) }
+    let strict = osh.state.ExecPolicy {
+        no_external: false,
+        no_write_redir: policy.no_write_redir,
+        no_network: policy.no_network,
+        allow_cmds: [],
+        deny_cmds: move dc,
+    }
+    let rep = inspect_source(src, dialect, dialect_name, strict)
+    if rep.ok && !rep.policy.allowed && rep.policy.violations.len() > 0u64 {
+        return .Some(rep.policy.violations[0u64].clone())
+    }
+    .None
+}
+
+/// Serializes `rep` as JSON into `w` for either `osh.inspect.v1` or `osh.agent.v1`.
+pub fn write_inspect_json(
+    mut w: JsonWriter,
+    rep: InspectReport,
+    agent_id: Option<JsonValue>,
+) {
+    w.raw_byte('{')
+    if agent_id is .Some(idv) {
+        w.kv_raw_key("schema"); w.str_val("osh.agent.v1"); w.raw_byte(',')
+        w.kv_raw_key("id"); w.value(idv); w.raw_byte(',')
+        w.kv_raw_key("op"); w.str_val("inspect"); w.raw_byte(',')
+        w.kv_raw_key("ok"); w.bool_val(rep.ok); w.raw_byte(',')
+    } else {
+        w.kv_raw_key("schema"); w.str_val("osh.inspect.v1"); w.raw_byte(',')
+        w.kv_raw_key("engine"); w.str_val("osh-blood"); w.raw_byte(',')
+        w.kv_raw_key("dialect"); w.str_val(rep.dialect_name); w.raw_byte(',')
+        w.kv_raw_key("ok"); w.bool_val(rep.ok); w.raw_byte(',')
+    }
+    if agent_id.is_some() {
+        w.kv_raw_key("dialect"); w.str_val(rep.dialect_name); w.raw_byte(',')
+    }
+    w.kv_raw_key("commands"); w.raw_byte('[')
+    let ci: u64 = 0u64
+    for c in rep.commands {
+        if ci > 0u64 { w.raw_byte(',') }
+        w.raw_byte('{')
+        w.kv_raw_key("head"); w.opt_bytes_str(c.head); w.raw_byte(',')
+        w.kv_raw_key("argv"); w.raw_byte('[')
+        let ai: u64 = 0u64
+        for a in c.argv {
+            if ai > 0u64 { w.raw_byte(',') }
+            w.opt_bytes_str(a)
+            ai += 1u64
+        }
+        w.raw("],")
+        w.kv_raw_key("assigns"); w.raw_byte('[')
+        let si: u64 = 0u64
+        for s in c.assigns {
+            if si > 0u64 { w.raw_byte(',') }
+            w.bytes_str_val(s.as_slice())
+            si += 1u64
+        }
+        w.raw("],")
+        w.kv_raw_key("dynamic_head"); w.bool_val(c.dynamic_head); w.raw_byte(',')
+        w.kv_raw_key("dynamic_args"); w.bool_val(c.dynamic_args); w.raw_byte(',')
+        w.kv_raw_key("in_subshell"); w.bool_val(c.in_subshell); w.raw_byte(',')
+        w.kv_raw_key("in_cmd_subst"); w.bool_val(c.in_cmd_subst)
+        w.raw_byte('}')
+        ci += 1u64
+    }
+    w.raw("],")
+    w.kv_raw_key("redirs"); w.raw_byte('[')
+    let ri: u64 = 0u64
+    for r in rep.redirs {
+        if ri > 0u64 { w.raw_byte(',') }
+        w.raw_byte('{')
+        w.kv_raw_key("fd")
+        match r.fd {
+            .Some(f) => w.i64_val(f.to_i64()),
+            .None => w.null_val(),
+        }
+        w.raw_byte(',')
+        w.kv_raw_key("op"); w.str_val(r.op); w.raw_byte(',')
+        w.kv_raw_key("target"); w.opt_bytes_str(r.target); w.raw_byte(',')
+        w.kv_raw_key("dynamic"); w.bool_val(r.dynamic)
+        w.raw_byte('}')
+        ri += 1u64
+    }
+    w.raw("],")
+    w.kv_raw_key("features"); w.raw_byte('{')
+    w.kv_raw_key("has_subshell"); w.bool_val(rep.features.has_subshell); w.raw_byte(',')
+    w.kv_raw_key("has_cmd_subst"); w.bool_val(rep.features.has_cmd_subst); w.raw_byte(',')
+    w.kv_raw_key("has_proc_subst"); w.bool_val(rep.features.has_proc_subst); w.raw_byte(',')
+    w.kv_raw_key("has_pipeline"); w.bool_val(rep.features.has_pipeline); w.raw_byte(',')
+    w.kv_raw_key("has_background"); w.bool_val(rep.features.has_background); w.raw_byte(',')
+    w.kv_raw_key("has_eval_or_source"); w.bool_val(rep.features.has_eval_or_source); w.raw_byte(',')
+    w.kv_raw_key("has_dynamic_command"); w.bool_val(rep.features.has_dynamic_command); w.raw_byte(',')
+    w.kv_raw_key("has_write_redir"); w.bool_val(rep.features.has_write_redir); w.raw_byte(',')
+    w.kv_raw_key("has_network_access"); w.bool_val(rep.features.has_network_access)
+    w.raw("},")
+    w.kv_raw_key("policy"); w.raw_byte('{')
+    w.kv_raw_key("allowed"); w.bool_val(rep.policy.allowed); w.raw_byte(',')
+    w.kv_raw_key("violations"); w.raw_byte('[')
+    let vi: u64 = 0u64
+    for v in rep.policy.violations {
+        if vi > 0u64 { w.raw_byte(',') }
+        w.bytes_str_val(v.as_slice())
+        vi += 1u64
+    }
+    w.raw("]},")
+    w.kv_raw_key("error"); w.opt_bytes_str(rep.error)
+    w.raw_byte('}')
+}
