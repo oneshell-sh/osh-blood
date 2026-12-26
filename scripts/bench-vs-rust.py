@@ -140,7 +140,7 @@ def main() -> int:
             ShellCfg("osh-rust (JIT ON)", rust_sh_cmd, dict(base_env)),
             ShellCfg("osh-rust (JIT OFF)", rust_nojit_cmd, dict(base_env)),
             ShellCfg("osh-blood (JIT ON)", [str(blood_sh)], dict(base_env)),
-            ShellCfg("osh-blood (JIT OFF)", [str(blood_sh), "--no-jit"], dict(base_env, OSH_NO_JIT="1")),
+            ShellCfg("osh-blood (JIT OFF)", [str(blood_sh)], dict(base_env, OSH_NO_JIT="1")),
             ShellCfg("dash", ["/usr/bin/dash"], dict(base_env)),
             ShellCfg("bash --posix", ["/usr/bin/bash", "--posix"], dict(base_env)),
         ]

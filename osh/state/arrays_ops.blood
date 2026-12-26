@@ -1,5 +1,82 @@
 namespace osh.state
 
+@inline(always)
+pub fn VarCell.invalidate_indexed_max(mut c: VarCell) {
+    c.indexed_hint_len = 0u64
+    c.indexed_max_key = 0u64
+}
+
+@inline(always)
+pub fn VarCell.indexed_max_key_cached(mut c: VarCell) -> Option<u64> {
+    if c.indexed_elems.len() == 0u64 || c.indexed_elems[0].is_empty() {
+        c.indexed_hint_len = 0u64
+        c.indexed_max_key = 0u64
+        return .None
+    }
+    let n = c.indexed_elems[0].len()
+    if c.indexed_hint_len == n {
+        return .Some(c.indexed_max_key)
+    }
+    match max_indexed_key(c.indexed_elems[0]) {
+        .Some(mk) => {
+            c.indexed_hint_len = n
+            c.indexed_max_key = mk
+            .Some(mk)
+        },
+        .None => {
+            c.indexed_hint_len = 0u64
+            c.indexed_max_key = 0u64
+            .None
+        },
+    }
+}
+
+@inline(always)
+pub fn VarCell.indexed_max_key_view(c: VarCell) -> Option<u64> {
+    if c.indexed_elems.len() == 0u64 || c.indexed_elems[0].is_empty() {
+        return .None
+    }
+    if c.indexed_hint_len == c.indexed_elems[0].len() {
+        return .Some(c.indexed_max_key)
+    }
+    max_indexed_key(c.indexed_elems[0])
+}
+
+/// Fast-path single associative write using a pre-interned `Symbol`.
+/// Returns `(true, _, _)` if stored in place, `(false, key, val)` to fall back to `set_assoc_elem`.
+pub fn ScopeStack.set_assoc_elem_sym(
+    mut st: ScopeStack,
+    sym: osh.core.Symbol,
+    move key: osh.core.ByteStr,
+    move val: osh.core.ByteStr,
+) -> (bool, osh.core.ByteStr, osh.core.ByteStr) fails { VarError } {
+    if st.has_nameref || is_noassign_sym(sym) { return (false, move key, move val) }
+    let (blo, bhi) = sym_bloom_pair(sym)
+    let fi = st.frames.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        if fi > 0u64 && !st.frames[fi].bloom_may_contain(blo, bhi) { continue }
+        if st.frames[fi].slot_index_of(sym) is .Some(slot) {
+            let a = st.frames[fi].slots[slot].cell.attrs
+            if a.readonly {
+                fail VarError { name: st.interner.resolve(sym).to_str_lossy(), msg: "readonly variable" }
+            }
+            if !a.assoc || a.lower || a.upper || a.capcase || a.nameref || a.pad_mode != 0u8 || a.lazy_case {
+                return (false, move key, move val)
+            }
+            if st.frames[fi].slots[slot].cell.assoc_elems.len() == 0u64 {
+                st.frames[fi].slots[slot].cell.set_assoc(Map.new())
+            }
+            if key.len() == 1u64 && key.byte_at(0u64) == '0' {
+                st.frames[fi].slots[slot].cell.value = val.clone()
+            }
+            st.frames[fi].slots[slot].cell.assoc_elems[0].insert(move key, move val)
+            return (true, osh.core.ByteStr.empty(), osh.core.ByteStr.empty())
+        }
+    }
+    (false, move key, move val)
+}
+
 pub fn max_indexed_key(elems: Map<u64, osh.core.ByteStr>) -> Option<u64> {
     let found = false
     let max_k: u64 = 0u64
@@ -218,13 +295,18 @@ pub fn ScopeStack.unset_elem(
                 .Some(n) => n,
                 .None => fail VarError { name: target.to_str_lossy(), msg: "bad array subscript" },
             }
-            let src_elems = match old.indexed_view() {
-                .Some(m) => m,
-                .None => fail VarError { name: target.to_str_lossy(), msg: "bad array subscript" },
-            }
-            resolved_idx = match resolve_indexed_key(src_elems, false, idx) {
-                .Some(k) => k,
-                .None => fail VarError { name: target.to_str_lossy(), msg: "bad array subscript" },
+            let max_opt = old.indexed_max_key_view()
+            resolved_idx = if idx >= 0i64 {
+                idx.to_u64()
+            } else {
+                match max_opt {
+                    .Some(mk) => {
+                        let res = mk.to_i64() + 1i64 + idx
+                        if res < 0i64 { fail VarError { name: target.to_str_lossy(), msg: "bad array subscript" } }
+                        res.to_u64()
+                    },
+                    .None => fail VarError { name: target.to_str_lossy(), msg: "bad array subscript" },
+                }
             }
         }
     }
@@ -239,6 +321,14 @@ pub fn ScopeStack.unset_elem(
     } else if is_indexed {
         if st.frames[frame_idx].slots[slot].cell.indexed_elems.len() > 0u64 {
             let _ = st.frames[frame_idx].slots[slot].cell.indexed_elems[0].remove(resolved_idx)
+            let new_len = st.frames[frame_idx].slots[slot].cell.indexed_elems[0].len()
+            if new_len == 0u64 || resolved_idx == st.frames[frame_idx].slots[slot].cell.indexed_max_key {
+                st.frames[frame_idx].slots[slot].cell.invalidate_indexed_max()
+            } else if st.frames[frame_idx].slots[slot].cell.indexed_hint_len == new_len + 1u64 {
+                st.frames[frame_idx].slots[slot].cell.indexed_hint_len = new_len
+            } else {
+                st.frames[frame_idx].slots[slot].cell.invalidate_indexed_max()
+            }
         }
         if resolved_idx == 0u64 {
             st.frames[frame_idx].slots[slot].cell.value = osh.core.ByteStr.empty()

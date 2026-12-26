@@ -30,6 +30,7 @@ pub struct LowerCtx {
     pub str_known: Map<osh.core.ByteStr, bool>
     pub mir: MirFunc
     pub header_bb: BlockId
+    pub continue_bb: BlockId
     pub exit_bb: BlockId
     pub in_cond: bool
     pub in_errexit_guard: bool
@@ -104,6 +105,7 @@ pub fn analyze_while_loop_with_funcs(
         str_known: Map.new(),
         mir: move mir,
         header_bb,
+        continue_bb: header_bb,
         exit_bb,
         in_cond: false,
         in_errexit_guard: true,
@@ -381,7 +383,7 @@ pub fn lower_body_stmt(
             if words.len() == 1 && word_exact_str(u, words[0], "continue") {
                 if ctx.in_callee { return .None }
                 ctx.last_status_always_zero = true
-                ctx.mir.set_term(bb, .Br { target: ctx.header_bb })
+                ctx.mir.set_term(bb, .Br { target: ctx.continue_bb })
                 return .Some(.None)
             }
             if word_exact_str(u, words[0], "return") {
@@ -494,4 +496,105 @@ pub fn lower_body_stmt(
         },
         _ => .None,
     }
+}
+
+/// Attempts to analyze a `Stmt.ArithFor` (`for (( init; cond; step ))`) into an optimized
+/// pure-integer `OsrPlan` without function inlining.
+pub fn analyze_arith_for_loop(u: osh.hir.HirUnit, af_sid: osh.hir.StmtId) -> Option<OsrPlan> {
+    let empty_funcs: Vec<InlineFuncDef> = []
+    analyze_arith_for_loop_with_funcs(u, af_sid, empty_funcs)
+}
+
+/// Attempts to analyze a `Stmt.ArithFor` (`for (( init; cond; step ))`) into an optimized
+/// pure-integer `OsrPlan`, entering at `cond`, running `body` then `step`, and jumping to
+/// `step` on `continue` and `exit` on `break`.
+pub fn analyze_arith_for_loop_with_funcs(
+    u: osh.hir.HirUnit,
+    af_sid: osh.hir.StmtId,
+    funcs: Vec<InlineFuncDef>,
+) -> Option<OsrPlan> {
+    let .ArithFor(afb) = u.stmts[af_sid.idx()] else { return .None }
+    let af = afb.view()
+    if af.redirs.len() > 0 { return .None }
+
+    let mir = MirFunc.new()
+    let entry_bb = mir.new_block()
+    let header_bb = mir.new_block()
+    let body_bb = mir.new_block()
+    let step_bb = mir.new_block()
+    let exit_bb = mir.new_block()
+    mir.set_term(entry_bb, .Br { target: header_bb })
+    mir.set_term(exit_bb, .RetOk)
+    mir.emit(header_bb, .Safepoint)
+
+    let ctx = LowerCtx {
+        var_names: [],
+        var_map: Map.new(),
+        str_vars: [],
+        str_var_map: Map.new(),
+        str_known: Map.new(),
+        mir: move mir,
+        header_bb,
+        continue_bb: step_bb,
+        exit_bb,
+        in_cond: false,
+        in_errexit_guard: true,
+        may_trigger_errexit: false,
+        last_status_always_zero: true,
+        inline_depth: 0u32,
+        active_funcs: [],
+        inlined_funcs: [],
+        arg_vregs: [],
+        in_callee: false,
+        callee_return_bb: .None,
+    }
+
+    prescan_str_vars(u, af.body, mut ctx)
+
+    match af.cond {
+        .Some(cid) => {
+            ctx.in_cond = true
+            let cv = lower_arith(u, cid, header_bb, mut ctx)?
+            ctx.in_cond = false
+            let z = ctx.mir.new_vreg()
+            ctx.mir.emit(header_bb, .ConstI64 { dst: z, val: 0i64 })
+            let cmp = ctx.mir.new_vreg()
+            ctx.mir.emit(header_bb, .BinOp { dst: cmp, op: .CmpNe, lhs: cv, rhs: z })
+            ctx.mir.set_term(header_bb, .CondBr { cond: cmp, then_bb: body_bb, else_bb: exit_bb })
+        },
+        .None => {
+            ctx.mir.set_term(header_bb, .Br { target: body_bb })
+        },
+    }
+
+    ctx.in_errexit_guard = false
+    ctx.last_status_always_zero = true
+    let cur_bb_opt = lower_body_stmt(u, af.body, body_bb, mut ctx, funcs)?
+    if cur_bb_opt is .Some(end_bb) {
+        ctx.mir.set_term(end_bb, .Br { target: step_bb })
+    }
+
+    if af.step is .Some(step_id) {
+        ctx.in_errexit_guard = true
+        ctx.in_cond = false
+        let _ = lower_arith(u, step_id, step_bb, mut ctx)?
+    }
+    ctx.mir.set_term(step_bb, .Br { target: header_bb })
+
+    ctx.mir.num_slots = ctx.var_names.len().to_u16()
+    let read_mask = ctx.mir.read_mask
+    let write_mask = ctx.mir.write_mask
+    let cond_write_mask = ctx.mir.cond_write_mask
+    optimize_mir(mut ctx.mir)
+    .Some(OsrPlan {
+        var_names: move ctx.var_names,
+        str_vars: move ctx.str_vars,
+        read_mask,
+        write_mask,
+        cond_write_mask,
+        mir: move ctx.mir,
+        inlined_funcs: move ctx.inlined_funcs,
+        may_trigger_errexit: ctx.may_trigger_errexit,
+        last_status_always_zero: ctx.last_status_always_zero,
+    })
 }
