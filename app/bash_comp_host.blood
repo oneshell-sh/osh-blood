@@ -1,0 +1,664 @@
+namespace osh_cli
+
+priv const BASH_COMPGEN_TMP_VAR: str = "__osh_bash_compgen_out"
+priv const BASH_COMP_MAX_RETRIES: u64 = 2u64
+
+priv struct BashCompCtx {
+    is_empty_line: bool
+    is_cmd_pos: bool
+    word_start: u64
+    word_end: u64
+    cur: osh.core.ByteStr
+    prev: osh.core.ByteStr
+    cmd: Option<osh.core.ByteStr>
+    words: Vec<osh.core.ByteStr>
+    cword: u64
+    line: osh.core.ByteStr
+    point: u64
+}
+
+priv fn bash_shopt_on(st: osh.state.ShellState, bit: u64, def_on: bool) -> bool {
+    let flipped = ((st.core.shopt.extra_bits >> bit) & 1u64) != 0u64
+    if def_on { !flipped } else { flipped }
+}
+
+/// Collects enabled builtins, shell functions, and aliases for command-position Tab completion.
+pub fn collect_interactive_cmd_names(st: osh.state.ShellState) -> Vec<osh.core.ByteStr> {
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let out: Vec<osh.core.ByteStr> = []
+    for name in osh.builtins.all_compgen_builtin_names() {
+        let nb = osh.core.ByteStr.from_str(name)
+        if !st.session.disabled_builtins.contains(nb) && seen.insert(nb.clone()) {
+            out.push(move nb)
+        }
+    }
+    for nb in osh.builtins.loaded_builtin_names(st) {
+        if !st.session.disabled_builtins.contains(nb) && seen.insert(nb.clone()) {
+            out.push(nb.clone())
+        }
+    }
+    for k in st.core.functions.keys_view() {
+        if seen.insert(k.clone()) { out.push(k.clone()) }
+    }
+    for k in st.core.aliases.keys_view() {
+        if seen.insert(k.clone()) { out.push(k.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n'
+}
+
+priv fn find_active_segment_start(line: [u8], cursor: u64) -> u64 {
+    let seg_start: u64 = 0u64
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    let i: u64 = 0u64
+    while i < cursor && i < line.len {
+        let b = line[i]
+        if esc {
+            esc = false
+            i += 1u64
+            continue
+        }
+        if in_sq {
+            if b == '\'' { in_sq = false }
+            i += 1u64
+            continue
+        }
+        if b == '\\' {
+            esc = true
+            i += 1u64
+            continue
+        }
+        if b == '\'' && !in_dq {
+            in_sq = true
+            i += 1u64
+            continue
+        }
+        if b == '"' {
+            in_dq = !in_dq
+            i += 1u64
+            continue
+        }
+        if !in_dq && (b == ';' || b == '|' || b == '&' || b == '(' || b == '\n') {
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    seg_start
+}
+
+priv fn build_bash_comp_ctx(line: [u8], cursor_in: u64) -> BashCompCtx {
+    let cursor = if cursor_in <= line.len { cursor_in } else { line.len }
+    let seg_start = find_active_segment_start(line, cursor)
+    let prefix = line[seg_start..cursor]
+    let ws = osh.zle.extract_word_start_at_cursor(line, cursor)
+    let is_cmd_pos = osh.zle.is_command_position(line, ws)
+    let is_empty_line = for i in 0u64..prefix.len {
+        if !is_ws_byte(prefix[i]) { break false }
+    } else { true }
+
+    let words: Vec<osh.core.ByteStr> = []
+    let i: u64 = 0u64
+    while i < prefix.len {
+        while i < prefix.len && is_ws_byte(prefix[i]) { i += 1u64 }
+        if i >= prefix.len { break }
+        let start = i
+        while i < prefix.len && !is_ws_byte(prefix[i]) { i += 1u64 }
+        words.push(osh.core.ByteStr.from_bytes(prefix[start..i]))
+    }
+    if is_empty_line || (prefix.len > 0u64 && is_ws_byte(prefix[prefix.len - 1u64])) {
+        words.push(osh.core.ByteStr.empty())
+    }
+    let cword = if words.len() > 0u64 { words.len() - 1u64 } else { 0u64 }
+    let cur = osh.core.ByteStr.from_bytes(line[ws..cursor])
+    let prev = if cword > 0u64 { words[cword - 1u64].clone() } else { osh.core.ByteStr.empty() }
+    let cmd: Option<osh.core.ByteStr> = if !is_empty_line && words.len() > 0u64 && !(is_cmd_pos && words.len() == 1u64) {
+        .Some(words[0u64].clone())
+    } else {
+        .None
+    }
+    BashCompCtx {
+        is_empty_line,
+        is_cmd_pos,
+        word_start: ws,
+        word_end: cursor,
+        cur,
+        prev,
+        cmd,
+        words,
+        cword,
+        line: osh.core.ByteStr.from_bytes(line),
+        point: cursor,
+    }
+}
+
+priv fn clone_opt_bs_local(opt: Option<osh.core.ByteStr>) -> Option<osh.core.ByteStr> {
+    match opt { .Some(v) => .Some(v.clone()), .None => .None }
+}
+
+priv fn clone_opt_vec_bs(opt: Option<Vec<osh.core.ByteStr>>) -> Option<Vec<osh.core.ByteStr>> {
+    match opt {
+        .Some(xs) => {
+            let out: Vec<osh.core.ByteStr> = []
+            for x in xs { out.push(x.clone()) }
+            .Some(move out)
+        },
+        .None => .None,
+    }
+}
+
+priv fn clone_comp_spec_local(s: osh.state.CompSpec) -> osh.state.CompSpec {
+    let opts: Vec<osh.core.ByteStr> = []
+    for o in s.options { opts.push(o.clone()) }
+    let acts: Vec<osh.core.ByteStr> = []
+    for a in s.actions { acts.push(a.clone()) }
+    osh.state.CompSpec {
+        options: move opts,
+        actions: move acts,
+        short_flags: s.short_flags.clone(),
+        globpat: clone_opt_bs_local(s.globpat),
+        wordlist: clone_opt_bs_local(s.wordlist),
+        func_name: clone_opt_bs_local(s.func_name),
+        command: clone_opt_bs_local(s.command),
+        filterpat: clone_opt_bs_local(s.filterpat),
+        prefix: clone_opt_bs_local(s.prefix),
+        suffix: clone_opt_bs_local(s.suffix),
+    }
+}
+
+priv fn comp_basename(cmd: [u8]) -> Option<osh.core.ByteStr> {
+    let last_slash: Option<u64> = .None
+    for i in 0u64..cmd.len {
+        if cmd[i] == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(pos) if pos + 1u64 < cmd.len => .Some(osh.core.ByteStr.from_bytes(cmd[pos + 1u64..cmd.len])),
+        _ => .None,
+    }
+}
+
+priv fn lookup_cmd_slot(st: osh.state.ShellState, cmd: osh.core.ByteStr) -> Option<(osh.core.ByteStr, osh.state.CompSpec)> {
+    if st.session.comp_specs.get_view(cmd) is .Some(sp) {
+        return .Some((cmd.clone(), clone_comp_spec_local(sp)))
+    }
+    if comp_basename(cmd.as_slice()) is .Some(bn) {
+        if st.session.comp_specs.get_view(bn) is .Some(sp) {
+            return .Some((bn, clone_comp_spec_local(sp)))
+        }
+    }
+    if bash_shopt_on(st, 43u64, false) {
+        if st.core.aliases.get_view(cmd) is .Some(av) {
+            let s = av.as_slice()
+            let i: u64 = 0u64
+            while i < s.len && is_ws_byte(s[i]) { i += 1u64 }
+            let start = i
+            while i < s.len && !is_ws_byte(s[i]) { i += 1u64 }
+            if i > start {
+                let first = osh.core.ByteStr.from_bytes(s[start..i])
+                if st.session.comp_specs.get_view(first) is .Some(sp) {
+                    return .Some((first, clone_comp_spec_local(sp)))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lookup_bash_comp_spec(st: osh.state.ShellState, ctx: BashCompCtx) -> Option<osh.state.CompSpec> {
+    if ctx.is_empty_line {
+        return match st.session.comp_empty {
+            .Some(sp) => .Some(clone_comp_spec_local(sp)),
+            .None => .None,
+        }
+    }
+    if ctx.is_cmd_pos {
+        return match st.session.comp_initial {
+            .Some(sp) => .Some(clone_comp_spec_local(sp)),
+            .None => .None,
+        }
+    }
+    if ctx.cmd is .Some(c) {
+        if lookup_cmd_slot(st, c) is .Some((_, sp)) {
+            return .Some(move sp)
+        }
+        return match st.session.comp_default {
+            .Some(sp) => .Some(clone_comp_spec_local(sp)),
+            .None => .None,
+        }
+    }
+    .None
+}
+
+priv fn opts_has(opts: Vec<osh.core.ByteStr>, target: str) -> bool {
+    for o in opts {
+        if o.eq_str(target) { return true }
+    }
+    false
+}
+
+priv fn has_shell_var_expand_char(bs: [u8]) -> bool {
+    for b in bs {
+        if b == '$' || b == '`' { return true }
+    }
+    false
+}
+
+priv fn comp_has_byte(xs: [u8], b: u8) -> bool {
+    for i in 0u64..xs.len {
+        if xs[i] == b { return true }
+    }
+    false
+}
+
+priv fn split_on_ifs(raw: [u8], ifs: [u8], mut out: Vec<osh.core.ByteStr>) {
+    let i: u64 = 0u64
+    while i < raw.len {
+        while i < raw.len && comp_has_byte(ifs, raw[i]) { i += 1u64 }
+        if i >= raw.len { break }
+        let start = i
+        while i < raw.len && !comp_has_byte(ifs, raw[i]) { i += 1u64 }
+        out.push(osh.core.ByteStr.from_bytes(raw[start..i]))
+    }
+}
+
+priv fn split_lines_nonempty(raw: [u8], mut out: Vec<osh.core.ByteStr>) {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len {
+        if i == raw.len || raw[i] == '\n' {
+            let end = i
+            if end > start && raw[end - 1u64] == '\r' { end -= 1u64 }
+            if end > start {
+                out.push(osh.core.ByteStr.from_bytes(raw[start..end]))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_single_quoted(mut out: osh.core.ByteStr, raw: [u8]) {
+    out.push_byte('\'')
+    for b in raw {
+        if b == '\'' { out.push_str("'\\''") } else { out.push_byte(b) }
+    }
+    out.push_byte('\'')
+}
+
+priv fn comp_filter_allows(filter_opt: Option<osh.core.ByteStr>, cand: [u8]) -> bool {
+    let fp = match filter_opt { .Some(v) => v, .None => return true }
+    let raw = fp.as_slice()
+    let invert = raw.len > 0u64 && raw[0u64] == '!'
+    let pat = if invert { raw[1u64..raw.len] } else { raw }
+    let quoted: Vec<bool> = []
+    for _i in 0u64..pat.len { quoted.push(false) }
+    let matched = osh.pattern.extglob_match(pat, quoted.view_of(), cand, false)
+    if invert { matched } else { !matched }
+}
+
+priv fn save_comp_scalar(st: osh.state.ShellState, name: str) -> (osh.core.ByteStr, Option<osh.core.ByteStr>) {
+    (osh.core.ByteStr.from_str(name), st.core.scopes.get_str(name))
+}
+
+priv fn restore_comp_scalar(mut st: osh.state.ShellState, saved: (osh.core.ByteStr, Option<osh.core.ByteStr>)) {
+    match saved.1 {
+        .Some(v) => { if (try { st.core.scopes.set_var(saved.0.clone(), v.clone(), false)? }).is_err() {} },
+        .None => { if (try { st.core.scopes.unset_var(saved.0.clone())? }).is_err() {} },
+    }
+}
+
+priv fn invoke_bash_comp_fn(
+    mut st: osh.state.ShellState,
+    fn_name: osh.core.ByteStr,
+    ctx: BashCompCtx,
+) -> (u8, Vec<osh.core.ByteStr>) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if !st.core.functions.contains(fn_name) { return (1u8, []) }
+    let saved_cword = save_comp_scalar(st, "COMP_CWORD")
+    let saved_line = save_comp_scalar(st, "COMP_LINE")
+    let saved_point = save_comp_scalar(st, "COMP_POINT")
+    let saved_type = save_comp_scalar(st, "COMP_TYPE")
+    let saved_key = save_comp_scalar(st, "COMP_KEY")
+    let cw_name = osh.core.ByteStr.from_str("COMP_WORDS")
+    let cr_name = osh.core.ByteStr.from_str("COMPREPLY")
+    let had_cw = st.core.scopes.lookup_cell_raw(cw_name).is_some()
+    let prev_cw = if had_cw { st.core.scopes.array_values(cw_name) } else { [] }
+    let had_cr = st.core.scopes.lookup_cell_raw(cr_name).is_some()
+    let prev_cr = if had_cr { st.core.scopes.array_values(cr_name) } else { [] }
+
+    let words_copy: Vec<osh.core.ByteStr> = []
+    for w in ctx.words { words_copy.push(w.clone()) }
+    if (try { st.core.scopes.set_indexed_array(cw_name.clone(), words_copy, false, false)? }).is_err() {}
+    if (try { st.core.scopes.unset_var(cr_name.clone())? }).is_err() {}
+    let cword_bs = osh.core.ByteStr.empty(); cword_bs.push_u64(ctx.cword)
+    let point_bs = osh.core.ByteStr.empty(); point_bs.push_u64(ctx.point)
+    if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("COMP_CWORD"), cword_bs, false)? }).is_err() {}
+    if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("COMP_LINE"), ctx.line.clone(), false)? }).is_err() {}
+    if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("COMP_POINT"), point_bs, false)? }).is_err() {}
+    if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("COMP_TYPE"), osh.core.ByteStr.from_str("9"), false)? }).is_err() {}
+    if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("COMP_KEY"), osh.core.ByteStr.from_str("9"), false)? }).is_err() {}
+
+    let cmd_arg = match ctx.cmd { .Some(c) => c.clone(), .None => osh.core.ByteStr.empty() }
+    let argv: Vec<osh.core.ByteStr> = [fn_name.clone(), move cmd_arg, ctx.cur.clone(), ctx.prev.clone()]
+    let _ = osh.vm.run_function_with_redirs(osh.hir.HirUnit.new(), argv, [], [], mut st)
+    let invoke_rc = st.core.last_status
+    let replies = st.core.scopes.array_values(cr_name)
+
+    if had_cw {
+        if (try { st.core.scopes.set_indexed_array(cw_name, prev_cw, false, false)? }).is_err() {}
+    } else {
+        if (try { st.core.scopes.unset_var(cw_name)? }).is_err() {}
+    }
+    if had_cr {
+        if (try { st.core.scopes.set_indexed_array(cr_name, prev_cr, false, false)? }).is_err() {}
+    } else {
+        if (try { st.core.scopes.unset_var(cr_name)? }).is_err() {}
+    }
+    restore_comp_scalar(mut st, saved_cword)
+    restore_comp_scalar(mut st, saved_line)
+    restore_comp_scalar(mut st, saved_point)
+    restore_comp_scalar(mut st, saved_type)
+    restore_comp_scalar(mut st, saved_key)
+    (invoke_rc, move replies)
+}
+
+priv fn collect_var_completions(st: osh.state.ShellState, cur: [u8]) -> Vec<osh.zle.CompMenuItem> {
+    let braced = cur.len >= 2u64 && cur[0u64] == '$' && cur[1u64] == '{'
+    let pfx_len: u64 = if braced { 2u64 } else { 1u64 }
+    let needle = cur[pfx_len..cur.len]
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let names: Vec<osh.core.ByteStr> = []
+    let fi = st.core.scopes.frames.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        for k in st.core.scopes.frame_keys(fi) {
+            if (needle.len == 0u64 || k.starts_with_bytes(needle)) && seen.insert(k.clone()) {
+                names.push(k.clone())
+            }
+        }
+    }
+    names.sort()
+    let out: Vec<osh.zle.CompMenuItem> = []
+    for n in names {
+        let ins = osh.core.ByteStr.empty()
+        ins.push_byte('$')
+        if braced { ins.push_byte('{') }
+        ins.push_other(n)
+        if braced { ins.push_byte('}') }
+        out.push(osh.zle.CompMenuItem {
+            insertion: move ins,
+            display: n.clone(),
+            is_dir: false,
+            no_space: false,
+        })
+    }
+    out
+}
+
+priv fn collect_compgen_spec_cands(
+    mut st: osh.state.ShellState,
+    spec: osh.state.CompSpec,
+    cur: osh.core.ByteStr,
+    mut out: Vec<osh.core.ByteStr>,
+) needs { osh.sys.ShellIoSys } {
+    if spec.short_flags.is_empty() && spec.actions.len() == 0u64 { return }
+    let args: Vec<osh.core.ByteStr> = [
+        osh.core.ByteStr.from_str("-V"),
+        osh.core.ByteStr.from_str(BASH_COMPGEN_TMP_VAR),
+    ]
+    let sf = spec.short_flags.as_slice()
+    for i in 0u64..sf.len {
+        let fl = osh.core.ByteStr.empty(); fl.push_byte('-'); fl.push_byte(sf[i])
+        args.push(move fl)
+    }
+    for act in spec.actions {
+        args.push(osh.core.ByteStr.from_str("-A"))
+        args.push(act.clone())
+    }
+    args.push(osh.core.ByteStr.from_str("--"))
+    args.push(cur.clone())
+    let tmp_name = osh.core.ByteStr.from_str(BASH_COMPGEN_TMP_VAR)
+    let _ = osh.builtins.builtin_compgen(args, mut st)
+    for v in st.core.scopes.array_values(tmp_name) {
+        out.push(v.clone())
+    }
+    if (try { st.core.scopes.unset_var(tmp_name)? }).is_err() {}
+}
+
+priv fn build_items_from_cands(
+    cands: Vec<osh.core.ByteStr>,
+    nospace: bool,
+    filenames: bool,
+    nosort: bool,
+) -> Vec<osh.zle.CompMenuItem> needs { osh.sys.FsOps } {
+    let seen: Set<osh.core.ByteStr> = Set.new()
+    let unique: Vec<osh.core.ByteStr> = []
+    for c in cands {
+        if seen.insert(c.clone()) { unique.push(c.clone()) }
+    }
+    if !nosort { unique.sort() }
+    let items: Vec<osh.zle.CompMenuItem> = []
+    for u in unique {
+        let is_dir = if filenames {
+            try { osh.sys.FsOps.stat(u.as_slice())?.is_dir() } catch { osh.sys.SysError { .. } => false }
+        } else {
+            u.len() > 0u64 && u.byte_at(u.len() - 1u64) == '/'
+        }
+        let ins = u.clone()
+        let disp = u.clone()
+        if filenames && is_dir && (ins.len() == 0u64 || ins.byte_at(ins.len() - 1u64) != '/') {
+            ins.push_byte('/')
+            disp.push_byte('/')
+        }
+        items.push(osh.zle.CompMenuItem {
+            insertion: move ins,
+            display: move disp,
+            is_dir,
+            no_space: nospace || is_dir,
+        })
+    }
+    items
+}
+
+priv fn fallback_default_items(
+    ctx: BashCompCtx,
+    path_env: [u8],
+    cmd_names: Vec<osh.core.ByteStr>,
+    nospace: bool,
+) -> Vec<osh.zle.CompMenuItem> needs { osh.sys.FsOps } {
+    let items = if ctx.is_cmd_pos {
+        osh.zle.complete_command_candidates(ctx.cur.as_slice(), path_env, cmd_names)
+    } else {
+        osh.zle.complete_path_candidates(ctx.cur.as_slice())
+    }
+    if nospace {
+        let out: Vec<osh.zle.CompMenuItem> = []
+        for it in items {
+            out.push(osh.zle.CompMenuItem {
+                insertion: it.insertion.clone(),
+                display: it.display.clone(),
+                is_dir: it.is_dir,
+                no_space: true,
+            })
+        }
+        return out
+    }
+    items
+}
+
+priv fn append_dir_items(cur: [u8], mut items: Vec<osh.zle.CompMenuItem>) needs { osh.sys.FsOps } {
+    for it in osh.zle.complete_path_candidates(cur) {
+        if it.is_dir {
+            items.push(osh.zle.CompMenuItem {
+                insertion: it.insertion.clone(),
+                display: it.display.clone(),
+                is_dir: it.is_dir,
+                no_space: it.no_space,
+            })
+        }
+    }
+}
+
+/// Runs Bash programmable Tab completion (`complete -F/-C/-W/-A/-o`, `compopt`, `rc==124` reload,
+/// `$var` completion, and `shopt` gates). Returns `(handled, updated_saved_tty)`.
+pub fn try_bash_progcomp_tab(
+    mut editor: osh.zle.ZleEditor,
+    mut st: osh.state.ShellState,
+    path_env: [u8],
+    cmd_names: Vec<osh.core.ByteStr>,
+    saved_tty: osh.sys.SavedTermios,
+    mut raw_active: bool,
+    paste_on: bool,
+) -> (bool, osh.sys.SavedTermios) needs { osh.sys.ShellVmSys, osh.sys.TtyOps, osh.jit.JitRuntime } {
+    let line_bs = editor.buf.text_str()
+    let ctx = build_bash_comp_ctx(line_bs.as_slice(), editor.buf.cursor)
+    if ctx.is_cmd_pos && ctx.cur.is_empty() && bash_shopt_on(st, 39u64, false) {
+        return (true, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })
+    }
+    if !bash_shopt_on(st, 42u64, true) {
+        return (false, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })
+    }
+    let has_explicit_cmd = match ctx.cmd {
+        .Some(c) => lookup_cmd_slot(st, c).is_some(),
+        .None => false,
+    }
+    if ctx.cur.len() > 0u64 && ctx.cur.byte_at(0u64) == '$' && !has_explicit_cmd {
+        let var_items = collect_var_completions(st, ctx.cur.as_slice())
+        if var_items.len() > 0u64 {
+            sync_zle_list_colors(st, mut editor)
+            editor.trigger_completions(ctx.word_start, var_items)
+            return (true, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })
+        }
+        return (false, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })
+    }
+    let spec_opt = lookup_bash_comp_spec(st, ctx)
+    let spec = match spec_opt {
+        .Some(s) => move s,
+        .None => return (false, osh.sys.SavedTermios { raw: saved_tty.raw.clone() }),
+    }
+
+    let saved_status = st.core.last_status
+    let cur_tty = osh.sys.SavedTermios { raw: saved_tty.raw.clone() }
+    let attempt: u64 = 0u64
+    let final_items: Vec<osh.zle.CompMenuItem> = []
+
+    while attempt < BASH_COMP_MAX_RETRIES {
+        let eff_opts: Vec<osh.core.ByteStr> = []
+        for o in spec.options { eff_opts.push(o.clone()) }
+        let raw_cands: Vec<osh.core.ByteStr> = []
+        let gen_cands: Vec<osh.core.ByteStr> = []
+
+        if spec.func_name is .Some(fn_name) {
+            let prev_active = clone_opt_vec_bs(st.session.active_compopt)
+            let init_active: Vec<osh.core.ByteStr> = []
+            for o in eff_opts { init_active.push(o.clone()) }
+            st.session.active_compopt = .Some(move init_active)
+            if raw_active {
+                if paste_on {
+                    osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_DISABLE)
+                }
+                if (try { osh.sys.TtyOps.raw_mode_restore(editor.config.in_fd, osh.sys.SavedTermios { raw: cur_tty.raw.clone() })? }).is_err() {}
+                raw_active = false
+            }
+            let (invoke_rc, replies) = invoke_bash_comp_fn(mut st, fn_name, ctx)
+            let updated_active = clone_opt_vec_bs(st.session.active_compopt)
+            st.session.active_compopt = move prev_active
+            if updated_active is .Some(uopts) {
+                eff_opts = move uopts
+            }
+            if invoke_rc == 124u8 && attempt + 1u64 < BASH_COMP_MAX_RETRIES {
+                if lookup_bash_comp_spec(st, ctx) is .Some(next_spec) {
+                    spec = move next_spec
+                    attempt += 1u64
+                    continue
+                }
+                st.core.last_status = saved_status
+                final_items = fallback_default_items(ctx, path_env, cmd_names, opts_has(eff_opts, "nospace"))
+                break
+            }
+            for r in replies { raw_cands.push(r.clone()) }
+        }
+        if spec.command is .Some(cmd_tpl) {
+            let call = cmd_tpl.clone()
+            let cmd_arg = match ctx.cmd { .Some(c) => c.clone(), .None => osh.core.ByteStr.empty() }
+            call.push_byte(' '); push_single_quoted(mut call, cmd_arg.as_slice())
+            call.push_byte(' '); push_single_quoted(mut call, ctx.cur.as_slice())
+            call.push_byte(' '); push_single_quoted(mut call, ctx.prev.as_slice())
+            let c_out = osh.vm.eval_cmd_subst(call.as_slice(), mut st)
+            split_lines_nonempty(c_out.as_slice(), mut gen_cands)
+        }
+        if spec.wordlist is .Some(wl) {
+            let exp = if has_shell_var_expand_char(wl.as_slice()) {
+                let pcmd = osh.core.ByteStr.from_str("printf '%s\\n' ")
+                pcmd.push_other(wl)
+                osh.vm.eval_cmd_subst(pcmd.as_slice(), mut st)
+            } else {
+                wl.clone()
+            }
+            let ifs = st.get_ifs()
+            let all_w: Vec<osh.core.ByteStr> = []
+            split_on_ifs(exp.as_slice(), ifs.as_slice(), mut all_w)
+            for w in all_w {
+                if ctx.cur.is_empty() || w.starts_with_bytes(ctx.cur.as_slice()) {
+                    gen_cands.push(w.clone())
+                }
+            }
+        }
+        collect_compgen_spec_cands(mut st, spec, ctx.cur.clone(), mut gen_cands)
+        for gc in gen_cands {
+            if comp_filter_allows(clone_opt_bs_local(spec.filterpat), gc.as_slice()) {
+                raw_cands.push(gc.clone())
+            }
+        }
+        let pfx_bs = match spec.prefix { .Some(p) => p.clone(), .None => osh.core.ByteStr.empty() }
+        let sfx_bs = match spec.suffix { .Some(s) => s.clone(), .None => osh.core.ByteStr.empty() }
+        let pfx = pfx_bs.as_slice()
+        let sfx = sfx_bs.as_slice()
+        let prefixed: Vec<osh.core.ByteStr> = []
+        for rc in raw_cands {
+            let full = osh.core.ByteStr.with_capacity(pfx.len + rc.len() + sfx.len)
+            full.push_slice(pfx); full.push_other(rc); full.push_slice(sfx)
+            prefixed.push(move full)
+        }
+        let nospace = opts_has(eff_opts, "nospace")
+        let filenames = opts_has(eff_opts, "filenames")
+        let nosort = opts_has(eff_opts, "nosort")
+        let built = build_items_from_cands(prefixed, nospace, filenames, nosort)
+        if built.len() == 0u64 {
+            if opts_has(eff_opts, "default") || opts_has(eff_opts, "bashdefault") {
+                built = fallback_default_items(ctx, path_env, cmd_names, nospace)
+            } else if opts_has(eff_opts, "dirnames") {
+                append_dir_items(ctx.cur.as_slice(), mut built)
+            }
+        } else if opts_has(eff_opts, "plusdirs") {
+            append_dir_items(ctx.cur.as_slice(), mut built)
+        }
+        final_items = move built
+        break
+    }
+
+    st.core.last_status = saved_status
+    if !raw_active {
+        cur_tty = match try { osh.sys.TtyOps.raw_mode_enter(editor.config.in_fd)? } {
+            .Ok(t) => {
+                raw_active = true
+                if paste_on {
+                    osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_ENABLE)
+                }
+                move t
+            },
+            .Err(_) => osh.sys.SavedTermios { raw: saved_tty.raw.clone() },
+        }
+    }
+    if final_items.len() > 0u64 {
+        sync_zle_list_colors(st, mut editor)
+        editor.trigger_completions(ctx.word_start, final_items)
+    } else {
+        editor.menu.clear()
+    }
+    (true, cur_tty)
+}

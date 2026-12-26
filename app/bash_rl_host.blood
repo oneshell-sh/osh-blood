@@ -1,0 +1,405 @@
+namespace osh_cli
+
+priv const BASH_RL_X_PREFIX: str = "__bash_rl_x:"
+priv const BASH_RL_MACRO_PREFIX: str = "__bash_rl_macro:"
+
+priv fn rl_hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+/// Decodes GNU Readline escape sequences (`\C-x`, `\M-x`, `\e`, `\xHH`, `\ooo`, etc.) into raw bytes.
+pub fn decode_bash_rl_keyseq(raw: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] != '\\' || i + 1u64 >= raw.len {
+            out.push_byte(raw[i])
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        let ch = raw[i]
+        if ch == 'C' && i + 1u64 < raw.len && raw[i + 1u64] == '-' {
+            i += 2u64
+            if i < raw.len {
+                let b = if raw[i] == '\\' && i + 1u64 < raw.len {
+                    i += 1u64
+                    let esc = raw[i]
+                    if esc == 'e' || esc == 'E' { 0x1Bu8 } else { esc }
+                } else {
+                    raw[i]
+                }
+                i += 1u64
+                let ctrl = if b == '?' { 0x7Fu8 }
+                    else if b == '@' { 0x00u8 }
+                    else if b == '_' { 0x1Fu8 }
+                    else { b & 0x1Fu8 }
+                out.push_byte(ctrl)
+            }
+        } else if ch == 'M' && i + 1u64 < raw.len && raw[i + 1u64] == '-' {
+            out.push_byte(0x1Bu8)
+            i += 2u64
+        } else if ch == 'e' || ch == 'E' {
+            out.push_byte(0x1Bu8); i += 1u64
+        } else if ch == 'a' {
+            out.push_byte(0x07u8); i += 1u64
+        } else if ch == 'b' {
+            out.push_byte(0x08u8); i += 1u64
+        } else if ch == 'd' {
+            out.push_byte(0x7Fu8); i += 1u64
+        } else if ch == 'f' {
+            out.push_byte(0x0Cu8); i += 1u64
+        } else if ch == 'n' {
+            out.push_byte('\n'); i += 1u64
+        } else if ch == 'r' {
+            out.push_byte('\r'); i += 1u64
+        } else if ch == 't' {
+            out.push_byte('\t'); i += 1u64
+        } else if ch == 'v' {
+            out.push_byte(0x0Bu8); i += 1u64
+        } else if ch == 'x' {
+            i += 1u64
+            let val: u8 = 0u8
+            let digits: u64 = 0u64
+            while digits < 2u64 && i < raw.len {
+                match rl_hex_digit(raw[i]) {
+                    .Some(d) => {
+                        val = (val << 4u8) | d
+                        digits += 1u64
+                        i += 1u64
+                    },
+                    .None => break,
+                }
+            }
+            if digits > 0u64 { out.push_byte(val) } else { out.push_byte('x') }
+        } else if ch >= '0' && ch <= '7' {
+            let val: u8 = 0u8
+            let digits: u64 = 0u64
+            while digits < 3u64 && i < raw.len && raw[i] >= '0' && raw[i] <= '7' {
+                val = ((val.to_u32() * 8u32 + (raw[i] - '0').to_u32()) & 0xFFu32).to_u8()
+                digits += 1u64
+                i += 1u64
+            }
+            out.push_byte(val)
+        } else {
+            out.push_byte(ch)
+            i += 1u64
+        }
+    }
+    move out
+}
+
+priv fn utf8_byte_to_char_idx(bs: [u8], byte_pos: u64) -> u64 {
+    let limit = if byte_pos < bs.len { byte_pos } else { bs.len }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        if (bs[i] & 0xC0u8) != 0x80u8 { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+priv fn utf8_char_to_byte_idx(bs: [u8], char_pos: u64) -> u64 {
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        if (bs[i] & 0xC0u8) != 0x80u8 {
+            if seen == char_pos { return i }
+            seen += 1u64
+        }
+        i += 1u64
+    }
+    bs.len
+}
+
+/// Parses Bash `READLINE_POINT` / `READLINE_MARK` (decimal, optional sign, `0x`/`0X` hex)
+/// and converts the character offset to a valid UTF-8 byte index inside `buf_bs`.
+pub fn parse_bash_readline_point(raw: [u8], buf_bs: [u8]) -> u64 {
+    let start: u64 = 0u64
+    let end: u64 = raw.len
+    while start < end && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\n' || raw[start] == '\r') { start += 1u64 }
+    while end > start && (raw[end - 1u64] == ' ' || raw[end - 1u64] == '\t' || raw[end - 1u64] == '\n' || raw[end - 1u64] == '\r') { end -= 1u64 }
+    if start >= end || raw[start] == '-' { return 0u64 }
+    if raw[start] == '+' { start += 1u64 }
+    let is_hex = false
+    if start + 2u64 <= end && raw[start] == '0' && (raw[start + 1u64] == 'x' || raw[start + 1u64] == 'X') {
+        is_hex = true
+        start += 2u64
+    }
+    if start >= end { return 0u64 }
+    let val: u64 = 0u64
+    let i = start
+    while i < end {
+        let d_opt: Option<u8> = if is_hex {
+            rl_hex_digit(raw[i])
+        } else if raw[i] >= '0' && raw[i] <= '9' {
+            .Some(raw[i] - '0')
+        } else {
+            .None
+        }
+        match d_opt {
+            .Some(d) => {
+                let base: u64 = if is_hex { 16u64 } else { 10u64 }
+                if val > 1_000_000_000u64 { val = buf_bs.len; break }
+                val = val * base + d.to_u64()
+            },
+            .None => return 0u64,
+        }
+        i += 1u64
+    }
+    utf8_char_to_byte_idx(buf_bs, val)
+}
+
+priv fn bash_rl_keymap_name(editor: osh.zle.ZleEditor, st: osh.state.ShellState) -> str {
+    if st.core.options.vi {
+        if editor.buf.mode == .ViNormal { "vi-command" } else { "vi-insert" }
+    } else {
+        "emacs"
+    }
+}
+
+priv fn bash_rl_save_var(st: osh.state.ShellState, name: str) -> (osh.core.ByteStr, Option<osh.core.ByteStr>) {
+    (osh.core.ByteStr.from_str(name), st.core.scopes.get_str(name))
+}
+
+priv fn bash_rl_restore_var(mut st: osh.state.ShellState, saved: (osh.core.ByteStr, Option<osh.core.ByteStr>)) {
+    match saved.1 {
+        .Some(v) => { if (try { st.core.scopes.set_var(saved.0.clone(), v.clone(), false)? }).is_err() {} },
+        .None => { if (try { st.core.scopes.unset_var(saved.0.clone())? }).is_err() {} },
+    }
+}
+
+priv fn bash_rl_is_default_1byte(seq: [u8], fn_bs: [u8]) -> bool {
+    if seq.len != 1u64 { return false }
+    match seq[0u64] {
+        0x01u8 => osh.core.bytes_eq(fn_bs, "beginning-of-line"),
+        0x05u8 => osh.core.bytes_eq(fn_bs, "end-of-line"),
+        0x0Du8 => osh.core.bytes_eq(fn_bs, "accept-line"),
+        0x0Fu8 => osh.core.bytes_eq(fn_bs, "operate-and-get-next"),
+        0x12u8 => osh.core.bytes_eq(fn_bs, "reverse-search-history"),
+        0x0Cu8 => osh.core.bytes_eq(fn_bs, "clear-screen"),
+        _ => false,
+    }
+}
+
+priv fn bash_rl_is_handled_func(fn_bs: [u8]) -> bool {
+    osh.core.bytes_eq(fn_bs, "accept-line")
+        || osh.core.bytes_eq(fn_bs, "vi-editing-mode")
+        || osh.core.bytes_eq(fn_bs, "vi-insertion-mode")
+        || osh.core.bytes_eq(fn_bs, "vi-movement-mode")
+        || osh.core.bytes_eq(fn_bs, "emacs-editing-mode")
+        || osh.core.bytes_eq(fn_bs, "redraw-current-line")
+        || osh.core.bytes_eq(fn_bs, "abort")
+        || osh.core.bytes_eq(fn_bs, "unix-line-discard")
+        || osh.core.bytes_eq(fn_bs, "unix-word-rubout")
+        || osh.core.bytes_eq(fn_bs, "backward-delete-char")
+        || osh.core.bytes_eq(fn_bs, "delete-char")
+        || osh.core.bytes_eq(fn_bs, "beginning-of-line")
+        || osh.core.bytes_eq(fn_bs, "end-of-line")
+        || osh.core.bytes_eq(fn_bs, "forward-char")
+        || osh.core.bytes_eq(fn_bs, "backward-char")
+        || osh.core.bytes_eq(fn_bs, "forward-word")
+        || osh.core.bytes_eq(fn_bs, "backward-word")
+        || osh.core.bytes_eq(fn_bs, "kill-line")
+        || osh.core.bytes_eq(fn_bs, "kill-whole-line")
+        || osh.core.bytes_eq(fn_bs, "kill-word")
+        || osh.core.bytes_eq(fn_bs, "backward-kill-word")
+        || osh.core.bytes_eq(fn_bs, "transpose-chars")
+        || osh.core.bytes_eq(fn_bs, "transpose-words")
+        || osh.core.bytes_eq(fn_bs, "yank")
+        || osh.core.bytes_eq(fn_bs, "undo")
+}
+
+priv fn bash_rl_apply_func_binding(
+    mut editor: osh.zle.ZleEditor,
+    mut st: osh.state.ShellState,
+    fn_bs: [u8],
+) -> bool {
+    if osh.core.bytes_eq(fn_bs, "vi-editing-mode") || osh.core.bytes_eq(fn_bs, "vi-insertion-mode") {
+        st.core.options.vi = true
+        editor.buf.mode = .ViInsert
+        return true
+    }
+    if osh.core.bytes_eq(fn_bs, "vi-movement-mode") {
+        st.core.options.vi = true
+        editor.buf.mode = .ViNormal
+        return true
+    }
+    if osh.core.bytes_eq(fn_bs, "emacs-editing-mode") {
+        st.core.options.vi = false
+        editor.buf.mode = .Emacs
+        return true
+    }
+    if osh.core.bytes_eq(fn_bs, "redraw-current-line") {
+        editor.renderer.reset()
+        return true
+    }
+    if osh.core.bytes_eq(fn_bs, "abort") {
+        editor.menu.clear()
+        editor.search.accept()
+        return true
+    }
+    if osh.core.bytes_eq(fn_bs, "unix-line-discard") {
+        let _ = editor.invoke_widget("kill-whole-line")
+        return true
+    }
+    if osh.core.bytes_eq(fn_bs, "unix-word-rubout") {
+        let _ = editor.invoke_widget("backward-kill-word")
+        return true
+    }
+    if bash_rl_is_handled_func(fn_bs) {
+        let _ = editor.invoke_widget(fn_bs)
+        return true
+    }
+    false
+}
+
+priv fn bash_rl_scan_map(
+    st: osh.state.ShellState,
+    map_name: osh.core.ByteStr,
+    pend: [u8],
+    kind: u8,
+    mut best_len: u64,
+    mut best_kind: u8,
+    mut best_val: osh.core.ByteStr,
+    mut has_longer: bool,
+) {
+    let only_multibyte_non_esc = kind == 3u8
+    if st.session.zsh.keymaps.get_view(map_name) is .Some(m) {
+        for k in m.keys_view() {
+            let dec = decode_bash_rl_keyseq(k.as_slice())
+            let ds = dec.as_slice()
+            if ds.len == 0u64 { continue }
+            if m.get_view(k) is .Some(v) {
+                if kind == 3u8 && (bash_rl_is_default_1byte(ds, v.as_slice()) || !bash_rl_is_handled_func(v.as_slice())) {
+                    continue
+                }
+                if ds.len <= pend.len && osh.core.bytes_eq(pend[0..ds.len], ds) {
+                    if ds.len > best_len || (ds.len == best_len && (best_kind == 0u8 || kind < best_kind)) {
+                        best_len = ds.len
+                        best_kind = kind
+                        best_val = v.to_owned()
+                    }
+                } else if ds.len > pend.len && osh.core.bytes_eq(ds[0..pend.len], pend) {
+                    if !only_multibyte_non_esc || (ds.len > 1u64 && ds[0u64] != 0x1Bu8) {
+                        has_longer = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Inspects `editor.decoder.pending_bytes()` for Bash Readline multi-byte `bind -x`,
+/// macro (prepended inline), and explicit function bindings (including `accept-line`).
+/// Returns `0u8` (NotHandled), `1u8` (Continue), `2u8` (Accept), or `3u8` (WaitMore).
+pub fn try_consume_bash_rl_pending(
+    mut editor: osh.zle.ZleEditor,
+    mut st: osh.state.ShellState,
+    mut saved_tty: osh.sys.SavedTermios,
+    mut raw_active: bool,
+    paste_on: bool,
+    mut macro_depth: u64,
+) -> u8 needs { osh.sys.ShellVmSys, osh.sys.TtyOps, osh.jit.JitRuntime } {
+    if !(st.core.options.dialect is .Bash) { return 0u8 }
+    if editor.decoder.is_pasting() || editor.runtime.quoted_insert
+        || editor.menu.is_active() || editor.search.active || editor.vi_search.active
+    {
+        return 0u8
+    }
+    let pend_bs = editor.decoder.pending_bytes()
+    if pend_bs.is_empty() { return 0u8 }
+    let pend = pend_bs.as_slice()
+    let km = bash_rl_keymap_name(editor, st)
+    let xk = osh.core.ByteStr.from_str(BASH_RL_X_PREFIX); xk.push_str(km)
+    let mk = osh.core.ByteStr.from_str(BASH_RL_MACRO_PREFIX); mk.push_str(km)
+    let fk = osh.core.ByteStr.from_str(km)
+
+    let best_len: u64 = 0u64
+    let best_kind: u8 = 0u8
+    let best_val = osh.core.ByteStr.empty()
+    let has_longer = false
+    bash_rl_scan_map(st, xk, pend, 1u8, mut best_len, mut best_kind, mut best_val, mut has_longer)
+    bash_rl_scan_map(st, mk, pend, 2u8, mut best_len, mut best_kind, mut best_val, mut has_longer)
+    bash_rl_scan_map(st, fk, pend, 3u8, mut best_len, mut best_kind, mut best_val, mut has_longer)
+
+    if has_longer && pend.len <= 32u64 {
+        return 3u8
+    }
+    if best_len == 0u64 || best_kind == 0u8 { return 0u8 }
+
+    editor.decoder.consume_prefix(best_len)
+
+    if best_kind == 1u8 {
+        let saved_line = bash_rl_save_var(st, "READLINE_LINE")
+        let saved_point = bash_rl_save_var(st, "READLINE_POINT")
+        let saved_mark = bash_rl_save_var(st, "READLINE_MARK")
+        let saved_status = st.core.last_status
+
+        let orig_buf = editor.buf.text_str()
+        let pt_bs = osh.core.ByteStr.empty()
+        pt_bs.push_u64(utf8_byte_to_char_idx(orig_buf.as_slice(), editor.buf.cursor))
+        let mk_bs = osh.core.ByteStr.empty()
+        mk_bs.push_u64(utf8_byte_to_char_idx(orig_buf.as_slice(), editor.mark_byte))
+        if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("READLINE_LINE"), orig_buf, false)? }).is_err() {}
+        if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("READLINE_POINT"), pt_bs, false)? }).is_err() {}
+        if (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("READLINE_MARK"), mk_bs, false)? }).is_err() {}
+
+        if raw_active {
+            if paste_on {
+                osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_DISABLE)
+            }
+            if (try { osh.sys.TtyOps.raw_mode_restore(editor.config.in_fd, osh.sys.SavedTermios { raw: saved_tty.raw.clone() })? }).is_err() {}
+            raw_active = false
+        }
+        let _ = osh.vm.eval_script(mut st, best_val.as_slice())
+        st.core.last_status = saved_status
+
+        let next_buf = st.core.scopes.get_str("READLINE_LINE") ?? editor.buf.text_str()
+        let next_cursor = match st.core.scopes.get_str("READLINE_POINT") {
+            .Some(pv) => parse_bash_readline_point(pv.as_slice(), next_buf.as_slice()),
+            .None => if editor.buf.cursor <= next_buf.len() { editor.buf.cursor } else { next_buf.len() },
+        }
+        editor.buf.set_text_and_cursor(next_buf.as_slice(), next_cursor)
+        if st.core.scopes.get_str("READLINE_MARK") is .Some(mv) {
+            editor.mark_byte = parse_bash_readline_point(mv.as_slice(), next_buf.as_slice())
+        }
+        bash_rl_restore_var(mut st, saved_line)
+        bash_rl_restore_var(mut st, saved_point)
+        bash_rl_restore_var(mut st, saved_mark)
+
+        if !raw_active {
+            match try { osh.sys.TtyOps.raw_mode_enter(editor.config.in_fd)? } {
+                .Ok(t) => {
+                    saved_tty = move t
+                    raw_active = true
+                    if paste_on {
+                        osh.zle.write_all_fd(editor.config.out_fd, osh.zle.BRACKETED_PASTE_ENABLE)
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        editor.renderer.reset()
+        return 1u8
+    }
+
+    if best_kind == 2u8 {
+        let decoded = decode_bash_rl_keyseq(best_val.as_slice())
+        if !decoded.is_empty() && macro_depth < 64u64 {
+            macro_depth += 1u64
+            editor.decoder.prepend(decoded.as_slice())
+        }
+        return 1u8
+    }
+
+    if best_val.eq_str("accept-line") {
+        return 2u8
+    }
+    let _ = bash_rl_apply_func_binding(mut editor, mut st, best_val.as_slice())
+    1u8
+}

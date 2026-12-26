@@ -666,6 +666,184 @@ def test_wrapped_tab_completion_no_comptest_markers(shell: str) -> list[str]:
     return failures
 
 
+def test_bash_interactive_progcomp_and_bind_x(shell: str) -> list[str]:
+    failures: list[str] = []
+    d = tempfile.mkdtemp(prefix="osh-pty-bash-comp-")
+    os.makedirs(os.path.join(d, "home_dir"))
+    with open(os.path.join(d, "def_file.txt"), "w", encoding="utf-8") as f:
+        f.write("ok\n")
+    rc = (
+        "PS1='BP> '\n"
+        "export LS_COLORS='di=01;34:fi=00'\n"
+        "complete -W 'alpha alps beta' mycmd\n"
+        "myfn() { echo \"ARG=[$1]\"; }\n"
+        "_myfn() { compopt -o nospace; COMPREPLY=(foo_item); }\n"
+        "complete -F _myfn myfn\n"
+        "_lazy() { complete -W 'lazy_ok' lazycmd; return 124; }\n"
+        "complete -F _lazy lazycmd\n"
+        "_def_fb() { compopt -o default; COMPREPLY=(); }\n"
+        "complete -F _def_fb defcmd\n"
+        "my_uniq_fn() { echo FUN_OK; }\n"
+        "bind -x '\"\\C-g\": READLINE_LINE=\"echo BINDX_OK\"; READLINE_POINT=13'\n"
+    )
+    proc = None
+    master = -1
+    try:
+        rc_path = os.path.join(d, ".bashrc")
+        with open(rc_path, "w", encoding="utf-8") as f:
+            f.write(rc)
+        env = dict(os.environ, HOME=d, TERM="xterm-256color")
+        proc, master = _spawn_pty([shell, "bash", "--norc", "-i"], env, cwd=d)
+        buf = bytearray()
+        if not _wait_for(master, buf, b"$ ", 6.0) and not _wait_for(master, buf, b"BP> ", 2.0):
+            return [f"bash_progcomp: initial prompt timeout: {bytes(buf)!r}"]
+
+        # Source rc inside live interactive bash session.
+        m_src = len(buf)
+        os.write(master, f"source {rc_path}\r".encode("utf-8"))
+        if not _wait_for(master, buf, b"BP> ", 4.0, start=m_src):
+            return [f"bash_progcomp: BP> prompt timeout after source: {bytes(buf[m_src:])!r}"]
+
+        # 1. complete -W LCP + menu without <LC> tokens.
+        m1 = len(buf)
+        os.write(master, b"mycmd a\t")
+        if not _wait_for(master, buf, b"mycmd alp", 3.0, start=m1):
+            failures.append(f"bash_progcomp[-W]: expected LCP 'mycmd alp', got {bytes(buf[m1:])!r}")
+        m1b = len(buf)
+        os.write(master, b"\t")
+        _drain(master, buf, 0.3)
+        menu1 = bytes(buf[m1b:])
+        if b"alpha" not in menu1 or b"alps" not in menu1:
+            failures.append(f"bash_progcomp[-W menu]: missing alpha/alps in {menu1!r}")
+        if b"<LC>" in menu1:
+            failures.append(f"bash_progcomp[-W menu]: leaked <LC> in {menu1!r}")
+        os.write(master, b"\x03")
+        _wait_for(master, buf, b"BP> ", 3.0, start=m1b)
+
+        # 1c. Compound-line completion after `;` uses active command segment.
+        m1c = len(buf)
+        os.write(master, b"echo ok; mycmd a\t")
+        if not _wait_for(master, buf, b"mycmd alp", 3.0, start=m1c):
+            failures.append(f"bash_progcomp[compound]: expected 'mycmd alp', got {bytes(buf[m1c:])!r}")
+        os.write(master, b"\x03")
+        _wait_for(master, buf, b"BP> ", 3.0, start=m1c)
+
+        # 2. complete -F + bare compopt -o nospace (appending 'Z' yields executed argv 'foo_itemZ', no space).
+        m2 = len(buf)
+        os.write(master, b"myfn f\tZ\r")
+        if not _wait_for(master, buf, b"ARG=[foo_itemZ]", 3.0, start=m2):
+            failures.append(f"bash_progcomp[nospace]: expected 'ARG=[foo_itemZ]', got {bytes(buf[m2:])!r}")
+        _wait_for(master, buf, b"BP> ", 3.0, start=m2)
+
+        # 3. complete -F returning 124 lazy-reloads and completes 'lazy_ok'.
+        m3 = len(buf)
+        os.write(master, b"lazycmd l\t")
+        if not _wait_for(master, buf, b"lazy_ok", 3.0, start=m3):
+            failures.append(f"bash_progcomp[rc124]: expected 'lazy_ok', got {bytes(buf[m3:])!r}")
+        os.write(master, b"\x03")
+        _wait_for(master, buf, b"BP> ", 3.0, start=m3)
+
+        # 4. compopt -o default fallback completes filesystem def_file.txt.
+        m4 = len(buf)
+        os.write(master, b"defcmd def_\t")
+        if not _wait_for(master, buf, b"def_file.txt", 3.0, start=m4):
+            failures.append(f"bash_progcomp[default]: expected 'def_file.txt', got {bytes(buf[m4:])!r}")
+        os.write(master, b"\x03")
+        _wait_for(master, buf, b"BP> ", 3.0, start=m4)
+
+        # 5. Command-position Tab completes builtins and shell functions.
+        m5 = len(buf)
+        os.write(master, b"my_uniq_f\t")
+        if not _wait_for(master, buf, b"my_uniq_fn", 3.0, start=m5):
+            failures.append(f"bash_progcomp[cmd fn]: expected 'my_uniq_fn', got {bytes(buf[m5:])!r}")
+        os.write(master, b"\x03")
+        _wait_for(master, buf, b"BP> ", 3.0, start=m5)
+
+        m5b = len(buf)
+        os.write(master, b"compge\t")
+        if not _wait_for(master, buf, b"compgen", 3.0, start=m5b):
+            failures.append(f"bash_progcomp[cmd builtin]: expected 'compgen', got {bytes(buf[m5b:])!r}")
+        os.write(master, b"\x03")
+        _wait_for(master, buf, b"BP> ", 3.0, start=m5b)
+
+        # 6. ~/ tilde completion + LS_COLORS blue ANSI directory check.
+        m6 = len(buf)
+        os.write(master, b"ls ~/hom\t")
+        if not _wait_for(master, buf, b"~/home_dir/", 3.0, start=m6):
+            failures.append(f"bash_progcomp[tilde]: expected '~/home_dir/', got {bytes(buf[m6:])!r}")
+        os.write(master, b"\x03")
+        _wait_for(master, buf, b"BP> ", 3.0, start=m6)
+
+        m6b = len(buf)
+        os.write(master, b"ls \t")
+        _drain(master, buf, 0.35)
+        ls_menu = bytes(buf[m6b:])
+        if b"\x1b[01;34m" not in ls_menu:
+            failures.append(f"bash_progcomp[LS_COLORS]: missing ESC[01;34m in {ls_menu!r}")
+        if b"<LC>" in ls_menu:
+            failures.append(f"bash_progcomp[LS_COLORS]: leaked <LC> in {ls_menu!r}")
+        os.write(master, b"\x03")
+        _wait_for(master, buf, b"BP> ", 3.0, start=m6b)
+
+        # 7. bind -x executes and sets READLINE_LINE/POINT, then unsets them afterward.
+        m7 = len(buf)
+        os.write(master, b"\x07\r")
+        if not _wait_for(master, buf, b"BINDX_OK\r\n", 4.0, start=m7):
+            failures.append(f"bash_bind_x: expected BINDX_OK output, got {bytes(buf[m7:])!r}")
+        m7b = len(buf)
+        os.write(master, b'echo "RL=[${READLINE_LINE-UNSET}][${READLINE_POINT-UNSET}]"\r')
+        if not _wait_for(master, buf, b"RL=[UNSET][UNSET]", 3.0, start=m7b):
+            failures.append(f"bash_bind_x[cleanup]: READLINE_* leaked: {bytes(buf[m7b:])!r}")
+
+        # 8. bind -r removes the bind -x entry.
+        m8 = len(buf)
+        os.write(master, b'bind -r "\\C-g"; echo "X=[$(bind -X)]"\r')
+        if not _wait_for(master, buf, b"X=[]", 3.0, start=m8):
+            failures.append(f"bash_bind_r: expected empty bind -X, got {bytes(buf[m8:])!r}")
+
+        # 9. atuin-style multi-byte macro + bind -x + dynamic accept-line chord.
+        m9_setup = len(buf)
+        os.write(
+            master,
+            b'bind \'"\\C-r": "\\C-x\\C-_A1\\a\\C-x\\C-_A0\\a"\'; '
+            b'bind \'"\\C-x\\C-_A0\\a": ""\'; '
+            b'bind -x \'"\\C-x\\C-_A1\\a": READLINE_LINE="echo CHORD_ACCEPT_OK"; READLINE_POINT=20; bind "\\"\\C-x\\C-_A0\\a\\": accept-line"\'\r',
+        )
+        _wait_for(master, buf, b"BP> ", 4.0, start=m9_setup)
+        _drain(master, buf, 0.1)
+        m9a = len(buf)
+        os.write(master, b"\x12")
+        if not _wait_for(master, buf, b"CHORD_ACCEPT_OK\r\n", 4.0, start=m9a):
+            failures.append(f"bash_chord[accept]: expected CHORD_ACCEPT_OK, got {bytes(buf[m9a:])!r}")
+        m9_noop = len(buf)
+        os.write(
+            master,
+            b'bind \'"\\C-x\\C-_A0\\a": ""\'; '
+            b'bind -x \'"\\C-x\\C-_A1\\a": READLINE_LINE="echo CHORD_NOOP_OK"; READLINE_POINT=18\'\r',
+        )
+        _wait_for(master, buf, b"BP> ", 4.0, start=m9_noop)
+        _drain(master, buf, 0.1)
+        m9b = len(buf)
+        os.write(master, b"\x12")
+        _drain(master, buf, 0.35)
+        raw9b = bytes(buf[m9b:])
+        if b"CHORD_NOOP_OK" not in raw9b:
+            failures.append(f"bash_chord[noop]: expected CHORD_NOOP_OK in buffer, got {raw9b!r}")
+        if b"CHORD_NOOP_OK\r\n" in raw9b:
+            failures.append(f"bash_chord[noop]: unexpectedly executed before Enter: {raw9b!r}")
+        os.write(master, b"\r")
+        if not _wait_for(master, buf, b"CHORD_NOOP_OK\r\n", 3.0, start=m9b):
+            failures.append(f"bash_chord[noop]: Enter did not execute CHORD_NOOP_OK: {bytes(buf[m9b:])!r}")
+
+        os.write(master, b"exit 0\r")
+        _drain(master, buf, 0.25)
+    finally:
+        if master >= 0:
+            _close_pty(proc, master)
+        shutil.rmtree(d, ignore_errors=True)
+    return failures
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shell", default="./osh-blood-release")
@@ -684,6 +862,7 @@ def main() -> int:
         ("async_autosuggest_pipeline", test_async_autosuggest_pipeline),
         ("autocd_dotdot", test_autocd_dotdot),
         ("wrapped_tab_completion_no_comptest_markers", test_wrapped_tab_completion_no_comptest_markers),
+        ("bash_interactive_progcomp_and_bind_x", test_bash_interactive_progcomp_and_bind_x),
     ]
     for label, fn in suites:
         errs = fn(shell)

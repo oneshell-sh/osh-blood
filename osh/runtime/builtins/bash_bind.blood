@@ -4,6 +4,123 @@ priv const RL_FUNCTIONS_LIST: str = "abort accept-line alias-expand-line arrow-k
 
 priv const RL_VARS_KEY: str = "__bash_rl_vars"
 priv const RL_X_PREFIX: str = "__bash_rl_x:"
+priv const RL_MACRO_PREFIX: str = "__bash_rl_macro:"
+
+priv fn bind_trim_ascii(bs: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = bs.len
+    while start < end && (bs[start] == ' ' || bs[start] == '\t') { start += 1u64 }
+    while end > start && (bs[end - 1u64] == ' ' || bs[end - 1u64] == '\t') { end -= 1u64 }
+    bs[start..end]
+}
+
+priv fn bind_is_quoted(bs: [u8]) -> bool {
+    if bs.len < 2u64 { return false }
+    let q = bs[0]
+    if q != '"' && q != '\'' { return false }
+    if bs[bs.len - 1u64] != q { return false }
+    let i: u64 = 1u64
+    let last = bs.len - 1u64
+    while i < last {
+        if q == '"' && bs[i] == '\\' && i + 1u64 < bs.len {
+            i += 2u64
+            continue
+        }
+        if bs[i] == q { return false }
+        i += 1u64
+    }
+    i == last
+}
+
+priv fn bind_unquote_keyseq(raw: [u8]) -> osh.core.ByteStr {
+    let bs = bind_trim_ascii(raw)
+    if bind_is_quoted(bs) {
+        osh.core.ByteStr.from_bytes(bs[1u64..bs.len - 1u64])
+    } else {
+        osh.core.ByteStr.from_bytes(bs)
+    }
+}
+
+priv fn bind_unquote_rhs(raw: [u8]) -> osh.core.ByteStr {
+    let bs = bind_trim_ascii(raw)
+    if !bind_is_quoted(bs) { return osh.core.ByteStr.from_bytes(bs) }
+    if bs[0] == '"' {
+        let out = osh.core.ByteStr.with_capacity(bs.len - 2u64)
+        let i: u64 = 1u64
+        let limit = bs.len - 1u64
+        while i < limit {
+            if bs[i] == '\\' && i + 1u64 < limit && (bs[i + 1u64] == '"' || bs[i + 1u64] == '\\') {
+                out.push_byte(bs[i + 1u64])
+                i += 2u64
+            } else {
+                out.push_byte(bs[i])
+                i += 1u64
+            }
+        }
+        return move out
+    }
+    osh.core.ByteStr.from_bytes(bs[1u64..bs.len - 1u64])
+}
+
+priv fn bind_split_colon_outside_quotes(raw: [u8]) -> Option<(osh.core.ByteStr, osh.core.ByteStr)> {
+    let bs = bind_trim_ascii(raw)
+    let in_dq = false
+    let in_sq = false
+    let i: u64 = 0u64
+    while i < bs.len {
+        let ch = bs[i]
+        if in_dq {
+            if ch == '\\' && i + 1u64 < bs.len { i += 2u64; continue }
+            if ch == '"' { in_dq = false }
+        } else if in_sq {
+            if ch == '\'' { in_sq = false }
+        } else {
+            if ch == '\\' && i + 1u64 < bs.len { i += 2u64; continue }
+            if ch == '"' { in_dq = true }
+            else if ch == '\'' { in_sq = true }
+            else if ch == ':' {
+                let lhs = bind_unquote_keyseq(bs[0..i])
+                let rhs = osh.core.ByteStr.from_bytes(bind_trim_ascii(bs[i + 1u64..bs.len]))
+                return .Some((move lhs, move rhs))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bind_map_key(prefix: str, km: str) -> osh.core.ByteStr {
+    let k = osh.core.ByteStr.from_str(prefix)
+    k.push_str(km)
+    move k
+}
+
+priv fn bind_insert_entry(mut st: osh.state.ShellState, map_key: osh.core.ByteStr, move seq: osh.core.ByteStr, move val: osh.core.ByteStr) {
+    if st.session.zsh.keymaps.index_of_opt(map_key) is .Some(slot) {
+        st.session.zsh.keymaps.with_value_mut(slot) { mut m => m.insert(seq.clone(), val.clone()) }
+    } else {
+        let m: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
+        m.insert(move seq, move val)
+        st.session.zsh.keymaps.insert(map_key.clone(), move m)
+    }
+}
+
+priv fn bind_remove_entry(mut st: osh.state.ShellState, map_key: osh.core.ByteStr, seq: osh.core.ByteStr) {
+    if st.session.zsh.keymaps.index_of_opt(map_key) is .Some(slot) {
+        st.session.zsh.keymaps.with_value_mut(slot) { mut m => let _ = m.remove(seq) }
+    }
+}
+
+priv fn bind_push_quoted_key(mut out: osh.core.ByteStr, seq: osh.core.ByteStr) {
+    let bs = seq.as_slice()
+    if bind_is_quoted(bs) {
+        out.push_slice(bs)
+    } else {
+        out.push_byte('"')
+        out.push_slice(bs)
+        out.push_byte('"')
+    }
+}
 
 priv fn bind_canonical_keymap(km: [u8]) -> Option<str> {
     match std.text.from_utf8_lossy(km) {
@@ -70,24 +187,16 @@ priv fn bind_apply_line(mut st: osh.state.ShellState, km: str, raw_line: [u8]) {
         }
         return
     }
-    let col: Option<u64> = .None
-    let ci: u64 = 0u64
-    while ci < trimmed.len {
-        if trimmed[ci] == ':' { col = .Some(ci); break }
-        ci += 1u64
-    }
-    if col is .Some(cpos) {
-        let seq = osh.core.ByteStr.from_bytes(trimmed[0..cpos])
-        let rhs_i = cpos + 1u64
-        while rhs_i < trimmed.len && (trimmed[rhs_i] == ' ' || trimmed[rhs_i] == '\t') { rhs_i += 1u64 }
-        let func = osh.core.ByteStr.from_bytes(trimmed[rhs_i..trimmed.len])
-        let km_k = osh.core.ByteStr.from_str(km)
-        if st.session.zsh.keymaps.index_of_opt(km_k) is .Some(slot) {
-            st.session.zsh.keymaps.with_value_mut(slot) { mut m => m.insert(seq.clone(), func.clone()) }
+    if bind_split_colon_outside_quotes(trimmed) is .Some((seq, rhs)) {
+        if bind_is_quoted(rhs.as_slice()) {
+            let macro_val = bind_unquote_rhs(rhs.as_slice())
+            bind_remove_entry(mut st, osh.core.ByteStr.from_str(km), seq.clone())
+            bind_remove_entry(mut st, bind_map_key(RL_X_PREFIX, km), seq.clone())
+            bind_insert_entry(mut st, bind_map_key(RL_MACRO_PREFIX, km), move seq, move macro_val)
         } else {
-            let m: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
-            m.insert(move seq, move func)
-            st.session.zsh.keymaps.insert(move km_k, move m)
+            bind_remove_entry(mut st, bind_map_key(RL_MACRO_PREFIX, km), seq.clone())
+            bind_remove_entry(mut st, bind_map_key(RL_X_PREFIX, km), seq.clone())
+            bind_insert_entry(mut st, osh.core.ByteStr.from_str(km), move seq, move rhs)
         }
     }
 }
@@ -196,25 +305,18 @@ pub fn builtin_bind(
         if bind_read_init_file(mut st, eff_km, path) != 0u8 { status = 1u8 }
     }
     for xs in x_specs {
-        let s = xs.as_slice()
-        if xs.find_byte(':', 0u64) is .Some(cp) {
-            let xk = osh.core.ByteStr.from_str(RL_X_PREFIX); xk.push_str(eff_km)
-            let seq = osh.core.ByteStr.from_bytes(s[0..cp])
-            let cmd = osh.core.ByteStr.from_bytes(s[cp + 1u64..s.len])
-            if st.session.zsh.keymaps.index_of_opt(xk) is .Some(slot) {
-                st.session.zsh.keymaps.with_value_mut(slot) { mut m => m.insert(seq.clone(), cmd.clone()) }
-            } else {
-                let m: Map<osh.core.ByteStr, osh.core.ByteStr> = Map.new()
-                m.insert(move seq, move cmd)
-                st.session.zsh.keymaps.insert(move xk, move m)
-            }
+        if bind_split_colon_outside_quotes(xs.as_slice()) is .Some((seq, rhs)) {
+            let cmd = bind_unquote_rhs(rhs.as_slice())
+            bind_remove_entry(mut st, osh.core.ByteStr.from_str(eff_km), seq.clone())
+            bind_remove_entry(mut st, bind_map_key(RL_MACRO_PREFIX, eff_km), seq.clone())
+            bind_insert_entry(mut st, bind_map_key(RL_X_PREFIX, eff_km), move seq, move cmd)
         }
     }
     if remove_seq is .Some(rseq) {
-        let km_k = osh.core.ByteStr.from_str(eff_km)
-        if st.session.zsh.keymaps.index_of_opt(km_k) is .Some(slot) {
-            st.session.zsh.keymaps.with_value_mut(slot) { mut m => let _ = m.remove(rseq) }
-        }
+        let rkey = bind_unquote_keyseq(rseq.as_slice())
+        bind_remove_entry(mut st, osh.core.ByteStr.from_str(eff_km), rkey.clone())
+        bind_remove_entry(mut st, bind_map_key(RL_X_PREFIX, eff_km), rkey.clone())
+        bind_remove_entry(mut st, bind_map_key(RL_MACRO_PREFIX, eff_km), rkey)
     }
     if unbind_fn is .Some(ufn) {
         let km_k = osh.core.ByteStr.from_str(eff_km)
@@ -252,9 +354,9 @@ pub fn builtin_bind(
         line.push_str(" can be invoked via ")
         for hi in 0u64..hits.len() {
             if hi > 0u64 { line.push_str(", ") }
-            line.push_byte('"'); line.push_other(hits[hi]); line.push_byte('"')
+            bind_push_quoted_key(mut line, hits[hi])
         }
-        line.push_byte('\n')
+        line.push_str(".\n")
         if !try { osh.sys.write_all(1, line.as_slice())?; true } catch { osh.sys.SysError { .. } => false } { return 1u8 }
     }
     if print_p || print_upper_p {
@@ -267,9 +369,12 @@ pub fn builtin_bind(
             for k in ks {
                 if m.get_view(k) is .Some(v) {
                     if print_p {
-                        out.push_byte('"'); out.push_other(k); out.push_str("\": "); out.push_other(v); out.push_byte('\n')
+                        bind_push_quoted_key(mut out, k)
+                        out.push_str(": "); out.push_other(v); out.push_byte('\n')
                     } else {
-                        out.push_other(v); out.push_str(" can be found on \""); out.push_other(k); out.push_str("\".\n")
+                        out.push_other(v); out.push_str(" can be found on ")
+                        bind_push_quoted_key(mut out, k)
+                        out.push_str(".\n")
                     }
                 }
             }
@@ -295,18 +400,41 @@ pub fn builtin_bind(
             if !try { osh.sys.write_all(1, out.as_slice())?; true } catch { osh.sys.SysError { .. } => false } { return 1u8 }
         }
     }
-    if print_upper_x {
-        let xk = osh.core.ByteStr.from_str(RL_X_PREFIX); xk.push_str(eff_km)
-        if st.session.zsh.keymaps.get_view(xk) is .Some(m) {
+    if print_s || print_upper_s {
+        let mk = bind_map_key(RL_MACRO_PREFIX, eff_km)
+        if st.session.zsh.keymaps.get_view(mk) is .Some(m) {
+            let ks: Vec<osh.core.ByteStr> = []
+            for k in m.keys_view() { ks.push(k.clone()) }
+            ks.sort()
             let out = osh.core.ByteStr.empty()
-            for k in m.keys_view() {
+            for k in ks {
                 if m.get_view(k) is .Some(v) {
-                    out.push_byte('"'); out.push_other(k); out.push_str("\": \""); out.push_other(v); out.push_str("\"\n")
+                    if print_s {
+                        bind_push_quoted_key(mut out, k)
+                        out.push_str(": \""); out.push_other(v); out.push_str("\"\n")
+                    } else {
+                        out.push_other(k); out.push_str(" outputs "); out.push_other(v); out.push_byte('\n')
+                    }
                 }
             }
             if !try { osh.sys.write_all(1, out.as_slice())?; true } catch { osh.sys.SysError { .. } => false } { return 1u8 }
         }
     }
-    let _ = print_s || print_upper_s
+    if print_upper_x {
+        let xk = bind_map_key(RL_X_PREFIX, eff_km)
+        if st.session.zsh.keymaps.get_view(xk) is .Some(m) {
+            let ks: Vec<osh.core.ByteStr> = []
+            for k in m.keys_view() { ks.push(k.clone()) }
+            ks.sort()
+            let out = osh.core.ByteStr.empty()
+            for k in ks {
+                if m.get_view(k) is .Some(v) {
+                    bind_push_quoted_key(mut out, k)
+                    out.push_str(" \""); out.push_other(v); out.push_str("\"\n")
+                }
+            }
+            if !try { osh.sys.write_all(1, out.as_slice())?; true } catch { osh.sys.SysError { .. } => false } { return 1u8 }
+        }
+    }
     status
 }
