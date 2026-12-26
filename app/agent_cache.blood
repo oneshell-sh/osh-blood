@@ -1,0 +1,264 @@
+namespace osh_cli
+
+pub const AGENT_CACHE_SLOTS: u64 = 64u64
+pub const AGENT_EVAL_CACHE_MAX_SRC: u64 = 2048u64
+
+@overflow(wrap)
+priv fn agent_fnv1a64(bs: [u8]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    for b in bs {
+        h = (h ^ b.to_u64()) * 0x00000100000001B3u64
+    }
+    h
+}
+
+priv struct StaticPolicySlot {
+    valid: bool
+    dialect_tag: u8
+    hash: u64
+    src: osh.core.ByteStr
+    denied: Option<osh.core.ByteStr>
+}
+
+/// 64-slot direct-mapped cache for `check_static_fast_fail` results on static policy rules.
+pub struct StaticPolicyCache {
+    slots: Vec<StaticPolicySlot>
+}
+
+pub fn StaticPolicyCache.new() -> StaticPolicyCache {
+    let slots: Vec<StaticPolicySlot> = Vec.with_capacity(AGENT_CACHE_SLOTS)
+    for _ in 0u64..AGENT_CACHE_SLOTS {
+        slots.push(StaticPolicySlot {
+            valid: false,
+            dialect_tag: 0u8,
+            hash: 0u64,
+            src: osh.core.ByteStr.empty(),
+            denied: .None,
+        })
+    }
+    StaticPolicyCache { slots: move slots }
+}
+
+pub fn StaticPolicyCache.clear(mut c: StaticPolicyCache) {
+    for s in mut c.slots {
+        s.valid = false
+        s.denied = .None
+    }
+}
+
+priv fn dialect_cache_tag(d: osh.core.DialectId) -> u8 {
+    match d {
+        .Posix => 1u8,
+        .Bash => 2u8,
+        .Zsh => 3u8,
+    }
+}
+
+pub fn StaticPolicyCache.check_cached(
+    mut c: StaticPolicyCache,
+    src: [u8],
+    dialect: osh.core.DialectId,
+    dialect_name: str,
+    policy: osh.state.ExecPolicy,
+) -> Option<osh.core.ByteStr> {
+    if !policy.no_write_redir && !policy.no_network && policy.deny_cmds.len() == 0u64 {
+        return .None
+    }
+    if src.len > AGENT_EVAL_CACHE_MAX_SRC {
+        return check_static_fast_fail(src, dialect, dialect_name, policy)
+    }
+    let dtag = dialect_cache_tag(dialect)
+    let h = agent_fnv1a64(src)
+    let idx = h & (AGENT_CACHE_SLOTS - 1u64)
+    if c.slots[idx].valid
+        && c.slots[idx].dialect_tag == dtag
+        && c.slots[idx].hash == h
+        && osh.core.bytes_eq(c.slots[idx].src.as_slice(), src)
+    {
+        return match c.slots[idx].denied {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        }
+    }
+    let res = check_static_fast_fail(src, dialect, dialect_name, policy)
+    c.slots[idx] = StaticPolicySlot {
+        valid: true,
+        dialect_tag: dtag,
+        hash: h,
+        src: osh.core.ByteStr.from_bytes(src),
+        denied: match res { .Some(r) => .Some(r.clone()), .None => .None },
+    }
+    res
+}
+
+priv struct AgentEvalSlot {
+    valid: bool
+    dialect_tag: u8
+    hash: u64
+    src: osh.core.ByteStr
+    unit: Option<osh.hir.HirUnit>
+    chunk: Option<osh.state.BytecodeChunk>
+}
+
+/// 64-slot direct-mapped cache for parsed/symbol-bound/compiled `(HirUnit, BytecodeChunk)`
+/// on small pure commands (`< 2048 B`, no warnings/aliases/noexec/history).
+/// Safe because `osh.vm.exec_bytecode` takes immutable `HirUnit` and `BytecodeChunk`.
+pub struct AgentEvalCache {
+    slots: Vec<AgentEvalSlot>
+}
+
+pub fn AgentEvalCache.new() -> AgentEvalCache {
+    let slots: Vec<AgentEvalSlot> = Vec.with_capacity(AGENT_CACHE_SLOTS)
+    for _ in 0u64..AGENT_CACHE_SLOTS {
+        slots.push(AgentEvalSlot {
+            valid: false,
+            dialect_tag: 0u8,
+            hash: 0u64,
+            src: osh.core.ByteStr.empty(),
+            unit: .None,
+            chunk: .None,
+        })
+    }
+    AgentEvalCache { slots: move slots }
+}
+
+pub fn AgentEvalCache.clear(mut c: AgentEvalCache) {
+    for s in mut c.slots {
+        s.valid = false
+        s.unit = .None
+        s.chunk = .None
+    }
+}
+
+priv fn can_use_eval_cache(st: osh.state.ShellState, src: [u8]) -> bool {
+    if src.len == 0u64 || src.len >= AGENT_EVAL_CACHE_MAX_SRC { return false }
+    if st.core.options.noexec || st.core.options.history { return false }
+    let is_zsh = st.core.options.dialect is .Zsh
+    let aliases_on = if is_zsh {
+        st.session.zsh.opt_bit(osh.state.ZOPT_ALIASES)
+    } else {
+        st.core.options.interactive || st.core.shopt.expand_aliases
+    }
+    let has_any_alias = st.core.aliases.len() > 0u64
+        || (is_zsh && (st.session.zsh.global_aliases.len() > 0u64 || st.session.zsh.suffix_aliases.len() > 0u64))
+    if aliases_on && has_any_alias { return false }
+    if osh.parse.bytes_contains(src, "history") { return false }
+    if !is_zsh && (osh.parse.bytes_contains(src, "expand_aliases") || osh.parse.bytes_contains(src, "alias ")) {
+        return false
+    }
+    true
+}
+
+pub fn eval_cmd_cached(
+    mut st: osh.state.ShellState,
+    src: [u8],
+    mut cache: AgentEvalCache,
+) -> u8 needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if !can_use_eval_cache(st, src) {
+        return eval_cmd_string(mut st, src)
+    }
+    let dtag = dialect_cache_tag(st.core.options.dialect)
+    let h = agent_fnv1a64(src)
+    let idx = h & (AGENT_CACHE_SLOTS - 1u64)
+    if cache.slots[idx].valid
+        && cache.slots[idx].dialect_tag == dtag
+        && cache.slots[idx].hash == h
+        && osh.core.bytes_eq(cache.slots[idx].src.as_slice(), src)
+    {
+        if cache.slots[idx].unit is .Some(u) && cache.slots[idx].chunk is .Some(ch) {
+            return match osh.vm.exec_bytecode(u, ch, mut st) {
+                .Some(.Exit(code)) => {
+                    st.core.exit_requested = .Some(code)
+                    st.core.last_status = code
+                    code
+                },
+                .Some(.Return(code)) => {
+                    st.core.last_status = code
+                    code
+                },
+                _ => st.core.last_status,
+            }
+        }
+    }
+    let unit = try {
+        osh.vm.parse_script_for_state(src, st)?
+    } catch {
+        osh.parse.ParseError { diag, warnings } => {
+            print_warnings(st, warnings, 0u32)
+            osh.sys.write_stderr(format_cli_syntax_error(st, src, diag, true, 0u32))
+            let err_rc: u8 = if st.core.options.dialect is .Zsh { 1u8 } else { 2u8 }
+            st.core.last_status = err_rc
+            return err_rc
+        },
+    }
+    if unit.warnings.len() > 0u64 {
+        print_warnings(st, unit.warnings, 0u32)
+        if !unit.syms_bound { osh.vm.bind_hir_unit_syms(mut unit, mut st.core.scopes.interner) }
+        let chunk = osh.vm.compile_hir(unit, unit.root)
+        return match osh.vm.exec_bytecode(unit, chunk, mut st) {
+            .Some(.Exit(code)) => {
+                st.core.exit_requested = .Some(code)
+                st.core.last_status = code
+                code
+            },
+            .Some(.Return(code)) => {
+                st.core.last_status = code
+                code
+            },
+            _ => st.core.last_status,
+        }
+    }
+    if !unit.syms_bound { osh.vm.bind_hir_unit_syms(mut unit, mut st.core.scopes.interner) }
+    let chunk = osh.vm.compile_hir(unit, unit.root)
+    let rc = match osh.vm.exec_bytecode(unit, chunk, mut st) {
+        .Some(.Exit(code)) => {
+            st.core.exit_requested = .Some(code)
+            st.core.last_status = code
+            code
+        },
+        .Some(.Return(code)) => {
+            st.core.last_status = code
+            code
+        },
+        _ => st.core.last_status,
+    }
+    cache.slots[idx] = AgentEvalSlot {
+        valid: true,
+        dialect_tag: dtag,
+        hash: h,
+        src: osh.core.ByteStr.from_bytes(src),
+        unit: .Some(move unit),
+        chunk: .Some(move chunk),
+    }
+    rc
+}
+
+/// Session-scoped caches and reusable buffers held across `osh agent` turns.
+pub struct AgentSessionCtx {
+    pub cur_cwd: osh.core.ByteStr
+    pub cur_cwd_epoch: u64
+    pub writer: JsonWriter
+    pub policy_cache: StaticPolicyCache
+    pub eval_cache: AgentEvalCache
+    pub use_caches: bool
+}
+
+pub fn AgentSessionCtx.new(move cwd: osh.core.ByteStr, cwd_epoch: u64, use_caches: bool) -> AgentSessionCtx {
+    AgentSessionCtx {
+        cur_cwd: move cwd,
+        cur_cwd_epoch: cwd_epoch,
+        writer: JsonWriter.new(),
+        policy_cache: StaticPolicyCache.new(),
+        eval_cache: AgentEvalCache.new(),
+        use_caches,
+    }
+}
+
+pub fn AgentSessionCtx.sync_cwd(mut ctx: AgentSessionCtx) -> osh.core.ByteStr needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+    let ep = osh.sys.ShellExtOps.cwd_epoch()
+    if ep != ctx.cur_cwd_epoch {
+        ctx.cur_cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? ctx.cur_cwd.clone()
+        ctx.cur_cwd_epoch = ep
+    }
+    ctx.cur_cwd.clone()
+}

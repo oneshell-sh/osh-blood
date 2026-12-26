@@ -14,13 +14,6 @@ pub struct CaptureFds {
     pub devnull_fd: i32
 }
 
-/// Cached exported environment snapshot keyed by `ScopeStack.export_epoch`.
-pub struct EnvDiffCache {
-    pub epoch: u64
-    pub pairs: Vec<EnvPair>
-    pub valid: bool
-}
-
 /// Captured outcome of a single structured shell execution.
 pub struct ExecResponse {
     pub dialect_name: str
@@ -48,14 +41,6 @@ priv struct SavedStdio {
     fd0: i32
     fd1: i32
     fd2: i32
-}
-
-pub fn clone_env_pairs(src: Vec<EnvPair>) -> Vec<EnvPair> {
-    let out: Vec<EnvPair> = Vec.with_capacity(src.len())
-    for p in src {
-        out.push(EnvPair { key: p.key.clone(), val: p.val.clone() })
-    }
-    move out
 }
 
 priv fn cmp_bytes(a: [u8], b: [u8]) -> i32 {
@@ -96,39 +81,6 @@ pub fn snapshot_env_sorted(st: osh.state.ShellState) -> Vec<EnvPair> {
     }
     sort_env_pairs(mut out)
     out
-}
-
-/// Computes sorted `(env_changed, env_unset)` between two sorted environment snapshots.
-pub fn diff_env_sorted(before: Vec<EnvPair>, after: Vec<EnvPair>) -> (Vec<EnvPair>, Vec<osh.core.ByteStr>) {
-    let changed: Vec<EnvPair> = []
-    let unset: Vec<osh.core.ByteStr> = []
-    let i: u64 = 0u64
-    let j: u64 = 0u64
-    while i < before.len() && j < after.len() {
-        let c = cmp_bytes(before[i].key.as_slice(), after[j].key.as_slice())
-        if c == 0 {
-            if !osh.core.bytes_eq(before[i].val.as_slice(), after[j].val.as_slice()) {
-                changed.push(EnvPair { key: after[j].key.clone(), val: after[j].val.clone() })
-            }
-            i += 1u64
-            j += 1u64
-        } else if c < 0 {
-            unset.push(before[i].key.clone())
-            i += 1u64
-        } else {
-            changed.push(EnvPair { key: after[j].key.clone(), val: after[j].val.clone() })
-            j += 1u64
-        }
-    }
-    while i < before.len() {
-        unset.push(before[i].key.clone())
-        i += 1u64
-    }
-    while j < after.len() {
-        changed.push(EnvPair { key: after[j].key.clone(), val: after[j].val.clone() })
-        j += 1u64
-    }
-    (move changed, move unset)
 }
 
 pub fn close_quiet(fd: i32) needs { osh.sys.FdIo } {
@@ -173,10 +125,10 @@ priv fn read_exact_at(
     if (try { osh.sys.ShellExtOps.lseek(fd, offset, osh.sys.SEEK_SET)? }).is_err() {
         return move out
     }
-    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(16384u64)
     while out.len() < count {
         let rem = count - out.len()
-        let want = if rem < 4096u64 { rem } else { 4096u64 }
+        let want = if rem < 16384u64 { rem } else { 16384u64 }
         let n = match try { osh.sys.FdIo.read(fd, mut chunk.slice_mut(0u64, want))? } {
             .Ok(rn) => rn,
             .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
@@ -186,6 +138,84 @@ priv fn read_exact_at(
         out.push_slice(chunk.view_of()[0u64..n])
     }
     move out
+}
+
+priv fn truncate_in_memory(
+    move raw: osh.core.ByteStr,
+    max_bytes: u64,
+    mode: TruncateMode,
+) -> (osh.core.ByteStr, bool, u64) {
+    let end_off = raw.len()
+    if end_off <= max_bytes {
+        return (move raw, false, end_off)
+    }
+    let rs = raw.as_slice()
+    match mode {
+        .Head => (osh.core.ByteStr.from_bytes(rs[0u64..max_bytes]), true, end_off),
+        .Tail => (osh.core.ByteStr.from_bytes(rs[(end_off - max_bytes)..end_off]), true, end_off),
+        .Middle => {
+            let omitted = end_off - max_bytes
+            let marker = osh.core.ByteStr.from_str("\n... [truncated ")
+            marker.push_u64(omitted)
+            marker.push_slice(" bytes] ...\n")
+            let iters: u64 = 0u64
+            while iters < 4u64 {
+                if max_bytes <= marker.len() + 2u64 {
+                    return (osh.core.ByteStr.from_bytes(rs[0u64..max_bytes]), true, end_off)
+                }
+                let budget = max_bytes - marker.len()
+                let head_len = budget / 2u64
+                let tail_len = budget - head_len
+                let exact_omitted = end_off - head_len - tail_len
+                if exact_omitted == omitted {
+                    let out = osh.core.ByteStr.with_capacity(head_len + marker.len() + tail_len)
+                    out.push_slice(rs[0u64..head_len])
+                    out.push_other(marker)
+                    out.push_slice(rs[(end_off - tail_len)..end_off])
+                    return (move out, true, end_off)
+                }
+                omitted = exact_omitted
+                marker = osh.core.ByteStr.from_str("\n... [truncated ")
+                marker.push_u64(omitted)
+                marker.push_slice(" bytes] ...\n")
+                iters += 1u64
+            }
+            if max_bytes <= marker.len() + 2u64 {
+                return (osh.core.ByteStr.from_bytes(rs[0u64..max_bytes]), true, end_off)
+            }
+            let eff_budget = max_bytes - marker.len()
+            let head_len = eff_budget / 2u64
+            let tail_len = eff_budget - head_len
+            let out = osh.core.ByteStr.with_capacity(head_len + marker.len() + tail_len)
+            out.push_slice(rs[0u64..head_len])
+            out.push_other(marker)
+            out.push_slice(rs[(end_off - tail_len)..end_off])
+            (move out, true, end_off)
+        },
+    }
+}
+
+priv fn copy_agent_cap_stream(
+    is_out: bool,
+    len: u64,
+    max_output: u64,
+    mode: TruncateMode,
+) -> (osh.core.ByteStr, bool, u64) needs { osh.sys.ShellExtOps } {
+    if len == 0u64 {
+        return (osh.core.ByteStr.empty(), false, 0u64)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(len)
+    let copied = if is_out {
+        osh.sys.ShellExtOps.agent_cap_copy_out(mut buf.slice_mut(0u64, len))
+    } else {
+        osh.sys.ShellExtOps.agent_cap_copy_err(mut buf.slice_mut(0u64, len))
+    }
+    let raw = if copied == len {
+        osh.core.ByteStr.from_std_bytes(move buf)
+    } else {
+        osh.core.ByteStr.from_bytes(buf.view_of()[0u64..copied])
+    }
+    truncate_in_memory(move raw, max_output, mode)
 }
 
 priv fn read_memfd_with_mode(
@@ -251,17 +281,15 @@ priv fn read_memfd_with_mode(
 }
 
 priv fn open_exec_stdin_fd(
-    stdin_opt: Option<osh.core.ByteStr>,
+    data: [u8],
     devnull_fd: i32,
 ) -> (i32, bool) needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
-    if stdin_opt is .Some(data) {
-        if (try { osh.sys.ShellExtOps.memfd_create("osh_in", true)? }).ok() is .Some(mfd) {
-            if !data.is_empty() {
-                if (try { osh.sys.write_all(mfd, data.as_slice())? }).is_err() {}
-            }
-            if (try { osh.sys.ShellExtOps.lseek(mfd, 0i64, osh.sys.SEEK_SET)? }).is_err() {}
-            return (mfd, true)
+    if (try { osh.sys.ShellExtOps.memfd_create("osh_in", true)? }).ok() is .Some(mfd) {
+        if data.len > 0u64 {
+            if (try { osh.sys.write_all(mfd, data)? }).is_err() {}
         }
+        if (try { osh.sys.ShellExtOps.lseek(mfd, 0i64, osh.sys.SEEK_SET)? }).is_err() {}
+        return (mfd, true)
     }
     if devnull_fd >= 0 {
         return (devnull_fd, false)
@@ -324,66 +352,52 @@ pub fn exec_in_state_opts(
     timeout_ms: u64,
     truncate_mode: TruncateMode,
     reuse: Option<CaptureFds>,
-    mut env_cache: EnvDiffCache,
-    use_env_cache: bool,
+    mut ctx: AgentSessionCtx,
 ) -> ExecResponse needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
-    let cwd_before = (try { osh.sys.FsOps.getcwd()? }).ok() ?? osh.core.ByteStr.from_str("/")
+    let cwd_before = ctx.sync_cwd()
     if st.core.exec_policy is .Some(pol) {
-        if check_static_fast_fail(src, st.core.options.dialect, dialect_name, pol) is .Some(reason) {
+        let denied_fast = if ctx.use_caches {
+            ctx.policy_cache.check_cached(src, st.core.options.dialect, dialect_name, pol)
+        } else {
+            check_static_fast_fail(src, st.core.options.dialect, dialect_name, pol)
+        }
+        if denied_fast is .Some(reason) {
             return make_denied_response(dialect_name, cwd_before, reason)
         }
     }
-    let before_epoch = st.core.scopes.export_epoch
-    let env_before: Vec<EnvPair> = if use_env_cache && env_cache.valid && env_cache.epoch == before_epoch {
-        clone_env_pairs(env_cache.pairs)
-    } else {
-        let snap = snapshot_env_sorted(st)
-        if use_env_cache {
-            env_cache.epoch = before_epoch
-            env_cache.pairs = clone_env_pairs(snap)
-            env_cache.valid = true
-        }
-        move snap
-    }
-    let saved = save_stdio_fds()
-    let out_fd: i32 = -1
-    let err_fd: i32 = -1
+    let custom_stdin = false
+    let saved_fd0: i32 = -1
+    let begin_out: i32 = -1
+    let begin_err: i32 = -1
     let devnull_fd: i32 = -1
-    let own_caps = true
+    let persistent = false
     if reuse is .Some(rf) {
-        own_caps = false
-        out_fd = rf.out_fd
-        err_fd = rf.err_fd
+        persistent = true
+        begin_out = rf.out_fd
+        begin_err = rf.err_fd
         devnull_fd = rf.devnull_fd
-        if (try { osh.sys.ShellExtOps.ftruncate(out_fd, 0u64)? }).is_err() {}
-        if (try { osh.sys.ShellExtOps.lseek(out_fd, 0i64, osh.sys.SEEK_SET)? }).is_err() {}
-        if (try { osh.sys.ShellExtOps.ftruncate(err_fd, 0u64)? }).is_err() {}
-        if (try { osh.sys.ShellExtOps.lseek(err_fd, 0i64, osh.sys.SEEK_SET)? }).is_err() {}
+        if stdin_opt is .Some(data) && !data.is_empty() {
+            let (in_fd, close_in) = open_exec_stdin_fd(data.as_slice(), devnull_fd)
+            if in_fd >= 0 {
+                if (try { osh.sys.FdIo.dup2(in_fd, 0)? }).is_err() {}
+                if close_in { close_quiet(in_fd) }
+                custom_stdin = true
+            }
+        }
     } else {
-        out_fd = match try { osh.sys.ShellExtOps.memfd_create("osh_out", true)? } {
-            .Ok(f) => f,
-            .Err(e) => {
-                restore_stdio_fds(saved)
-                return make_capture_err_response(dialect_name, cwd_before, "stdout capture failed: ${e.kind.message()}")
-            },
-        }
-        err_fd = match try { osh.sys.ShellExtOps.memfd_create("osh_err", true)? } {
-            .Ok(f) => f,
-            .Err(e) => {
-                close_quiet(out_fd)
-                restore_stdio_fds(saved)
-                return make_capture_err_response(dialect_name, cwd_before, "stderr capture failed: ${e.kind.message()}")
-            },
+        if stdin_opt is .Some(data) && !data.is_empty() {
+            saved_fd0 = save_one_stdio(0)
+            let (in_fd, close_in) = open_exec_stdin_fd(data.as_slice(), -1)
+            if in_fd >= 0 {
+                if (try { osh.sys.FdIo.dup2(in_fd, 0)? }).is_err() {}
+                if close_in { close_quiet(in_fd) }
+                custom_stdin = true
+            }
         }
     }
-    let (in_fd, close_in) = open_exec_stdin_fd(stdin_opt, devnull_fd)
-    if in_fd >= 0 {
-        if (try { osh.sys.FdIo.dup2(in_fd, 0)? }).is_err() {}
-        if close_in { close_quiet(in_fd) }
-    }
-    if (try { osh.sys.FdIo.dup2(out_fd, 1)? }).is_err() {}
-    if (try { osh.sys.FdIo.dup2(err_fd, 2)? }).is_err() {}
 
+    osh.sys.ShellExtOps.agent_cap_begin(begin_out, begin_err)
+    st.core.scopes.begin_export_diff()
     st.core.last_policy_denied = .None
     st.core.exit_requested = .None
     st.core.timed_out = false
@@ -397,7 +411,11 @@ pub fn exec_in_state_opts(
     } else {
         st.core.deadline_ns = .None
     }
-    let eval_rc = eval_cmd_string(mut st, src)
+    let eval_rc = if ctx.use_caches {
+        eval_cmd_cached(mut st, src, mut ctx.eval_cache)
+    } else {
+        eval_cmd_string(mut st, src)
+    }
     let t1 = osh.sys.ShellExtOps.monotonic_ns()
     if timeout_ms > 0u64 {
         osh.sys.SignalOps.set_alarm_ms(0u64)
@@ -416,27 +434,53 @@ pub fn exec_in_state_opts(
     st.core.exit_requested = .None
     st.core.last_status = exit_code
 
-    restore_stdio_fds(saved)
-    let (stdout_bs, stdout_trunc, stdout_total) = read_memfd_with_mode(out_fd, max_output, truncate_mode)
-    let (stderr_bs, stderr_trunc, stderr_total) = read_memfd_with_mode(err_fd, max_output, truncate_mode)
-    if own_caps {
-        close_quiet(out_fd)
-        close_quiet(err_fd)
+    let cap_res = osh.sys.ShellExtOps.agent_cap_finish()
+    let (stdout_bs, stdout_trunc, stdout_total): (osh.core.ByteStr, bool, u64) = if !cap_res.spilled {
+        copy_agent_cap_stream(true, cap_res.out_len, max_output, truncate_mode)
+    } else {
+        let r = read_memfd_with_mode(cap_res.cap_out, max_output, truncate_mode)
+        if persistent && cap_res.cap_out >= 0 && (r.2 > 0u64 || cap_res.stdio_dirty) {
+            if r.2 > 0u64 && (try { osh.sys.ShellExtOps.ftruncate(cap_res.cap_out, 0u64)? }).is_err() {}
+            if (try { osh.sys.ShellExtOps.lseek(cap_res.cap_out, 0i64, osh.sys.SEEK_SET)? }).is_err() {}
+        }
+        move r
+    }
+    let (stderr_bs, stderr_trunc, stderr_total): (osh.core.ByteStr, bool, u64) = if !cap_res.spilled {
+        copy_agent_cap_stream(false, cap_res.err_len, max_output, truncate_mode)
+    } else {
+        let r = read_memfd_with_mode(cap_res.cap_err, max_output, truncate_mode)
+        if persistent && cap_res.cap_err >= 0 && (r.2 > 0u64 || cap_res.stdio_dirty) {
+            if r.2 > 0u64 && (try { osh.sys.ShellExtOps.ftruncate(cap_res.cap_err, 0u64)? }).is_err() {}
+            if (try { osh.sys.ShellExtOps.lseek(cap_res.cap_err, 0i64, osh.sys.SEEK_SET)? }).is_err() {}
+        }
+        move r
+    }
+    if persistent {
+        if custom_stdin || cap_res.stdio_dirty {
+            if devnull_fd >= 0 {
+                if (try { osh.sys.FdIo.dup2(devnull_fd, 0)? }).is_err() {}
+            }
+        }
+        if cap_res.stdio_dirty {
+            if (try { osh.sys.FdIo.dup2(begin_out, 1)? }).is_err() {}
+            if (try { osh.sys.FdIo.dup2(begin_err, 2)? }).is_err() {}
+        }
+    } else {
+        if custom_stdin {
+            restore_one_stdio(saved_fd0, 0)
+        }
+        if cap_res.spilled {
+            close_quiet(cap_res.cap_out)
+            close_quiet(cap_res.cap_err)
+        }
     }
 
     let duration_ms: u64 = if t1 > t0 { (t1 - t0).to_u64() / 1000000u64 } else { 0u64 }
-    let cwd_after = (try { osh.sys.FsOps.getcwd()? }).ok() ?? cwd_before.clone()
-    let after_epoch = st.core.scopes.export_epoch
-    let (env_changed, env_unset): (Vec<EnvPair>, Vec<osh.core.ByteStr>) = if after_epoch == before_epoch {
-        ([], [])
-    } else {
-        let env_after = snapshot_env_sorted(st)
-        if use_env_cache {
-            env_cache.epoch = after_epoch
-            env_cache.pairs = clone_env_pairs(env_after)
-            env_cache.valid = true
-        }
-        diff_env_sorted(env_before, env_after)
+    let cwd_after = ctx.sync_cwd()
+    let (raw_changed, env_unset) = st.core.scopes.finish_export_diff()
+    let env_changed: Vec<EnvPair> = Vec.with_capacity(raw_changed.len())
+    for (k, v) in raw_changed {
+        env_changed.push(EnvPair { key: move k, val: move v })
     }
     let denied = st.core.last_policy_denied
     st.core.last_policy_denied = .None
@@ -537,11 +581,9 @@ pub fn write_exec_json(mut w: JsonWriter, resp: ExecResponse, agent_id: Option<J
     w.raw_byte('}')
 }
 
-pub fn write_agent_line(fd: i32, w: JsonWriter) needs { osh.sys.FdIo } {
-    let bs = osh.core.ByteStr.with_capacity(w.buf.len() + 1u64)
-    bs.push_other(w.buf)
-    bs.push_byte('\n')
-    if (try { osh.sys.write_all(fd, bs.as_slice())? }).is_err() {}
+pub fn write_agent_line(fd: i32, mut w: JsonWriter) needs { osh.sys.FdIo } {
+    w.buf.push_byte('\n')
+    if (try { osh.sys.write_all(fd, w.buf.as_slice())? }).is_err() {}
 }
 
 pub fn init_agent_state(
@@ -592,7 +634,7 @@ pub fn run_exec_cmd(
         eff_cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? dir.clone()
     }
     let st = init_agent_state(opts, arg0, pid, eff_cwd, startup_env, -1, -1, -1)
-    let dummy_cache = EnvDiffCache { epoch: 0u64, pairs: [], valid: false }
+    let ctx = AgentSessionCtx.new(move eff_cwd, osh.sys.ShellExtOps.cwd_epoch(), false)
     let resp = exec_in_state_opts(
         mut st,
         src,
@@ -602,11 +644,10 @@ pub fn run_exec_cmd(
         opts.timeout_ms,
         opts.truncate_mode,
         .None,
-        mut dummy_cache,
-        false,
+        mut ctx,
     )
-    let w = JsonWriter.new()
-    write_exec_json(mut w, resp, .None)
-    write_agent_line(1, w)
+    ctx.writer.clear()
+    write_exec_json(mut ctx.writer, resp, .None)
+    write_agent_line(1, mut ctx.writer)
     0u8
 }
