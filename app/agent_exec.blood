@@ -1,0 +1,690 @@
+namespace osh_cli
+
+/// Sorted exported environment key-value entry.
+pub struct EnvPair {
+    pub key: osh.core.ByteStr
+    pub val: osh.core.ByteStr
+}
+
+/// Captured outcome of a single structured shell execution.
+pub struct ExecResponse {
+    pub dialect_name: str
+    pub ok: bool
+    pub exit_code: u8
+    pub exit_requested: bool
+    pub stdout: osh.core.ByteStr
+    pub stderr: osh.core.ByteStr
+    pub stdout_truncated: bool
+    pub stderr_truncated: bool
+    pub cwd_before: osh.core.ByteStr
+    pub cwd: osh.core.ByteStr
+    pub env_changed: Vec<EnvPair>
+    pub env_unset: Vec<osh.core.ByteStr>
+    pub duration_ms: u64
+    pub policy_denied: Option<osh.core.ByteStr>
+    pub error: Option<osh.core.ByteStr>
+}
+
+priv struct SavedStdio {
+    fd0: i32
+    fd1: i32
+    fd2: i32
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> i32 {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0u64..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+priv fn sort_env_pairs(mut pairs: Vec<EnvPair>) {
+    let n = pairs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && cmp_bytes(pairs[j - 1u64].key.as_slice(), pairs[j].key.as_slice()) > 0 {
+            let tmp = EnvPair { key: pairs[j - 1u64].key.clone(), val: pairs[j - 1u64].val.clone() }
+            pairs[j - 1u64] = EnvPair { key: pairs[j].key.clone(), val: pairs[j].val.clone() }
+            pairs[j] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Captures exported `KEY=VALUE` pairs sorted by key, excluding `"_"`.
+pub fn snapshot_env_sorted(st: osh.state.ShellState) -> Vec<EnvPair> {
+    let raw = st.core.scopes.exported_env_pairs()
+    let out: Vec<EnvPair> = Vec.with_capacity(raw.len())
+    for entry in raw {
+        if entry.find_byte('=', 0u64) is .Some(eq) && eq > 0u64 {
+            let k = entry.slice(0u64, eq)
+            if k.eq_str("_") { continue }
+            let v = entry.slice(eq + 1u64, entry.len())
+            out.push(EnvPair { key: move k, val: move v })
+        }
+    }
+    sort_env_pairs(mut out)
+    out
+}
+
+/// Computes sorted `(env_changed, env_unset)` between two sorted environment snapshots.
+pub fn diff_env_sorted(before: Vec<EnvPair>, after: Vec<EnvPair>) -> (Vec<EnvPair>, Vec<osh.core.ByteStr>) {
+    let changed: Vec<EnvPair> = []
+    let unset: Vec<osh.core.ByteStr> = []
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < before.len() && j < after.len() {
+        let c = cmp_bytes(before[i].key.as_slice(), after[j].key.as_slice())
+        if c == 0 {
+            if !osh.core.bytes_eq(before[i].val.as_slice(), after[j].val.as_slice()) {
+                changed.push(EnvPair { key: after[j].key.clone(), val: after[j].val.clone() })
+            }
+            i += 1u64
+            j += 1u64
+        } else if c < 0 {
+            unset.push(before[i].key.clone())
+            i += 1u64
+        } else {
+            changed.push(EnvPair { key: after[j].key.clone(), val: after[j].val.clone() })
+            j += 1u64
+        }
+    }
+    while i < before.len() {
+        unset.push(before[i].key.clone())
+        i += 1u64
+    }
+    while j < after.len() {
+        changed.push(EnvPair { key: after[j].key.clone(), val: after[j].val.clone() })
+        j += 1u64
+    }
+    (move changed, move unset)
+}
+
+priv fn close_quiet(fd: i32) needs { osh.sys.FdIo } {
+    if fd >= 0 && (try { osh.sys.FdIo.close(fd)? }).is_err() {}
+}
+
+priv fn save_one_stdio(fd: i32) -> i32 needs { osh.sys.FdIo } {
+    if !osh.sys.FdIo.fd_valid(fd) { return -1 }
+    (try { osh.sys.FdIo.dup_above(fd, 10, true)? }).ok() ?? -1
+}
+
+priv fn save_stdio_fds() -> SavedStdio needs { osh.sys.FdIo } {
+    SavedStdio {
+        fd0: save_one_stdio(0),
+        fd1: save_one_stdio(1),
+        fd2: save_one_stdio(2),
+    }
+}
+
+priv fn restore_one_stdio(saved_fd: i32, target_fd: i32) needs { osh.sys.FdIo } {
+    if saved_fd >= 0 {
+        if (try { osh.sys.FdIo.dup2(saved_fd, target_fd)? }).is_err() {}
+        close_quiet(saved_fd)
+    } else {
+        close_quiet(target_fd)
+    }
+}
+
+priv fn restore_stdio_fds(s: SavedStdio) needs { osh.sys.FdIo } {
+    restore_one_stdio(s.fd0, 0)
+    restore_one_stdio(s.fd1, 1)
+    restore_one_stdio(s.fd2, 2)
+}
+
+priv fn read_memfd_capped(
+    fd: i32,
+    max_bytes: u64,
+) -> (osh.core.ByteStr, bool) needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+    if fd < 0 { return (osh.core.ByteStr.empty(), false) }
+    if (try { osh.sys.ShellExtOps.lseek(fd, 0i64, osh.sys.SEEK_SET)? }).is_err() {
+        return (osh.core.ByteStr.empty(), false)
+    }
+    let out = osh.core.ByteStr.empty()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+    let limit = max_bytes + 1u64
+    let truncated = false
+    while out.len() < limit {
+        let rem = limit - out.len()
+        let want = if rem < 4096u64 { rem } else { 4096u64 }
+        let n = match try { osh.sys.FdIo.read(fd, mut chunk.slice_mut(0u64, want))? } {
+            .Ok(rn) => rn,
+            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+            .Err(_) => break,
+        }
+        if n == 0u64 { break }
+        out.push_slice(chunk.view_of()[0u64..n])
+        if out.len() > max_bytes {
+            out.truncate(max_bytes)
+            truncated = true
+            break
+        }
+    }
+    (move out, truncated)
+}
+
+priv fn open_exec_stdin_fd(
+    stdin_opt: Option<osh.core.ByteStr>,
+) -> i32 needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+    if stdin_opt is .Some(data) {
+        if (try { osh.sys.ShellExtOps.memfd_create("osh_in", true)? }).ok() is .Some(mfd) {
+            if !data.is_empty() {
+                if (try { osh.sys.write_all(mfd, data.as_slice())? }).is_err() {}
+            }
+            if (try { osh.sys.ShellExtOps.lseek(mfd, 0i64, osh.sys.SEEK_SET)? }).is_err() {}
+            return mfd
+        }
+    }
+    (try { osh.sys.FdIo.open("/dev/null", osh.sys.O_RDONLY, 0u32)? }).ok() ?? -1
+}
+
+priv fn make_denied_response(
+    dialect_name: str,
+    cwd: osh.core.ByteStr,
+    reason: osh.core.ByteStr,
+) -> ExecResponse {
+    let err_msg = osh.core.ByteStr.from_str("policy denied: ")
+    err_msg.push_other(reason)
+    ExecResponse {
+        dialect_name: dialect_name.clone(),
+        ok: false,
+        exit_code: 126u8,
+        exit_requested: false,
+        stdout: osh.core.ByteStr.empty(),
+        stderr: osh.core.ByteStr.empty(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        cwd_before: cwd.clone(),
+        cwd: cwd.clone(),
+        env_changed: [],
+        env_unset: [],
+        duration_ms: 0u64,
+        policy_denied: .Some(reason.clone()),
+        error: .Some(move err_msg),
+    }
+}
+
+priv fn exec_in_state(
+    mut st: osh.state.ShellState,
+    src: [u8],
+    dialect_name: str,
+    stdin_opt: Option<osh.core.ByteStr>,
+    max_output: u64,
+) -> ExecResponse needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let cwd_before = (try { osh.sys.FsOps.getcwd()? }).ok() ?? osh.core.ByteStr.from_str("/")
+    if st.core.exec_policy is .Some(pol) {
+        if check_static_fast_fail(src, st.core.options.dialect, dialect_name, pol) is .Some(reason) {
+            return make_denied_response(dialect_name, cwd_before, reason)
+        }
+    }
+    let env_before = snapshot_env_sorted(st)
+    let saved = save_stdio_fds()
+    let out_fd = match try { osh.sys.ShellExtOps.memfd_create("osh_out", true)? } {
+        .Ok(f) => f,
+        .Err(e) => {
+            restore_stdio_fds(saved)
+            return ExecResponse {
+                dialect_name: dialect_name.clone(), ok: false, exit_code: 1u8, exit_requested: false,
+                stdout: osh.core.ByteStr.empty(), stderr: osh.core.ByteStr.empty(),
+                stdout_truncated: false, stderr_truncated: false,
+                cwd_before: cwd_before.clone(), cwd: cwd_before,
+                env_changed: [], env_unset: [], duration_ms: 0u64,
+                policy_denied: .None,
+                error: .Some(osh.core.ByteStr.from_str("stdout capture failed: ${e.kind.message()}")),
+            }
+        },
+    }
+    let err_fd = match try { osh.sys.ShellExtOps.memfd_create("osh_err", true)? } {
+        .Ok(f) => f,
+        .Err(e) => {
+            close_quiet(out_fd)
+            restore_stdio_fds(saved)
+            return ExecResponse {
+                dialect_name: dialect_name.clone(), ok: false, exit_code: 1u8, exit_requested: false,
+                stdout: osh.core.ByteStr.empty(), stderr: osh.core.ByteStr.empty(),
+                stdout_truncated: false, stderr_truncated: false,
+                cwd_before: cwd_before.clone(), cwd: cwd_before,
+                env_changed: [], env_unset: [], duration_ms: 0u64,
+                policy_denied: .None,
+                error: .Some(osh.core.ByteStr.from_str("stderr capture failed: ${e.kind.message()}")),
+            }
+        },
+    }
+    let in_fd = open_exec_stdin_fd(stdin_opt)
+    if in_fd >= 0 {
+        if (try { osh.sys.FdIo.dup2(in_fd, 0)? }).is_err() {}
+        close_quiet(in_fd)
+    }
+    if (try { osh.sys.FdIo.dup2(out_fd, 1)? }).is_err() {}
+    if (try { osh.sys.FdIo.dup2(err_fd, 2)? }).is_err() {}
+
+    st.core.last_policy_denied = .None
+    st.core.exit_requested = .None
+    let t0 = osh.sys.ShellExtOps.monotonic_ns()
+    let eval_rc = eval_cmd_string(mut st, src)
+    let t1 = osh.sys.ShellExtOps.monotonic_ns()
+    let exit_requested = st.core.exit_requested.is_some()
+    let exit_code = st.core.exit_requested ?? eval_rc
+    st.core.exit_requested = .None
+    st.core.last_status = exit_code
+
+    restore_stdio_fds(saved)
+    let (stdout_bs, stdout_trunc) = read_memfd_capped(out_fd, max_output)
+    let (stderr_bs, stderr_trunc) = read_memfd_capped(err_fd, max_output)
+    close_quiet(out_fd)
+    close_quiet(err_fd)
+
+    let duration_ms: u64 = if t1 > t0 { (t1 - t0).to_u64() / 1000000u64 } else { 0u64 }
+    let cwd_after = (try { osh.sys.FsOps.getcwd()? }).ok() ?? cwd_before.clone()
+    let env_after = snapshot_env_sorted(st)
+    let (env_changed, env_unset) = diff_env_sorted(env_before, env_after)
+    let denied = st.core.last_policy_denied
+    st.core.last_policy_denied = .None
+    let err_opt: Option<osh.core.ByteStr> = match denied {
+        .Some(reason) => {
+            let em = osh.core.ByteStr.from_str("policy denied: ")
+            em.push_other(reason)
+            .Some(move em)
+        },
+        .None => .None,
+    }
+    let ok = denied.is_none() && err_opt.is_none()
+    ExecResponse {
+        dialect_name: dialect_name.clone(),
+        ok,
+        exit_code,
+        exit_requested,
+        stdout: move stdout_bs,
+        stderr: move stderr_bs,
+        stdout_truncated: stdout_trunc,
+        stderr_truncated: stderr_trunc,
+        cwd_before,
+        cwd: move cwd_after,
+        env_changed: move env_changed,
+        env_unset: move env_unset,
+        duration_ms,
+        policy_denied: move denied,
+        error: move err_opt,
+    }
+}
+
+priv fn write_env_object(mut w: JsonWriter, pairs: Vec<EnvPair>) {
+    w.raw_byte('{')
+    let i: u64 = 0u64
+    for p in pairs {
+        if i > 0u64 { w.raw_byte(',') }
+        w.bytes_str_val(p.key.as_slice())
+        w.raw_byte(':')
+        w.bytes_str_val(p.val.as_slice())
+        i += 1u64
+    }
+    w.raw_byte('}')
+}
+
+priv fn write_exec_json(mut w: JsonWriter, resp: ExecResponse, agent_id: Option<JsonValue>) {
+    w.raw_byte('{')
+    if agent_id is .Some(idv) {
+        w.kv_raw_key("schema"); w.str_val("osh.agent.v1"); w.raw_byte(',')
+        w.kv_raw_key("id"); w.value(idv); w.raw_byte(',')
+        w.kv_raw_key("op"); w.str_val("exec"); w.raw_byte(',')
+        w.kv_raw_key("ok"); w.bool_val(resp.ok); w.raw_byte(',')
+        w.kv_raw_key("dialect"); w.str_val(resp.dialect_name); w.raw_byte(',')
+    } else {
+        w.kv_raw_key("schema"); w.str_val("osh.exec.v1"); w.raw_byte(',')
+        w.kv_raw_key("engine"); w.str_val("osh-blood"); w.raw_byte(',')
+        w.kv_raw_key("dialect"); w.str_val(resp.dialect_name); w.raw_byte(',')
+        w.kv_raw_key("ok"); w.bool_val(resp.ok); w.raw_byte(',')
+    }
+    w.kv_raw_key("exit_code"); w.u64_val(resp.exit_code.to_u64()); w.raw_byte(',')
+    w.kv_raw_key("exit_requested"); w.bool_val(resp.exit_requested); w.raw_byte(',')
+    w.kv_raw_key("stdout"); w.bytes_str_val(resp.stdout.as_slice()); w.raw_byte(',')
+    w.kv_raw_key("stderr"); w.bytes_str_val(resp.stderr.as_slice()); w.raw_byte(',')
+    w.kv_raw_key("stdout_truncated"); w.bool_val(resp.stdout_truncated); w.raw_byte(',')
+    w.kv_raw_key("stderr_truncated"); w.bool_val(resp.stderr_truncated); w.raw_byte(',')
+    w.kv_raw_key("cwd_before"); w.bytes_str_val(resp.cwd_before.as_slice()); w.raw_byte(',')
+    w.kv_raw_key("cwd"); w.bytes_str_val(resp.cwd.as_slice()); w.raw_byte(',')
+    w.kv_raw_key("env_changed"); write_env_object(mut w, resp.env_changed); w.raw_byte(',')
+    w.kv_raw_key("env_unset"); w.raw_byte('[')
+    let ui: u64 = 0u64
+    for u in resp.env_unset {
+        if ui > 0u64 { w.raw_byte(',') }
+        w.bytes_str_val(u.as_slice())
+        ui += 1u64
+    }
+    w.raw("],")
+    w.kv_raw_key("duration_ms"); w.u64_val(resp.duration_ms); w.raw_byte(',')
+    w.kv_raw_key("policy_denied"); w.opt_bytes_str(resp.policy_denied); w.raw_byte(',')
+    w.kv_raw_key("error"); w.opt_bytes_str(resp.error)
+    w.raw_byte('}')
+}
+
+priv fn write_agent_line(fd: i32, w: JsonWriter) needs { osh.sys.FdIo } {
+    let bs = osh.core.ByteStr.with_capacity(w.buf.len() + 1u64)
+    bs.push_other(w.buf)
+    bs.push_byte('\n')
+    if (try { osh.sys.write_all(fd, bs.as_slice())? }).is_err() {}
+}
+
+priv fn write_agent_error(fd: i32, id_val: JsonValue, msg: str) needs { osh.sys.FdIo } {
+    let w = JsonWriter.new()
+    w.raw_byte('{')
+    w.kv_raw_key("schema"); w.str_val("osh.agent.v1"); w.raw_byte(',')
+    w.kv_raw_key("id"); w.value(id_val); w.raw_byte(',')
+    w.kv_raw_key("op"); w.str_val("error"); w.raw_byte(',')
+    w.kv_raw_key("ok"); w.bool_val(false); w.raw_byte(',')
+    w.kv_raw_key("error"); w.str_val(msg)
+    w.raw_byte('}')
+    write_agent_line(fd, w)
+}
+
+priv fn init_agent_state(
+    opts: AgentCliOpts,
+    arg0: osh.core.ByteStr,
+    pid: i32,
+    cwd: osh.core.ByteStr,
+    startup_env: Vec<osh.core.ByteStr>,
+    proto_in: i32,
+    proto_out: i32,
+    proto_err: i32,
+) -> osh.state.ShellState needs { osh.sys.ProcessOps, osh.sys.WcharLocaleOps } {
+    let bash_func_env: Vec<osh.core.ByteStr> = []
+    let (st, _, _) = build_startup_state(opts.dialect, arg0, pid, cwd, startup_env, mut bash_func_env)
+    if opts.no_jit || env_disables_jit(st) {
+        st.core.options.no_jit = true
+    }
+    if opts.policy.is_active() {
+        st.core.exec_policy = .Some(opts.policy.clone_policy())
+    }
+    if proto_in >= 0 { st.core.private_fds.register_private(proto_in) }
+    if proto_out >= 0 { st.core.private_fds.register_private(proto_out) }
+    if proto_err >= 0 { st.core.private_fds.register_private(proto_err) }
+    move st
+}
+
+/// Runs one-shot structured execution (`osh exec`).
+pub fn run_exec_cmd(
+    opts: AgentCliOpts,
+    src: [u8],
+    arg0: osh.core.ByteStr,
+    pid: i32,
+    initial_cwd: osh.core.ByteStr,
+    startup_env: Vec<osh.core.ByteStr>,
+) -> u8 needs { osh.sys.ShellVmSys, osh.jit.JitRuntime, osh.sys.WcharLocaleOps } {
+    let eff_cwd = initial_cwd.clone()
+    if opts.cwd is .Some(dir) {
+        if try { osh.sys.FsOps.chdir(dir.as_slice())? } is .Err(e) {
+            osh.sys.write_stderr("osh exec: ${dir.to_str_lossy()}: ${e.kind.message()}\n")
+            return 2u8
+        }
+        eff_cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? dir.clone()
+    }
+    let st = init_agent_state(opts, arg0, pid, eff_cwd, startup_env, -1, -1, -1)
+    let resp = exec_in_state(mut st, src, opts.dialect_name, .None, opts.max_output)
+    let w = JsonWriter.new()
+    write_exec_json(mut w, resp, .None)
+    write_agent_line(1, w)
+    0u8
+}
+
+priv fn is_blank_json_line(bs: [u8]) -> bool {
+    for b in bs {
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return false }
+    }
+    true
+}
+
+priv fn write_hello_json(
+    mut w: JsonWriter,
+    id_val: JsonValue,
+    op_name: str,
+    dialect_name: str,
+    cwd: osh.core.ByteStr,
+    pid: i32,
+) {
+    w.raw_byte('{')
+    w.kv_raw_key("schema"); w.str_val("osh.agent.v1"); w.raw_byte(',')
+    w.kv_raw_key("id"); w.value(id_val); w.raw_byte(',')
+    w.kv_raw_key("op"); w.str_val(op_name); w.raw_byte(',')
+    w.kv_raw_key("ok"); w.bool_val(true); w.raw_byte(',')
+    w.kv_raw_key("engine"); w.str_val("osh-blood"); w.raw_byte(',')
+    w.kv_raw_key("version"); w.str_val(version_str()); w.raw_byte(',')
+    w.kv_raw_key("dialect"); w.str_val(dialect_name); w.raw_byte(',')
+    w.kv_raw_key("cwd"); w.bytes_str_val(cwd.as_slice()); w.raw_byte(',')
+    w.kv_raw_key("pid"); w.i64_val(pid.to_i64()); w.raw_byte(',')
+    w.kv_raw_key("capabilities"); w.raw("[\"inspect\",\"exec\",\"state\",\"reset\",\"close\",\"policy\",\"stdin\"]")
+    w.raw_byte('}')
+}
+
+priv fn write_state_json(
+    mut w: JsonWriter,
+    id_val: JsonValue,
+    dialect_name: str,
+    cwd: osh.core.ByteStr,
+    st: osh.state.ShellState,
+    include_env: bool,
+) {
+    let env_pairs = snapshot_env_sorted(st)
+    let funcs: Vec<osh.core.ByteStr> = []
+    for k in st.core.functions.keys_view() { funcs.push(k.clone()) }
+    funcs.sort()
+    let aliases: Vec<osh.core.ByteStr> = []
+    for k in st.core.aliases.keys_view() { aliases.push(k.clone()) }
+    aliases.sort()
+
+    w.raw_byte('{')
+    w.kv_raw_key("schema"); w.str_val("osh.agent.v1"); w.raw_byte(',')
+    w.kv_raw_key("id"); w.value(id_val); w.raw_byte(',')
+    w.kv_raw_key("op"); w.str_val("state"); w.raw_byte(',')
+    w.kv_raw_key("ok"); w.bool_val(true); w.raw_byte(',')
+    w.kv_raw_key("dialect"); w.str_val(dialect_name); w.raw_byte(',')
+    w.kv_raw_key("cwd"); w.bytes_str_val(cwd.as_slice()); w.raw_byte(',')
+    w.kv_raw_key("exit_code"); w.u64_val(st.core.last_status.to_u64()); w.raw_byte(',')
+    w.kv_raw_key("exported_env_count"); w.u64_val(env_pairs.len()); w.raw_byte(',')
+    w.kv_raw_key("functions"); w.raw_byte('[')
+    let fi: u64 = 0u64
+    for f in funcs {
+        if fi > 0u64 { w.raw_byte(',') }
+        w.bytes_str_val(f.as_slice())
+        fi += 1u64
+    }
+    w.raw("],")
+    w.kv_raw_key("aliases"); w.raw_byte('[')
+    let ai: u64 = 0u64
+    for a in aliases {
+        if ai > 0u64 { w.raw_byte(',') }
+        w.bytes_str_val(a.as_slice())
+        ai += 1u64
+    }
+    w.raw("],")
+    w.kv_raw_key("env")
+    if include_env {
+        write_env_object(mut w, env_pairs)
+    } else {
+        w.null_val()
+    }
+    w.raw_byte('}')
+}
+
+/// Runs the persistent NDJSON stateful session server (`osh agent`).
+pub fn run_agent_server(
+    opts: AgentCliOpts,
+    arg0: osh.core.ByteStr,
+    pid: i32,
+    initial_cwd: osh.core.ByteStr,
+    startup_env: Vec<osh.core.ByteStr>,
+) -> u8 needs { osh.sys.ShellVmSys, osh.jit.JitRuntime, osh.sys.WcharLocaleOps } {
+    let session_cwd = initial_cwd.clone()
+    if opts.cwd is .Some(dir) {
+        if try { osh.sys.FsOps.chdir(dir.as_slice())? } is .Err(e) {
+            osh.sys.write_stderr("osh agent: ${dir.to_str_lossy()}: ${e.kind.message()}\n")
+            return 2u8
+        }
+        session_cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? dir.clone()
+    }
+    let proto_in = match try { osh.sys.FdIo.dup_above(0, 10, true)? } {
+        .Ok(f) => f,
+        .Err(e) => {
+            osh.sys.write_stderr("osh agent: dup stdin: ${e.kind.message()}\n")
+            return 1u8
+        },
+    }
+    let proto_out = match try { osh.sys.FdIo.dup_above(1, 10, true)? } {
+        .Ok(f) => f,
+        .Err(e) => {
+            close_quiet(proto_in)
+            osh.sys.write_stderr("osh agent: dup stdout: ${e.kind.message()}\n")
+            return 1u8
+        },
+    }
+    let proto_err = save_one_stdio(2)
+    let st = init_agent_state(opts, arg0, pid, session_cwd, startup_env, proto_in, proto_out, proto_err)
+
+    loop {
+        let line_opt = match try { osh.sys.read_line_fd(proto_in)? } {
+            .Ok(lo) => lo,
+            .Err(_) => break,
+        }
+        let line = match line_opt {
+            .Some(l) => l,
+            .None => break,
+        }
+        if is_blank_json_line(line.as_slice()) { continue }
+        let req = match try { parse_json(line.as_slice())? } {
+            .Ok(v) => v,
+            .Err(JsonError { msg }) => {
+                write_agent_error(proto_out, .Null, "malformed json: ${msg}")
+                continue
+            },
+        }
+        let id_val = json_get(req, "id") ?? .Null
+        let op_bs = match json_get(req, "op") {
+            .Some(ov) => match json_as_str(ov) {
+                .Some(s) => s,
+                .None => {
+                    write_agent_error(proto_out, id_val, "missing or invalid 'op' field")
+                    continue
+                },
+            },
+            .None => {
+                write_agent_error(proto_out, id_val, "missing or invalid 'op' field")
+                continue
+            },
+        }
+        let op_s = op_bs.to_str_lossy()
+        if op_s == "hello" || op_s == "ping" {
+            let cur_cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? session_cwd.clone()
+            let w = JsonWriter.new()
+            write_hello_json(mut w, id_val, op_s, opts.dialect_name, cur_cwd, pid)
+            write_agent_line(proto_out, w)
+        } else if op_s == "inspect" {
+            let cmd_bs = match json_get(req, "command") {
+                .Some(cv) => match json_as_str(cv) {
+                    .Some(s) => s,
+                    .None => {
+                        write_agent_error(proto_out, id_val, "inspect requires string 'command'")
+                        continue
+                    },
+                },
+                .None => {
+                    write_agent_error(proto_out, id_val, "inspect requires string 'command'")
+                    continue
+                },
+            }
+            let d_id = opts.dialect
+            let d_name = opts.dialect_name.clone()
+            if json_get(req, "dialect") is .Some(dv) {
+                match json_as_str(dv) {
+                    .Some(ds) => match parse_dialect_arg(ds.as_slice()) {
+                        .Some((pd, pn)) => { d_id = pd; d_name = pn },
+                        .None => {
+                            write_agent_error(proto_out, id_val, "invalid dialect: ${ds.to_str_lossy()}")
+                            continue
+                        },
+                    },
+                    .None => {
+                        write_agent_error(proto_out, id_val, "invalid 'dialect' field")
+                        continue
+                    },
+                }
+            }
+            let rep = inspect_source(cmd_bs.as_slice(), d_id, d_name, opts.policy.clone_policy())
+            let w = JsonWriter.new()
+            write_inspect_json(mut w, rep, .Some(id_val))
+            write_agent_line(proto_out, w)
+        } else if op_s == "exec" {
+            let cmd_bs = match json_get(req, "command") {
+                .Some(cv) => match json_as_str(cv) {
+                    .Some(s) => s,
+                    .None => {
+                        write_agent_error(proto_out, id_val, "exec requires string 'command'")
+                        continue
+                    },
+                },
+                .None => {
+                    write_agent_error(proto_out, id_val, "exec requires string 'command'")
+                    continue
+                },
+            }
+            let stdin_opt: Option<osh.core.ByteStr> = match json_get(req, "stdin") {
+                .Some(sv) => json_as_str(sv),
+                .None => .None,
+            }
+            let max_out = opts.max_output
+            if json_get(req, "max_output") is .Some(mv) {
+                match json_as_i64(mv) {
+                    .Some(n) if n >= 0i64 => max_out = n.to_u64(),
+                    _ => {
+                        write_agent_error(proto_out, id_val, "invalid 'max_output' field")
+                        continue
+                    },
+                }
+            }
+            let resp = exec_in_state(mut st, cmd_bs.as_slice(), opts.dialect_name, stdin_opt, max_out)
+            let w = JsonWriter.new()
+            write_exec_json(mut w, resp, .Some(id_val))
+            write_agent_line(proto_out, w)
+        } else if op_s == "state" {
+            let inc_env = match json_get(req, "include_env") {
+                .Some(bv) => json_as_bool(bv) ?? false,
+                .None => false,
+            }
+            let cur_cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? session_cwd.clone()
+            let w = JsonWriter.new()
+            write_state_json(mut w, id_val, opts.dialect_name, cur_cwd, st, inc_env)
+            write_agent_line(proto_out, w)
+        } else if op_s == "reset" {
+            if (try { osh.sys.FsOps.chdir(session_cwd.as_slice())? }).is_err() {}
+            st = init_agent_state(opts, arg0, pid, session_cwd, startup_env, proto_in, proto_out, proto_err)
+            let w = JsonWriter.new()
+            w.raw_byte('{')
+            w.kv_raw_key("schema"); w.str_val("osh.agent.v1"); w.raw_byte(',')
+            w.kv_raw_key("id"); w.value(id_val); w.raw_byte(',')
+            w.kv_raw_key("op"); w.str_val("reset"); w.raw_byte(',')
+            w.kv_raw_key("ok"); w.bool_val(true); w.raw_byte(',')
+            w.kv_raw_key("dialect"); w.str_val(opts.dialect_name); w.raw_byte(',')
+            w.kv_raw_key("cwd"); w.bytes_str_val(session_cwd.as_slice())
+            w.raw_byte('}')
+            write_agent_line(proto_out, w)
+        } else if op_s == "close" {
+            let w = JsonWriter.new()
+            w.raw_byte('{')
+            w.kv_raw_key("schema"); w.str_val("osh.agent.v1"); w.raw_byte(',')
+            w.kv_raw_key("id"); w.value(id_val); w.raw_byte(',')
+            w.kv_raw_key("op"); w.str_val("close"); w.raw_byte(',')
+            w.kv_raw_key("ok"); w.bool_val(true)
+            w.raw_byte('}')
+            write_agent_line(proto_out, w)
+            break
+        } else {
+            write_agent_error(proto_out, id_val, "unknown op: ${op_s}")
+        }
+    }
+    close_quiet(proto_in)
+    close_quiet(proto_out)
+    close_quiet(proto_err)
+    0u8
+}
