@@ -1,0 +1,181 @@
+namespace osh.vm
+
+priv fn path_parent_and_leaf(p: [u8]) -> ([u8], [u8]) {
+    let last_slash: u64 = 0u64
+    let found = false
+    for i in 0u64..p.len {
+        if p[i] == '/' {
+            last_slash = i
+            found = true
+        }
+    }
+    if !found {
+        let empty_b: [u8] = ""
+        return (empty_b, p)
+    }
+    if last_slash == 0u64 {
+        let root_b: [u8] = "/"
+        return (root_b, p[1u64..p.len])
+    }
+    (p[0u64..last_slash], p[(last_slash + 1u64)..p.len])
+}
+
+/// Resolves `raw` relative to `cwd`, following symlinks on the longest existing
+/// ancestor via `realpath` and lexically normalizing any remaining tail segments.
+pub fn resolve_policy_target_path(
+    raw: [u8],
+    cwd: [u8],
+) -> osh.core.ByteStr needs { osh.sys.ShellExtOps } {
+    let norm = osh.state.join_and_normalize_path(cwd, raw)
+    let cur = norm.clone()
+    let tail: Vec<osh.core.ByteStr> = []
+    let steps: u64 = 0u64
+    while steps < 128u64 {
+        if (try { osh.sys.ShellExtOps.realpath(cur.as_slice())? }).ok() is .Some(real) {
+            if tail.len() == 0u64 {
+                return move real
+            }
+            let out = real
+            let i = tail.len()
+            while i > 0u64 {
+                i -= 1u64
+                if out.len() == 0u64 || out.as_slice()[out.len() - 1u64] != '/' {
+                    out.push_byte('/')
+                }
+                out.push_other(tail[i])
+            }
+            return osh.state.normalize_lexical_path(out.as_slice())
+        }
+        if cur.eq_str("/") || cur.is_empty() {
+            break
+        }
+        let (parent, leaf) = path_parent_and_leaf(cur.as_slice())
+        if leaf.len > 0u64 {
+            tail.push(osh.core.ByteStr.from_bytes(leaf))
+        }
+        let next_parent = if parent.len == 0u64 { osh.core.ByteStr.from_str("/") } else { osh.core.ByteStr.from_bytes(parent) }
+        if osh.core.bytes_eq(next_parent.as_slice(), cur.as_slice()) {
+            break
+        }
+        cur = move next_parent
+        steps += 1u64
+    }
+    move norm
+}
+
+/// Checks `st.core.exec_policy` for a redirection targeting `target`.
+/// Enforces `no_write_redir`, `allow_write_dirs` (with symlink resolution), and `no_network`.
+pub fn check_redir_exec_policy_vm(
+    op: osh.hir.RedirOp,
+    target: osh.core.ByteStr,
+    dup_writes_both: bool,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+    if st.core.exec_policy is .Some(pol) {
+        let is_write = osh.state.exec_policy_is_write_redir(op) || dup_writes_both
+        if is_write && pol.no_write_redir {
+            if pol.check_write_redir(target.as_slice()) is .Some(reason) {
+                st.core.last_policy_denied = .Some(reason.clone())
+                osh.sys.write_stderr("osh: policy denied: ${reason.to_str_lossy()}\n")
+                return false
+            }
+        }
+        if pol.check_network(target.as_slice()) is .Some(reason) {
+            st.core.last_policy_denied = .Some(reason.clone())
+            osh.sys.write_stderr("osh: policy denied: ${reason.to_str_lossy()}\n")
+            return false
+        }
+        if is_write && pol.allow_write_dirs.len() > 0u64 && !osh.state.is_network_path(target.as_slice()) {
+            let cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? st.session.logical_cwd.clone()
+            let resolved = resolve_policy_target_path(target.as_slice(), cwd.as_slice())
+            let allowed_ok = for d in pol.allow_write_dirs {
+                let resolved_d = resolve_policy_target_path(d.as_slice(), cwd.as_slice())
+                if osh.state.path_within_dir(resolved.as_slice(), resolved_d.as_slice()) {
+                    break true
+                }
+            } else { false }
+            if !allowed_ok {
+                let msg = osh.core.ByteStr.from_str("write outside allowed dirs: ")
+                msg.push_other(target)
+                st.core.last_policy_denied = .Some(msg.clone())
+                osh.sys.write_stderr("osh: policy denied: ${msg.to_str_lossy()}\n")
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` when the active execution deadline has expired, marking `timed_out` and status `124`.
+pub fn check_deadline_expired_vm(
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.ShellExtOps } {
+    if st.core.timed_out { return true }
+    if st.core.deadline_ns is .Some(dl) {
+        if osh.sys.ShellExtOps.monotonic_ns() >= dl {
+            st.core.timed_out = true
+            st.core.last_status = 124u8
+            return true
+        }
+    }
+    false
+}
+
+/// Force-kills a timed-out child (and its process group when `own_pgrp` is true) and reaps it.
+pub fn kill_and_reap_timed_out_child(
+    pid: i32,
+    own_pgrp: bool,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.ProcessOps } {
+    if own_pgrp && pid > 0 {
+        let _ = try { osh.sys.ProcessOps.kill(-pid, 9)?; true } catch { osh.sys.SysError { .. } => false }
+    }
+    if pid > 0 {
+        let _ = try { osh.sys.ProcessOps.kill(pid, 9)?; true } catch { osh.sys.SysError { .. } => false }
+        loop {
+            match try { osh.sys.ProcessOps.waitpid(pid, false)? } {
+                .Ok(_) => break,
+                .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+                .Err(_) => break,
+            }
+        }
+    }
+    st.core.timed_out = true
+    st.core.last_status = 124u8
+}
+
+/// Waits for `pid`, interrupting and force-killing on `st.core.deadline_ns` expiry.
+/// When no deadline is set, delegates straight to `osh.sys.waitpid_fg_blocking`.
+pub fn wait_child_with_deadline(
+    pid: i32,
+    own_pgrp: bool,
+    untraced: bool,
+    mut st: osh.state.ShellState,
+) -> osh.sys.WaitResult needs { osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    if st.core.deadline_ns.is_none() {
+        return (try { osh.sys.waitpid_fg_blocking(pid, untraced)? }).ok()
+            ?? osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
+    }
+    if check_deadline_expired_vm(mut st) {
+        kill_and_reap_timed_out_child(pid, own_pgrp, mut st)
+        return osh.sys.WaitResult { pid, status: .Exited(124u8) }
+    }
+    loop {
+        let res = if untraced {
+            try { osh.sys.ShellExtOps.waitpid_untraced(pid)? }
+        } else {
+            try { osh.sys.ProcessOps.waitpid(pid, false)? }
+        }
+        match res {
+            .Ok(wr) => return wr,
+            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => {
+                if check_deadline_expired_vm(mut st) {
+                    kill_and_reap_timed_out_child(pid, own_pgrp, mut st)
+                    return osh.sys.WaitResult { pid, status: .Exited(124u8) }
+                }
+                continue
+            },
+            .Err(_) => return osh.sys.WaitResult { pid: 0, status: .Exited(1u8) },
+        }
+    }
+}

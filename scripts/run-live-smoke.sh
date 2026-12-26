@@ -46,23 +46,36 @@ case "$("$BIN" sh --version)" in *osh-blood*) ;; *) echo "SMOKE FAIL [sh_version
 
 python3 - "$BIN" <<'PY'
 import json
+import os
 import subprocess
 import sys
+import tempfile
+import time
 
 bin_path = sys.argv[1]
 
 def run_raw(*args, stdin=None):
     return subprocess.run([bin_path, *args], input=stdin, text=True, capture_output=True, timeout=10)
 
-# 1. inspect: basic + nested $(...) + dialect echo + policy denial exit 1 + CLI error exit 2
-p = run_raw("inspect", "--dialect", "bash", "-c", "X=1 echo hi $(ls /tmp) 2>&-")
+# 0. per-subcommand --help
+for sub in ("inspect", "exec", "agent"):
+    ph = run_raw(sub, "--help")
+    assert ph.returncode == 0 and f"osh {sub}" in ph.stdout, (sub, ph.returncode, ph.stdout, ph.stderr)
+
+# 1. inspect: basic + nested $(...) + close target:null + dialect echo + policy denial exit 1 + CLI error exit 2
+p = run_raw("inspect", "--dialect=bash", "-c", "X=1 echo hi $(ls /tmp) 2>&-")
 assert p.returncode == 0, p.stderr
 rep = json.loads(p.stdout)
 assert rep["schema"] == "osh.inspect.v1" and rep["engine"] == "osh-blood"
 assert rep["dialect"] == "bash" and rep["ok"] is True and rep["policy"]["allowed"] is True
 assert rep["features"]["has_cmd_subst"] is True
 assert len(rep["commands"]) == 2 and rep["commands"][1]["in_cmd_subst"] is True
-assert any(r["op"] == "close" and r["fd"] == 2 for r in rep["redirs"])
+assert rep["commands"][0]["head"] == "echo" and rep["commands"][1]["head"] == "ls"
+assert any(r["op"] == "close" and r["fd"] == 2 and r["target"] is None for r in rep["redirs"])
+
+p_ps = run_raw("inspect", "--dialect", "bash", "-c", "diff <(echo a) >(cat)")
+assert p_ps.returncode == 0
+assert [c["head"] for c in json.loads(p_ps.stdout)["commands"]] == ["diff", "echo", "cat"]
 
 p_sh = run_raw("inspect", "--dialect", "dash", "-c", "echo ok")
 assert p_sh.returncode == 0 and json.loads(p_sh.stdout)["dialect"] == "dash"
@@ -71,58 +84,130 @@ p_deny = run_raw("inspect", "--no-write-redir", "--no-network", "-c", "echo x >/
 assert p_deny.returncode == 1
 r_deny = json.loads(p_deny.stdout)
 assert r_deny["ok"] is True and r_deny["policy"]["allowed"] is False and len(r_deny["policy"]["violations"]) >= 2
+assert "write redirection denied: /tmp/a" in r_deny["policy"]["violations"]
+assert "network access denied: /dev/tcp/1.2.3.4/80" in r_deny["policy"]["violations"]
 
 p_cli = run_raw("inspect", "-c", "echo", "--file", "/tmp/nonexistent")
 assert p_cli.returncode == 2
+assert run_raw("exec", "--env", "NOEQ").returncode == 2
 
-# 2. exec: env diff, policy denial fast-fail & runtime, output truncation
+# 2. exec: env diff, policy denial fast-fail & runtime, allow-write-dir, clear-env/env, timeout, truncation, audit
 p_ex = run_raw("exec", "--dialect", "bash", "-c", "export OSH_AGENT_T=42; printf 'out'; printf 'err' >&2")
 assert p_ex.returncode == 0, p_ex.stderr
 ex = json.loads(p_ex.stdout)
 assert ex["schema"] == "osh.exec.v1" and ex["engine"] == "osh-blood" and ex["ok"] is True
-assert ex["exit_code"] == 0 and ex["stdout"] == "out" and ex["stderr"] == "err"
+assert ex["exit_code"] == 0 and ex["timed_out"] is False
+assert ex["stdout"] == "out" and ex["stderr"] == "err"
+assert ex["stdout_bytes"] == 3 and ex["stderr_bytes"] == 3
 assert ex["env_changed"].get("OSH_AGENT_T") == "42" and "_" not in ex["env_changed"]
+
+p_env = run_raw("exec", "--clear-env", "--env", "ONLY_ONE=yes", "-c", "printf '%s|%s' \"$ONLY_ONE\" \"${PATH-unset}\"")
+assert p_env.returncode == 0
+assert json.loads(p_env.stdout)["stdout"] == "yes|unset"
 
 p_wr = run_raw("exec", "--no-write-redir", "-c", "echo hi >/tmp/should_not_exist")
 assert p_wr.returncode == 0
 ex_wr = json.loads(p_wr.stdout)
-assert ex_wr["ok"] is False and ex_wr["exit_code"] == 126 and ex_wr["policy_denied"] is not None
+assert ex_wr["ok"] is False and ex_wr["exit_code"] == 126
+assert ex_wr["policy_denied"] == "write redirection denied: /tmp/should_not_exist"
 
 p_ext = run_raw("exec", "--no-external", "-c", "/bin/true")
 assert p_ext.returncode == 0
 ex_ext = json.loads(p_ext.stdout)
-assert ex_ext["ok"] is False and ex_ext["exit_code"] == 126 and ex_ext["policy_denied"] is not None
+assert ex_ext["ok"] is False and ex_ext["exit_code"] == 126
+assert ex_ext["policy_denied"] == "external commands disabled: true"
 
-p_tr = run_raw("exec", "--max-output", "5", "-c", "printf '0123456789'")
-assert p_tr.returncode == 0
-ex_tr = json.loads(p_tr.stdout)
-assert ex_tr["stdout"] == "01234" and ex_tr["stdout_truncated"] is True
+p_aud = run_raw("exec", "-c", "/bin/true")
+assert p_aud.returncode == 0
+ex_aud = json.loads(p_aud.stdout)
+assert "/bin/true" in ex_aud["spawned"], ex_aud
 
-# 3. agent: persistent NDJSON session
+with tempfile.TemporaryDirectory() as td:
+    allowed = os.path.join(td, "ws")
+    outside = os.path.join(td, "ws2")
+    os.makedirs(allowed)
+    os.makedirs(outside)
+    escape_link = os.path.join(allowed, "escape")
+    os.symlink(outside, escape_link)
+
+    ok_w = run_raw("exec", "--allow-write-dir", allowed, "-c", f"echo ok >'{allowed}/ok.txt'")
+    assert json.loads(ok_w.stdout)["ok"] is True
+    bad_out = run_raw("exec", "--allow-write-dir", allowed, "-c", f"echo x >'{outside}/bad.txt'")
+    assert json.loads(bad_out.stdout)["policy_denied"].startswith("write outside allowed dirs:")
+    bad_dot = run_raw("exec", "--allow-write-dir", allowed, "-c", f"echo x >'{allowed}/../ws2/bad2.txt'")
+    assert json.loads(bad_dot.stdout)["policy_denied"].startswith("write outside allowed dirs:")
+    bad_sym = run_raw("exec", "--allow-write-dir", allowed, "-c", f"echo x >'{escape_link}/bad3.txt'")
+    assert json.loads(bad_sym.stdout)["policy_denied"].startswith("write outside allowed dirs:")
+
+t0 = time.monotonic()
+p_to_loop = run_raw("exec", "--timeout-ms=150", "-c", "while :; do :; done")
+dt_loop = time.monotonic() - t0
+ex_to_loop = json.loads(p_to_loop.stdout)
+assert ex_to_loop["ok"] is False and ex_to_loop["timed_out"] is True and ex_to_loop["exit_code"] == 124
+assert dt_loop < 3.0, dt_loop
+
+t0 = time.monotonic()
+p_to_slp = run_raw("exec", "--timeout-ms", "150", "-c", "sleep 10")
+dt_slp = time.monotonic() - t0
+ex_to_slp = json.loads(p_to_slp.stdout)
+assert ex_to_slp["ok"] is False and ex_to_slp["timed_out"] is True and ex_to_slp["exit_code"] == 124
+assert dt_slp < 3.0, dt_slp
+
+p_th = run_raw("exec", "--max-output", "5", "--truncate", "head", "-c", "printf '0123456789'")
+ex_th = json.loads(p_th.stdout)
+assert ex_th["stdout"] == "01234" and ex_th["stdout_truncated"] is True and ex_th["stdout_bytes"] == 10
+
+p_tt = run_raw("exec", "--max-output", "5", "--truncate", "tail", "-c", "printf '0123456789'")
+ex_tt = json.loads(p_tt.stdout)
+assert ex_tt["stdout"] == "56789" and ex_tt["stdout_truncated"] is True and ex_tt["stdout_bytes"] == 10
+
+big_cmd = "printf '" + ("A" * 60) + ("Z" * 60) + "'"
+p_tm = run_raw("exec", "--max-output", "60", "--truncate", "middle", "-c", big_cmd)
+ex_tm = json.loads(p_tm.stdout)
+assert ex_tm["stdout_truncated"] is True and ex_tm["stdout_bytes"] == 120
+assert len(ex_tm["stdout"]) <= 60 and "truncated" in ex_tm["stdout"] and ex_tm["stdout"].startswith("A") and ex_tm["stdout"].endswith("Z")
+
+# 3. agent: persistent NDJSON session + snapshot/restore/snapshots + per-turn overrides + capabilities
 reqs = [
     {"id": 1, "op": "hello"},
     {"id": 2, "op": "exec", "command": "export SESS_V=hello; fn_a() { echo $SESS_V; }; fn_a; cat", "stdin": "piped"},
-    {"id": 3, "op": "exec", "command": "exit 42"},
-    {"id": 4, "op": "state", "include_env": True},
-    {"id": 5, "op": "inspect", "command": "eval 'echo z'", "dialect": "zsh"},
-    {"id": 6, "op": "reset"},
+    {"id": 3, "op": "snapshot", "name": "cp1"},
+    {"id": 4, "op": "exec", "command": "export SESS_V=changed; export TEMP_DROP=1; fn_b() { echo b; }"},
+    {"id": 5, "op": "snapshots"},
+    {"id": 6, "op": "restore", "name": "cp1"},
     {"id": 7, "op": "state", "include_env": True},
-    {"id": 8, "op": "close"},
+    {"id": 8, "op": "exec", "command": "printf '%s|%s' \"$TURN_K\" \"$PWD\"", "cwd": "/", "env": {"TURN_K": "tv"}},
+    {"id": 9, "op": "exec", "command": "exit 42"},
+    {"id": 10, "op": "exec", "command": "echo no_env_change"},
+    {"id": 11, "op": "inspect", "command": "eval 'echo z'", "dialect": "zsh"},
+    {"id": 12, "op": "reset"},
+    {"id": 13, "op": "state", "include_env": True},
+    {"id": 14, "op": "close"},
 ]
 payload = "\n".join(json.dumps(r) for r in reqs[:-1]) + "\n{bad\n" + json.dumps(reqs[-1]) + "\n"
 p_ag = run_raw("agent", "--dialect", "bash", stdin=payload)
 assert p_ag.returncode == 0, p_ag.stderr
 lines = [json.loads(ln) for ln in p_ag.stdout.strip().splitlines()]
-assert len(lines) == 9, lines
-assert lines[0]["op"] == "hello" and lines[0]["engine"] == "osh-blood" and "inspect" in lines[0]["capabilities"]
+assert len(lines) == 15, lines
+caps = lines[0]["capabilities"]
+for want in ("inspect", "exec", "state", "reset", "close", "policy", "stdin", "timeout", "truncate", "snapshot", "audit"):
+    assert want in caps, caps
+assert lines[0]["op"] == "hello" and lines[0]["engine"] == "osh-blood"
 assert lines[1]["op"] == "exec" and lines[1]["stdout"] == "hello\npiped" and lines[1]["env_changed"]["SESS_V"] == "hello"
-assert lines[2]["op"] == "exec" and lines[2]["exit_code"] == 42 and lines[2]["exit_requested"] is True
-assert lines[3]["op"] == "state" and "fn_a" in lines[3]["functions"] and lines[3]["env"]["SESS_V"] == "hello"
-assert lines[4]["op"] == "inspect" and lines[4]["dialect"] == "zsh" and lines[4]["features"]["has_eval_or_source"] is True
-assert lines[5]["op"] == "reset" and lines[5]["ok"] is True
-assert lines[6]["op"] == "state" and "fn_a" not in lines[6]["functions"] and "SESS_V" not in lines[6]["env"]
-assert lines[7]["op"] == "error" and lines[7]["ok"] is False
-assert lines[8]["op"] == "close" and lines[8]["ok"] is True
+assert lines[2]["op"] == "snapshot" and lines[2]["ok"] is True and lines[2]["count"] == 1
+assert lines[3]["op"] == "exec" and lines[3]["env_changed"]["SESS_V"] == "changed"
+assert lines[4]["op"] == "snapshots" and lines[4]["snapshots"] == ["cp1"]
+assert lines[5]["op"] == "restore" and lines[5]["ok"] is True
+assert lines[6]["op"] == "state" and "fn_a" in lines[6]["functions"] and "fn_b" not in lines[6]["functions"]
+assert lines[6]["env"]["SESS_V"] == "hello" and "TEMP_DROP" not in lines[6]["env"]
+assert lines[7]["op"] == "exec" and lines[7]["stdout"] == "tv|/"
+assert lines[8]["op"] == "exec" and lines[8]["exit_code"] == 42 and lines[8]["exit_requested"] is True
+assert lines[9]["op"] == "exec" and lines[9]["env_changed"] == {} and lines[9]["env_unset"] == []
+assert lines[10]["op"] == "inspect" and lines[10]["dialect"] == "zsh" and lines[10]["features"]["has_eval_or_source"] is True
+assert lines[11]["op"] == "reset" and lines[11]["ok"] is True
+assert lines[12]["op"] == "state" and "fn_a" not in lines[12]["functions"] and "SESS_V" not in lines[12]["env"]
+assert lines[13]["op"] == "error" and lines[13]["ok"] is False
+assert lines[14]["op"] == "close" and lines[14]["ok"] is True
 PY
 
 ./scripts/diff-posix.sh "$BIN"

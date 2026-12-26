@@ -228,8 +228,12 @@ pub fn exec_subshell(
 ) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let .Subshell { body, redirs, end_line } = u.stmts[sid.idx()] else { return }
     if try_exec_pure_subshell(u, body, redirs, mut st) { return }
+    let has_deadline = st.core.deadline_ns.is_some()
     let pid = match (try { osh.sys.ProcessOps.fork()? }) { .Ok(v) => v, .Err(_) => { st.core.last_status = 1u8; return } }
     if pid == 0 {
+        if has_deadline && !jobctl_active(st) {
+            let _ = try { osh.sys.JobCtlOps.setpgid(0, 0)?; true } catch { osh.sys.SysError { .. } => false }
+        }
         st.session.procsub_tmpfiles.clear()
         prepare_child_jobctl(st, 0)
         st.core.options.monitor = false
@@ -257,8 +261,17 @@ pub fn exec_subshell(
         osh.sys.ProcessOps.exit_raw(run_exit_trap(mut st, code).to_i32())
     }
     let took_tty = handover_fg_tty(st, pid)
-    let wres = (try { osh.sys.waitpid_fg_blocking(pid, took_tty)? }).ok() ?? osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
+    let own_pgrp = took_tty
+    if has_deadline && !took_tty {
+        let _ = try { osh.sys.JobCtlOps.setpgid(pid, pid)?; true } catch { osh.sys.SysError { .. } => false }
+        own_pgrp = true
+    }
+    let wres = wait_child_with_deadline(pid, own_pgrp, took_tty, mut st)
     if took_tty { reclaim_fg_tty(st) }
+    if st.core.timed_out {
+        st.core.last_status = 124u8
+        return
+    }
     if wres.status is .Stopped(sig) {
         record_stopped_fg_job(pid, [], format_bg_cmd(u, sid, st.core.options.dialect is .Zsh), sig, mut st)
     } else if wres.status is .Signaled(2) {
