@@ -617,6 +617,14 @@ assert_eq "printf_v" "$("$INST_BIN" bash -c 'printf -v out "%s=%d" age 42; echo 
 assert_eq "pipestatus" "$("$INST_BIN" bash -c 'false | true; echo "${PIPESTATUS[0]}|${PIPESTATUS[1]}"')" "1|0"
 assert_eq "zsh_param_flags" "$("$INST_BIN" zsh -fc 'foo=hello; print -r -- "${(U)foo}|${(L)foo}|${(C)foo}"')" "HELLO|hello|Hello"
 assert_eq "zsh_options" "$("$INST_BIN" zsh -fc 'setopt extendedglob; [[ foo123 = (#b)([a-z]##)([0-9]##) ]] && print -r -- "${match[1]}:${match[2]}"')" "foo:123"
+case "$("$INST_BIN" --version)" in *osh-blood*) ;; *) echo "SMOKE FAIL [cli_version]" >&2; exit 1 ;; esac
+case "$("$INST_BIN" version)" in *osh-blood*) ;; *) echo "SMOKE FAIL [multicall_version]" >&2; exit 1 ;; esac
+case "$("$INST_BIN" sh --version)" in *osh-blood*) ;; *) echo "SMOKE FAIL [sh_version]" >&2; exit 1 ;; esac
+"$INST_BIN" help >/dev/null
+"$INST_BIN" shims-dir >/dev/null
+"$INST_BIN" cache status >/dev/null
+"$INST_BIN" doctor >/dev/null
+"$INST_BIN" login-shell status >/dev/null
 
 ./scripts/diff-posix.sh "$INST_BIN"
 OSH_NO_JIT=1 ./scripts/diff-posix.sh "$INST_BIN"
