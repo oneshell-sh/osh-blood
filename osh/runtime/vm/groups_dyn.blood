@@ -118,3 +118,132 @@ pub fn expand_groups_subscript(
     }
     true
 }
+
+/// Dispatches rare `GROUPS`, `BASH_ALIASES`, and `BASH_CMDS` subscripted expansions.
+@cold
+pub fn expand_dyn_gb_subscript_cold(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    sub: osh.core.ByteStr,
+    is_all: bool,
+    is_star: bool,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if pe.name.eq_str("GROUPS") {
+        return expand_groups_subscript(pe, sub, is_all, is_star, in_dquote, mut st, mut segs)
+    }
+    if pe.name.eq_str("BASH_ALIASES") {
+        let al = st.core.aliases.clone()
+        return expand_assoc_map_sub_pub(u, pe, al, sub, is_all, is_star, in_dquote, mut st, mut segs)
+    }
+    if pe.name.eq_str("BASH_CMDS") {
+        let ch = st.session.cmd_hash.clone()
+        return expand_assoc_map_sub_pub(u, pe, ch, sub, is_all, is_star, in_dquote, mut st, mut segs)
+    }
+    false
+}
+
+/// Expands Zsh `sysparams[pid]` when backed by the module-seeded associative entry.
+@cold
+pub fn expand_sysparams_pid_cold(
+    pe: osh.hir.ParamExpand,
+    sub: osh.core.ByteStr,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.ProcessOps } {
+    if st.core.scopes.get_assoc_elem(pe.name, sub).is_none() { return false }
+    let pbs = osh.core.ByteStr.empty()
+    pbs.push_i64(osh.sys.ProcessOps.getpid().to_i64())
+    if pe.op is .Length {
+        let lbs = osh.core.ByteStr.empty()
+        lbs.push_u64(pbs.len())
+        push_seg(mut segs, move lbs, true)
+    } else {
+        push_seg_exp(mut segs, move pbs, in_dquote)
+    }
+    true
+}
+
+/// Handles `${!arr[sub]}` indirect expansion for array subscripts.
+@cold
+pub fn expand_array_indirect_cold(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    sub: osh.core.ByteStr,
+    elem: Option<osh.core.ByteStr>,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let target = match elem {
+        .Some(t) => t.clone(),
+        .None => {
+            if (st.core.options.dialect is .Bash) && !st.core.options.posix && st.core.scopes.has_nameref {
+                if st.core.scopes.lookup_cell_raw(pe.name) is .Some(nrc) && nrc.attrs.nameref && nrc.attrs.is_set && st.core.scopes.lookup_cell_raw(nrc.value).is_none() {
+                    let lbl = pe.name.clone()
+                    lbl.push_byte('[')
+                    lbl.push_other(sub)
+                    lbl.push_byte(']')
+                    report_invalid_indirect(lbl, mut st)
+                    return false
+                }
+            }
+            return true
+        },
+    }
+    let rpe = osh.hir.ParamExpand {
+        name: move target, op: .Plain, arg: .None, subscript: .None, extra_arg: .None, braced: pe.braced, indirect: false,
+    }
+    expand_param(u, rpe, in_dquote, mut st, mut segs)
+}
+
+/// Handles `${arr[sub]=val}` / `${arr[sub]:=val}` default assignment.
+@cold
+pub fn expand_array_assign_default_cold(
+    u: osh.hir.HirUnit,
+    pe: osh.hir.ParamExpand,
+    sub: osh.core.ByteStr,
+    elem: Option<osh.core.ByteStr>,
+    is_assoc: bool,
+    colon: bool,
+    in_dquote: bool,
+    mut st: osh.state.ShellState,
+    mut segs: Vec<ExpSeg>,
+) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    let use_def = match elem { .None => true, .Some(v) => colon && v.is_empty() }
+    if use_def {
+        let val = match pe.arg {
+            .Some(aid) => match expand_word_scalar(u, aid, mut st) { .Some(x) => x, .None => return false },
+            .None => osh.core.ByteStr.empty(),
+        }
+        let is_int = match st.core.scopes.lookup_cell(pe.name) {
+            .Some(c) => c.attrs.integer,
+            .None => false,
+        }
+        let to_set = if is_int {
+            let n = eval_cond_int(val.as_slice(), mut st)
+            let b = osh.core.ByteStr.empty()
+            b.push_i64(n)
+            move b
+        } else {
+            move val
+        }
+        let fallback = to_set.clone()
+        if is_assoc {
+            let _ = (try { st.core.scopes.set_assoc_elem(pe.name.clone(), sub.clone(), move to_set, false)? }).ok()
+            let stored = st.core.scopes.get_assoc_elem(pe.name, sub) ?? fallback
+            push_seg_exp(mut segs, move stored, in_dquote)
+        } else {
+            let idx = eval_cond_int(sub.as_slice(), mut st)
+            let _ = (try { st.core.scopes.set_indexed_elem(pe.name.clone(), idx, move to_set, false)? }).ok()
+            let stored = st.core.scopes.get_indexed_elem(pe.name, idx) ?? fallback
+            push_seg_exp(mut segs, move stored, in_dquote)
+        }
+    } else if elem is .Some(v) {
+        push_seg_exp(mut segs, v.clone(), in_dquote)
+    }
+    true
+}

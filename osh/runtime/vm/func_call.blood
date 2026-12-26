@@ -175,6 +175,82 @@ priv fn run_func_return_trap_cold(
     run_return_trap(mut st, rline)
 }
 
+@cold
+priv fn push_func_extdebug_frame_cold(
+    argv: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> (Vec<osh.core.ByteStr>, Vec<osh.core.ByteStr>) {
+    let fargs: Vec<osh.core.ByteStr> = Vec.with_capacity(if argv.len() > 1u64 { argv.len() - 1u64 } else { 0u64 })
+    for i in 1u64..argv.len() { fargs.push(argv[i].clone()) }
+    let s = push_extdebug_bash_argv(fargs.clone(), mut st)
+    st.core.scopes.push_frame(move fargs)
+    s
+}
+
+@cold
+priv fn func_body_enter_trace_cold(
+    entry_traced: bool,
+    is_zsh: bool,
+    is_anon: bool,
+    mut st: osh.state.ShellState,
+) -> bool {
+    let caller_trace_local: bool = if st.core.has_trace_local_fn && is_zsh && st.core.func_stack.len() >= 2u64 {
+        let cname = st.core.func_stack[st.core.func_stack.len() - 2u64]
+        match st.core.functions.get_view(cname) {
+            .Some(cfe) => cfe.trace_local,
+            .None => false,
+        }
+    } else { false }
+    if is_zsh && entry_traced {
+        st.core.options.xtrace = true
+        st.session.zsh.set_opt("xtrace", true)
+        return true
+    } else if caller_trace_local && !is_anon {
+        st.core.options.xtrace = false
+        st.session.zsh.set_opt("xtrace", false)
+        return true
+    }
+    false
+}
+
+@cold
+priv fn func_body_zerr_trap_cold(
+    rc: u8,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
+    if st.core.traps.len() > 0u64 || (st.core.has_trap_fns && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPZERR"))) {
+        let saved_err = st.core.last_status
+        st.core.last_status = rc
+        let _ = run_err_trap_cf(mut st)
+        st.core.last_status = saved_err
+    }
+}
+
+@cold
+priv fn func_body_restore_f2_cold(
+    move f2: Option<SavedFdFrame>,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    if f2 is .Some(fr) {
+        fr.restore(mut st)
+        for mpid in fr.multio_pids {
+            let _ = (try { osh.sys.ProcessOps.waitpid(mpid, false)? }).ok() ?? osh.sys.WaitResult { pid: 0, status: .Exited(0u8) }
+        }
+    }
+}
+
+@cold
+priv fn func_body_bash_dash_restore_cold(mut st: osh.state.ShellState) {
+    let top_fi = st.core.scopes.frames.len() - 1u64
+    if st.core.scopes.frame_get_view_sym(top_fi, osh.core.SYM_DASH) is .Some(opt_cell) && opt_cell.attrs.is_set && !opt_cell.value.is_empty() {
+        let was_ignoreeof = st.core.options.ignoreeof
+        st.core.options = osh.builtins.unpack_shell_opts(st.core.options, opt_cell.value)
+        if !was_ignoreeof && st.core.options.ignoreeof {
+            let _ = (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("IGNOREEOF"), osh.core.ByteStr.from_str("10"), false)? }).ok()
+        }
+    }
+}
+
 priv fn exec_func_body(
     entry_unit: osh.hir.HirUnit,
     entry_chunk: osh.state.BytecodeChunk,
@@ -193,11 +269,7 @@ priv fn exec_func_body(
 ) -> Option<osh.builtins.ControlFlow> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let is_zsh = st.core.options.dialect is .Zsh
     let saved_ext_argv: Option<(Vec<osh.core.ByteStr>, Vec<osh.core.ByteStr>)> = if !is_zsh && ((st.core.shopt.extra_bits >> 21u64) & 1u64) != 0u64 {
-        let fargs: Vec<osh.core.ByteStr> = Vec.with_capacity(if argv.len() > 1u64 { argv.len() - 1u64 } else { 0u64 })
-        for i in 1u64..argv.len() { fargs.push(argv[i].clone()) }
-        let s = push_extdebug_bash_argv(fargs.clone(), mut st)
-        st.core.scopes.push_frame(move fargs)
-        .Some(s)
+        .Some(push_func_extdebug_frame_cold(argv, mut st))
     } else {
         st.core.scopes.push_frame_from_argv(argv)
         .None
@@ -253,25 +325,11 @@ priv fn exec_func_body(
     if is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_ERRRETURN) {
         st.core.suppress_errexit = false
     }
-    let caller_trace_local: bool = if st.core.has_trace_local_fn && is_zsh && st.core.func_stack.len() >= 2u64 {
-        let cname = st.core.func_stack[st.core.func_stack.len() - 2u64]
-        match st.core.functions.get_view(cname) {
-            .Some(cfe) => cfe.trace_local,
-            .None => false,
-        }
-    } else { false }
     let saved_xtrace = st.core.options.xtrace
     let saved_zsh_xtrace = if is_zsh { st.session.zsh.opt_bit(osh.state.ZOPT_XTRACE) } else { false }
-    let changed_xtrace = false
-    if is_zsh && entry_traced {
-        st.core.options.xtrace = true
-        st.session.zsh.set_opt("xtrace", true)
-        changed_xtrace = true
-    } else if caller_trace_local && !is_anon {
-        st.core.options.xtrace = false
-        st.session.zsh.set_opt("xtrace", false)
-        changed_xtrace = true
-    }
+    let changed_xtrace = if (is_zsh && entry_traced) || st.core.has_trace_local_fn {
+        func_body_enter_trace_cold(entry_traced, is_zsh, is_anon, mut st)
+    } else { false }
     let saved_localloops = is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_LOCALLOOPS)
     let saved_pps_base = st.session.zsh.prompt_parse_base
     let saved_pps_len = st.session.zsh.prompt_parse_stack.len()
@@ -293,12 +351,7 @@ priv fn exec_func_body(
     }
     st.core.suppress_errexit = saved_sup_err
     if is_zsh && cf is .Some(.Return(rc)) && rc != 0u8 && !st.core.err_trap_fired && st.core.options.errexit {
-        if st.core.traps.len() > 0u64 || (st.core.has_trap_fns && st.core.functions.contains(osh.core.ByteStr.from_str("TRAPZERR"))) {
-            let saved_err = st.core.last_status
-            st.core.last_status = rc
-            let _ = run_err_trap_cf(mut st)
-            st.core.last_status = saved_err
-        }
+        func_body_zerr_trap_cold(rc, mut st)
     }
     if saved_sticky_opts.len() > 0u64 { restore_sticky_func_opts(move saved_sticky_opts, mut st) }
     if is_zsh && st.core.scopes.frames.len() > 1u64
@@ -319,12 +372,7 @@ priv fn exec_func_body(
         run_func_return_trap_cold(entry_unit, entry_body, cf, mut st)
     }
     if (cf is .Some(.Exit(_))) && !is_zsh {
-        if f2 is .Some(fr) {
-            fr.restore(mut st)
-            for mpid in fr.multio_pids {
-                let _ = (try { osh.sys.ProcessOps.waitpid(mpid, false)? }).ok() ?? osh.sys.WaitResult { pid: 0, status: .Exited(0u8) }
-            }
-        }
+        if f2 is .Some(_) { func_body_restore_f2_cold(move f2, mut st) }
         return cf
     }
     let local_loop_warn: Option<str> = if saved_localloops && (cf is .Some(.Break(_) | .Continue(_))) {
@@ -342,16 +390,7 @@ priv fn exec_func_body(
     }
     st.core.func_start_line = saved_fn_start
     if st.core.last_status == 0u8 { st.core.err_trap_fired = saved_err_fired }
-    if !is_zsh {
-        let top_fi = st.core.scopes.frames.len() - 1u64
-        if st.core.scopes.frame_get_view_sym(top_fi, osh.core.SYM_DASH) is .Some(opt_cell) && opt_cell.attrs.is_set && !opt_cell.value.is_empty() {
-            let was_ignoreeof = st.core.options.ignoreeof
-            st.core.options = osh.builtins.unpack_shell_opts(st.core.options, opt_cell.value)
-            if !was_ignoreeof && st.core.options.ignoreeof {
-                let _ = (try { st.core.scopes.set_var(osh.core.ByteStr.from_str("IGNOREEOF"), osh.core.ByteStr.from_str("10"), false)? }).ok()
-            }
-        }
-    }
+    if !is_zsh { func_body_bash_dash_restore_cold(mut st) }
     if is_zsh && st.session.zsh.zgdbm_bindings.len() > 0u64 {
         zsh_cleanup_zgdbm_scope(mut st)
     }
@@ -361,12 +400,7 @@ priv fn exec_func_body(
         restore_func_optind_cold(mut st, move saved_optind, saved_optind_char_idx)
     }
     if has_extra { restore_temp_env_func(saved_env, mut st) }
-    if f2 is .Some(fr) {
-        fr.restore(mut st)
-        for mpid in fr.multio_pids {
-            let _ = (try { osh.sys.ProcessOps.waitpid(mpid, false)? }).ok() ?? osh.sys.WaitResult { pid: 0, status: .Exited(0u8) }
-        }
-    }
+    if f2 is .Some(_) { func_body_restore_f2_cold(move f2, mut st) }
     if forced_exit_ret is .Some(.Return(trc)) {
         st.core.last_status = trc
         return .Some(.Return(trc))
