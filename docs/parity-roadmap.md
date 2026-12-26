@@ -33,6 +33,7 @@ The largest `.blood` file is `osh/runtime/vm/assign_exec.blood` at `720` lines. 
 - **Interactive `osh.zle` and job control.** Emacs and Vi editing, bracketed paste, syntax highlighting, `zsh-autosuggestions`, `zsh-syntax-highlighting`, Atuin inline protocol (`zle -I`, multiline `zle reset-prompt`, `up-line`, `down-line`), multi-column completion overlay, Bash interactive `complete`/`compopt` and Readline `bind -x` macros, foreground and stopped job control (`fg`, `bg`, `jobs`, `wait`), Zsh `&|`/`&!` disown, and EINTR-safe I/O.
 - **Tier-2 OSR JIT.** Pure-Blood MIR, four optimization passes, live x86-64 codegen (`osh/jit/codegen_x64.blood`) covering `While`, `ForArith`, function inlining, and string-slice `case` loops, W^X `CodeArena`, plus an AArch64 encoder and codegen (`osh/jit/arm64.blood`, `osh/jit/codegen_arm64.blood`).
 - **Formal verification.** Five TLA+ specs (`docs/tla/`) and `11` negative-control mutants pass `everystate`, alongside `pkg/verify` state-machine models, `8` real-implementation `Spec.conform` suites, `23` `verify.breaks` mutants, `11` property tests, and 3-way JIT differential checks.
+- **CI, coverage, and release packaging.** `.github/workflows/ci.yml` runs static guardrails, `blood lint`, `blood check`, `blood test`, and Blood PGO coverage gating (`scripts/check-coverage.sh`). `.github/workflows/release.yml` builds and publishes Linux x86-64/ARM64 and macOS ARM64 release tarballs with `SHA256SUMS`.
 
 ## Upstream Zsh 5.9.3 baseline policy
 
@@ -44,8 +45,7 @@ The largest `.blood` file is `osh/runtime/vm/assign_exec.blood` at `720` lines. 
 
 1. **Native ARM64 JIT execution.** Run `osh/jit/arm64.blood` and `osh/jit/codegen_arm64.blood` on ARM64 hardware and wire ARM64 tests into CI.
 2. **Broader OSR coverage.** Lower more string, glob, and array hot loops into Tier-2 MIR.
-3. **CI and release packaging.** Add GitHub Actions workflows running `scripts/check-parity-gate.sh`, `scripts/check-formal.sh`, and cross-platform release builds.
-4. **Interactive startup and plugin latency.** Keep tightening cold and warm startup for large Zsh plugin stacks.
+3. **Interactive startup and plugin latency.** Keep tightening cold and warm startup for large Zsh plugin stacks.
 
 ## Non-goals
 

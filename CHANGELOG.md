@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to `osh-blood` are documented in this file.
+
+## [Unreleased]
+
+## [0.1.0-alpha.2] - 2026-12-26
+
+### Added
+- Added Blood PGO coverage check and CI workflow (`scripts/check-coverage.sh`, `.github/workflows/ci.yml`).
+- Aligned `README.md`, dark/light brand and benchmark SVGs (`docs/assets/`), `docs/install.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `CHANGELOG.md` with `oneshell-sh/osh`.
+
+### Changed
+- Bumped CLI and multicall version banners to `0.1.0-alpha.2` (`app/cli_args.blood`, `app/multicall.blood`).
+- Updated `docs/parity-roadmap.md` and `docs/architecture.md` to reflect completed CI, coverage, and release packaging workflows.
+
+### Fixed
+- Updated `scripts/diff-posix.sh` to use `bash --posix` as reference with a non-zero fatal exit check.
+- Installed `zsh` in the CI coverage job so `compinit` PTY tests have completion functions available.
+
+## [0.1.0-alpha.1] - 2026-12-26
+
+### Added
+- Initial experimental pre-release of the clean-room Blood (`0.0.23`) rewrite of OneShell (`osh`).
+- Six-package workspace (`osh`, `osh.sys`, `osh.jit`, `osh.zle`, `osh.runtime`, `osh-cli`) with strict acyclic layering, `<= 720` line cap, zero production `.unwrap(`, and isolated C11 shims in `osh.sys` and `osh.jit`.
+- Pure-Blood Tier-2 x86-64 OSR JIT (`osh.jit`) with W^X `CodeArena`, AArch64 instruction encoder/codegen backend, and Tier-1 VM fallback on non-x86-64 targets.
+- Pure-Blood interactive line editor (`osh.zle`), 36 built-in Zsh modules, OBC1 v5 bytecode cache, job control, and Bash interactive programmable completion and `bind -x` macros.
+- Five TLA+ specifications (`docs/tla/`) with 11 negative-control mutants via `everystate`, plus `pkg/verify` conformance suites and 23 mutants.
+- Multi-platform release workflow (`.github/workflows/release.yml`) publishing `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` archives with `SHA256SUMS`.

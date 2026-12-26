@@ -42,6 +42,7 @@ osh-blood/
 ├── scripts/
 │   ├── check-parity-gate.sh         # Seven-step release gate
 │   ├── check-formal.sh              # TLA+ everystate runner and conformance test driver
+│   ├── check-coverage.sh            # Blood PGO coverage measurement and baseline gate
 │   ├── diff-posix.sh                # 65-case differential suite vs /bin/sh
 │   ├── run-rust-posix-tests.py      # 33-case shared POSIX suite
 │   ├── bench-vs-rust.py             # Interleaved B1-B6 POSIX benchmark harness
@@ -52,7 +53,9 @@ osh-blood/
 │   ├── test-pty-autosuggest.py      # PTY autosuggest, wrapped Tab, and Bash bind -x tests
 │   └── test-pty-atuin.py            # PTY Atuin inline protocol and multiline ZLE tests
 └── docs/
+    ├── assets/                      # Dark/light brand and benchmark SVGs
     ├── architecture.md
+    ├── install.md
     ├── parity-roadmap.md
     └── tla/                         # Five TLA+ specs and eleven negative-control mutants
 ```

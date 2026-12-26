@@ -1,53 +1,100 @@
-# osh-blood
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lockup-blood-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/lockup-blood-light.svg" />
+    <img src="docs/assets/lockup-blood-light.svg" alt="OneShell Blood" height="48" />
+  </picture>
+</p>
 
-A clean-room POSIX `sh`, Bash 5.3, and Zsh 5.9.3 implementation of [OneShell (`osh`)](https://github.com/oneshell-sh/osh) written in [Blood](https://github.com/anomalyco/blood) (`0.0.23`). It includes a pure-Blood Tier-2 x86-64 OSR JIT (`osh.jit`), an AArch64 instruction encoder and codegen backend, and a pure-Blood interactive line editor (`osh.zle`).
+<p align="center">
+  <strong>Keep your dotfiles. Bleed the lag.</strong><br />
+  Experimental Blood rewrite of OneShell (osh) for Zsh, Bash, POSIX sh, and dash.
+</p>
 
-[Architecture](docs/architecture.md) · [Parity and Roadmap](docs/parity-roadmap.md) · [Formal Specs](docs/tla/) · [OneShell (Rust)](https://github.com/oneshell-sh/osh)
+<p align="center">
+  <a href="https://github.com/oneshell-sh/osh-blood/releases"><img src="https://img.shields.io/github/v/release/oneshell-sh/osh-blood?include_prereleases&style=flat&label=alpha&labelColor=18181B&color=DC1F3A" alt="alpha release" /></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/blood-0.0.23-52525B?style=flat&labelColor=18181B" alt="blood 0.0.23" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-52525B?style=flat&labelColor=18181B" alt="license" /></a>
+</p>
 
-> **Status.** Active development targeting Blood `0.0.23` (pinned in `workspace.blood`). Do not use `osh-blood` in production yet.
+<p align="center">
+  <a href="https://oneshell.sh/blood">Website</a> &middot;
+  <a href="docs/install.md">Docs</a> &middot;
+  <a href="https://oneshell.sh/benchmarks#blood">Benchmarks</a> &middot;
+  <a href="https://github.com/oneshell-sh/osh">Rust Edition</a>
+</p>
 
-## Compatibility and verification
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-blood-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-blood-light.svg" />
+    <img src="docs/assets/bench-blood-light.svg" alt="osh-blood benchmark comparison against Rust osh 0.1.2: Dash glob and trim 1.90x faster, Dash calls 1.80x faster, startup 1.43x faster, Zsh calls 1.36x faster" width="720" />
+  </picture>
+  <br />
+  <sub>osh-blood v0.1.0-alpha.2 (Blood v0.0.23, 7.85 MiB LTO full, no LLVM runtime) vs Rust osh 0.1.2, Linux x86-64, performance governor, median of 9 runs. Lower is better.</sub>
+</p>
 
-Every row below matches a check verified at `4a975e3` against `./osh-blood-release` (`7.85 MiB`, LTO full, zero LLVM runtime dependency).
+## Install
+
+> **Experimental alpha:** Do not set `osh-blood` as your default login shell yet. For daily use, install the stable Rust edition at [oneshell-sh/osh](https://github.com/oneshell-sh/osh).
+
+**Script (isolated by default)** (Linux x86-64/arm64, macOS arm64):
+
+Installs to `~/.local/opt/osh-blood/bin/osh` with `--no-shims`, leaving any existing Rust `osh` installation untouched.
+
+```sh
+curl -fsSL https://oneshell.sh/install.sh | bash -s -- --blood
+~/.local/opt/osh-blood/bin/osh zsh
+```
+
+**Homebrew** (Homebrew 6.0+ requires `brew trust`; omit on older Homebrew):
+
+```sh
+brew tap oneshell-sh/tap && brew trust oneshell-sh/tap && brew install osh-blood
+```
+
+See [docs/install.md](docs/install.md) for `--replace`, source builds, installer flags, and uninstallation.
+
+## Compatibility
+
+`osh-blood` is a BusyBox-style multicall binary written in [Blood](https://github.com/anomalyco/blood) (`0.0.23`), with a pure-Blood Tier-2 x86-64 OSR JIT (`osh.jit`, Tier-1 VM fallback on ARM64) and a pure-Blood interactive line editor (`osh.zle`). Verification results below reflect `./osh-blood-release` (`7.85 MiB`, LTO full, zero LLVM runtime dependency).
 
 | Suite | Result | Notes |
 | --- | --- | --- |
 | `blood check` and `blood lint` | `ok: check`, `0` errors, `0` warnings | Static layer DAG, FFI, LOC (`<= 720`), and `.unwrap(` guards pass |
 | `blood test` (full workspace) | `1,108 / 1,108` passed | `app` 7, `core` 11, `hir` 3, `pattern` 24, `parse` 171, `state` 48, `sys` 110, `jit` 46, `builtins` 175, `vm` 391, `zle` 122 |
-| `scripts/diff-posix.sh` (vs `/bin/sh`) | `65 / 65` passed | Both JIT ON and JIT OFF |
+| `scripts/diff-posix.sh` | `65 / 65` passed | Both JIT ON and JIT OFF |
 | `scripts/run-rust-posix-tests.py` | `33 / 33` passed | Both JIT ON and JIT OFF |
-| Recorded dialect scripts | `5 / 5` passed | `functions.zsh`, `functions.bash`, `lookup.bash`, `nested_lines.bash`, `params.bash` |
-| GNU Bash 5.3 upstream suite (`--timeout 90`) | `86 / 86` passed | `0` differing lines |
-| Zsh 5.9.3 differential `.ztst` | `1,454 / 1,454` executed (`100.0%`) | `55` files (`51` active), `0` failures, `384` env skips, `0` timeouts |
-| Zsh 5.9.3 upstream `Test/ztst.zsh` (`65` files) | `60 pass`, `1 skip`, `4` tracked | Skip is `P01privileged.ztst`; tracked are `A05execution.ztst`, `D03procsubst.ztst`, `D04parameter.ztst`, `E03posix.ztst`; `0` timeouts |
-| Live PTY regression suites | `4 / 4` scripts passed | `test-pty-zle.py`, `test-pty-jobctl.py`, `test-pty-autosuggest.py`, `test-pty-atuin.py` |
-| Formal verification | `5` TLA+ specs, `11` TLA+ mutants | Plus `pkg/verify` models, `8` `Spec.conform` suites, `23` `verify.breaks` mutants, `11` property tests, and 3-way JIT differential checks |
-
-Run `./scripts/check-parity-gate.sh` to reproduce the full 7-step release gate, and run `./scripts/check-formal.sh` to check all TLA+ specs, negative-control mutants, and conformance tests.
-
-## Benchmarks
-
-Blood `v0.0.21` POSIX baseline on Linux x86-64 (`16` cores, `7` interleaved rounds, `1` warmup, identical stdout and exit status `0` on every run). Regenerate with `scripts/bench-vs-rust.py`.
-
-| Workload | `osh` (Rust) JIT ON | `osh-blood` JIT ON | `osh-blood` vs `osh` | `osh-blood` JIT OFF | `osh` (Rust) JIT OFF | `dash` | `bash --posix` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `B1_startup_noop` (`50x -c ':'`) | `47.01 ms` (`0.94`/ea) | `32.88 ms` (`0.66`/ea) | `0.70x` (`1.43x` faster) | `33.86 ms` | `46.88 ms` | `25.60 ms` | `42.97 ms` |
-| `B2_arith_loop_200k` | `2.32 ms` | `1.64 ms` | `0.71x` (`1.41x` faster) | `444.40 ms` | `256.61 ms` | `139.38 ms` | `360.45 ms` |
-| `B3_branch_loop_50k` | `2.35 ms` | `1.52 ms` | `0.65x` (`1.55x` faster) | `274.91 ms` | `121.12 ms` | `76.24 ms` | `176.53 ms` |
-| `B4_func_calls_10k` | `1.54 ms` | `0.89 ms` | `0.58x` (`1.73x` faster) | `44.97 ms` | `25.96 ms` | `9.26 ms` | `31.41 ms` |
-| `B5_glob_trim_20k` | `2.26 ms` | `1.18 ms` | `0.52x` (`1.92x` faster) | `67.59 ms` | `42.68 ms` | `24.66 ms` | `65.46 ms` |
-| `B6_e2e_mixed_script` (`~600L` file) | `4.14 ms` | `3.86 ms` | `0.93x` (`1.07x` faster) | `3.82 ms` | `3.99 ms` | `1.67 ms` | `3.61 ms` |
-
-## Highlights
+| GNU Bash 5.3 upstream suite | `86 / 86` passed | `0` differing lines (`--timeout 90`) |
+| Zsh 5.9.3 differential (`.ztst`) | `1,454 / 1,454` executed (`100.0%`) | `0` failures, `384` env skips, `0` timeouts |
+| Upstream `Test/ztst.zsh` (65 files) | `60 pass, 1 skip, 4 tracked` | Skip: `P01privileged.ztst`; tracked: `A05execution.ztst`, `D03procsubst.ztst`, `D04parameter.ztst`, `E03posix.ztst`; `0` timeouts |
+| Live PTY regression suites | `4 / 4` passed | `test-pty-zle.py`, `test-pty-jobctl.py`, `test-pty-autosuggest.py`, `test-pty-atuin.py` |
+| Formal verification | `5` TLA+ specs, `11` mutants | Plus `8` `Spec.conform` suites, `23` `verify.breaks` mutants, and 3-way JIT checks |
 
 <details>
-<summary>Workspace and safety boundaries</summary>
+<summary>Benchmark breakdown (Blood v0.0.23 vs Rust osh 0.1.2 and native shells)</summary>
 
-- Six Blood packages (`osh`, `osh.sys`, `osh.jit`, `osh.zle`, `osh.runtime`, and `osh-cli`) enforce strict acyclic layering through `scripts/check-parity-gate.sh`.
-- Only `osh.sys` (`osh/sys/osh_sys.c`) and `osh.jit` (`osh/jit/osh_jit.c`) declare FFI symbols and link C11 shims. All other packages contain zero FFI and zero `std.Unsafe` usage.
-- Production `.blood` files stay within `720` lines each and contain zero `.unwrap(` calls.
-- Capability `provide { ... }` handlers live only in `app/`, `osh/sys/` test mocks, and `*_tests.blood` files.
-- The release binary links no LLVM runtime and embeds Blood's pure `pkg/regex` engine.
+Linux x86-64, performance governor, median of 9 interleaved runs, identical stdout. Regenerate with `scripts/bench-vs-rust.py`.
+
+| Dialect | Workload | `osh-blood` | `osh` (Rust 0.1.2) | vs Rust | Native | vs Native |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Zsh | 50k function calls | `1.59 ms` | `2.17 ms` | `1.36x` | `204.2 ms` (`zsh 5.9.3`) | `129x` |
+| Zsh | Syntax highlighting load | `3.03 ms` | `3.71 ms` | `1.22x` | `5.36 ms` (`zsh 5.9.3`) | `1.77x` |
+| Zsh | Oh My Zsh startup | `18.5 ms` | `20.6 ms` | `1.11x` | `24.7 ms` (`zsh 5.9.3`) | `1.33x` |
+| Bash | 200k arithmetic loop | `1.65 ms` | `2.37 ms` | `1.44x` | `242.4 ms` (`bash 5.3`) | `147x` |
+| Bash | 50k function calls | `1.61 ms` | `2.44 ms` | `1.51x` | `142.9 ms` (`bash 5.3`) | `89x` |
+| Bash | `bash-completion` | `2.55 ms` | `3.66 ms` | `1.43x` | `5.45 ms` (`bash 5.3`) | `2.14x` |
+| Dash | 100k arithmetic loop | `1.24 ms` | `2.08 ms` | `1.68x` | `81.2 ms` (`dash`) | `66x` |
+| Dash | 50k function calls | `1.12 ms` | `2.01 ms` | `1.80x` | `56.2 ms` (`dash`) | `50x` |
+| Dash | Glob & trim (20k) | `1.13 ms` | `2.14 ms` | `1.90x` | `24.6 ms` (`dash`) | `22x` |
+| POSIX | Startup (`50x -c ':'`) | `32.7 ms` | `46.7 ms` | `1.43x` | n/a | n/a |
+
+</details>
+
+<details>
+<summary>36 built-in Zsh modules</summary>
+
+`zsh/attr`, `zsh/cap`, `zsh/clone`, `zsh/compctl`, `zsh/complete`, `zsh/complist`, `zsh/computil`, `zsh/curses`, `zsh/datetime`, `zsh/db/gdbm`, `zsh/deltochar`, `zsh/files`, `zsh/langinfo`, `zsh/mapfile`, `zsh/mathfunc`, `zsh/nearcolor`, `zsh/net/socket`, `zsh/net/tcp`, `zsh/param/private`, `zsh/parameter`, `zsh/pcre`, `zsh/regex`, `zsh/rlimits`, `zsh/sched`, `zsh/stat`, `zsh/system`, `zsh/termcap`, `zsh/terminfo`, `zsh/watch`, `zsh/zftp`, `zsh/zle`, `zsh/zleparameter`, `zsh/zprof`, `zsh/zpty`, `zsh/zselect`, `zsh/zutil`.
 
 </details>
 
@@ -62,44 +109,39 @@ Blood `v0.0.21` POSIX baseline on Linux x86-64 (`16` cores, `7` interleaved roun
 </details>
 
 <details>
-<summary>Built-in Zsh modules</summary>
+<summary>Workspace and safety boundaries</summary>
 
-`zsh/attr`, `zsh/cap`, `zsh/clone`, `zsh/compctl`, `zsh/complete`, `zsh/complist`, `zsh/computil`, `zsh/curses`, `zsh/datetime`, `zsh/db/gdbm`, `zsh/deltochar`, `zsh/files`, `zsh/langinfo`, `zsh/mapfile`, `zsh/mathfunc`, `zsh/nearcolor`, `zsh/net/socket`, `zsh/net/tcp`, `zsh/param/private`, `zsh/parameter`, `zsh/pcre`, `zsh/regex`, `zsh/rlimits`, `zsh/sched`, `zsh/stat`, `zsh/system`, `zsh/termcap`, `zsh/terminfo`, `zsh/watch`, `zsh/zftp`, `zsh/zle`, `zsh/zleparameter`, `zsh/zprof`, `zsh/zpty`, `zsh/zselect`, `zsh/zutil`.
+- Six Blood packages (`osh`, `osh.sys`, `osh.jit`, `osh.zle`, `osh.runtime`, and `osh-cli`) enforce strict acyclic layering through `scripts/check-parity-gate.sh`.
+- Only `osh.sys` (`osh/sys/osh_sys.c`) and `osh.jit` (`osh/jit/osh_jit.c`) declare FFI symbols and link C11 shims. All other packages contain zero FFI and zero `std.Unsafe` usage.
+- Production `.blood` files stay within `720` lines each and contain zero `.unwrap(` calls.
+- Capability `provide { ... }` handlers live only in `app/`, `osh/sys/` test mocks, and `*_tests.blood` files.
+- The release binary links no LLVM runtime and embeds Blood's pure `pkg/regex` engine.
 
 </details>
-
-## Requirements
-
-- Blood `0.0.23` (`toolchain: "0.0.23"` pinned in `workspace.blood`). Run `blood pkg fetch` to download pinned package dependencies.
-- Clang 16 or newer on Linux x86-64 or macOS arm64. Tier-2 JIT execution currently targets x86-64; other architectures fall back to the Tier-1 VM via `JitRuntime.arch_supported()`.
-
-## Quick start
-
-```sh
-export PATH="$HOME/.blood/bin:$PATH"
-export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-16}"
-
-blood pkg fetch
-blood check
-blood test app/cli_tests.blood
-blood test -k osh_cli
-blood build --release --lto full osh_cli.main -o ./osh-blood-release
-./scripts/diff-posix.sh ./osh-blood-release
-OSH_NO_JIT=1 ./scripts/diff-posix.sh ./osh-blood-release
-```
-
-The multicall binary dispatches by `argv[0]` or first argument for `osh`, `sh`, `dash`, `bash`, `rbash`, `zsh`, and `ksh`, and supports subcommands `shims-dir`, `install-shims`, `doctor`, `cache [status|clear]`, `login-shell [status|set|revert]`, `version`, and `help`. Set `OSH_NO_JIT=1` to disable Tier-2 OSR JIT compilation, or `OSH_NO_CACHE=1` to bypass the OBC1 bytecode cache.
 
 ## Documentation
 
 | Document | Contents |
 | --- | --- |
-| [docs/architecture.md](docs/architecture.md) | Six-package layout, dependency DAG, Tier-2 JIT pipeline, formal verification, and FR-to-DP matrix |
-| [docs/parity-roadmap.md](docs/parity-roadmap.md) | Codebase footprint, completed milestones, upstream Zsh baseline policy, and next milestones |
+| [docs/install.md](docs/install.md) | Isolated install, `--replace`, Homebrew, source builds, flags, and uninstall |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Six-package workspace layout, guardrails, and verification suite |
+| [docs/architecture.md](docs/architecture.md) | Package DAG, Tier-2 JIT pipeline, formal verification, and FR-to-DP matrix |
+| [docs/parity-roadmap.md](docs/parity-roadmap.md) | Codebase footprint, completed milestones, Zsh baseline policy, and next steps |
 | [docs/tla/](docs/tla/) | Five TLA+ specs and eleven negative-control mutants verified by `everystate` |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes for `0.1.0-alpha.2` and `0.1.0-alpha.1` |
+| [SECURITY.md](SECURITY.md) | Pre-release support policy and private vulnerability reporting |
 
-## Next milestones
+## Building from source
 
-1. Run `osh.jit` ARM64 codegen (`osh/jit/arm64.blood` and `osh/jit/codegen_arm64.blood`) natively on ARM64 hardware and add ARM64 CI.
-2. Close remaining upstream edge cases and expand Tier-2 OSR coverage for string and array loops.
-3. Add automated CI workflows and release packaging.
+Requires Blood `0.0.23` (pinned in `workspace.blood`) and Clang 16 or newer on Linux x86-64/arm64 or macOS arm64. Tier-2 JIT execution currently targets x86-64; other architectures fall back to the Tier-1 VM via `JitRuntime.arch_supported()`.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch && blood check && blood build --release --lto full osh_cli.main -o ./osh-blood-release
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the package layout, static guardrails, and test suite.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
