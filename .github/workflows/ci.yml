@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      blood: ${{ steps.filter.outputs.blood }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            blood:
+              - 'workspace.blood'
+              - 'package.lock'
+              - 'app/**'
+              - 'osh/**'
+              - 'scripts/**'
+              - '.github/workflows/ci.yml'
+
+  verify:
+    needs: changes
+    if: needs.changes.outputs.blood == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BLOOD_CPU: generic
+      BLOOD_CACHE_MAX_GB: "8"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Clang and ripgrep
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang ripgrep
+          clang --version | head -n 1
+
+      - name: Install pinned Blood v0.0.23
+        run: |
+          set -euo pipefail
+          BLOOD_ASSET="blood-0.0.23-linux-x86_64.tar.gz"
+          TMP_BLOOD="$(mktemp -d)"
+          BASE_URL="https://github.com/anomalyco/blood/releases/download/v0.0.23"
+          curl -fsSL "${BASE_URL}/${BLOOD_ASSET}" -o "${TMP_BLOOD}/${BLOOD_ASSET}"
+          curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_BLOOD}/SHA256SUMS.txt"
+          (cd "${TMP_BLOOD}" && grep "  ${BLOOD_ASSET}$" SHA256SUMS.txt | sha256sum -c -)
+          DEST="${HOME}/.blood/toolchains/v0.0.23"
+          mkdir -p "${DEST}"
+          tar -xzf "${TMP_BLOOD}/${BLOOD_ASSET}" -C "${DEST}"
+          rm -rf "${TMP_BLOOD}"
+          echo "${DEST}" >> "${GITHUB_PATH}"
+          "${DEST}/blood" --version
+
+      - name: Fetch deps
+        run: blood pkg fetch
+
+      - name: Static guardrails and blood lint
+        run: |
+          set -euo pipefail
+          check_forbidden() {
+            local dir="$1"
+            local pattern="$2"
+            local extra_glob="${3:-}"
+            local hits
+            if [ -n "$extra_glob" ]; then
+              hits="$(rg -n "$pattern" "$dir" --glob '*.blood' --glob "$extra_glob" | rg -v ':[0-9]+:[[:space:]]*//' || true)"
+            else
+              hits="$(rg -n "$pattern" "$dir" --glob '*.blood' --glob '!*_tests.blood' | rg -v ':[0-9]+:[[:space:]]*//' || true)"
+            fi
+            if [ -n "$hits" ]; then
+              echo "LAYER VIOLATION in $dir matching /$pattern/:"
+              echo "$hits"
+              exit 1
+            fi
+          }
+          check_forbidden "osh/core" '\bosh\.(hir|pattern|parse|state|sys|jit|builtins|vm|zle)\b'
+          check_forbidden "osh/hir" '\bosh\.(pattern|parse|state|sys|jit|builtins|vm|zle)\b'
+          check_forbidden "osh/pattern" '\bosh\.(hir|parse|state|sys|jit|builtins|vm|zle)\b'
+          check_forbidden "osh/parse" '\bosh\.(pattern|state|sys|jit|builtins|vm|zle)\b'
+          check_forbidden "osh/state" '\bosh\.(parse|sys|jit|builtins|vm|zle)\b'
+          check_forbidden "osh/runtime/builtins" '\bosh\.(vm|jit|zle)\b'
+          check_forbidden "osh/zle" '\bosh\.(vm|jit|builtins)\b'
+          check_forbidden "osh/jit" '\bosh\.(sys|state|pattern|parse|builtins|vm|zle)\b'
+          check_forbidden "osh/sys" '\bosh\.(hir|pattern|parse|state|jit|builtins|vm|zle)\b'
+          for dir in app osh/core osh/hir osh/pattern osh/parse osh/state osh/runtime osh/zle; do
+            check_forbidden "$dir" 'std\.Unsafe|@export|@c_fn|extern service|\bffi:' '*.blood'
+          done
+          for dir in osh/core osh/hir osh/pattern osh/parse osh/state osh/runtime osh/zle osh/jit; do
+            check_forbidden "$dir" '\bprovide\s*\{'
+          done
+          long_files="$(find app osh -name '*.blood' -exec wc -l {} + | awk '$1 > 720 && $2 != "total" { print }')"
+          if [ -n "$long_files" ]; then
+            echo "FILE LENGTH VIOLATION (> 720 lines):"
+            echo "$long_files"
+            exit 1
+          fi
+          unwrap_hits="$(rg -n '\.unwrap\(' app osh --glob '*.blood' --glob '!*_tests.blood' || true)"
+          if [ -n "$unwrap_hits" ]; then
+            echo "PRODUCTION .unwrap( VIOLATION:"
+            echo "$unwrap_hits"
+            exit 1
+          fi
+          blood lint
+
+      - name: blood check
+        run: blood check
+
+      - name: blood test
+        run: blood test
+
+  coverage:
+    needs: changes
+    if: needs.changes.outputs.blood == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BLOOD_CPU: generic
+      BLOOD_CACHE_MAX_GB: "8"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Clang and LLVM tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm
+          clang --version | head -n 1
+          llvm-profdata --version | head -n 2
+
+      - name: Install pinned Blood v0.0.23
+        run: |
+          set -euo pipefail
+          BLOOD_ASSET="blood-0.0.23-linux-x86_64.tar.gz"
+          TMP_BLOOD="$(mktemp -d)"
+          BASE_URL="https://github.com/anomalyco/blood/releases/download/v0.0.23"
+          curl -fsSL "${BASE_URL}/${BLOOD_ASSET}" -o "${TMP_BLOOD}/${BLOOD_ASSET}"
+          curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_BLOOD}/SHA256SUMS.txt"
+          (cd "${TMP_BLOOD}" && grep "  ${BLOOD_ASSET}$" SHA256SUMS.txt | sha256sum -c -)
+          DEST="${HOME}/.blood/toolchains/v0.0.23"
+          mkdir -p "${DEST}"
+          tar -xzf "${TMP_BLOOD}/${BLOOD_ASSET}" -C "${DEST}"
+          rm -rf "${TMP_BLOOD}"
+          echo "${DEST}" >> "${GITHUB_PATH}"
+          "${DEST}/blood" --version
+
+      - name: Fetch deps
+        run: blood pkg fetch
+
+      - name: Coverage evaluator self-check
+        run: bash scripts/check-coverage.sh --self-check
+
+      - name: Measure and gate Blood coverage
+        run: bash scripts/check-coverage.sh --baseline scripts/coverage-baseline.json --json-out coverage/summary.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blood-coverage
+          path: coverage/summary.json
+          retention-days: 14
