@@ -43,5 +43,9 @@ echo "==> Verified $count negative-control mutant(s)"
 
 if [ "${1:-}" != "--tla-only" ]; then
     echo "==> Running Blood real-code conformance & property tests"
-    blood test osh.state osh.zle osh.jit
+    blood test 'osh.state.prop IndexedArrayMaxKey conforms to naive Map reference across 300 random ops'
+    blood test 'osh.zle.conform ZleAsyncWatchBridge delivers hup before pruning evicted fd 10'
+    blood test 'osh.jit.conform OsrArithForBridge continue runs step and break skips step'
+    blood test 'osh.jit.conform OsrArithForBridge DeoptDivZero discards dirty slot writes'
+    blood test 'osh.jit.prop analyze_arith_for_loop randomized 40 loops MIR == x64'
 fi

@@ -134,11 +134,13 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="osh-bench-") as td:
         blood_sh = Path(td) / "sh"
         blood_sh.symlink_to(blood_bin)
-        rust_sh_cmd = [rust_bin, "sh"]
-        rust_nojit_cmd = [rust_bin, "--no-jit", "sh"]
+        rust_dir = Path(td) / "rust"
+        rust_dir.mkdir()
+        rust_sh = rust_dir / "sh"
+        rust_sh.symlink_to(rust_bin)
         configs = [
-            ShellCfg("osh-rust (JIT ON)", rust_sh_cmd, dict(base_env)),
-            ShellCfg("osh-rust (JIT OFF)", rust_nojit_cmd, dict(base_env)),
+            ShellCfg("osh-rust (JIT ON)", [str(rust_sh)], dict(base_env)),
+            ShellCfg("osh-rust (JIT OFF)", [str(rust_sh)], dict(base_env, OSH_NO_JIT="1")),
             ShellCfg("osh-blood (JIT ON)", [str(blood_sh)], dict(base_env)),
             ShellCfg("osh-blood (JIT OFF)", [str(blood_sh)], dict(base_env, OSH_NO_JIT="1")),
             ShellCfg("dash", ["/usr/bin/dash"], dict(base_env)),

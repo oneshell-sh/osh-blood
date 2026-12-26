@@ -1,0 +1,166 @@
+namespace osh.jit
+
+priv fn af_bs(s: str) -> osh.core.ByteStr {
+    osh.core.ByteStr.from_str(s)
+}
+
+priv fn af_prng(mut s: u64) -> u64 {
+    let x = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s = x
+    x
+}
+
+priv fn af_slot_idx(plan: OsrPlan, name: str) -> u64 {
+    for i in 0..plan.var_names.len() {
+        if plan.var_names[i].eq_str(name) { return i }
+    }
+    assert false
+    0u64
+}
+
+priv fn af_check_matches_mir_and_x64(
+    u: osh.hir.HirUnit,
+    af_sid: osh.hir.StmtId,
+    init_i: i64,
+    init_s: i64,
+    want_i: i64,
+    want_s: i64,
+) needs { JitSysRaw, JitRuntime } fails { JitError } {
+    let .Some(plan) = analyze_arith_for_loop(u, af_sid) else { assert false; return }
+    let init: Vec<i64> = []
+    for k in 0..plan.var_names.len() {
+        if plan.var_names[k].eq_str("i") { init.push(init_i) }
+        else if plan.var_names[k].eq_str("s") { init.push(init_s) }
+        else { init.push(0i64) }
+    }
+    let mir_res = run_mir_ref(plan.mir, init, 1_000_000u64)
+    assert mir_res.exit is .Ok
+    assert mir_res.slots[af_slot_idx(plan, "i")] == want_i
+    assert mir_res.slots[af_slot_idx(plan, "s")] == want_s
+
+    if !JitRuntime.arch_supported() { return }
+    let code = compile_x64(plan.mir)
+    let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+    defer arena.release_all()
+    let addr = arena.publish(code.view_of())?
+    let slots: Vec<i64> = []
+    for k in 0..plan.var_names.len() {
+        if plan.var_names[k].eq_str("i") { slots.push(init_i) }
+        else if plan.var_names[k].eq_str("s") { slots.push(init_s) }
+        else { slots.push(0i64) }
+    }
+    let dirty: u64 = 0u64
+    let rc = JitRuntime.invoke_i64(addr, mut slots.slice_mut(0, slots.len()), mut dirty, 0u64)
+    assert rc is .Ok
+    assert slots[af_slot_idx(plan, "i")] == want_i
+    assert slots[af_slot_idx(plan, "s")] == want_s
+}
+
+test "conform OsrArithForBridge continue runs step and break skips step" {
+    // for (( i=0; i<10; i++ )); do if [ $i -eq 3 ]; then continue; fi; if [ $i -eq 7 ]; then break; fi; (( s += i )); done
+    let u = osh.hir.HirUnit.new()
+    let cond = u.push_arith(.Binary { op: .Lt, lhs: u.push_arith(.Var(af_bs("i"))), rhs: u.push_arith(.Num(10i64)) })
+    let step = u.push_arith(.PostInc { name: af_bs("i"), inc: true })
+
+    let p_i = u.push_word(osh.hir.WordExpr { parts: [.Param(u.push_param(osh.hir.ParamExpand { name: af_bs("i"), op: .Plain, arg: .None }))] })
+    let c_cont = u.push_stmt(.Simple { assigns: [], words: [u.push_word(osh.hir.WordExpr.literal(af_bs("["))), p_i, u.push_word(osh.hir.WordExpr.literal(af_bs("-eq"))), u.push_word(osh.hir.WordExpr.literal(af_bs("3"))), u.push_word(osh.hir.WordExpr.literal(af_bs("]")))], redirs: [], line: 1u32 })
+    let s_cont = u.push_stmt(.Simple { assigns: [], words: [u.push_word(osh.hir.WordExpr.literal(af_bs("continue")))], redirs: [], line: 1u32 })
+    let if_cont = u.push_stmt(.If { branches: [osh.hir.IfBranch { cond: c_cont, body: s_cont }], else_body: .None, redirs: [] })
+
+    let p_i2 = u.push_word(osh.hir.WordExpr { parts: [.Param(u.push_param(osh.hir.ParamExpand { name: af_bs("i"), op: .Plain, arg: .None }))] })
+    let c_brk = u.push_stmt(.Simple { assigns: [], words: [u.push_word(osh.hir.WordExpr.literal(af_bs("["))), p_i2, u.push_word(osh.hir.WordExpr.literal(af_bs("-eq"))), u.push_word(osh.hir.WordExpr.literal(af_bs("7"))), u.push_word(osh.hir.WordExpr.literal(af_bs("]")))], redirs: [], line: 1u32 })
+    let s_brk = u.push_stmt(.Simple { assigns: [], words: [u.push_word(osh.hir.WordExpr.literal(af_bs("break")))], redirs: [], line: 1u32 })
+    let if_brk = u.push_stmt(.If { branches: [osh.hir.IfBranch { cond: c_brk, body: s_brk }], else_body: .None, redirs: [] })
+
+    let add_s = u.push_stmt(.ArithCmd { expr: u.push_arith(.Assign { name: af_bs("s"), op: .Some(.Add), rhs: u.push_arith(.Var(af_bs("i"))) }), redirs: [], line: 1u32 })
+    let body = u.push_stmt(.List { items: [
+        osh.hir.ListItem { stmt: if_cont, background: false },
+        osh.hir.ListItem { stmt: if_brk, background: false },
+        osh.hir.ListItem { stmt: add_s, background: false },
+    ] })
+    let af_sid = u.push_stmt(.ArithFor(std.Box.new(osh.hir.ArithForData {
+        init: .None, cond: .Some(cond), step: .Some(step), body, redirs: [],
+        raw_init: af_bs(""), raw_cond: af_bs("i<10"), raw_step: af_bs("i++"), line: 1u32,
+    })))
+    u.root = af_sid
+
+    // Sums 0 + 1 + 2 + (skip 3) + 4 + 5 + 6 = 18; breaks at i = 7 (without running step).
+    provide { JitSysRaw, JitRuntime.Live } {
+        af_check_matches_mir_and_x64(u, af_sid, 0i64, 0i64, 7i64, 18i64)?
+    }
+}
+
+test "prop analyze_arith_for_loop randomized 40 loops MIR == x64" {
+    let rng: u64 = 0x517CC1B727220A95u64
+    provide { JitSysRaw, JitRuntime.Live } {
+        let t: u64 = 0u64
+        while t < 40u64 {
+            let start = (af_prng(mut rng) % 10u64).to_i64()
+            let limit = start + ((af_prng(mut rng) % 60u64) + 1u64).to_i64()
+            let step_v = ((af_prng(mut rng) % 4u64) + 1u64).to_i64()
+            let mult = ((af_prng(mut rng) % 5u64) + 1u64).to_i64()
+
+            let u = osh.hir.HirUnit.new()
+            let cond = u.push_arith(.Binary { op: .Lt, lhs: u.push_arith(.Var(af_bs("i"))), rhs: u.push_arith(.Num(limit)) })
+            let step = u.push_arith(.Assign { name: af_bs("i"), op: .Some(.Add), rhs: u.push_arith(.Num(step_v)) })
+            let term = u.push_arith(.Binary { op: .Mul, lhs: u.push_arith(.Var(af_bs("i"))), rhs: u.push_arith(.Num(mult)) })
+            let body = u.push_stmt(.ArithCmd { expr: u.push_arith(.Assign { name: af_bs("s"), op: .Some(.Add), rhs: term }), redirs: [], line: 1u32 })
+            let af_sid = u.push_stmt(.ArithFor(std.Box.new(osh.hir.ArithForData {
+                init: .None, cond: .Some(cond), step: .Some(step), body, redirs: [],
+                raw_init: af_bs(""), raw_cond: af_bs(""), raw_step: af_bs(""), line: 1u32,
+            })))
+            u.root = af_sid
+
+            let ref_i = start
+            let ref_s: i64 = 0i64
+            while ref_i < limit {
+                ref_s += ref_i * mult
+                ref_i += step_v
+            }
+            af_check_matches_mir_and_x64(u, af_sid, start, 0i64, ref_i, ref_s)?
+            t += 1u64
+        }
+    }
+}
+
+test "conform OsrArithForBridge DeoptDivZero discards dirty slot writes" {
+    // for (( i=0; i<4; i++ )); do (( s = s + 10 )); (( q = 10 / (2 - i) )); done
+    let u = osh.hir.HirUnit.new()
+    let cond = u.push_arith(.Binary { op: .Lt, lhs: u.push_arith(.Var(af_bs("i"))), rhs: u.push_arith(.Num(4i64)) })
+    let step = u.push_arith(.PostInc { name: af_bs("i"), inc: true })
+    let s1 = u.push_stmt(.ArithCmd { expr: u.push_arith(.Assign { name: af_bs("s"), op: .Some(.Add), rhs: u.push_arith(.Num(10i64)) }), redirs: [], line: 1u32 })
+    let denom = u.push_arith(.Binary { op: .Sub, lhs: u.push_arith(.Num(2i64)), rhs: u.push_arith(.Var(af_bs("i"))) })
+    let div_e = u.push_arith(.Binary { op: .Div, lhs: u.push_arith(.Num(10i64)), rhs: denom })
+    let s2 = u.push_stmt(.ArithCmd { expr: u.push_arith(.Assign { name: af_bs("q"), op: .None, rhs: div_e }), redirs: [], line: 1u32 })
+    let body = u.push_stmt(.List { items: [
+        osh.hir.ListItem { stmt: s1, background: false },
+        osh.hir.ListItem { stmt: s2, background: false },
+    ] })
+    let af_sid = u.push_stmt(.ArithFor(std.Box.new(osh.hir.ArithForData {
+        init: .None, cond: .Some(cond), step: .Some(step), body, redirs: [],
+        raw_init: af_bs(""), raw_cond: af_bs(""), raw_step: af_bs(""), line: 1u32,
+    })))
+    u.root = af_sid
+
+    let .Some(plan) = analyze_arith_for_loop(u, af_sid) else { assert false; return }
+    let init: Vec<i64> = []
+    for _ in 0..plan.var_names.len() { init.push(0i64) }
+    let mir_res = run_mir_ref(plan.mir, init, 1000u64)
+    assert mir_res.exit is .DeoptDivZero
+
+    provide { JitSysRaw, JitRuntime.Live } {
+        if !JitRuntime.arch_supported() { return }
+        let code = compile_x64(plan.mir)
+        let arena = CodeArena.new(DEFAULT_BUDGET_BYTES)
+        defer arena.release_all()
+        let addr = arena.publish(code.view_of())?
+        let slots: Vec<i64> = []
+        for _ in 0..plan.var_names.len() { slots.push(0i64) }
+        let dirty: u64 = 0u64
+        let rc = JitRuntime.invoke_i64(addr, mut slots.slice_mut(0, slots.len()), mut dirty, 0u64)
+        assert rc is .DeoptDivZero
+    }
+}

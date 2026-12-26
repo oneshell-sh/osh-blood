@@ -1,0 +1,235 @@
+namespace osh.vm
+
+priv fn zsp_prng(mut s: u64) -> u64 {
+    let x = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s = x
+    x
+}
+
+priv fn zsp_ref_lit_replace(text: [u8], needle: [u8], repl: [u8], all: bool, anchor: u8) -> osh.core.ByteStr {
+    let n = text.len
+    let m = needle.len
+    if m == 0u64 { return osh.core.ByteStr.from_bytes(text) }
+    if anchor == 1u8 {
+        if n >= m && osh.core.bytes_eq(text[0u64..m], needle) {
+            let out = osh.core.ByteStr.with_capacity(repl.len + n)
+            out.push_slice(repl)
+            out.push_slice(text[m..n])
+            return out
+        }
+        return osh.core.ByteStr.from_bytes(text)
+    }
+    if anchor == 2u8 {
+        if n >= m && osh.core.bytes_eq(text[n - m..n], needle) {
+            let out = osh.core.ByteStr.with_capacity(repl.len + n)
+            out.push_slice(text[0u64..n - m])
+            out.push_slice(repl)
+            return out
+        }
+        return osh.core.ByteStr.from_bytes(text)
+    }
+    let out = osh.core.ByteStr.empty()
+    let i: u64 = 0u64
+    let hit_any = false
+    while i <= n {
+        if i + m <= n && osh.core.bytes_eq(text[i..i + m], needle) {
+            out.push_slice(repl)
+            i += m
+            hit_any = true
+            if !all {
+                out.push_slice(text[i..n])
+                return out
+            }
+        } else if i < n {
+            out.push_byte(text[i])
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if !hit_any { osh.core.ByteStr.from_bytes(text) } else { move out }
+}
+
+test "prop literal pattern_replace and patsub match reference across 120 random inputs" {
+    let alphabet: [u8] = "ab_xy/"
+    let rng: u64 = 0x2468ACE013579BDFu64
+    let t: u64 = 0u64
+    while t < 120u64 {
+        let tlen = zsp_prng(mut rng) % 32u64
+        let nlen = (zsp_prng(mut rng) % 4u64) + 1u64
+        let rlen = zsp_prng(mut rng) % 5u64
+        let text = osh.core.ByteStr.with_capacity(tlen)
+        let needle = osh.core.ByteStr.with_capacity(nlen)
+        let repl = osh.core.ByteStr.with_capacity(rlen)
+        for _ in 0u64..tlen { text.push_byte(alphabet[zsp_prng(mut rng) % alphabet.len]) }
+        for _ in 0u64..nlen { needle.push_byte(alphabet[zsp_prng(mut rng) % alphabet.len]) }
+        for _ in 0u64..rlen { repl.push_byte(alphabet[zsp_prng(mut rng) % alphabet.len]) }
+        let all = (zsp_prng(mut rng) & 1u64) != 0u64
+        let anchor = (zsp_prng(mut rng) % 3u64).to_u8()
+        let q_true: Vec<bool> = []
+        for _ in 0u64..nlen { q_true.push(true) }
+        let pat = osh.pattern.compile_masked(needle.as_slice(), q_true.view_of())
+        let got1 = osh.pattern.pattern_replace(pat, text.as_slice(), repl.as_slice(), all, anchor)
+        let q_rep: Vec<bool> = []
+        let got2 = pattern_replace_patsub(pat, text.as_slice(), repl.as_slice(), q_rep.view_of(), all, anchor)
+        let want = zsp_ref_lit_replace(text.as_slice(), needle.as_slice(), repl.as_slice(), all, anchor)
+        assert osh.core.bytes_eq(got1.as_slice(), want.as_slice())
+        assert osh.core.bytes_eq(got2.as_slice(), want.as_slice())
+        t += 1u64
+    }
+}
+
+test "prop Zsh typeset -g dynamic scope vs Bash declare -g" {
+    provide {
+        osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.JobCtlOps.Null,
+        osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, osh.sys.ShellExtOps.Null,
+        osh.jit.JitRuntime.Disabled,
+    } {
+        let zs = osh.state.ShellState.new(.Zsh, osh.core.ByteStr.from_str("zsh"), 11, osh.core.ByteStr.from_str("/tmp"))
+        let zrc = eval_script(mut zs, r#"
+v=global
+inner() { typeset -g v=updated; }
+outer() { local v=outer_local; inner; out_seen=$v; }
+outer
+"#)
+        assert zrc == 0u8
+        assert zs.core.scopes.get_str("out_seen") is .Some(os) && os.eq_str("updated")
+        assert zs.core.scopes.get_str("v") is .Some(gv) && gv.eq_str("global")
+
+        let bs = osh.state.ShellState.new(.Bash, osh.core.ByteStr.from_str("bash"), 12, osh.core.ByteStr.from_str("/tmp"))
+        let brc = eval_script(mut bs, r#"
+v=global
+inner() { declare -g v=updated; }
+outer() { local v=outer_local; inner; out_seen=$v; }
+outer
+"#)
+        assert brc == 0u8
+        assert bs.core.scopes.get_str("out_seen") is .Some(os2) && os2.eq_str("outer_local")
+        assert bs.core.scopes.get_str("v") is .Some(gv2) && gv2.eq_str("updated")
+    }
+}
+
+test "prop Zsh alias_expand skips param braces, array literals, and quotes" {
+    let st = osh.state.ShellState.new(.Zsh, osh.core.ByteStr.from_str("zsh"), 13, osh.core.ByteStr.from_str("/tmp"))
+    st.core.aliases.insert(osh.core.ByteStr.from_str("st"), osh.core.ByteStr.from_str("EXPANDED"))
+    st.core.aliases.insert(osh.core.ByteStr.from_str("foo"), osh.core.ByteStr.from_str("BAR"))
+    let cases = [
+        "echo $${st:-fallback}",
+        "arr=(foo st baz)",
+        "echo 'foo st'",
+        "echo \"foo st\"",
+    ]
+    for c in cases {
+        let out = expand_aliases_in_source(c, st)
+        assert osh.core.bytes_eq(out.as_slice(), c)
+    }
+}
+
+test "prop Zsh :q/:Q round-trip, $@[i,j] slicing, :gs/:s modifier, and langinfo/mapfile" {
+    provide {
+        osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.JobCtlOps.Null,
+        osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, osh.sys.ShellExtOps.Null,
+        osh.jit.JitRuntime.Disabled,
+    } {
+        let st = osh.state.ShellState.new(.Zsh, osh.core.ByteStr.from_str("zsh"), 14, osh.core.ByteStr.from_str("/tmp"))
+        let rc = eval_script(mut st, r#"
+orig='a b$c*d?e'
+q=${(q)orig}
+uq=${(Q)q}
+f() { slice=("$@[2,-1]"); }
+f one two three four
+mod_src='a%b%c'
+mod_res=${mod_src:gs/%/%%}
+g() { gs_sub="${1[(wr)*]:gs/%/%%}"; }
+g "50%"
+"#)
+        assert rc == 0u8
+        assert st.core.scopes.get_str("uq") is .Some(uv) && uv.eq_str("a b$$c*d?e")
+        let sl = st.core.scopes.array_values(osh.core.ByteStr.from_str("slice"))
+        assert sl.len() == 3u64 && sl[0].eq_str("two") && sl[1].eq_str("three") && sl[2].eq_str("four")
+        assert st.core.scopes.get_str("mod_res") is .Some(mv) && mv.eq_str("a%%b%%c")
+        assert st.core.scopes.get_str("gs_sub") is .Some(_)
+        // Verify :s/:gs/:fs history modifier detection vs arithmetic division
+        assert is_zsh_hist_mod_substr("gs/%/%%", st)
+        assert is_zsh_hist_mod_substr("s/a/b", st)
+        assert is_zsh_hist_mod_substr("fs/x/y", st)
+        assert !is_zsh_hist_mod_substr("1+2", st)
+        assert !is_zsh_hist_mod_substr("a/b", st)
+    }
+}
+
+test "prop arith_abort_line preserved across Bash loop break and {1}<&- Zsh dialect" {
+    provide {
+        osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.JobCtlOps.Null,
+        osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, osh.sys.ShellExtOps.Null,
+        osh.jit.JitRuntime.Disabled,
+    } {
+        let bs = osh.state.ShellState.new(.Bash, osh.core.ByteStr.from_str("bash"), 15, osh.core.ByteStr.from_str("/tmp"))
+        let rc = eval_script(mut bs, r#"i=0; while (( i < 3 )); do if (( i == 1 )); then break; fi; (( i++ )); done; res=$?"#)
+        assert rc == 0u8
+        assert bs.core.scopes.get_str("res") is .Some(rv) && rv.eq_str("0")
+
+        let zs = osh.state.ShellState.new(.Zsh, osh.core.ByteStr.from_str("zsh"), 16, osh.core.ByteStr.from_str("/tmp"))
+        let zrc = eval_script(mut zs, "close_pos() { exec {1}<&-; }")
+        assert zrc == 0u8
+    }
+}
+
+test "prop remaining historical bug classes: split/join, typeset, trap, extglob, noclobber, cache keys" {
+    provide {
+        osh.sys.FdIo.Null, osh.sys.FsOps.Null, osh.sys.JobCtlOps.Null,
+        osh.sys.ProcessOps.Null, osh.sys.SignalOps.Null, osh.sys.FileLockTimeoutOps.Null,
+        osh.sys.ZselectOps.Null, osh.sys.StrftimeBytesOps.Null, osh.sys.ShellExtOps.Null,
+        osh.jit.JitRuntime.Disabled,
+    } {
+        let zs = osh.state.ShellState.new(.Zsh, osh.core.ByteStr.from_str("zsh"), 17, osh.core.ByteStr.from_str("/tmp"))
+        let rc = eval_script(mut zs, r#"
+arr=(one two three)
+joined=${(j:,:)arr}
+split=(${(s:,:)joined})
+p_src=(foo bar baz)
+p_flt=(${p_src:#b*})
+fn_sample() { echo hi; }
+out_fn=$(typeset -f fn_sample)
+case "hello_world" in hello_*) case_ok=1 ;; *) case_ok=0 ;; esac
+trap 'echo bye' EXIT
+"#)
+        assert rc == 0u8
+        assert zs.core.scopes.get_str("joined") is .Some(jv) && jv.eq_str("one,two,three")
+        let sp = zs.core.scopes.array_values(osh.core.ByteStr.from_str("split"))
+        assert sp.len() == 3u64 && sp[0].eq_str("one") && sp[2].eq_str("three")
+        let pf = zs.core.scopes.array_values(osh.core.ByteStr.from_str("p_flt"))
+        assert pf.len() == 1u64 && pf[0].eq_str("foo")
+        assert zs.core.scopes.get_str("case_ok") is .Some(cv) && cv.eq_str("1")
+        assert zs.core.traps.get_view(0) is .Some(th) && !th.is_empty()
+
+        // Cache key discrimination across dialects and aliases
+        let d_zsh = compute_dialect_flags(zs)
+        let bs = osh.state.ShellState.new(.Bash, osh.core.ByteStr.from_str("bash"), 18, osh.core.ByteStr.from_str("/tmp"))
+        let d_bash = compute_dialect_flags(bs)
+        assert d_zsh != d_bash
+        let afp0 = compute_alias_fp(mut zs)
+        zs.core.aliases.insert(osh.core.ByteStr.from_str("ll"), osh.core.ByteStr.from_str("ls -l"))
+        let afp1 = compute_alias_fp(mut zs)
+        assert afp0 != afp1
+
+        // opt_bits toggle/restore symmetry
+        let orig_short = zs.session.zsh.opt_bit(osh.state.ZOPT_SHORTLOOPS)
+        zs.session.zsh.set_opt("shortloops", !orig_short)
+        assert zs.session.zsh.opt_bit(osh.state.ZOPT_SHORTLOOPS) == !orig_short
+        zs.session.zsh.set_opt("shortloops", orig_short)
+        assert zs.session.zsh.opt_bit(osh.state.ZOPT_SHORTLOOPS) == orig_short
+
+        // extglob boundary matching
+        assert osh.pattern.extglob_match("@(foo|bar)", [], "foo", false)
+        assert !osh.pattern.extglob_match("@(foo|bar)", [], "foobar", false)
+        assert osh.pattern.extglob_match("!(foo)", [], "bar", false)
+        assert !osh.pattern.extglob_match("!(foo)", [], "foo", false)
+    }
+}
