@@ -73,38 +73,9 @@ blood test
 echo "=== [3/7] blood build --release --lto full ==="
 blood build --release --lto full osh_cli.main -o ./osh-blood-release
 
-echo "=== [4/7] Live array/expansion smoke & PTY regressions ==="
-assert_eq() {
-  local label="$1"
-  local got="$2"
-  local want="$3"
-  if [ "$got" != "$want" ]; then
-    echo "SMOKE FAIL [$label]: got='$got' want='$want'"
-    exit 1
-  fi
-}
-assert_eq "indexed_array" "$(./osh-blood-release bash -c 'a=(one two three); echo "${a[1]}|${#a[@]}|${a[@]}"')" "two|3|one two three"
-assert_eq "assoc_array" "$(./osh-blood-release bash -c 'declare -A m; m[k]=val; m[k]+=2; echo "${m[k]}|${!m[@]}"')" "val2|k"
-assert_eq "regex_rematch" "$(./osh-blood-release bash -c '[[ foo123 =~ ^([a-z]+)([0-9]+)$ ]] && echo "${BASH_REMATCH[0]}|${BASH_REMATCH[1]}|${BASH_REMATCH[2]}"')" "foo123|foo|123"
-assert_eq "arith_for" "$(./osh-blood-release bash -c 's=0; for ((i=1; i<=10; i++)); do ((s+=i)); done; echo "$s"')" "55"
-assert_eq "brace_expand" "$(./osh-blood-release bash -c 'echo {01..04} a{b,c}d')" "01 02 03 04 abd acd"
-assert_eq "read_herestring" "$(timeout 5 ./osh-blood-release bash -c 'read -d : x <<< "hello:world"; echo "$x"')" "hello"
-assert_eq "read_array" "$(timeout 5 ./osh-blood-release bash -c 'read -a arr <<< "a b c"; echo "${arr[1]}|${#arr[@]}"')" "b|3"
-assert_eq "param_ops" "$(./osh-blood-release bash -c 'v=hello_world; echo "${v/l/L}|${v//l/L}|${v^}|${v^^}|${v:6:5}"')" "heLlo_world|heLLo_worLd|Hello_world|HELLO_WORLD|world"
-assert_eq "printf_v" "$(./osh-blood-release bash -c 'printf -v out "%s=%d" age 42; echo "$out"')" "age=42"
-assert_eq "pipestatus" "$(./osh-blood-release bash -c 'false | true; echo "${PIPESTATUS[0]}|${PIPESTATUS[1]}"')" "1|0"
-
-python3 ./scripts/test-pty-zle.py --shell ./osh-blood-release --mode zsh --expect-ghost
-python3 ./scripts/test-pty-jobctl.py --shell ./osh-blood-release
-python3 ./scripts/test-pty-autosuggest.py --shell ./osh-blood-release
-python3 ./scripts/test-pty-atuin.py --shell ./osh-blood-release
-echo "ok: live smoke & PTY regressions passed"
-
-echo "=== [5/7] diff-posix.sh & run-rust-posix-tests.py (JIT ON & OFF) + 5/5 recorded scripts ==="
-./scripts/diff-posix.sh ./osh-blood-release
-OSH_NO_JIT=1 ./scripts/diff-posix.sh ./osh-blood-release
-python3 ./scripts/run-rust-posix-tests.py --shell ./osh-blood-release --prefix sh --label "osh-blood (JIT ON)"
-python3 ./scripts/run-rust-posix-tests.py --shell ./osh-blood-release --no-jit --prefix sh --env OSH_NO_JIT=1 --label "osh-blood (JIT OFF)"
+echo "=== [4/7]-[5/7] Live smoke, PTY regressions, diff-posix & run-rust-posix-tests (JIT ON & OFF) + 5/5 recorded scripts ==="
+bash "$ROOT/scripts/run-live-smoke.sh" "$ROOT/osh-blood-release" "osh-blood"
+echo "ok: live smoke, PTY regressions, and POSIX suites passed"
 
 python3 - "$ROOT/osh-blood-release" "$OSH_REF/crates/osh/tests/scripts" <<'PY'
 import subprocess
