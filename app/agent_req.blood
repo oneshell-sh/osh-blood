@@ -1,0 +1,386 @@
+namespace osh_cli
+
+/// Directly parsed `osh.agent.v1` NDJSON request fields (zero `json_clone` on hot path).
+pub struct ParsedAgentReq {
+    pub id: JsonValue
+    pub op: Option<osh.core.ByteStr>
+    pub op_bad_type: bool
+    pub command: Option<osh.core.ByteStr>
+    pub command_bad_type: bool
+    pub stdin: Option<osh.core.ByteStr>
+    pub cwd: Option<osh.core.ByteStr>
+    pub cwd_bad_type: bool
+    pub dialect: Option<osh.core.ByteStr>
+    pub dialect_bad_type: bool
+    pub name: Option<osh.core.ByteStr>
+    pub name_bad_type: bool
+    pub truncate: Option<osh.core.ByteStr>
+    pub truncate_bad_type: bool
+    pub max_output: Option<i64>
+    pub max_output_bad_type: bool
+    pub timeout_ms: Option<i64>
+    pub timeout_ms_bad_type: bool
+    pub include_env: bool
+    pub env: Option<JsonValue>
+}
+
+pub fn ParsedAgentReq.empty() -> ParsedAgentReq {
+    ParsedAgentReq {
+        id: .Null,
+        op: .None,
+        op_bad_type: false,
+        command: .None,
+        command_bad_type: false,
+        stdin: .None,
+        cwd: .None,
+        cwd_bad_type: false,
+        dialect: .None,
+        dialect_bad_type: false,
+        name: .None,
+        name_bad_type: false,
+        truncate: .None,
+        truncate_bad_type: false,
+        max_output: .None,
+        max_output_bad_type: false,
+        timeout_ms: .None,
+        timeout_ms_bad_type: false,
+        include_env: false,
+        env: .None,
+    }
+}
+
+priv fn jp_skip_string(mut p: JsonParser) fails { JsonError } {
+    if p.pos >= p.src.len || p.src[p.pos] != '"' {
+        fail JsonError { msg: "expected string" }
+    }
+    p.pos += 1u64
+    while p.pos < p.src.len {
+        while p.pos < p.src.len {
+            let sb = p.src[p.pos]
+            if sb == '"' || sb == '\\' || sb < 0x20u8 {
+                break
+            }
+            p.pos += 1u64
+        }
+        if p.pos >= p.src.len {
+            break
+        }
+        let b = p.src[p.pos]
+        p.pos += 1u64
+        if b == '"' {
+            return
+        }
+        if b < 0x20u8 {
+            fail JsonError { msg: "unescaped control character in string" }
+        }
+        if p.pos >= p.src.len {
+            fail JsonError { msg: "unterminated escape sequence" }
+        }
+        let esc = p.src[p.pos]
+        p.pos += 1u64
+        match esc {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {},
+            'u' => {
+                let hi = jp_parse_hex4(mut p)?
+                if hi >= 0xD800u32 && hi <= 0xDBFFu32 {
+                    if p.pos + 2u64 > p.src.len || p.src[p.pos] != '\\' || p.src[p.pos + 1u64] != 'u' {
+                        fail JsonError { msg: "missing low surrogate in unicode escape" }
+                    }
+                    p.pos += 2u64
+                    let lo = jp_parse_hex4(mut p)?
+                    if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                        fail JsonError { msg: "invalid low surrogate in unicode escape" }
+                    }
+                } else if hi >= 0xDC00u32 && hi <= 0xDFFFu32 {
+                    fail JsonError { msg: "unexpected low surrogate in unicode escape" }
+                }
+            },
+            _ => fail JsonError { msg: "invalid escape sequence" },
+        }
+    }
+    fail JsonError { msg: "unterminated string" }
+}
+
+priv fn jp_skip_number(mut p: JsonParser) fails { JsonError } {
+    if p.pos < p.src.len && p.src[p.pos] == '-' {
+        p.pos += 1u64
+    }
+    if p.pos >= p.src.len {
+        fail JsonError { msg: "invalid number" }
+    }
+    let first = p.src[p.pos]
+    if first == '0' {
+        p.pos += 1u64
+    } else if first >= '1' && first <= '9' {
+        p.pos += 1u64
+        while p.pos < p.src.len && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+            p.pos += 1u64
+        }
+    } else {
+        fail JsonError { msg: "invalid number" }
+    }
+    if p.pos < p.src.len && p.src[p.pos] == '.' {
+        p.pos += 1u64
+        if p.pos >= p.src.len || p.src[p.pos] < '0' || p.src[p.pos] > '9' {
+            fail JsonError { msg: "invalid fractional number" }
+        }
+        while p.pos < p.src.len && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+            p.pos += 1u64
+        }
+    }
+    if p.pos < p.src.len && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
+        p.pos += 1u64
+        if p.pos < p.src.len && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
+            p.pos += 1u64
+        }
+        if p.pos >= p.src.len || p.src[p.pos] < '0' || p.src[p.pos] > '9' {
+            fail JsonError { msg: "invalid exponent in number" }
+        }
+        while p.pos < p.src.len && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+            p.pos += 1u64
+        }
+    }
+}
+
+priv fn jp_skip_value(mut p: JsonParser, depth: u32) fails { JsonError } {
+    if depth >= JSON_MAX_DEPTH {
+        fail JsonError { msg: "maximum nesting depth exceeded" }
+    }
+    jp_skip_ws(mut p)
+    if p.pos >= p.src.len {
+        fail JsonError { msg: "unexpected end of json input" }
+    }
+    let ch = p.src[p.pos]
+    if ch == 'n' {
+        if jp_match_lit(mut p, "null") { return }
+        fail JsonError { msg: "invalid token" }
+    }
+    if ch == 't' {
+        if jp_match_lit(mut p, "true") { return }
+        fail JsonError { msg: "invalid token" }
+    }
+    if ch == 'f' {
+        if jp_match_lit(mut p, "false") { return }
+        fail JsonError { msg: "invalid token" }
+    }
+    if ch == '"' {
+        jp_skip_string(mut p)?
+        return
+    }
+    if ch == '[' {
+        p.pos += 1u64
+        jp_skip_ws(mut p)
+        if p.pos < p.src.len && p.src[p.pos] == ']' {
+            p.pos += 1u64
+            return
+        }
+        loop {
+            jp_skip_value(mut p, depth + 1u32)?
+            jp_skip_ws(mut p)
+            if p.pos >= p.src.len {
+                fail JsonError { msg: "unterminated array" }
+            }
+            let sep = p.src[p.pos]
+            if sep == ']' {
+                p.pos += 1u64
+                return
+            }
+            if sep != ',' {
+                fail JsonError { msg: "expected ',' or ']' in array" }
+            }
+            p.pos += 1u64
+        }
+    }
+    if ch == '{' {
+        p.pos += 1u64
+        jp_skip_ws(mut p)
+        if p.pos < p.src.len && p.src[p.pos] == '}' {
+            p.pos += 1u64
+            return
+        }
+        loop {
+            jp_skip_ws(mut p)
+            jp_skip_string(mut p)?
+            jp_skip_ws(mut p)
+            if p.pos >= p.src.len || p.src[p.pos] != ':' {
+                fail JsonError { msg: "expected ':' after object key" }
+            }
+            p.pos += 1u64
+            jp_skip_value(mut p, depth + 1u32)?
+            jp_skip_ws(mut p)
+            if p.pos >= p.src.len {
+                fail JsonError { msg: "unterminated object" }
+            }
+            let sep = p.src[p.pos]
+            if sep == '}' {
+                p.pos += 1u64
+                return
+            }
+            if sep != ',' {
+                fail JsonError { msg: "expected ',' or '}' in object" }
+            }
+            p.pos += 1u64
+        }
+    }
+    if ch == '-' || (ch >= '0' && ch <= '9') {
+        jp_skip_number(mut p)?
+        return
+    }
+    fail JsonError { msg: "unexpected character in json" }
+}
+
+priv fn jp_parse_opt_str_field(mut p: JsonParser) -> (Option<osh.core.ByteStr>, bool) fails { JsonError } {
+    jp_skip_ws(mut p)
+    if p.pos < p.src.len && p.src[p.pos] == '"' {
+        return (.Some(jp_parse_string(mut p)?), false)
+    }
+    jp_skip_value(mut p, 1u32)?
+    (.None, true)
+}
+
+priv fn jp_parse_opt_i64_field(mut p: JsonParser) -> (Option<i64>, bool) fails { JsonError } {
+    jp_skip_ws(mut p)
+    if p.pos < p.src.len && (p.src[p.pos] == '-' || (p.src[p.pos] >= '0' && p.src[p.pos] <= '9')) {
+        return match jp_parse_number(mut p)? {
+            .Int(n) => (.Some(n), false),
+            _ => (.None, true),
+        }
+    }
+    jp_skip_value(mut p, 1u32)?
+    (.None, true)
+}
+
+/// Parses an `osh.agent.v1` NDJSON request in one pass with strict RFC 8259 validation.
+/// Unknown and duplicate fields are validated without heap allocation; first key wins.
+pub fn parse_agent_request(src: [u8]) -> ParsedAgentReq fails { JsonError } {
+    let p = JsonParser { src, pos: 0u64 }
+    let req = ParsedAgentReq.empty()
+    jp_skip_ws(mut p)
+    if p.pos >= p.src.len {
+        fail JsonError { msg: "unexpected end of json input" }
+    }
+    if p.src[p.pos] != '{' {
+        jp_skip_value(mut p, 0u32)?
+        jp_skip_ws(mut p)
+        if p.pos != p.src.len {
+            fail JsonError { msg: "trailing characters after json value" }
+        }
+        return move req
+    }
+    p.pos += 1u64
+    jp_skip_ws(mut p)
+    if p.pos < p.src.len && p.src[p.pos] == '}' {
+        p.pos += 1u64
+        jp_skip_ws(mut p)
+        if p.pos != p.src.len {
+            fail JsonError { msg: "trailing characters after json value" }
+        }
+        return move req
+    }
+    let seen_id = false
+    let seen_op = false
+    let seen_cmd = false
+    let seen_stdin = false
+    let seen_cwd = false
+    let seen_dialect = false
+    let seen_name = false
+    let seen_truncate = false
+    let seen_max_output = false
+    let seen_timeout_ms = false
+    let seen_include_env = false
+    let seen_env = false
+    loop {
+        jp_skip_ws(mut p)
+        let key = jp_parse_string(mut p)?
+        jp_skip_ws(mut p)
+        if p.pos >= p.src.len || p.src[p.pos] != ':' {
+            fail JsonError { msg: "expected ':' after object key" }
+        }
+        p.pos += 1u64
+        if !seen_id && key.eq_str("id") {
+            seen_id = true
+            req.id = jp_parse_value(mut p, 1u32)?
+        } else if !seen_op && key.eq_str("op") {
+            seen_op = true
+            let (v, bad) = jp_parse_opt_str_field(mut p)?
+            req.op = move v
+            req.op_bad_type = bad
+        } else if !seen_cmd && key.eq_str("command") {
+            seen_cmd = true
+            let (v, bad) = jp_parse_opt_str_field(mut p)?
+            req.command = move v
+            req.command_bad_type = bad
+        } else if !seen_stdin && key.eq_str("stdin") {
+            seen_stdin = true
+            let (v, _) = jp_parse_opt_str_field(mut p)?
+            req.stdin = move v
+        } else if !seen_cwd && key.eq_str("cwd") {
+            seen_cwd = true
+            let (v, bad) = jp_parse_opt_str_field(mut p)?
+            req.cwd = move v
+            req.cwd_bad_type = bad
+        } else if !seen_dialect && key.eq_str("dialect") {
+            seen_dialect = true
+            let (v, bad) = jp_parse_opt_str_field(mut p)?
+            req.dialect = move v
+            req.dialect_bad_type = bad
+        } else if !seen_name && key.eq_str("name") {
+            seen_name = true
+            let (v, bad) = jp_parse_opt_str_field(mut p)?
+            req.name = move v
+            req.name_bad_type = bad
+        } else if !seen_truncate && key.eq_str("truncate") {
+            seen_truncate = true
+            let (v, bad) = jp_parse_opt_str_field(mut p)?
+            req.truncate = move v
+            req.truncate_bad_type = bad
+        } else if !seen_max_output && key.eq_str("max_output") {
+            seen_max_output = true
+            let (v, bad) = jp_parse_opt_i64_field(mut p)?
+            req.max_output = v
+            req.max_output_bad_type = bad
+        } else if !seen_timeout_ms && key.eq_str("timeout_ms") {
+            seen_timeout_ms = true
+            let (v, bad) = jp_parse_opt_i64_field(mut p)?
+            req.timeout_ms = v
+            req.timeout_ms_bad_type = bad
+        } else if !seen_include_env && key.eq_str("include_env") {
+            seen_include_env = true
+            jp_skip_ws(mut p)
+            if p.pos < p.src.len && (p.src[p.pos] == 't' || p.src[p.pos] == 'f') {
+                if jp_match_lit(mut p, "true") {
+                    req.include_env = true
+                } else if jp_match_lit(mut p, "false") {
+                    req.include_env = false
+                } else {
+                    fail JsonError { msg: "invalid token" }
+                }
+            } else {
+                jp_skip_value(mut p, 1u32)?
+            }
+        } else if !seen_env && key.eq_str("env") {
+            seen_env = true
+            req.env = .Some(jp_parse_value(mut p, 1u32)?)
+        } else {
+            jp_skip_value(mut p, 1u32)?
+        }
+        jp_skip_ws(mut p)
+        if p.pos >= p.src.len {
+            fail JsonError { msg: "unterminated object" }
+        }
+        let sep = p.src[p.pos]
+        if sep == '}' {
+            p.pos += 1u64
+            break
+        }
+        if sep != ',' {
+            fail JsonError { msg: "expected ',' or '}' in object" }
+        }
+        p.pos += 1u64
+    }
+    jp_skip_ws(mut p)
+    if p.pos != p.src.len {
+        fail JsonError { msg: "trailing characters after json value" }
+    }
+    move req
+}
