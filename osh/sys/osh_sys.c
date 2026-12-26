@@ -181,13 +181,258 @@ int32_t osh_sys_open(const uint8_t *path, uint64_t path_len, int32_t oflags_mask
     return 0;
 }
 
+static uint64_t g_cwd_epoch = 0u;
+
+uint64_t osh_sys_cwd_epoch(void) {
+    return g_cwd_epoch;
+}
+
+#define OSH_AGENT_CAP_MAX_INLINE (256u * 1024u)
+#define OSH_AGENT_CAP_KEEP_CAP   (64u * 1024u)
+
+typedef struct {
+    int active;
+    int spilled;
+    int stdio_dirty;
+    int lazy_own_caps;
+    int cap_out;
+    int cap_err;
+    int saved_out;
+    int saved_err;
+    uint8_t *out_buf;
+    uint64_t out_len;
+    uint64_t out_cap;
+    uint8_t *err_buf;
+    uint64_t err_len;
+    uint64_t err_cap;
+} OshAgentCap;
+
+static _Thread_local OshAgentCap g_agent_cap = {0};
+
+static int osh_dup_cloexec_above10(int fd) {
+    if (fd < 0) return -1;
+#ifdef F_DUPFD_CLOEXEC
+    int nfd = fcntl(fd, F_DUPFD_CLOEXEC, 10);
+#else
+    int nfd = fcntl(fd, F_DUPFD, 10);
+    if (nfd >= 0) {
+        int cur = fcntl(nfd, F_GETFD);
+        if (cur >= 0) (void)fcntl(nfd, F_SETFD, cur | FD_CLOEXEC);
+    }
+#endif
+    return nfd;
+}
+
+static void osh_raw_write_all(int fd, const uint8_t *buf, uint64_t len) {
+    if (fd < 0 || buf == NULL || len == 0) return;
+    uint64_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, (size_t)(len - off));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        off += (uint64_t)n;
+    }
+}
+
+int32_t osh_sys_memfd_create(const uint8_t *name, uint64_t name_len, int32_t cloexec, int32_t *out_fd);
+
+static int osh_create_memfd_above10(const char *name) {
+    int32_t mfd = -1;
+    if (osh_sys_memfd_create((const uint8_t *)name, (uint64_t)strlen(name), 1, &mfd) != 0 || mfd < 0) {
+        return -1;
+    }
+    if (mfd < 10) {
+        int lifted = osh_dup_cloexec_above10(mfd);
+        (void)close(mfd);
+        return lifted;
+    }
+    return (int)mfd;
+}
+
+static void osh_agent_cap_spill(void) {
+    if (!g_agent_cap.active || g_agent_cap.spilled) return;
+    if (g_agent_cap.lazy_own_caps) {
+        int s_out = osh_dup_cloexec_above10(1);
+        int s_err = osh_dup_cloexec_above10(2);
+        int c_out = osh_create_memfd_above10("osh_out");
+        int c_err = osh_create_memfd_above10("osh_err");
+        if (c_out < 0 || c_err < 0) {
+            if (c_out >= 0) (void)close(c_out);
+            if (c_err >= 0) (void)close(c_err);
+            if (s_out >= 0) (void)close(s_out);
+            if (s_err >= 0) (void)close(s_err);
+            g_agent_cap.spilled = 1;
+            return;
+        }
+        g_agent_cap.saved_out = s_out;
+        g_agent_cap.saved_err = s_err;
+        g_agent_cap.cap_out = c_out;
+        g_agent_cap.cap_err = c_err;
+        while (dup2(c_out, 1) < 0 && errno == EINTR) {}
+        while (dup2(c_err, 2) < 0 && errno == EINTR) {}
+    }
+    osh_raw_write_all(g_agent_cap.cap_out, g_agent_cap.out_buf, g_agent_cap.out_len);
+    osh_raw_write_all(g_agent_cap.cap_err, g_agent_cap.err_buf, g_agent_cap.err_len);
+    g_agent_cap.out_len = 0;
+    g_agent_cap.err_len = 0;
+    g_agent_cap.spilled = 1;
+}
+
+static int osh_agent_cap_append(uint8_t **buf, uint64_t *len, uint64_t *cap, const uint8_t *src, uint64_t n) {
+    if (n == 0) return 1;
+    if (src == NULL || n > UINT64_MAX - *len) return 0;
+    uint64_t need = *len + n;
+    if (need > OSH_AGENT_CAP_MAX_INLINE) return 0;
+    if (need > *cap) {
+        uint64_t next_cap = (*cap > 0) ? *cap : 4096u;
+        while (next_cap < need) {
+            if (next_cap > OSH_AGENT_CAP_MAX_INLINE / 2u) {
+                next_cap = OSH_AGENT_CAP_MAX_INLINE;
+                break;
+            }
+            next_cap *= 2u;
+        }
+        uint8_t *nb = (uint8_t *)realloc(*buf, (size_t)next_cap);
+        if (nb == NULL) return 0;
+        *buf = nb;
+        *cap = next_cap;
+    }
+    memcpy(*buf + *len, src, (size_t)n);
+    *len = need;
+    return 1;
+}
+
+static void osh_agent_cap_clear_child(void) {
+    g_agent_cap.active = 0;
+    g_agent_cap.spilled = 0;
+    g_agent_cap.stdio_dirty = 0;
+    g_agent_cap.lazy_own_caps = 0;
+    g_agent_cap.saved_out = -1;
+    g_agent_cap.saved_err = -1;
+    g_agent_cap.out_len = 0;
+    g_agent_cap.err_len = 0;
+}
+
+void osh_sys_agent_cap_begin(int32_t out_fd, int32_t err_fd) {
+    g_agent_cap.active = 1;
+    g_agent_cap.spilled = 0;
+    g_agent_cap.stdio_dirty = 0;
+    g_agent_cap.lazy_own_caps = (out_fd < 0 || err_fd < 0) ? 1 : 0;
+    g_agent_cap.cap_out = out_fd;
+    g_agent_cap.cap_err = err_fd;
+    g_agent_cap.saved_out = -1;
+    g_agent_cap.saved_err = -1;
+    g_agent_cap.out_len = 0;
+    g_agent_cap.err_len = 0;
+}
+
+void osh_sys_agent_cap_finish(
+    int32_t *out_spilled,
+    int32_t *out_stdio_dirty,
+    uint64_t *out_out_len,
+    uint64_t *out_err_len,
+    int32_t *out_cap_out,
+    int32_t *out_cap_err
+) {
+    int spilled = g_agent_cap.spilled;
+    int dirty = g_agent_cap.stdio_dirty;
+    int cap_out = g_agent_cap.cap_out;
+    int cap_err = g_agent_cap.cap_err;
+    uint64_t out_len = g_agent_cap.out_len;
+    uint64_t err_len = g_agent_cap.err_len;
+    if (g_agent_cap.lazy_own_caps && spilled) {
+        if (g_agent_cap.saved_out >= 0) {
+            while (dup2(g_agent_cap.saved_out, 1) < 0 && errno == EINTR) {}
+            (void)close(g_agent_cap.saved_out);
+        } else {
+            (void)close(1);
+        }
+        if (g_agent_cap.saved_err >= 0) {
+            while (dup2(g_agent_cap.saved_err, 2) < 0 && errno == EINTR) {}
+            (void)close(g_agent_cap.saved_err);
+        } else {
+            (void)close(2);
+        }
+    }
+    g_agent_cap.active = 0;
+    g_agent_cap.spilled = 0;
+    g_agent_cap.stdio_dirty = 0;
+    g_agent_cap.lazy_own_caps = 0;
+    g_agent_cap.saved_out = -1;
+    g_agent_cap.saved_err = -1;
+    if (out_len == 0 && g_agent_cap.out_cap > OSH_AGENT_CAP_KEEP_CAP) {
+        uint8_t *nb = (uint8_t *)realloc(g_agent_cap.out_buf, OSH_AGENT_CAP_KEEP_CAP);
+        if (nb != NULL) {
+            g_agent_cap.out_buf = nb;
+            g_agent_cap.out_cap = OSH_AGENT_CAP_KEEP_CAP;
+        }
+    }
+    if (err_len == 0 && g_agent_cap.err_cap > OSH_AGENT_CAP_KEEP_CAP) {
+        uint8_t *nb = (uint8_t *)realloc(g_agent_cap.err_buf, OSH_AGENT_CAP_KEEP_CAP);
+        if (nb != NULL) {
+            g_agent_cap.err_buf = nb;
+            g_agent_cap.err_cap = OSH_AGENT_CAP_KEEP_CAP;
+        }
+    }
+    if (out_spilled != NULL) *out_spilled = spilled;
+    if (out_stdio_dirty != NULL) *out_stdio_dirty = dirty;
+    if (out_out_len != NULL) *out_out_len = out_len;
+    if (out_err_len != NULL) *out_err_len = err_len;
+    if (out_cap_out != NULL) *out_cap_out = cap_out;
+    if (out_cap_err != NULL) *out_cap_err = cap_err;
+}
+
+uint64_t osh_sys_agent_cap_copy_out(uint8_t *dst, uint64_t cap) {
+    uint64_t n = g_agent_cap.out_len;
+    if (n > cap) n = cap;
+    if (n > 0 && dst != NULL && g_agent_cap.out_buf != NULL) {
+        memcpy(dst, g_agent_cap.out_buf, (size_t)n);
+    }
+    g_agent_cap.out_len = 0;
+    if (g_agent_cap.out_cap > OSH_AGENT_CAP_KEEP_CAP) {
+        uint8_t *nb = (uint8_t *)realloc(g_agent_cap.out_buf, OSH_AGENT_CAP_KEEP_CAP);
+        if (nb != NULL) {
+            g_agent_cap.out_buf = nb;
+            g_agent_cap.out_cap = OSH_AGENT_CAP_KEEP_CAP;
+        }
+    }
+    return n;
+}
+
+uint64_t osh_sys_agent_cap_copy_err(uint8_t *dst, uint64_t cap) {
+    uint64_t n = g_agent_cap.err_len;
+    if (n > cap) n = cap;
+    if (n > 0 && dst != NULL && g_agent_cap.err_buf != NULL) {
+        memcpy(dst, g_agent_cap.err_buf, (size_t)n);
+    }
+    g_agent_cap.err_len = 0;
+    if (g_agent_cap.err_cap > OSH_AGENT_CAP_KEEP_CAP) {
+        uint8_t *nb = (uint8_t *)realloc(g_agent_cap.err_buf, OSH_AGENT_CAP_KEEP_CAP);
+        if (nb != NULL) {
+            g_agent_cap.err_buf = nb;
+            g_agent_cap.err_cap = OSH_AGENT_CAP_KEEP_CAP;
+        }
+    }
+    return n;
+}
+
 int32_t osh_sys_close(int32_t fd) {
+    if (g_agent_cap.active && fd >= 0 && fd <= 2) {
+        osh_agent_cap_spill();
+        g_agent_cap.stdio_dirty = 1;
+    }
     int rc = close(fd);
     return (rc < 0) ? errno : 0;
 }
 
 int32_t osh_sys_read(int32_t fd, uint8_t *buf, uint64_t len, int64_t *out_n) {
     if (out_n == NULL) return EINVAL;
+    if (g_agent_cap.active && fd >= 0 && fd <= 2) {
+        osh_agent_cap_spill();
+    }
     *out_n = 0;
     if (len == 0) return 0;
     ssize_t n;
@@ -280,6 +525,17 @@ int32_t osh_sys_write(int32_t fd, const uint8_t *buf, uint64_t len, int64_t *out
         *out_n = (int64_t)len;
         return 0;
     }
+    if (g_agent_cap.active && !g_agent_cap.spilled && (fd == 1 || fd == 2)) {
+        if (len == 0) return 0;
+        int ok = (fd == 1)
+            ? osh_agent_cap_append(&g_agent_cap.out_buf, &g_agent_cap.out_len, &g_agent_cap.out_cap, buf, len)
+            : osh_agent_cap_append(&g_agent_cap.err_buf, &g_agent_cap.err_len, &g_agent_cap.err_cap, buf, len);
+        if (ok) {
+            *out_n = (int64_t)len;
+            return 0;
+        }
+        osh_agent_cap_spill();
+    }
     if (len == 0) return 0;
     ssize_t n;
     do {
@@ -292,6 +548,9 @@ int32_t osh_sys_write(int32_t fd, const uint8_t *buf, uint64_t len, int64_t *out
 
 int32_t osh_sys_dup(int32_t fd, int32_t min_fd, int32_t cloexec, int32_t *out_fd) {
     if (out_fd == NULL) return EINVAL;
+    if (g_agent_cap.active && fd >= 0 && fd <= 2) {
+        osh_agent_cap_spill();
+    }
     *out_fd = -1;
 #ifdef F_DUPFD_CLOEXEC
     int cmd = cloexec ? F_DUPFD_CLOEXEC : F_DUPFD;
@@ -313,6 +572,10 @@ int32_t osh_sys_dup(int32_t fd, int32_t min_fd, int32_t cloexec, int32_t *out_fd
 int32_t osh_sys_dup2(int32_t oldfd, int32_t newfd) {
     if (newfd == 1 && g_mem_cap_depth > 0) {
         g_mem_cap_stack[g_mem_cap_depth - 1].bypassed = 1;
+    }
+    if (g_agent_cap.active && ((oldfd >= 0 && oldfd <= 2) || (newfd >= 0 && newfd <= 2))) {
+        osh_agent_cap_spill();
+        if (newfd >= 0 && newfd <= 2) g_agent_cap.stdio_dirty = 1;
     }
     int rc;
     do {
@@ -492,11 +755,15 @@ int32_t osh_sys_setrlimit(int32_t res_code, uint64_t soft, uint64_t hard) {
 
 int32_t osh_sys_fork(int32_t *out_pid) {
     if (out_pid == NULL) return EINVAL;
+    if (g_agent_cap.active) {
+        osh_agent_cap_spill();
+    }
     *out_pid = -1;
     pid_t pid = fork();
     if (pid < 0) return errno;
     if (pid == 0) {
         g_mem_cap_depth = 0;
+        osh_agent_cap_clear_child();
     }
     *out_pid = (int32_t)pid;
     return 0;
@@ -507,6 +774,9 @@ int32_t osh_sys_execve(
     const uint8_t *argv_nul, uint64_t argv_len,
     const uint8_t *envp_nul, uint64_t envp_len
 ) {
+    if (g_agent_cap.active) {
+        osh_agent_cap_spill();
+    }
     char *cpath = dup_cstr(path, path_len);
     if (cpath == NULL) return EINVAL;
     char **argv = NULL;
@@ -671,6 +941,9 @@ int32_t osh_sys_chdir(const uint8_t *path, uint64_t len) {
     if (cpath == NULL) return EINVAL;
     int rc = chdir(cpath);
     int err = (rc < 0) ? errno : 0;
+    if (err == 0) {
+        g_cwd_epoch++;
+    }
     free(cpath);
     return err;
 }
@@ -1080,6 +1353,9 @@ int32_t osh_sys_execve_restore_sigs(
     const uint8_t *envp_nul, uint64_t envp_len,
     uint64_t reset_mask
 ) {
+    if (g_agent_cap.active) {
+        osh_agent_cap_spill();
+    }
     char *cpath = dup_cstr(path, path_len);
     if (cpath == NULL) return EINVAL;
     char **argv = NULL;
@@ -1240,6 +1516,7 @@ int32_t osh_sys_clone_tty(const uint8_t *path, uint64_t path_len, int32_t *out_p
         return 0;
     }
     g_mem_cap_depth = 0;
+    osh_agent_cap_clear_child();
     (void)setsid();
     (void)ioctl(fd, TIOCSCTTY, 0);
     (void)dup2(fd, STDIN_FILENO);
@@ -1406,6 +1683,9 @@ int32_t osh_sys_zpty_spawn_env(
         return err;
     }
 
+    if (g_agent_cap.active) {
+        osh_agent_cap_spill();
+    }
     pid_t pid = fork();
     if (pid < 0) {
         err = errno;
@@ -1418,6 +1698,7 @@ int32_t osh_sys_zpty_spawn_env(
         return err;
     }
     if (pid == 0) {
+        osh_agent_cap_clear_child();
         close(erp_r);
         close(master);
         int32_t c_err = osh_sys_pty_setup_ctty(slave);
@@ -3288,6 +3569,9 @@ int32_t osh_sys_posix_spawn_simple(
     int32_t *out_pid
 ) {
     if (out_pid == NULL || path_len == 0) return EINVAL;
+    if (g_agent_cap.active) {
+        osh_agent_cap_spill();
+    }
     char *cpath = dup_cstr(path, path_len);
     if (cpath == NULL) return EINVAL;
     char **argv = NULL;
@@ -3470,6 +3754,9 @@ int32_t osh_sys_memfd_create(const uint8_t *name, uint64_t name_len, int32_t clo
 
 int32_t osh_sys_lseek(int32_t fd, int64_t offset, int32_t whence, int64_t *out_off) {
     if (out_off == NULL) return EINVAL;
+    if (g_agent_cap.active && fd >= 0 && fd <= 2) {
+        osh_agent_cap_spill();
+    }
     int w = SEEK_SET;
     if (whence == 0) w = SEEK_SET;
     else if (whence == 1) w = SEEK_CUR;
@@ -3482,6 +3769,9 @@ int32_t osh_sys_lseek(int32_t fd, int64_t offset, int32_t whence, int64_t *out_o
 }
 
 int32_t osh_sys_ftruncate(int32_t fd, uint64_t len) {
+    if (g_agent_cap.active && fd >= 0 && fd <= 2) {
+        osh_agent_cap_spill();
+    }
     if (ftruncate(fd, (off_t)len) < 0) return errno;
     return 0;
 }
