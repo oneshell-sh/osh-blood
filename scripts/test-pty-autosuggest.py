@@ -477,6 +477,130 @@ def test_autocd_dotdot(shell: str) -> list[str]:
     return failures
 
 
+ASYNC_AUTOSUGGEST_RC = r"""
+PROMPT='AS> '; KEYTIMEOUT=1
+precmd_functions=(_as_start _mise_hook_precmd)
+_mise_hook_precmd() { :; }
+_as_start() { :; }
+add_zsh_hook_del() {
+    local hook=precmd_functions fn="$1"
+    set -A $hook ${(@P)hook:#$fn}
+}
+add_zsh_hook_del _mise_hook_precmd
+print -rl -- "${precmd_functions[@]}" > "$ZDOTDIR/precmd.txt"
+
+_as_suggest() {
+    emulate -L zsh
+    local suggestion="$1"
+    if [[ -n "$suggestion" ]] && (( $#BUFFER )); then
+        POSTDISPLAY="${suggestion#$BUFFER}"
+    else
+        POSTDISPLAY=
+    fi
+}
+_as_widget_suggest() { _as_suggest "$@"; zle -R; }
+zle -N autosuggest-suggest _as_widget_suggest
+
+_as_async_response() {
+    emulate -L zsh
+    local suggestion
+    if [[ -z "$2" || "$2" == "hup" ]]; then
+        IFS='' read -rd '' -u $1 suggestion
+        zle autosuggest-suggest -- "$suggestion"
+        builtin exec {1}<&-
+    fi
+    zle -F "$1"
+    _AS_FD=
+}
+
+_as_modify() {
+    POSTDISPLAY=
+    zle "$1" -- "${@:2}"
+    if [[ "$BUFFER" == "git st" ]]; then
+        builtin exec {_AS_FD}< <(echo -nE "git status -s")
+        zle -F "$_AS_FD" _as_async_response
+    fi
+}
+_as_accept() {
+    BUFFER="$BUFFER$POSTDISPLAY"
+    POSTDISPLAY=
+    zle "$1" -- "${@:2}"
+    CURSOR=$#BUFFER
+}
+_as_clear() {
+    POSTDISPLAY=
+    zle "$1" -- "${@:2}"
+}
+ignore_widgets=(.\* _\* autosuggest-\* orig-\* zle-\*)
+print -r -- "$widgets[self-insert]" > "$ZDOTDIR/w_si.txt"
+for w in ${${(f)"$(builtin zle -la)"}:#${(j:|:)~ignore_widgets}}; do
+    if [[ "$w" == "end-of-line" || "$w" == "forward-char" ]]; then
+        eval "_as_orig_$w() { zle .$w }"
+        zle -N orig-$w _as_orig_$w
+        eval "_as_b_$w() { _as_accept orig-$w \$@ }"
+        zle -N -- $w _as_b_$w
+    elif [[ "$w" == "accept-line" ]]; then
+        eval "_as_orig_$w() { zle .$w }"
+        zle -N orig-$w _as_orig_$w
+        eval "_as_b_$w() { _as_clear orig-$w \$@ }"
+        zle -N -- $w _as_b_$w
+    elif [[ "$w" == "self-insert" ]]; then
+        eval "_as_orig_$w() { zle .$w }"
+        zle -N orig-$w _as_orig_$w
+        eval "_as_b_$w() { _as_modify orig-$w \$@ }"
+        zle -N -- $w _as_b_$w
+    fi
+done
+"""
+
+
+def test_async_autosuggest_pipeline(shell: str) -> list[str]:
+    failures: list[str] = []
+    for key_label, accept_bytes in (("ctrl_e", b"\x05"), ("right", b"\x1b[C")):
+        d = tempfile.mkdtemp(prefix="osh-pty-async-as-")
+        proc = None
+        master = -1
+        try:
+            with open(os.path.join(d, ".zshrc"), "w", encoding="utf-8") as f:
+                f.write(ASYNC_AUTOSUGGEST_RC)
+            env = dict(os.environ, ZDOTDIR=d, TERM="xterm-256color")
+            env.pop("OSH_NO_RCS", None)
+            proc, master = _spawn_pty([shell, "zsh", "-i"], env, cwd=d)
+            buf = bytearray()
+            if not _wait_for(master, buf, b"AS> ", 8.0):
+                failures.append(f"async[{key_label}]: prompt timeout: {bytes(buf)!r}")
+                continue
+            precmd = open(os.path.join(d, "precmd.txt"), encoding="utf-8").read().strip() if os.path.exists(os.path.join(d, "precmd.txt")) else ""
+            if precmd != "_as_start":
+                failures.append(f"async[{key_label}]: add-zsh-hook -d broke precmd_functions: {precmd!r}")
+            w_si = open(os.path.join(d, "w_si.txt"), encoding="utf-8").read().strip() if os.path.exists(os.path.join(d, "w_si.txt")) else ""
+            if w_si != "builtin":
+                failures.append(f"async[{key_label}]: expected widgets[self-insert]=='builtin', got {w_si!r}")
+            before = len(buf)
+            os.write(master, b"git st")
+            if not _wait_for(master, buf, b"\x1b[90matus -s\x1b[0m", 5.0, start=before):
+                failures.append(f"async[{key_label}]: async ghost text missing: {bytes(buf[before:])!r}")
+                continue
+            raw_after = bytes(buf[before:])
+            if b"command not found: {1}" in raw_after:
+                failures.append(f"async[{key_label}]: leaked {{1}} error: {raw_after!r}")
+            pre_enter = len(buf)
+            os.write(master, accept_bytes)
+            _drain(master, buf, 0.25)
+            acc_raw = bytes(buf[pre_enter:])
+            if b"git status -s" not in acc_raw:
+                failures.append(f"async[{key_label}]: accept did not update buffer to 'git status -s': {acc_raw!r}")
+            if b"\x1b[90m" in acc_raw:
+                failures.append(f"async[{key_label}]: stale gray POSTDISPLAY remained after accept: {acc_raw!r}")
+            os.write(master, b"\x03exit\r")
+            _drain(master, buf, 0.25)
+        finally:
+            if master >= 0:
+                _close_pty(proc, master)
+            shutil.rmtree(d, ignore_errors=True)
+    return failures
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shell", default="./osh-blood-release")
@@ -492,6 +616,7 @@ def main() -> int:
         ("postdisplay_lifecycle", test_postdisplay_lifecycle),
         ("builtin_ghost_ctrl_e", test_builtin_ghost_ctrl_e),
         ("builtin_autosuggest_preexec_clear", test_builtin_autosuggest_preexec_clear),
+        ("async_autosuggest_pipeline", test_async_autosuggest_pipeline),
         ("autocd_dotdot", test_autocd_dotdot),
     ]
     for label, fn in suites:
