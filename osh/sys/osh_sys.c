@@ -2555,7 +2555,13 @@ double osh_sys_math_unary(int32_t op, double x) {
         case 25: return tgamma(x);
         case 26: {
             int sg = 1;
+#ifdef __APPLE__
+            extern int signgam;
+            double v = lgamma(x);
+            sg = signgam;
+#else
             double v = lgamma_r(x, &sg);
+#endif
             atomic_store_explicit(&g_last_signgam, (int32_t)sg, memory_order_release);
             return v;
         }
