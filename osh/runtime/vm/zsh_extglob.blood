@@ -639,63 +639,74 @@ priv fn qmask_eq(a: [bool], b: [bool]) -> bool {
     true
 }
 
-priv fn zpat_mru_store(mut mru: Vec<osh.pattern.ZPatMru>, pat: [u8], q: [bool], entry: osh.pattern.ZPatEntry) {
+priv const ZPAT_MRU_CAP: u64 = 64u64
+
+@overflow(wrap)
+priv fn zpat_mru_hash(pat: [u8], q: [bool]) -> u64 {
+    let h = osh.core.fxhash_bytes(pat) ^ (q.len * 0x9E3779B185EBCA87u64)
+    if q.len > 0u64 {
+        for qi in 0u64..q.len {
+            if q[qi] { h = (h * 0x517cc1b727220a95u64) ^ (qi + 1u64) }
+        }
+    }
+    h
+}
+
+priv fn zpat_mru_store(mut mru: Vec<Option<osh.pattern.ZPatMru>>, h: u64, pat: [u8], q: [bool], entry: osh.pattern.ZPatEntry) {
+    if mru.len() < ZPAT_MRU_CAP {
+        mru.reserve(ZPAT_MRU_CAP - mru.len())
+        while mru.len() < ZPAT_MRU_CAP { mru.push(.None) }
+    }
     let qv: Vec<bool> = Vec.with_capacity(q.len)
     for qi in 0u64..q.len { qv.push(q[qi]) }
-    let item = osh.pattern.ZPatMru {
+    mru[h & 63u64] = .Some(osh.pattern.ZPatMru {
+        hash: h,
         pat: osh.core.ByteStr.from_bytes(pat),
         q: move qv,
         entry: entry.clone(),
-    }
-    if mru.len() < 4u64 {
-        mru.push(move item)
-        return
-    }
-    mru[0] = mru[1].clone()
-    mru[1] = mru[2].clone()
-    mru[2] = mru[3].clone()
-    mru[3] = move item
+    })
 }
 
-/// Evaluates a Zsh glob using a zero-alloc 4-slot MRU cache backed by `st.session.zsh.zpat_cache`.
+/// Evaluates a Zsh glob using a 64-slot direct-mapped cache backed by `st.session.zsh.zpat_cache`.
 pub fn zsh_glob_match_ext_cached(
-    pat: [u8],
-    q: [bool],
-    text: [u8],
-    extglob: bool,
-    ifs: [u8],
-    wordchars: [u8],
-    mut st: osh.state.ShellState,
+    pat: [u8], q: [bool], text: [u8], extglob: bool, ifs: [u8], wordchars: [u8], mut st: osh.state.ShellState,
+) -> (bool, bool, bool, Vec<(osh.core.ByteStr, u64, u64)>) {
+    zsh_glob_match_ext_cached_ex(pat, q, text, extglob, -1i8, ifs, wordchars, mut st)
+}
+
+/// Evaluates a Zsh glob with optional precomputed `known_ext` (`-1`=scan, `0`=plain, `1`=extended).
+pub fn zsh_glob_match_ext_cached_ex(
+    pat: [u8], q: [bool], text: [u8], extglob: bool, known_ext: i8, ifs: [u8], wordchars: [u8], mut st: osh.state.ShellState,
 ) -> (bool, bool, bool, Vec<(osh.core.ByteStr, u64, u64)>) {
     if try_fast_zsh_alt_glob(pat, q, text) is .Some(fast_res) {
         return (fast_res, false, false, [])
     }
-    if !(extglob || has_zsh_numglob(pat, q)) || !has_zsh_extglob_syntax(pat, q) {
+    let has_ext = if known_ext == 0i8 { false } else if known_ext == 1i8 { true } else { has_zsh_extglob_syntax(pat, q) }
+    if !has_ext || !(extglob || has_zsh_numglob(pat, q)) {
         if zsh_glob_match_top_pipes(pat, q, text) is .Some(pm_res) { return (pm_res, false, false, []) }
         return (zsh_glob_match_ext(pat, q, text), false, false, [])
     }
-    let mru_len = st.session.zsh.zpat_mru.len()
-    let mi: u64 = 0u64
-    while mi < mru_len {
-        let slot = st.session.zsh.zpat_mru[mi]
-        if osh.core.bytes_eq(slot.pat.as_slice(), pat) && qmask_eq(slot.q.view_of(), q) {
-            let m = zm_new_scratch(slot.entry.prog.num_caps, slot.entry.need_dyn, ifs, wordchars)
-            return zm_run_matcher(slot.entry.prog, mut m, slot.entry.root_id, text)
+    let h = zpat_mru_hash(pat, q)
+    if st.session.zsh.zpat_mru.len() == ZPAT_MRU_CAP {
+        if st.session.zsh.zpat_mru[h & 63u64] is .Some(slot) {
+            if slot.hash == h && osh.core.bytes_eq(slot.pat.as_slice(), pat) && qmask_eq(slot.q.view_of(), q) {
+                let m = zm_new_scratch(slot.entry.prog.num_caps, slot.entry.need_dyn, ifs, wordchars)
+                return zm_run_matcher(slot.entry.prog, mut m, slot.entry.root_id, text)
+            }
         }
-        mi += 1u64
     }
     let key = zpat_cache_key(pat, q)
     if st.session.zsh.zpat_cache.get_view(key) is .Some(entry) {
         let m = zm_new_scratch(entry.prog.num_caps, entry.need_dyn, ifs, wordchars)
         let res = zm_run_matcher(entry.prog, mut m, entry.root_id, text)
-        zpat_mru_store(mut st.session.zsh.zpat_mru, pat, q, entry)
+        zpat_mru_store(mut st.session.zsh.zpat_mru, h, pat, q, entry)
         return res
     }
     if st.session.zsh.zpat_cache.len() >= 256u64 { st.session.zsh.zpat_cache.clear() }
     let fresh = compile_zpat_entry(pat, q)
     let m = zm_new_scratch(fresh.prog.num_caps, fresh.need_dyn, ifs, wordchars)
     let res = zm_run_matcher(fresh.prog, mut m, fresh.root_id, text)
-    zpat_mru_store(mut st.session.zsh.zpat_mru, pat, q, fresh)
+    zpat_mru_store(mut st.session.zsh.zpat_mru, h, pat, q, fresh)
     st.session.zsh.zpat_cache.insert(move key, move fresh)
     res
 }
