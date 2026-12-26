@@ -21,7 +21,13 @@
   <a href="https://oneshell.sh/blood">Website</a> &middot;
   <a href="docs/install.md">Docs</a> &middot;
   <a href="https://oneshell.sh/benchmarks#blood">Benchmarks</a> &middot;
+  <a href="https://oneshell.sh/blog/rewriting-oneshell-in-blood">Blog</a> &middot;
+  <a href="https://oneshell.sh/docs#faq">FAQ</a> &middot;
   <a href="https://github.com/oneshell-sh/osh">Rust Edition</a>
+</p>
+
+<p align="center">
+  <sub>Note: OneShell (<code>osh</code> at <a href="https://oneshell.sh">oneshell.sh</a>) is a separate project from Oils for Unix (<a href="https://oils.pub">oils.pub</a>), which also ships a shell named <code>osh</code>.</sub>
 </p>
 
 <p align="center">
@@ -130,6 +136,7 @@ Linux x86-64, performance governor, median of 9 interleaved runs, identical stdo
 | [docs/tla/](docs/tla/) | Five TLA+ specs and eleven negative-control mutants verified by `everystate` |
 | [CHANGELOG.md](CHANGELOG.md) | Release notes for `0.1.0-alpha.2` and `0.1.0-alpha.1` |
 | [SECURITY.md](SECURITY.md) | Pre-release support policy and private vulnerability reporting |
+| [Blog post](https://oneshell.sh/blog/rewriting-oneshell-in-blood) | Design mapping vs Rust `osh`, benchmarks, and alpha limits |
 
 ## Building from source
 
