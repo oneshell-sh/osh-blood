@@ -5,7 +5,7 @@ priv fn try_eval_inproc_pipe_stage0(
     sid: osh.hir.StmtId,
     mut st: osh.state.ShellState,
 ) -> Option<(u8, osh.core.ByteStr)> needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
-    if st.core.options.monitor || st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec {
+    if st.core.options.monitor || st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.traps.len() > 0u64 {
         return .None
     }
     if (st.core.options.dialect is .Zsh) && st.session.zsh.get_opt("multios") {
@@ -134,6 +134,9 @@ pub fn exec_pipeline(
                     if !(u.stmts[stages[i].idx()] is .Subshell) { st.core.subshell_depth += 1 }
                     reseed_subshell_random(mut st)
                     reset_os_traps_for_subshell(mut st)
+                    if !st.core.traps.contains(2) {
+                        if (try { osh.sys.SignalOps.set_action(2, osh.sys.SIG_ACTION_DEFAULT)? }).is_err() {}
+                    }
                     if st.core.traps.get_view(0) is .Some(a) { st.session.inherited_exit_trap = .Some(a.to_owned()) }
                     let _ = st.core.traps.remove(0)
                     if !st.core.options.errtrace { let _ = st.core.traps.remove(1002) }
@@ -210,8 +213,11 @@ pub fn exec_pipeline(
             lp_frame.restore(mut st)
         }
     }
-    finish_pipeline_with_head(inproc_head, pids, use_lastpipe, lp_code, negated, mut st)
+    let reaped = finish_pipeline_with_head_fg(inproc_head, pids, use_lastpipe, lp_code, negated, took_tty, .Some(format_bg_cmd(u, sid, st.core.options.dialect is .Zsh)), mut st)
     if took_tty { reclaim_fg_tty(st) }
+    if reaped > 0u64 && (st.core.options.dialect is .Bash) && has_active_chld_trap(st) {
+        let _ = dispatch_pending_traps_with_chld(mut st, .Some(reaped))
+    }
     lp_cf
 }
 
@@ -228,6 +234,9 @@ pub fn exec_subshell(
         prepare_child_jobctl(st, 0)
         st.core.options.monitor = false
         reset_os_traps_for_subshell(mut st)
+        if !st.core.traps.contains(2) {
+            if (try { osh.sys.SignalOps.set_action(2, osh.sys.SIG_ACTION_DEFAULT)? }).is_err() {}
+        }
         if st.core.traps.get_view(0) is .Some(a) { st.session.inherited_exit_trap = .Some(a.to_owned()) }
         let _ = st.core.traps.remove(0)
         if !st.core.options.errtrace { let _ = st.core.traps.remove(1002) }
@@ -248,9 +257,17 @@ pub fn exec_subshell(
         osh.sys.ProcessOps.exit_raw(run_exit_trap(mut st, code).to_i32())
     }
     let took_tty = handover_fg_tty(st, pid)
-    let wres = (try { osh.sys.ProcessOps.waitpid(pid, false)? }).ok() ?? osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
+    let wres = (try { osh.sys.waitpid_fg_blocking(pid, took_tty)? }).ok() ?? osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
     if took_tty { reclaim_fg_tty(st) }
+    if wres.status is .Stopped(sig) {
+        record_stopped_fg_job(pid, [], format_bg_cmd(u, sid, st.core.options.dialect is .Zsh), sig, mut st)
+    } else if wres.status is .Signaled(2) {
+        mark_sigint_if_untrapped(mut st)
+    }
     st.core.last_status = wait_status_code(wres.status)
+    if wres.pid > 0 && !(wres.status is .Stopped(_)) && (st.core.options.dialect is .Bash) && has_active_chld_trap(st) {
+        let _ = dispatch_pending_traps_with_chld(mut st, .Some(1u64))
+    }
 }
 
 /// Mixes `st.core.rand_state` in non-Zsh forked subshells so repeated `$(echo $RANDOM)`

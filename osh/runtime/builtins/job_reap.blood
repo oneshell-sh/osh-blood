@@ -1,0 +1,151 @@
+namespace osh.builtins
+
+/// Reaps any exited or signaled disowned children (`&|` / `&!` / `disown`) using
+/// non-blocking `waitpid`, keeping still-running and stopped PIDs tracked.
+pub fn reap_disowned_pids(mut st: osh.state.ShellState) needs { osh.sys.ProcessOps } {
+    if st.core.subshell_depth > 0u32 || st.session.disowned_pids.len() == 0u64 {
+        return
+    }
+    let kept: Vec<i32> = []
+    for dpid in st.session.disowned_pids {
+        let alive = match try { osh.sys.ProcessOps.waitpid(dpid, true)? } {
+            .Ok(wr) => wr.pid == 0 || (wr.status is .Stopped(_)),
+            .Err(_) => false,
+        }
+        if alive {
+            kept.push(dpid)
+        }
+    }
+    st.session.disowned_pids = move kept
+}
+
+priv fn poll_multistage_job(mut st: osh.state.ShellState, idx: u64) needs { osh.sys.ProcessOps } {
+    let n = st.session.jobs[idx].stage_pids.len()
+    while st.session.jobs[idx].stage_done.len() < n {
+        st.session.jobs[idx].stage_done.push(false)
+    }
+    let leader_pid = st.session.jobs[idx].pid
+    let all_done = true
+    let any_stopped = false
+    for si in 0u64..n {
+        if st.session.jobs[idx].stage_done[si] { continue }
+        let sp = st.session.jobs[idx].stage_pids[si]
+        try {
+            let res = osh.sys.ProcessOps.waitpid(sp, true)?
+            if res.pid > 0 {
+                match res.status {
+                    .Exited(c) => {
+                        st.session.jobs[idx].stage_done[si] = true
+                        if sp == leader_pid {
+                            st.session.jobs[idx].exit_code = c
+                            st.session.jobs[idx].term_sig = 0
+                        }
+                    },
+                    .Signaled(sig) => {
+                        st.session.jobs[idx].stage_done[si] = true
+                        if sp == leader_pid {
+                            st.session.jobs[idx].exit_code = (128 + sig).to_u8()
+                            st.session.jobs[idx].term_sig = sig
+                        }
+                    },
+                    .Running => { all_done = false },
+                    .Stopped(_) => {
+                        all_done = false
+                        any_stopped = true
+                        st.session.jobs[idx].stopped = true
+                        st.session.cur_job_id = st.session.jobs[idx].id
+                    },
+                    _ => { all_done = false },
+                }
+            } else {
+                all_done = false
+            }
+        } catch {
+            osh.sys.SysError { .. } => {
+                st.session.jobs[idx].stage_done[si] = true
+            },
+        }
+    }
+    if all_done {
+        st.session.jobs[idx].done = true
+        st.session.jobs[idx].stopped = false
+    } else if !any_stopped && st.session.jobs[idx].stopped {
+        // Leave stopped state intact unless a stage reported Running.
+    }
+}
+
+/// Polls all tracked non-done background jobs with `WNOHANG`, requiring every
+/// stage of a multi-stage pipeline to terminate before marking the job done.
+pub fn poll_jobs(mut st: osh.state.ShellState) needs { osh.sys.ProcessOps } {
+    if st.core.subshell_depth > 0u32 { return }
+    for i in 0u64..st.session.jobs.len() {
+        if st.session.jobs[i].done { continue }
+        if st.session.jobs[i].stage_pids.len() >= 2u64 {
+            poll_multistage_job(mut st, i)
+            continue
+        }
+        let pid = st.session.jobs[i].pid
+        try {
+            let res = osh.sys.ProcessOps.waitpid(pid, true)?
+            if res.pid > 0 {
+                match res.status {
+                    .Exited(c) => {
+                        st.session.jobs[i].done = true
+                        st.session.jobs[i].stopped = false
+                        st.session.jobs[i].exit_code = c
+                        st.session.jobs[i].term_sig = 0
+                    },
+                    .Signaled(sig) => {
+                        st.session.jobs[i].done = true
+                        st.session.jobs[i].stopped = false
+                        st.session.jobs[i].exit_code = (128 + sig).to_u8()
+                        st.session.jobs[i].term_sig = sig
+                    },
+                    .Running => {
+                        st.session.jobs[i].stopped = false
+                    },
+                    .Stopped(_) => {
+                        st.session.jobs[i].stopped = true
+                        st.session.cur_job_id = st.session.jobs[i].id
+                    },
+                    _ => (),
+                }
+            }
+        } catch {
+            osh.sys.SysError { .. } => {
+                st.session.jobs[i].done = true
+                st.session.jobs[i].stopped = false
+            },
+        }
+    }
+}
+
+/// Reaps disowned children and finished background jobs before the next interactive
+/// prompt, caching completed wait statuses so a subsequent `wait $!` still works.
+pub fn reap_and_notify_bg_jobs(mut st: osh.state.ShellState) needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    if st.core.subshell_depth > 0u32 { return }
+    reap_disowned_pids(mut st)
+    poll_jobs(mut st)
+    let has_done = for j in st.session.jobs {
+        if j.done { break true }
+    } else { false }
+    if !has_done { return }
+    let (cur_idx, prev_idx) = pick_current_and_prev_jobs(st.session.jobs, st.session.cur_job_id)
+    let is_zsh = st.core.options.dialect == .Zsh
+    let long_fmt = is_zsh && st.session.zsh.get_opt("longlistjobs")
+    let drop_pids: Vec<i32> = []
+    for i in 0u64..st.session.jobs.len() {
+        let j = st.session.jobs[i]
+        if !j.done { continue }
+        if st.core.options.interactive && j.job_control {
+            let marker: u8 = if cur_idx is .Some(ci) && ci == i { '+' }
+                else if prev_idx is .Some(pi) && pi == i { '-' }
+                else { ' ' }
+            let line = format_job_line(j, marker, long_fmt, is_zsh)
+            if (try { osh.sys.write_all(2, line.as_slice())? }).is_err() {}
+        }
+        st.session.record_reaped_wait_status(j.pid, j.exit_code)
+        drop_pids.push(j.pid)
+    }
+    for p in drop_pids { drop_job_by_pid(mut st, p) }
+}

@@ -98,7 +98,8 @@ pub fn resolve_job_spec(spec: [u8], jobs: Vec<osh.state.JobEntry>, cur_job_id: u
     .None
 }
 
-priv fn drop_job_by_pid(mut st: osh.state.ShellState, target_pid: i32) {
+pub fn drop_job_by_pid(mut st: osh.state.ShellState, target_pid: i32) {
+    let dropped_pids: Vec<i32> = [target_pid]
     let next: Vec<osh.state.JobEntry> = []
     for i in 0..st.session.jobs.len() {
         let j = st.session.jobs[i]
@@ -110,60 +111,32 @@ priv fn drop_job_by_pid(mut st: osh.state.ShellState, target_pid: i32) {
                 stopped: j.stopped,
                 done: j.done,
                 exit_code: j.exit_code,
+                term_sig: j.term_sig,
                 job_control: j.job_control,
+                chld_notified: j.chld_notified,
+                no_hup: j.no_hup,
                 stage_pids: j.stage_pids.clone(),
+                stage_done: j.stage_done.clone(),
             })
-        } else if j.id == st.session.cur_job_id {
-            st.session.cur_job_id = 0u32
+        } else {
+            for sp in j.stage_pids { dropped_pids.push(sp) }
+            if j.id == st.session.cur_job_id {
+                st.session.cur_job_id = 0u32
+            }
         }
     }
     st.session.jobs = move next
     let next_pids: Vec<i32> = []
     for p in st.session.bg_pids {
-        if p != target_pid { next_pids.push(p) }
+        let drop_it = for dp in dropped_pids {
+            if p == dp { break true }
+        } else { false }
+        if !drop_it { next_pids.push(p) }
     }
     st.session.bg_pids = move next_pids
 }
 
-priv fn poll_jobs(mut st: osh.state.ShellState) needs { osh.sys.ProcessOps } {
-    if st.core.subshell_depth > 0u32 { return }
-    for i in 0..st.session.jobs.len() {
-        if st.session.jobs[i].done { continue }
-        let pid = st.session.jobs[i].pid
-        try {
-            let res = osh.sys.ProcessOps.waitpid(pid, true)?
-            if res.pid > 0 {
-                match res.status {
-                    .Exited(c) => {
-                        st.session.jobs[i].done = true
-                        st.session.jobs[i].stopped = false
-                        st.session.jobs[i].exit_code = c
-                    },
-                    .Signaled(sig) => {
-                        st.session.jobs[i].done = true
-                        st.session.jobs[i].stopped = false
-                        st.session.jobs[i].exit_code = (128 + sig).to_u8()
-                    },
-                    .Running => {
-                        st.session.jobs[i].stopped = false
-                    },
-                    .Stopped(_) => {
-                        st.session.jobs[i].stopped = true
-                        st.session.cur_job_id = st.session.jobs[i].id
-                    },
-                    _ => (),
-                }
-            }
-        } catch {
-            osh.sys.SysError { .. } => {
-                st.session.jobs[i].done = true
-                st.session.jobs[i].stopped = false
-            },
-        }
-    }
-}
-
-priv fn format_job_line(j: osh.state.JobEntry, marker: u8, long_fmt: bool, is_zsh: bool) -> osh.core.ByteStr {
+pub fn format_job_line(j: osh.state.JobEntry, marker: u8, long_fmt: bool, is_zsh: bool) -> osh.core.ByteStr {
     let out = osh.core.ByteStr.empty()
     out.push_byte('[')
     out.push_u64(j.id.to_u64())
@@ -185,16 +158,24 @@ priv fn format_job_line(j: osh.state.JobEntry, marker: u8, long_fmt: bool, is_zs
             out.push_byte(' ')
         }
         if j.done {
-            match j.exit_code {
-                0u8 => out.push_str("done"),
-                129u8 => out.push_str("hangup"),
-                130u8 => out.push_str("interrupt"),
-                137u8 => out.push_str("killed"),
-                143u8 => out.push_str("terminated"),
-                c => {
-                    out.push_str("exit ")
-                    out.push_u64(c.to_u64())
-                },
+            if j.term_sig > 0 {
+                match j.term_sig {
+                    1 => out.push_str("hangup"),
+                    2 => out.push_str("interrupt"),
+                    3 => out.push_str("quit"),
+                    6 => out.push_str("abort"),
+                    9 => out.push_str("killed"),
+                    11 => out.push_str("segmentation fault"),
+                    13 => out.push_str("broken pipe"),
+                    14 => out.push_str("alarm"),
+                    15 => out.push_str("terminated"),
+                    _ => out.push_str("terminated"),
+                }
+            } else if j.exit_code == 0u8 {
+                out.push_str("done")
+            } else {
+                out.push_str("exit ")
+                out.push_u64(j.exit_code.to_u64())
             }
         } else if j.stopped {
             out.push_str("suspended")
@@ -214,7 +195,20 @@ priv fn format_job_line(j: osh.state.JobEntry, marker: u8, long_fmt: bool, is_zs
     }
     let st_bs = osh.core.ByteStr.empty()
     if j.done {
-        if j.exit_code == 0u8 {
+        if j.term_sig > 0 {
+            match j.term_sig {
+                1 => st_bs.push_str("Hangup"),
+                2 => st_bs.push_str("Interrupt"),
+                3 => st_bs.push_str("Quit"),
+                6 => st_bs.push_str("Aborted"),
+                9 => st_bs.push_str("Killed"),
+                11 => st_bs.push_str("Segmentation fault"),
+                13 => st_bs.push_str("Broken pipe"),
+                14 => st_bs.push_str("Alarm clock"),
+                15 => st_bs.push_str("Terminated"),
+                _ => st_bs.push_str("Terminated"),
+            }
+        } else if j.exit_code == 0u8 {
             st_bs.push_str("Done")
         } else {
             st_bs.push_str("Exit ")
@@ -342,7 +336,7 @@ fn jobs_err_pfx(st: osh.state.ShellState) -> str {
     }
 }
 
-pub fn builtin_fg(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.ProcessOps, osh.sys.SignalOps } {
+pub fn builtin_fg(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> u8 needs { osh.sys.FdIo, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.ShellExtOps } {
     let idx: u64 = 0
     while idx < args.len() {
         let s = args[idx].as_slice()
@@ -387,30 +381,112 @@ pub fn builtin_fg(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> 
         return code
     }
     let pid = st.session.jobs[ji].pid
+    let pgid = if st.session.jobs[ji].stage_pids.len() >= 2u64 { st.session.jobs[ji].stage_pids[0] } else { pid }
+    let interactive_fg = st.core.subshell_depth == 0u32 && st.core.options.interactive && st.core.options.monitor && osh.sys.FdIo.isatty(0)
+    let is_zsh = st.core.options.dialect == .Zsh
     let was_stopped = st.session.jobs[ji].stopped
-    let line = st.session.jobs[ji].cmd.clone()
-    line.push_byte('\n')
+    let line = if is_zsh {
+        let zl = osh.core.ByteStr.empty()
+        zl.push_byte('[')
+        zl.push_u64(st.session.jobs[ji].id.to_u64())
+        zl.push_str("]  + continued  ")
+        zl.push_other(st.session.jobs[ji].cmd)
+        zl.push_byte('\n')
+        move zl
+    } else {
+        let bl = st.session.jobs[ji].cmd.clone()
+        bl.push_byte('\n')
+        move bl
+    }
     if !try { osh.sys.write_all(1, line.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
+    if interactive_fg {
+        let _ = (try { osh.sys.ShellExtOps.tcsetpgrp_fg(0, pgid)? }).ok()
+    }
     if was_stopped {
         let sigcont = osh.sys.SignalOps.sig_num_by_name("CONT") ?? 18
-        if !try { osh.sys.ProcessOps.kill(pid, sigcont)?; true } catch { osh.sys.SysError { .. } => false } {}
+        let sent_pg = if pgid > 0 {
+            try { osh.sys.ProcessOps.kill(-pgid, sigcont)?; true } catch { osh.sys.SysError { .. } => false }
+        } else {
+            false
+        }
+        if !sent_pg {
+            if !try { osh.sys.ProcessOps.kill(pid, sigcont)?; true } catch { osh.sys.SysError { .. } => false } {}
+        }
+        st.session.jobs[ji].stopped = false
     }
     let status: u8 = 0u8
     let remove = true
-    try {
-        let res = osh.sys.ProcessOps.waitpid(pid, false)?
-        match res.status {
-            .Exited(c) => status = c,
-            .Signaled(sig) => status = (128 + sig).to_u8(),
-            .Stopped(sig) => {
-                st.session.jobs[ji].stopped = true
-                status = (128 + sig).to_u8()
-                remove = false
-            },
-            _ => (),
+    let stopped_sig: Option<i32> = .None
+    let n_stages = st.session.jobs[ji].stage_pids.len()
+    if n_stages >= 2u64 {
+        while st.session.jobs[ji].stage_done.len() < n_stages {
+            st.session.jobs[ji].stage_done.push(false)
         }
-    } catch {
-        osh.sys.SysError { .. } => status = 0u8,
+        for si in 0u64..n_stages {
+            if st.session.jobs[ji].stage_done[si] { continue }
+            let sp = st.session.jobs[ji].stage_pids[si]
+            match try { osh.sys.waitpid_fg_blocking(sp, interactive_fg)? } {
+                .Ok(res) => {
+                    match res.status {
+                        .Exited(c) => {
+                            st.session.jobs[ji].stage_done[si] = true
+                            if sp == pid { status = c }
+                        },
+                        .Signaled(sig) => {
+                            st.session.jobs[ji].stage_done[si] = true
+                            if sp == pid { status = (128 + sig).to_u8() }
+                        },
+                        .Stopped(sig) => {
+                            stopped_sig = .Some(sig)
+                            status = (128 + sig).to_u8()
+                            remove = false
+                        },
+                        _ => (),
+                    }
+                },
+                .Err(osh.sys.SysError { kind: .NoChild, .. }) => {
+                    st.session.jobs[ji].stage_done[si] = true
+                },
+                .Err(_) => {
+                    remove = false
+                },
+            }
+        }
+    } else {
+        match try { osh.sys.waitpid_fg_blocking(pid, interactive_fg)? } {
+            .Ok(res) => {
+                match res.status {
+                    .Exited(c) => status = c,
+                    .Signaled(sig) => status = (128 + sig).to_u8(),
+                    .Stopped(sig) => {
+                        stopped_sig = .Some(sig)
+                        status = (128 + sig).to_u8()
+                        remove = false
+                    },
+                    _ => (),
+                }
+            },
+            .Err(osh.sys.SysError { kind: .NoChild, .. }) => (),
+            .Err(_) => remove = false,
+        }
+    }
+    if interactive_fg {
+        let _ = (try { osh.sys.ShellExtOps.tcsetpgrp_fg(0, st.core.shell_pid)? }).ok()
+    }
+    if stopped_sig is .Some(_) {
+        st.session.jobs[ji].stopped = true
+        st.session.cur_job_id = st.session.jobs[ji].id
+        let notice = if is_zsh {
+            let zn = osh.core.ByteStr.from_str("\nzsh: suspended  ")
+            zn.push_other(st.session.jobs[ji].cmd)
+            zn.push_byte('\n')
+            move zn
+        } else {
+            let bn = osh.core.ByteStr.from_str("\n")
+            bn.push_other(format_job_line(st.session.jobs[ji], '+', false, false))
+            move bn
+        }
+        if !try { osh.sys.write_all(2, notice.as_slice())?; true } catch { osh.sys.SysError { .. } => false } {}
     }
     if remove { drop_job_by_pid(mut st, pid) }
     status
@@ -471,8 +547,16 @@ pub fn builtin_bg(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -> 
             continue
         }
         let pid = st.session.jobs[ji].pid
+        let pgid = if st.session.jobs[ji].stage_pids.len() >= 2u64 { st.session.jobs[ji].stage_pids[0] } else { pid }
         try {
-            osh.sys.ProcessOps.kill(pid, sigcont)?
+            let sent_pg = if pgid > 0 {
+                try { osh.sys.ProcessOps.kill(-pgid, sigcont)?; true } catch { osh.sys.SysError { .. } => false }
+            } else {
+                false
+            }
+            if !sent_pg {
+                osh.sys.ProcessOps.kill(pid, sigcont)?
+            }
             st.session.jobs[ji].stopped = false
             let out = osh.core.ByteStr.empty()
             out.push_byte('[')
@@ -517,11 +601,24 @@ pub fn builtin_disown(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState)
     }
     if idx >= args.len() {
         if all {
-            if !keep {
+            if keep {
+                for i in 0u64..st.session.jobs.len() {
+                    let job = st.session.jobs[i]
+                    if !only_running || (!job.stopped && !job.done) {
+                        st.session.jobs[i].no_hup = true
+                    }
+                }
+            } else {
                 let to_drop: Vec<i32> = []
                 for job in st.session.jobs {
                     if !only_running || (!job.stopped && !job.done) {
+                        if (st.core.options.dialect is .Zsh) && job.stopped {
+                            let pgid = if job.stage_pids.len() >= 2u64 { job.stage_pids[0] } else { job.pid }
+                            osh.sys.write_stderr("disown: warning: job is suspended, use `kill -CONT -${pgid}' to resume\n")
+                        }
                         to_drop.push(job.pid)
+                        st.session.record_disowned_pid(job.pid)
+                        for sp in job.stage_pids { st.session.record_disowned_pid(sp) }
                     }
                 }
                 for p in to_drop { drop_job_by_pid(mut st, p) }
@@ -532,8 +629,17 @@ pub fn builtin_disown(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState)
             osh.sys.write_stderr("${jobs_err_pfx(st)}disown: current: no such job\n")
             return 1u8
         }
-        if !keep {
-            let pid = st.session.jobs[st.session.jobs.len() - 1].pid
+        let last_i = st.session.jobs.len() - 1
+        if keep {
+            st.session.jobs[last_i].no_hup = true
+        } else {
+            let pid = st.session.jobs[last_i].pid
+            if (st.core.options.dialect is .Zsh) && st.session.jobs[last_i].stopped {
+                let pgid = if st.session.jobs[last_i].stage_pids.len() >= 2u64 { st.session.jobs[last_i].stage_pids[0] } else { pid }
+                osh.sys.write_stderr("disown: warning: job is suspended, use `kill -CONT -${pgid}' to resume\n")
+            }
+            st.session.record_disowned_pid(pid)
+            for sp in st.session.jobs[last_i].stage_pids { st.session.record_disowned_pid(sp) }
             drop_job_by_pid(mut st, pid)
         }
         return 0u8
@@ -547,8 +653,16 @@ pub fn builtin_disown(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState)
         }
         match resolve_job_spec(s, st.session.jobs, st.session.cur_job_id) {
             .Some(ji) => {
-                if !keep {
+                if keep {
+                    st.session.jobs[ji].no_hup = true
+                } else {
                     let pid = st.session.jobs[ji].pid
+                    if (st.core.options.dialect is .Zsh) && st.session.jobs[ji].stopped {
+                        let pgid = if st.session.jobs[ji].stage_pids.len() >= 2u64 { st.session.jobs[ji].stage_pids[0] } else { pid }
+                        osh.sys.write_stderr("disown: warning: job is suspended, use `kill -CONT -${pgid}' to resume\n")
+                    }
+                    st.session.record_disowned_pid(pid)
+                    for sp in st.session.jobs[ji].stage_pids { st.session.record_disowned_pid(sp) }
                     drop_job_by_pid(mut st, pid)
                 }
             },

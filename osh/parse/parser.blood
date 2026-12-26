@@ -128,9 +128,11 @@ priv fn parse_list_until(
         if is_stop_word(p, stop) { break }
         let stmt = parse_and_or(mut p, mut u, depth)?
         let bg = false
+        let disown = false
         let k = peek_kind(p)
-        if k is .Amp {
+        if k is .Amp || k is .AmpDisown {
             bg = true
+            disown = k is .AmpDisown
             let _ = advance(mut p)
             if p.is_zsh && peek_kind(p) is .Semi {
                 let _ = advance(mut p)
@@ -138,8 +140,8 @@ priv fn parse_list_until(
         } else if k is .Semi || k is .Newline {
             let _ = advance(mut p)
         }
-        items.push(osh.hir.ListItem { stmt, background: bg })
-        if !(k is .Amp || k is .Semi || k is .Newline) {
+        items.push(osh.hir.ListItem { stmt, background: bg, disown })
+        if !(k is .Amp || k is .AmpDisown || k is .Semi || k is .Newline) {
             break
         }
     }
@@ -173,6 +175,40 @@ priv fn parse_and_or(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.h
     lhs
 }
 
+priv fn pipeline_has_pipe_ahead(p: Parser, start: u64) -> bool {
+    let n = p.tokens.len()
+    if start >= n { return false }
+    if (p.tokens[start].kind is .LParen) && start + 1u64 < n && (p.tokens[start + 1u64].kind is .RParen) {
+        return false
+    }
+    let paren_d: u64 = 0u64
+    let brace_d: u64 = 0u64
+    let i = start
+    while i < n {
+        let tok = p.tokens[i]
+        match tok.kind {
+            .LParen => paren_d += 1u64,
+            .RParen => {
+                if paren_d == 0u64 { return false }
+                paren_d -= 1u64
+            },
+            .Word => {
+                if tok_eq(p, tok, "{") {
+                    brace_d += 1u64
+                } else if tok_eq(p, tok, "}") {
+                    if brace_d == 0u64 { return false }
+                    brace_d -= 1u64
+                }
+            },
+            .Pipe | .PipeAnd if paren_d == 0u64 && brace_d == 0u64 => return true,
+            .Semi | .Amp | .AmpDisown | .AndIf | .OrIf | .Newline | .Eof | .Dsemi | .SemiAmp | .DsemiAmp if paren_d == 0u64 && brace_d == 0u64 => return false,
+            _ => (),
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn parse_pipeline(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh.hir.StmtId fails { ParseError } {
     let negated = false
     let has_bang = false
@@ -191,13 +227,15 @@ priv fn parse_pipeline(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh
         return noop
     }
     let time_hdr = false; let time_p = false; let time_neg = false
-    if !p.is_zsh && peek_word_eq(p, "time") {
+    if peek_word_eq(p, "time") {
         let la = p.pos + 1
         let lp = la < p.tokens.len() && p.tokens[la].kind is .Word && tok_eq(p, p.tokens[la], "-p")
         if lp { la += 1 }
         let lneg = false
         while la < p.tokens.len() && p.tokens[la].kind is .Word && tok_eq(p, p.tokens[la], "!") { lneg = !lneg; la += 1 }
-        if la < p.tokens.len() && (p.tokens[la].kind is .LParen || (p.tokens[la].kind is .Word && tok_eq(p, p.tokens[la], "{"))) {
+        let compound_time = !p.is_zsh && la < p.tokens.len() && (p.tokens[la].kind is .LParen || (p.tokens[la].kind is .Word && tok_eq(p, p.tokens[la], "{")))
+        let pipe_time = la < p.tokens.len() && pipeline_has_pipe_ahead(p, la)
+        if compound_time || pipe_time {
             let _ = advance(mut p)
             if lp { let _ = advance(mut p) }
             while peek_word_eq(p, "!") { let _ = advance(mut p) }
@@ -207,18 +245,33 @@ priv fn parse_pipeline(mut p: Parser, mut u: osh.hir.HirUnit, depth: u32) -> osh
     let first = parse_command(mut p, mut u, depth)?
     let has_pipe = peek_kind(p) is .Pipe || peek_kind(p) is .PipeAnd
     if time_hdr {
-        let fname = osh.core.ByteStr.from_str("__osh_time_${p.pos}")
-        let fdef = u.push_stmt(.FuncDef(std.Box.new(osh.hir.FuncDefData { name: fname.clone(), body: first, body_src: osh.core.ByteStr.empty() })))
+        let full_stmt = if !has_pipe {
+            first
+        } else {
+            let stages: Vec<osh.hir.StmtId> = []
+            let prev = first
+            while peek_kind(p) is .Pipe || peek_kind(p) is .PipeAnd {
+                let is_pipe_and = peek_kind(p) is .PipeAnd
+                let _ = advance(mut p)
+                skip_newlines(mut p)
+                if is_pipe_and {
+                    prev = append_pipe_and_redir(mut u, prev)
+                }
+                stages.push(prev)
+                prev = parse_command(mut p, mut u, depth)?
+            }
+            stages.push(prev)
+            u.push_stmt(.Pipeline { stages: move stages, negated: false })
+        }
+        let fname = osh.core.ByteStr.from_str("__osh_time_sub_${p.pos}")
+        let fdef = u.push_stmt(.FuncDef(std.Box.new(osh.hir.FuncDefData { name: fname.clone(), body: full_stmt, body_src: osh.core.ByteStr.empty() })))
         let tws: Vec<osh.hir.WordId> = [u.push_word(osh.hir.WordExpr.literal(osh.core.ByteStr.from_str("time")))]
         if time_p { tws.push(u.push_word(osh.hir.WordExpr.literal(osh.core.ByteStr.from_str("-p")))) }
         if time_neg { tws.push(u.push_word(osh.hir.WordExpr.literal(osh.core.ByteStr.from_str("!")))) }
         tws.push(u.push_word(osh.hir.WordExpr.literal(fname)))
         let tcmd = u.push_stmt(.Simple { assigns: [], words: move tws, redirs: [], line: bang_line })
-        if !has_pipe {
-            let timed = if negated { u.push_stmt(.Pipeline { stages: [tcmd], negated: true }) } else { tcmd }
-            return u.push_stmt(.List { items: [osh.hir.ListItem { stmt: fdef, background: false }, osh.hir.ListItem { stmt: timed, background: false }] })
-        }
-        first = u.push_stmt(.List { items: [osh.hir.ListItem { stmt: fdef, background: false }, osh.hir.ListItem { stmt: tcmd, background: false }] })
+        let timed = if negated { u.push_stmt(.Pipeline { stages: [tcmd], negated: true }) } else { tcmd }
+        return u.push_stmt(.List { items: [osh.hir.ListItem { stmt: fdef, background: false }, osh.hir.ListItem { stmt: timed, background: false }] })
     }
     if !has_pipe {
         if negated {

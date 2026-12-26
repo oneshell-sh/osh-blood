@@ -194,7 +194,7 @@ int32_t osh_sys_read(int32_t fd, uint8_t *buf, uint64_t len, int64_t *out_n) {
     for (;;) {
         n = read(fd, buf, (size_t)len);
         if (n < 0 && errno == EINTR) {
-            if (atomic_load_explicit(&g_pending_signals, memory_order_acquire) != 0) {
+            if (osh_has_non_chld_pending()) {
                 return EINTR;
             }
             continue;
@@ -398,7 +398,7 @@ int32_t osh_sys_poll_readable(int32_t fd, int32_t timeout_ms, int32_t *out_ready
     for (;;) {
         rc = poll(&pfd, 1, timeout_ms);
         if (rc < 0 && errno == EINTR) {
-            if (atomic_load_explicit(&g_pending_signals, memory_order_acquire) != 0) {
+            if (osh_has_non_chld_pending()) {
                 return EINTR;
             }
             continue;
@@ -1550,7 +1550,7 @@ int32_t osh_sys_poll_multi(
             for (;;) {
                 rc = poll(NULL, 0, timeout_ms);
                 if (rc < 0 && errno == EINTR) {
-                    if (atomic_load_explicit(&g_pending_signals, memory_order_acquire) != 0) {
+                    if (osh_has_non_chld_pending()) {
                         return EINTR;
                     }
                     continue;
@@ -1589,7 +1589,7 @@ int32_t osh_sys_poll_multi(
     for (;;) {
         rc = poll(pfds, (nfds_t)count, timeout_ms);
         if (rc < 0 && errno == EINTR) {
-            if (atomic_load_explicit(&g_pending_signals, memory_order_acquire) != 0) {
+            if (osh_has_non_chld_pending()) {
                 if (heap_alloc) free(pfds);
                 return EINTR;
             }
@@ -1707,7 +1707,7 @@ int32_t osh_sys_poll_rwe(
             for (;;) {
                 rc = poll(NULL, 0, timeout_ms);
                 if (rc < 0 && errno == EINTR) {
-                    if (atomic_load_explicit(&g_pending_signals, memory_order_acquire) != 0) {
+                    if (osh_has_non_chld_pending()) {
                         return EINTR;
                     }
                     continue;
@@ -1752,7 +1752,7 @@ int32_t osh_sys_poll_rwe(
     for (;;) {
         rc = poll(pfds, (nfds_t)count, timeout_ms);
         if (rc < 0 && errno == EINTR) {
-            if (atomic_load_explicit(&g_pending_signals, memory_order_acquire) != 0) {
+            if (osh_has_non_chld_pending()) {
                 if (heap_alloc) free(pfds);
                 return EINTR;
             }

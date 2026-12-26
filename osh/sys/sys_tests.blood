@@ -175,3 +175,198 @@ test "pipe_above_stdio lifts stdio descriptors above 2 in forked child" {
         assert res.status is .Exited(0u8)
     }
 }
+
+priv struct EintrIoState {
+    read_calls: u64
+    write_calls: u64
+    wait_calls: u64
+    written: osh.core.ByteStr
+}
+
+priv fn eintr_io_next_read(inner: std.sync.Mutex<EintrIoState>, mut buf: [u8]) -> (bool, u64) {
+    let is_eintr = false
+    let n: u64 = 0u64
+    inner.with { s =>
+        s.read_calls += 1u64
+        if s.read_calls == 1u64 || s.read_calls == 3u64 {
+            is_eintr = true
+        } else if s.read_calls == 2u64 {
+            let src: [u8] = "ab\n"
+            for i in 0u64..src.len {
+                if i < buf.len { buf[i] = src[i]; n += 1u64 }
+            }
+        }
+    }
+    (is_eintr, n)
+}
+
+priv fn eintr_io_next_write(inner: std.sync.Mutex<EintrIoState>, buf: [u8]) -> (bool, u64) {
+    let is_eintr = false
+    let n: u64 = 0u64
+    inner.with { s =>
+        s.write_calls += 1u64
+        if s.write_calls == 1u64 {
+            is_eintr = true
+        } else if buf.len > 0u64 {
+            let take: u64 = if buf.len > 2u64 { 2u64 } else { buf.len }
+            s.written.push_slice(buf[0u64..take])
+            n = take
+        }
+    }
+    (is_eintr, n)
+}
+
+priv fn eintr_next_wait(inner: std.sync.Mutex<EintrIoState>, pid: i32) -> bool {
+    let is_eintr = false
+    let _ = pid
+    inner.with { s =>
+        s.wait_calls += 1u64
+        if s.wait_calls <= 2u64 { is_eintr = true }
+    }
+    is_eintr
+}
+
+priv layer EintrMockFdIo(st: Shared<std.sync.Mutex<EintrIoState>>): FdIo {
+    fn open(_path: [u8], _flags: i32, _mode: u32) -> i32 fails { SysError } { 3 }
+    fn close(_fd: i32) fails { SysError } {}
+    fn read(_fd: i32, mut buf: [u8]) -> u64 fails { SysError } {
+        let (is_eintr, n) = st.with { inner => eintr_io_next_read(inner, mut buf) }
+        if is_eintr { fail SysError { kind: .Interrupted, code: 4, detail: "read" } }
+        n
+    }
+    fn write(_fd: i32, buf: [u8]) -> u64 fails { SysError } {
+        let (is_eintr, n) = st.with { inner => eintr_io_next_write(inner, buf) }
+        if is_eintr { fail SysError { kind: .Interrupted, code: 4, detail: "write" } }
+        n
+    }
+    fn dup_above(_fd: i32, min_fd: i32, _cloexec: bool) -> i32 fails { SysError } { min_fd }
+    fn dup2(_oldfd: i32, _newfd: i32) fails { SysError } {}
+    fn get_cloexec(_fd: i32) -> bool fails { SysError } { false }
+    fn set_cloexec(_fd: i32, _cloexec: bool) fails { SysError } {}
+    fn fd_valid(fd: i32) -> bool { fd >= 0 }
+    fn pipe(_cloexec: bool) -> PipeFds fails { SysError } { PipeFds { read_fd: 3, write_fd: 4 } }
+    fn isatty(_fd: i32) -> bool { false }
+    fn poll_readable(_fd: i32, _timeout_ms: i32) -> bool fails { SysError } { false }
+}
+
+priv layer EintrMockProc(st: Shared<std.sync.Mutex<EintrIoState>>): ProcessOps {
+    fn fork() -> i32 fails { SysError } { fail SysError { kind: .Invalid, code: 22, detail: "mock" } }
+    fn execve(_path: [u8], _argv: Vec<osh.core.ByteStr>, _envp: Vec<osh.core.ByteStr>) -> SysError {
+        SysError { kind: .NotFound, code: 2, detail: "mock" }
+    }
+    fn exit_raw(_code: i32) {}
+    fn waitpid(pid: i32, _nohang: bool) -> WaitResult fails { SysError } {
+        let is_eintr = st.with { inner => eintr_next_wait(inner, pid) }
+        if is_eintr { fail SysError { kind: .Interrupted, code: 4, detail: "waitpid" } }
+        WaitResult { pid, status: .Exited(0u8) }
+    }
+    fn kill(_pid: i32, _sig: i32) fails { SysError } {}
+    fn getpid() -> i32 { 100 }
+    fn getppid() -> i32 { 1 }
+    fn clock_realtime_us() -> ClockPair { ClockPair { sec: 0, usec: 0 } }
+    fn getuid() -> u32 { 1000u32 }
+    fn geteuid() -> u32 { 1000u32 }
+    fn umask_get() -> u32 { 0o022u32 }
+    fn umask_set(_mask: u32) -> u32 { 0o022u32 }
+    fn getrlimit(_res_code: i32) -> RlimitPair fails { SysError } {
+        RlimitPair { soft: 1024u64, hard: 4096u64 }
+    }
+    fn setrlimit(_res_code: i32, _soft: u64, _hard: u64) fails { SysError } {}
+}
+
+test "read_all read_line_fd write_all retry EINTR" {
+    let st_read = Shared.new(std.sync.Mutex.new(EintrIoState {
+        read_calls: 0u64, write_calls: 0u64, wait_calls: 0u64, written: osh.core.ByteStr.empty(),
+    }))
+    let read_ok = false
+    let write_ok = false
+    provide { EintrMockFdIo(st_read) } {
+        read_ok = match try { read_all(3)? } {
+            .Ok(got) => got.eq_str("ab\n"),
+            .Err(_) => false,
+        }
+        write_ok = (try { write_all(4, "hello")? }).is_ok()
+    }
+    let written_ok = false
+    let rc_ok = false
+    st_read.with { inner =>
+        inner.with { s =>
+            written_ok = s.written.eq_str("hello")
+            rc_ok = s.read_calls == 4u64
+        }
+    }
+    std.sync.Shared.release_mutex(move st_read)
+    assert read_ok
+    assert write_ok
+    assert written_ok
+    assert rc_ok
+
+    let st_line = Shared.new(std.sync.Mutex.new(EintrIoState {
+        read_calls: 0u64, write_calls: 0u64, wait_calls: 0u64, written: osh.core.ByteStr.empty(),
+    }))
+    let line_ok = false
+    provide { EintrMockFdIo(st_line) } {
+        line_ok = match try { read_line_fd(3)? } {
+            .Ok(.Some(bs)) => bs.eq_str("a"),
+            _ => false,
+        }
+    }
+    std.sync.Shared.release_mutex(move st_line)
+    assert line_ok
+}
+
+test "waitpid_blocking retries EINTR" {
+    let st = Shared.new(std.sync.Mutex.new(EintrIoState {
+        read_calls: 0u64, write_calls: 0u64, wait_calls: 0u64, written: osh.core.ByteStr.empty(),
+    }))
+    let wait_ok = false
+    provide { EintrMockProc(st) } {
+        wait_ok = match try { waitpid_blocking(99)? } {
+            .Ok(res) => res.pid == 99 && (res.status is .Exited(0u8)),
+            .Err(_) => false,
+        }
+    }
+    let calls: u64 = 0u64
+    st.with { inner => inner.with { s => calls = s.wait_calls } }
+    std.sync.Shared.release_mutex(move st)
+    assert wait_ok
+    assert calls == 3u64
+}
+
+priv fn sig_restore_code(d: SigDisposition) -> i32 {
+    match d { .Default => 0, .Ignore => 1, .Catch => 2 }
+}
+
+test "read_all and waitpid_blocking survive live SIGWINCH and SIGCHLD" {
+    provide { OshSysRaw, FdIo.Live, ProcessOps.Live, SignalOps.Live, SignalQueryOps.Live } {
+        let .Some(s_winch) = SignalOps.sig_num_by_name("WINCH") else { assert false; return }
+        let .Some(s_chld) = SignalOps.sig_num_by_name("CHLD") else { assert false; return }
+        let orig_winch = SignalQueryOps.disposition(s_winch)?
+        let orig_chld = SignalQueryOps.disposition(s_chld)?
+        SignalOps.set_action(s_winch, SIG_ACTION_CATCH)?
+        SignalOps.set_action(s_chld, SIG_ACTION_CATCH)?
+        SignalOps.clear_pending()
+
+        let p = FdIo.pipe(true)?
+        let parent_pid = ProcessOps.getpid()
+        let pid = ProcessOps.fork()?
+        if pid == 0 {
+            let _ = try { FdIo.close(p.read_fd)?; true } catch { SysError { .. } => false }
+            let _ = try { ProcessOps.kill(parent_pid, s_winch)?; true } catch { SysError { .. } => false }
+            let _ = try { write_all(p.write_fd, "sig_safe_payload")?; true } catch { SysError { .. } => false }
+            let _ = try { FdIo.close(p.write_fd)?; true } catch { SysError { .. } => false }
+            ProcessOps.exit_raw(0)
+        }
+        FdIo.close(p.write_fd)?
+        let got = read_all(p.read_fd)?
+        FdIo.close(p.read_fd)?
+        let wres = waitpid_blocking(pid)?
+
+        SignalOps.set_action(s_winch, sig_restore_code(orig_winch))?
+        SignalOps.set_action(s_chld, sig_restore_code(orig_chld))?
+        SignalOps.clear_pending()
+        assert got.eq_str("sig_safe_payload")
+        assert wres.pid == pid
+        assert wres.status is .Exited(0u8)
+    }
+}

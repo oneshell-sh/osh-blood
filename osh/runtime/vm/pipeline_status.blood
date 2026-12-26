@@ -1,6 +1,6 @@
 namespace osh.vm
 
-priv fn format_bg_stmt(u: osh.hir.HirUnit, sid: osh.hir.StmtId, mut out: osh.core.ByteStr) {
+priv fn format_bg_stmt(u: osh.hir.HirUnit, sid: osh.hir.StmtId, is_zsh: bool, mut out: osh.core.ByteStr) {
     match u.stmts[sid.idx()] {
         .Simple { words, .. } => {
             for wi in 0..words.len() {
@@ -16,27 +16,42 @@ priv fn format_bg_stmt(u: osh.hir.HirUnit, sid: osh.hir.StmtId, mut out: osh.cor
         .List { items } => {
             for si in 0..items.len() {
                 if si > 0u64 { out.push_str("; ") }
-                format_bg_stmt(u, items[si].stmt, mut out)
+                format_bg_stmt(u, items[si].stmt, is_zsh, mut out)
             }
         },
         .Subshell { body, .. } => {
             out.push_str("( ")
-            format_bg_stmt(u, body, mut out)
+            format_bg_stmt(u, body, is_zsh, mut out)
             out.push_str(" )")
+        },
+        .BraceGroup { body, .. } => {
+            out.push_str("{ ")
+            format_bg_stmt(u, body, is_zsh, mut out)
+            out.push_str("; }")
+        },
+        .Coproc { name, body, .. } => {
+            if !is_zsh {
+                out.push_str("coproc ")
+                if !name.is_empty() {
+                    out.push_other(name)
+                    out.push_byte(' ')
+                }
+            }
+            format_bg_stmt(u, body, is_zsh, mut out)
         },
         .Pipeline { stages, .. } => {
             for pi in 0..stages.len() {
                 if pi > 0u64 { out.push_str(" | ") }
-                format_bg_stmt(u, stages[pi], mut out)
+                format_bg_stmt(u, stages[pi], is_zsh, mut out)
             }
         },
         _ => (),
     }
 }
 
-priv fn format_bg_cmd(u: osh.hir.HirUnit, sid: osh.hir.StmtId) -> osh.core.ByteStr {
+pub fn format_bg_cmd(u: osh.hir.HirUnit, sid: osh.hir.StmtId, is_zsh: bool = false) -> osh.core.ByteStr {
     let out = osh.core.ByteStr.empty()
-    format_bg_stmt(u, sid, mut out)
+    format_bg_stmt(u, sid, is_zsh, mut out)
     if out.is_empty() {
         return osh.core.ByteStr.from_str("job")
     }
@@ -56,8 +71,10 @@ pub fn register_bg_job_stages(
     for j in st.session.jobs {
         if j.id >= next_id { next_id = j.id + 1u32 }
     }
-    let cmd = format_bg_cmd(u, sid)
-    st.session.jobs.push(osh.state.JobEntry { id: next_id, pid, cmd: move cmd, job_control: st.core.options.monitor, stage_pids: stage_pids.clone() })
+    let cmd = format_bg_cmd(u, sid, st.core.options.dialect is .Zsh)
+    let stage_done: Vec<bool> = []
+    for _ in stage_pids { stage_done.push(false) }
+    st.session.jobs.push(osh.state.JobEntry { id: next_id, pid, cmd: move cmd, job_control: st.core.options.monitor, stage_pids: stage_pids.clone(), stage_done })
     st.session.jobs_warned = false
 }
 
@@ -175,8 +192,11 @@ pub fn finish_pipeline_with_head(
         pstat.push(move cb)
     }
     for p in pids {
-        let wres = (try { osh.sys.ProcessOps.waitpid(p, false)? }).ok()
+        let wres = (try { osh.sys.waitpid_blocking(p)? }).ok()
             ?? osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
+        if wres.status is .Signaled(2) {
+            mark_sigint_if_untrapped(mut st)
+        }
         let c = wait_status_code(wres.status)
         if c != 0u8 { any_fail = c }
         last_code = c
@@ -203,11 +223,87 @@ pub fn finish_pipeline_with_head(
     }
 }
 
-/// Converts a `WaitStatus` into its POSIX shell exit code (`128 + sig` for signals).
+/// Waits on pipeline stages with optional `WUNTRACED` foreground job-control stop handling,
+/// updates `PIPESTATUS`, records stopped pipelines in `st.session.jobs`, and returns how many
+/// stage children were reaped (non-stopped).
+pub fn finish_pipeline_with_head_fg(
+    head_status: Option<u8>,
+    pids: Vec<i32>,
+    use_lastpipe: bool,
+    lp_code: u8,
+    negated: bool,
+    took_tty: bool,
+    cmd_label: Option<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) -> u64 needs { osh.sys.FdIo, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    let last_code: u8 = 0u8
+    let any_fail: u8 = 0u8
+    let pstat: Vec<osh.core.ByteStr> = []
+    let stage_done: Vec<bool> = []
+    let stopped_sig: Option<i32> = .None
+    let reaped: u64 = 0u64
+    if head_status is .Some(hc) {
+        if hc != 0u8 { any_fail = hc }
+        last_code = hc
+        let cb = osh.core.ByteStr.empty()
+        cb.push_u64(hc.to_u64())
+        pstat.push(move cb)
+    }
+    for p in pids {
+        let wres = (try { osh.sys.waitpid_fg_blocking(p, took_tty)? }).ok()
+            ?? osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
+        if wres.pid > 0 && !(wres.status is .Stopped(_)) { reaped += 1u64 }
+        match wres.status {
+            .Stopped(sig) => {
+                stage_done.push(false)
+                stopped_sig = .Some(sig)
+            },
+            .Signaled(2) => {
+                stage_done.push(true)
+                mark_sigint_if_untrapped(mut st)
+            },
+            _ => stage_done.push(true),
+        }
+        let c = wait_status_code(wres.status)
+        if c != 0u8 { any_fail = c }
+        last_code = c
+        let cb = osh.core.ByteStr.empty()
+        cb.push_u64(c.to_u64())
+        pstat.push(move cb)
+    }
+    if stopped_sig is .Some(sig) && pids.len() > 0u64 {
+        let lbl = match cmd_label {
+            .Some(l) => l,
+            .None => osh.core.ByteStr.from_str("job"),
+        }
+        record_stopped_fg_job_with_done(pids[pids.len() - 1u64], pids, stage_done, lbl, sig, mut st)
+    }
+    if use_lastpipe {
+        if lp_code != 0u8 { any_fail = lp_code }
+        last_code = lp_code
+        let cb = osh.core.ByteStr.empty()
+        cb.push_u64(lp_code.to_u64())
+        pstat.push(move cb)
+    }
+    if (try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("PIPESTATUS"), pstat, false, false)? }).is_err() {}
+    if st.core.options.dialect is .Zsh {
+        if (try { st.core.scopes.set_indexed_array(osh.core.ByteStr.from_str("pipestatus"), pstat, false, false)? }).is_err() {}
+    }
+    let raw = if st.core.options.pipefail && any_fail != 0u8 { any_fail } else { last_code }
+    st.core.last_status = if negated {
+        if raw == 0u8 { 1u8 } else { 0u8 }
+    } else {
+        raw
+    }
+    reaped
+}
+
+/// Converts a `WaitStatus` into its POSIX shell exit code (`128 + sig` for signals/stops).
 pub fn wait_status_code(ws: osh.sys.WaitStatus) -> u8 {
     match ws {
         .Exited(c) => c,
         .Signaled(sig) => (128 + sig).to_u8(),
+        .Stopped(sig) => (128 + sig).to_u8(),
         _ => 1u8,
     }
 }

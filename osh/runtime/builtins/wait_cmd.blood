@@ -180,6 +180,7 @@ pub fn builtin_wait(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
     if any_mode {
         let candidates: Set<i32> = Set.new()
         let has_candidates = false
+        let is_zsh_wait = st.core.options.dialect is .Zsh
         if idx >= args.len() {
             for p in st.session.bg_pids {
                 if candidates.insert(p) { has_candidates = true }
@@ -187,11 +188,18 @@ pub fn builtin_wait(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
             for i in 0..st.session.jobs.len() {
                 if candidates.insert(st.session.jobs[i].pid) { has_candidates = true }
             }
+            for entry in st.session.reaped_wait_statuses {
+                if candidates.insert(entry.0) { has_candidates = true }
+            }
         } else {
             while idx < args.len() {
                 match resolve_wait_target(args[idx], st.session.jobs) {
                     .Some(pid) => {
-                        if candidates.insert(pid) { has_candidates = true }
+                        if is_zsh_wait && st.session.is_disowned_pid(pid) {
+                            emit_wait_missing_target(args[idx], st)
+                        } else if candidates.insert(pid) {
+                            has_candidates = true
+                        }
                     },
                     .None => emit_wait_missing_target(args[idx], st),
                 }
@@ -207,6 +215,14 @@ pub fn builtin_wait(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                 assign_wait_pid_var(mut st, pid_var, jpid)
                 drop_job_by_pid(mut st, jpid)
                 return jcode
+            }
+        }
+        for entry in st.session.reaped_wait_statuses {
+            if candidates.contains(entry.0) {
+                let _ = st.session.take_reaped_wait_status(entry.0)
+                assign_wait_pid_var(mut st, pid_var, entry.0)
+                drop_job_by_pid(mut st, entry.0)
+                return entry.1
             }
         }
         loop {
@@ -290,15 +306,36 @@ pub fn builtin_wait(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                 continue
             },
         }
+        if (st.core.options.dialect is .Zsh) && st.session.is_disowned_pid(pid) {
+            if !st.session.zsh.opt_bit(osh.state.ZOPT_POSIXBUILTINS) {
+                osh.sys.write_stderr("${zsh_cmd_err_pfx(st, "wait")}pid ${pid} is not a child of this shell\n")
+            }
+            last = 127u8
+            idx += 1
+            continue
+        }
         let cached_done: Option<u8> = .None
+        let extra_stages: Vec<i32> = []
         for i in 0..st.session.jobs.len() {
-            if st.session.jobs[i].pid == pid && st.session.jobs[i].done {
-                cached_done = .Some(st.session.jobs[i].exit_code)
+            if st.session.jobs[i].pid == pid {
+                for sp in st.session.jobs[i].stage_pids {
+                    if sp != pid { extra_stages.push(sp) }
+                }
+                if st.session.jobs[i].done {
+                    cached_done = .Some(st.session.jobs[i].exit_code)
+                }
                 break
             }
         }
         if cached_done is .Some(c) {
             last = c
+            assign_wait_pid_var(mut st, pid_var, pid)
+            drop_job_by_pid(mut st, pid)
+            idx += 1
+            continue
+        }
+        if st.session.take_reaped_wait_status(pid) is .Some(rc_cached) {
+            last = rc_cached
             assign_wait_pid_var(mut st, pid_var, pid)
             drop_job_by_pid(mut st, pid)
             idx += 1
@@ -330,7 +367,12 @@ pub fn builtin_wait(args: Vec<osh.core.ByteStr>, mut st: osh.state.ShellState) -
                 false
             },
         } {}
-        if !interrupted { drop_job_by_pid(mut st, pid) }
+        if !interrupted {
+            for sp in extra_stages {
+                let _ = (try { osh.sys.ProcessOps.waitpid(sp, false)? }).ok()
+            }
+            drop_job_by_pid(mut st, pid)
+        }
         idx += 1
     }
     last
