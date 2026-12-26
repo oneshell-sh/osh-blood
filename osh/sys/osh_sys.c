@@ -188,7 +188,7 @@ uint64_t osh_sys_cwd_epoch(void) {
 }
 
 #define OSH_AGENT_CAP_MAX_INLINE (256u * 1024u)
-#define OSH_AGENT_CAP_KEEP_CAP   (64u * 1024u)
+#define OSH_AGENT_CAP_KEEP_CAP   (256u * 1024u)
 
 typedef struct {
     int active;

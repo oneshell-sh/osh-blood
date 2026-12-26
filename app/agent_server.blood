@@ -1,7 +1,7 @@
 namespace osh_cli
 
 priv const MAX_AGENT_SNAPSHOTS: u64 = 16u64
-priv const PROTO_READ_BUF_CAP: u64 = 16384u64
+priv const PROTO_READ_BUF_CAP: u64 = 32768u64
 
 priv struct ProtoLineReader {
     fd: i32
@@ -207,57 +207,64 @@ priv fn restore_turn_env(mut st: osh.state.ShellState, saved: Vec<SavedTurnVar>)
 }
 
 priv fn handle_agent_exec(
-    req: JsonValue,
-    id_val: JsonValue,
+    mut req: ParsedAgentReq,
     opts: AgentCliOpts,
     mut st: osh.state.ShellState,
     caps: CaptureFds,
     mut ctx: AgentSessionCtx,
     proto_out: i32,
 ) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
-    let cmd_bs = match json_get(req, "command") {
-        .Some(cv) => match json_as_str(cv) {
-            .Some(s) => s,
-            .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "exec requires string 'command'"); return },
-        },
+    let id_val = std.mem.replace(mut req.id, .Null)
+    let cmd_bs = match std.mem.replace(mut req.command, .None) {
+        .Some(s) => s,
         .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "exec requires string 'command'"); return },
     }
-    let stdin_opt: Option<osh.core.ByteStr> = match json_get(req, "stdin") {
-        .Some(sv) => json_as_str(sv),
-        .None => .None,
-    }
+    let stdin_opt = std.mem.replace(mut req.stdin, .None)
     let max_out = opts.max_output
-    if json_get(req, "max_output") is .Some(mv) {
-        match json_as_i64(mv) {
-            .Some(n) if n >= 0i64 => max_out = n.to_u64(),
-            _ => { write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'max_output' field"); return },
+    if req.max_output_bad_type {
+        write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'max_output' field")
+        return
+    }
+    if req.max_output is .Some(n) {
+        if n >= 0i64 {
+            max_out = n.to_u64()
+        } else {
+            write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'max_output' field")
+            return
         }
     }
     let timeout_ms = opts.timeout_ms
-    if json_get(req, "timeout_ms") is .Some(tv) {
-        match json_as_i64(tv) {
-            .Some(n) if n >= 0i64 => timeout_ms = n.to_u64(),
-            _ => { write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'timeout_ms' field"); return },
+    if req.timeout_ms_bad_type {
+        write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'timeout_ms' field")
+        return
+    }
+    if req.timeout_ms is .Some(n) {
+        if n >= 0i64 {
+            timeout_ms = n.to_u64()
+        } else {
+            write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'timeout_ms' field")
+            return
         }
     }
     let trunc_mode = opts.truncate_mode
-    if json_get(req, "truncate") is .Some(trv) {
-        match json_as_str(trv) {
-            .Some(ts) => match parse_truncate_mode(ts.as_slice()) {
-                .Some(m) => trunc_mode = m,
-                .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'truncate' field"); return },
-            },
+    if req.truncate_bad_type {
+        write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'truncate' field")
+        return
+    }
+    if req.truncate is .Some(ts) {
+        match parse_truncate_mode(ts.as_slice()) {
+            .Some(m) => trunc_mode = m,
             .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'truncate' field"); return },
         }
     }
     let prev_cwd: Option<osh.core.ByteStr> = .None
     let prev_logical_cwd: Option<osh.core.ByteStr> = .None
     let prev_pwd_var: Option<SavedTurnVar> = .None
-    if json_get(req, "cwd") is .Some(cwv) {
-        let dir = match json_as_str(cwv) {
-            .Some(s) => s,
-            .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'cwd' field"); return },
-        }
+    if req.cwd_bad_type {
+        write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'cwd' field")
+        return
+    }
+    if req.cwd is .Some(dir) {
         let saved_c = ctx.sync_cwd()
         let saved_lc = st.session.logical_cwd.clone()
         if try { osh.sys.FsOps.chdir(dir.as_slice())? } is .Err(e) {
@@ -273,7 +280,7 @@ priv fn handle_agent_exec(
         prev_logical_cwd = .Some(move saved_lc)
     }
     let saved_env: Option<Vec<SavedTurnVar>> = .None
-    if json_get(req, "env") is .Some(ev) {
+    if std.mem.replace(mut req.env, .None) is .Some(ev) {
         match save_and_apply_turn_env(mut st, ev) {
             .Some(sv) => saved_env = .Some(move sv),
             .None => {
@@ -320,7 +327,7 @@ priv fn handle_agent_exec(
         }
     }
     ctx.writer.clear()
-    write_exec_json(mut ctx.writer, resp, .Some(json_clone(id_val)))
+    write_exec_json(mut ctx.writer, resp, .Some(move id_val))
     write_agent_line(proto_out, mut ctx.writer)
 }
 
@@ -404,68 +411,63 @@ pub fn run_agent_server(
             .None => break,
         }
         if is_blank_json_line(line.as_slice()) { continue }
-        let req = match try { parse_json(line.as_slice())? } {
+        let req = match try { parse_agent_request(line.as_slice())? } {
             .Ok(v) => v,
             .Err(JsonError { msg }) => {
                 write_agent_error(proto_out, mut ctx.writer, .Null, "malformed json: ${msg}")
                 continue
             },
         }
-        let id_val = json_get(req, "id") ?? .Null
-        let op_bs = match json_get(req, "op") {
-            .Some(ov) => match json_as_str(ov) {
-                .Some(s) => s,
-                .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "missing or invalid 'op' field"); continue },
+        let op_bs = match std.mem.replace(mut req.op, .None) {
+            .Some(s) => s,
+            .None => {
+                let id_val = std.mem.replace(mut req.id, .Null)
+                write_agent_error(proto_out, mut ctx.writer, id_val, "missing or invalid 'op' field")
+                continue
             },
-            .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "missing or invalid 'op' field"); continue },
         }
-        let op_s = op_bs.to_str_lossy()
-        if op_s == "hello" || op_s == "ping" {
-            let cur_cwd = ctx.sync_cwd()
-            ctx.writer.clear()
-            write_hello_json(mut ctx.writer, id_val, op_s, opts.dialect_name, cur_cwd, pid)
-            write_agent_line(proto_out, mut ctx.writer)
-        } else if op_s == "inspect" {
-            let cmd_bs = match json_get(req, "command") {
-                .Some(cv) => match json_as_str(cv) {
-                    .Some(s) => s,
-                    .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "inspect requires string 'command'"); continue },
-                },
+        if op_bs.eq_str("exec") {
+            handle_agent_exec(mut req, opts, mut st, caps, mut ctx, proto_out)
+        } else if op_bs.eq_str("inspect") {
+            let id_val = std.mem.replace(mut req.id, .Null)
+            let cmd_bs = match std.mem.replace(mut req.command, .None) {
+                .Some(s) => s,
                 .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "inspect requires string 'command'"); continue },
             }
             let d_id = opts.dialect
             let d_name = opts.dialect_name.clone()
-            if json_get(req, "dialect") is .Some(dv) {
-                match json_as_str(dv) {
-                    .Some(ds) => match parse_dialect_arg(ds.as_slice()) {
-                        .Some((pd, pn)) => { d_id = pd; d_name = pn },
-                        .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "invalid dialect: ${ds.to_str_lossy()}"); continue },
-                    },
-                    .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'dialect' field"); continue },
+            if req.dialect_bad_type {
+                write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'dialect' field")
+                continue
+            }
+            if req.dialect is .Some(ds) {
+                match parse_dialect_arg(ds.as_slice()) {
+                    .Some((pd, pn)) => { d_id = pd; d_name = pn },
+                    .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "invalid dialect: ${ds.to_str_lossy()}"); continue },
                 }
             }
             let rep = inspect_source(cmd_bs.as_slice(), d_id, d_name, opts.policy.clone_policy())
             ctx.writer.clear()
-            write_inspect_json(mut ctx.writer, rep, .Some(id_val))
+            write_inspect_json(mut ctx.writer, rep, .Some(move id_val))
             write_agent_line(proto_out, mut ctx.writer)
-        } else if op_s == "exec" {
-            handle_agent_exec(req, id_val, opts, mut st, caps, mut ctx, proto_out)
-        } else if op_s == "state" {
-            let inc_env = match json_get(req, "include_env") {
-                .Some(bv) => json_as_bool(bv) ?? false,
-                .None => false,
-            }
+        } else if op_bs.eq_str("hello") || op_bs.eq_str("ping") {
+            let id_val = std.mem.replace(mut req.id, .Null)
+            let op_s = if op_bs.eq_str("hello") { "hello" } else { "ping" }
             let cur_cwd = ctx.sync_cwd()
             ctx.writer.clear()
-            write_state_json(mut ctx.writer, id_val, opts.dialect_name, cur_cwd, st, inc_env)
+            write_hello_json(mut ctx.writer, id_val, op_s, opts.dialect_name, cur_cwd, pid)
             write_agent_line(proto_out, mut ctx.writer)
-        } else if op_s == "snapshot" {
-            let name_bs = match json_get(req, "name") {
-                .Some(nv) => match json_as_str(nv) {
-                    .Some(s) if !s.is_empty() => s,
-                    _ => { write_agent_error(proto_out, mut ctx.writer, id_val, "snapshot requires non-empty string 'name'"); continue },
-                },
-                .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "snapshot requires non-empty string 'name'"); continue },
+        } else if op_bs.eq_str("state") {
+            let id_val = std.mem.replace(mut req.id, .Null)
+            let cur_cwd = ctx.sync_cwd()
+            ctx.writer.clear()
+            write_state_json(mut ctx.writer, id_val, opts.dialect_name, cur_cwd, st, req.include_env)
+            write_agent_line(proto_out, mut ctx.writer)
+        } else if op_bs.eq_str("snapshot") {
+            let id_val = std.mem.replace(mut req.id, .Null)
+            let name_bs = match std.mem.replace(mut req.name, .None) {
+                .Some(s) if !s.is_empty() => s,
+                _ => { write_agent_error(proto_out, mut ctx.writer, id_val, "snapshot requires non-empty string 'name'"); continue },
             }
             let cur_cwd = ctx.sync_cwd()
             let existing_idx: Option<u64> = .None
@@ -497,13 +499,11 @@ pub fn run_agent_server(
             ctx.writer.kv_raw_key("snapshot_count"); ctx.writer.u64_val(snapshots.len())
             ctx.writer.raw_byte('}')
             write_agent_line(proto_out, mut ctx.writer)
-        } else if op_s == "restore" {
-            let name_bs = match json_get(req, "name") {
-                .Some(nv) => match json_as_str(nv) {
-                    .Some(s) if !s.is_empty() => s,
-                    _ => { write_agent_error(proto_out, mut ctx.writer, id_val, "restore requires non-empty string 'name'"); continue },
-                },
-                .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "restore requires non-empty string 'name'"); continue },
+        } else if op_bs.eq_str("restore") {
+            let id_val = std.mem.replace(mut req.id, .Null)
+            let name_bs = match std.mem.replace(mut req.name, .None) {
+                .Some(s) if !s.is_empty() => s,
+                _ => { write_agent_error(proto_out, mut ctx.writer, id_val, "restore requires non-empty string 'name'"); continue },
             }
             let found_idx: Option<u64> = .None
             for i in 0u64..snapshots.len() {
@@ -536,7 +536,8 @@ pub fn run_agent_server(
                 },
                 .None => write_agent_error(proto_out, mut ctx.writer, id_val, "unknown snapshot: ${name_bs.to_str_lossy()}"),
             }
-        } else if op_s == "snapshots" {
+        } else if op_bs.eq_str("snapshots") {
+            let id_val = std.mem.replace(mut req.id, .Null)
             ctx.writer.clear()
             ctx.writer.raw_byte('{')
             ctx.writer.kv_raw_key("schema"); ctx.writer.str_val("osh.agent.v1"); ctx.writer.raw_byte(',')
@@ -552,7 +553,8 @@ pub fn run_agent_server(
             }
             ctx.writer.raw("]}")
             write_agent_line(proto_out, mut ctx.writer)
-        } else if op_s == "reset" {
+        } else if op_bs.eq_str("reset") {
+            let id_val = std.mem.replace(mut req.id, .Null)
             if !osh.core.bytes_eq(ctx.sync_cwd().as_slice(), session_cwd.as_slice()) {
                 if (try { osh.sys.FsOps.chdir(session_cwd.as_slice())? }).is_err() {}
                 ctx.cur_cwd = session_cwd.clone()
@@ -575,7 +577,8 @@ pub fn run_agent_server(
             ctx.writer.kv_raw_key("cwd"); ctx.writer.bytes_str_val(session_cwd.as_slice())
             ctx.writer.raw_byte('}')
             write_agent_line(proto_out, mut ctx.writer)
-        } else if op_s == "close" {
+        } else if op_bs.eq_str("close") {
+            let id_val = std.mem.replace(mut req.id, .Null)
             ctx.writer.clear()
             ctx.writer.raw_byte('{')
             ctx.writer.kv_raw_key("schema"); ctx.writer.str_val("osh.agent.v1"); ctx.writer.raw_byte(',')
@@ -586,7 +589,8 @@ pub fn run_agent_server(
             write_agent_line(proto_out, mut ctx.writer)
             break
         } else {
-            write_agent_error(proto_out, mut ctx.writer, id_val, "unknown op: ${op_s}")
+            let id_val = std.mem.replace(mut req.id, .Null)
+            write_agent_error(proto_out, mut ctx.writer, id_val, "unknown op: ${op_bs.to_str_lossy()}")
         }
     }
     close_reusable_caps(caps)
