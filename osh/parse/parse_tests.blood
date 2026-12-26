@@ -226,3 +226,90 @@ test "parse tilde rejects quoted or escaped prefix" {
         _ => assert false,
     }
 }
+
+test "lexer lazy buf and word bulk scan cover plain mixed zsh rc io heredoc and mb backslash" {
+    // Plain words stay zero-override (text_idx == 0) in lexer and fast-path literal in word parser.
+    let src_plain = "FOO=abc_123/dir/file.txt:0,1-2 bar baz"
+    let lex_p = tokenize(src_plain)?
+    assert lex_p.tokens.len() == 4u64
+    assert lex_p.overrides.len() == 0u64
+    assert osh.core.bytes_eq(lex_p.tok_slice(src_plain, 0u64), "FOO=abc_123/dir/file.txt:0,1-2")
+    let up = parse_script(src_plain)?
+    osh.hir.verify_unit(up)?
+
+    // Mixed plain prefix + quotes + escape + line continuation triggers lazy materialization.
+    let src_mix = "pre\"mid\"'sq'\\x\\\npost"
+    let lex_m = tokenize(src_mix)?
+    assert osh.core.bytes_eq(lex_m.tok_slice(src_mix, 0u64), "pre\"mid\"'sq'\\xpost")
+    let um = parse_script("echo pre\"mid\"'sq'\\x\\\npost")?
+    osh.hir.verify_unit(um)?
+    match um.stmts[um.root.idx()] {
+        .Simple { words, .. } => {
+            let combined = osh.core.ByteStr.empty()
+            for p in um.words[words[1].idx()].parts {
+                match p {
+                    .Literal(b) => combined.push_other(b),
+                    .Quoted(b) => combined.push_other(b),
+                    .DoubleQuoted(inner) => {
+                        for ip in inner {
+                            if ip is .Quoted(b) { combined.push_other(b) }
+                        }
+                    },
+                    _ => assert false,
+                }
+            }
+            assert combined.eq_str("premidsqxpost")
+        },
+        _ => assert false,
+    }
+
+    // Zsh `=(...)` tempfile process substitution vs plain assignment and `[[`/`case`/`esac`/`in`.
+    let src_zsh = "=(echo ok) a=plain case x in (foo) echo bar ;; esac"
+    let lex_z = tokenize_zsh(src_zsh)?
+    assert lex_z.tokens[0].kind is .Word
+    assert osh.core.bytes_eq(lex_z.tok_slice(src_zsh, 0u64), "=(echo ok)")
+    assert osh.core.bytes_eq(lex_z.tok_slice(src_zsh, 1u64), "a=plain")
+    let uz = parse_script_for_dialect("echo =(echo hi)", .Zsh)?
+    osh.hir.verify_unit(uz)?
+    match uz.stmts[uz.root.idx()] {
+        .Simple { words, .. } => {
+            assert uz.words[words[1].idx()].parts[0] is .ProcSubst(_)
+        },
+        _ => assert false,
+    }
+
+    // Single-quoted bulk scan with rc_quotes doubled apostrophe.
+    let u_rc = osh.hir.HirUnit.new()
+    u_rc.rc_quotes = true
+    let wid_rc = parse_word(mut u_rc, "'alpha''beta'", osh.core.Span.zero(), 0u32)?
+    match u_rc.words[wid_rc.idx()].parts[0] {
+        .Quoted(b) => assert b.eq_str("alpha'beta"),
+        _ => assert false,
+    }
+
+    // IO numbers (valid vs too large) and IO var redir names.
+    let src_io = "2>/dev/null 999999999999>/dev/null {myfd}>/dev/null"
+    let lex_io = tokenize(src_io)?
+    assert lex_io.tokens[0].kind is .IoNumber
+    assert osh.core.bytes_eq(lex_io.tok_slice(src_io, 0u64), "2")
+    assert lex_io.tokens[3].kind is .Word
+    assert lex_io.tokens[6].kind is .IoVarName
+
+    // Heredocs with plain and quoted delimiters after lazy buf path.
+    let src_hd = "cat <<EOF\nline1\nEOF\ncat <<'END'\nline2\nEND\n"
+    let lex_hd = tokenize(src_hd)?
+    assert lex_hd.heredocs.len() == 2u64
+    assert lex_hd.heredoc_expand[0]
+    assert !lex_hd.heredoc_expand[1]
+    assert lex_hd.heredocs[0].eq_str("line1\n")
+    assert lex_hd.heredocs[1].eq_str("line2\n")
+
+    // Multibyte trail backslash (0x81 followed by '\') stays raw and does not escape space.
+    let mb: [u8] = ['e', 'c', 'h', 'o', ' ', 0x81u8, '\\', ' ', 'z']
+    let lex_mb = tokenize(mb)?
+    assert lex_mb.tokens.len() == 4u64 // echo, \x81\, z, Eof
+    assert lex_mb.tok_slice(mb, 1u64).len == 2u64
+    assert lex_mb.tok_slice(mb, 1u64)[0] == 0x81u8
+    assert lex_mb.tok_slice(mb, 1u64)[1] == '\\'
+    assert osh.core.bytes_eq(lex_mb.tok_slice(mb, 2u64), "z")
+}
