@@ -208,6 +208,67 @@ def compare_agent(rust_bin: str, blood_bin: str, cwd: str, allow_dir: str, outsi
     print(f"PASS agent stateful NDJSON session ({len(r_lines)} turns)")
 
 
+def compare_agent_perf_edge_cases(rust_bin: str, blood_bin: str, cwd: str, allow_dir: str) -> None:
+    redir_file = f"{allow_dir}/edge_redir.txt"
+    spill_cmd = "chunk=$(printf 'A%.0s' {1..1000}); i=0; while [ $i -lt 270 ]; do printf '%s\\n' \"$chunk\"; i=$((i+1)); done"
+    reqs = [
+        {"id": 1, "op": "exec", "command": "echo first; /usr/bin/printf 'second\\n'; echo third"},
+        {"id": 2, "op": "exec", "command": "echo o1; echo e1 >&2; echo o2"},
+        {"id": 3, "op": "exec", "command": f"echo hi > {redir_file}; echo after"},
+        {"id": 4, "op": "exec", "command": "echo recovered"},
+        {"id": 5, "op": "exec", "command": "x=$(echo sub); echo \"[$x]\""},
+        {"id": 6, "op": "exec", "command": "exec 1>&-; echo closed_write"},
+        {"id": 7, "op": "exec", "command": "echo alive_after_close"},
+        {"id": 8, "op": "exec", "command": spill_cmd, "max_output": 80, "truncate": "middle"},
+        {"id": 9, "op": "exec", "command": spill_cmd, "max_output": 100, "truncate": "tail"},
+        {"id": 10, "op": "exec", "command": "echo post_spill"},
+        {"id": 11, "op": "exec", "command": "export TMP_NOOP=1; unset TMP_NOOP"},
+        {"id": 12, "op": "exec", "command": "export KEEP_E=old"},
+        {"id": 13, "op": "exec", "command": "export KEEP_E=new; export KEEP_E=old"},
+        {"id": 14, "op": "exec", "command": "export -n KEEP_E"},
+        {"id": 15, "op": "exec", "command": "f() { local -x LOC_E=inner; echo $LOC_E; }; f; echo ${LOC_E:-unset}"},
+        {"id": 16, "op": "exec", "command": "set -a; AUTO_E=yes; set +a"},
+        {"id": 17, "op": "exec", "command": "TEMP_E=1 /usr/bin/true; echo ${TEMP_E:-unset}"},
+        {"id": 18, "op": "exec", "command": "/usr/bin/printf pipe_ok | /usr/bin/cat"},
+        {"id": 19, "op": "exec", "command": "y=$(/usr/bin/printf cs_ok); echo $y"},
+        {"id": 20, "op": "exec", "command": "/usr/bin/true"},
+        {"id": 21, "op": "close"},
+    ]
+    ndjson = "\n".join(json.dumps(r) for r in reqs) + "\n"
+    args = ["agent", "--dialect=bash", f"--cwd={cwd}", f"--allow-write-dir={allow_dir}"]
+    rp = run_cmd(rust_bin, args, stdin=ndjson)
+    bp = run_cmd(blood_bin, args, stdin=ndjson)
+    if rp.returncode != 0 or bp.returncode != 0:
+        raise AssertionError(f"[agent_edge] rc mismatch: rust={rp.returncode} blood={bp.returncode}")
+    r_lines = [json.loads(line) for line in rp.stdout.splitlines() if line.strip()]
+    b_lines = [json.loads(line) for line in bp.stdout.splitlines() if line.strip()]
+    if len(r_lines) != len(reqs) or len(b_lines) != len(reqs):
+        raise AssertionError(f"[agent_edge] line count mismatch: rust={len(r_lines)} blood={len(b_lines)} want={len(reqs)}")
+    for idx, (rj, bj) in enumerate(zip(r_lines, b_lines)):
+        check_keys_equal(f"agent_edge[{idx}]", rj, bj)
+        rn, bn = strip_volatile(rj), strip_volatile(bj)
+        if idx == 5:
+            # Closed stdout diagnostic wording differs between editions; verify recovery next turn.
+            rn.pop("stderr", None)
+            bn.pop("stderr", None)
+            rn.pop("stderr_bytes", None)
+            bn.pop("stderr_bytes", None)
+        if rn != bn:
+            raise AssertionError(
+                f"[agent_edge[{idx}] id={rj.get('id')}] mismatch:\n"
+                f"  rust : {json.dumps(rn, sort_keys=True)}\n"
+                f"  blood: {json.dumps(bn, sort_keys=True)}"
+            )
+    assert r_lines[1]["stdout"] == "o1\no2\n" and r_lines[1]["stderr"] == "e1\n"
+    assert r_lines[6]["stdout"] == "alive_after_close\n"
+    assert r_lines[7]["stdout_bytes"] == 270270 and r_lines[7]["stdout_truncated"] is True
+    assert r_lines[9]["stdout"] == "post_spill\n"
+    assert r_lines[19]["spawned"] == ["/usr/bin/true"]
+    assert r_lines[18]["spawned"] == ["/usr/bin/printf"]
+    assert "/usr/bin/printf" in r_lines[17]["spawned"] and "/usr/bin/cat" in r_lines[17]["spawned"]
+    print(f"PASS agent_perf_edge_cases ({len(r_lines)} turns)")
+
+
 def check_orphan_sleep_killed(label: str, bin_path: str) -> None:
     tag = f"osh_timeout_probe_{os.getpid()}_{int(time.time() * 1000)}"
     cmd = f"sh -c 'exec -a {tag} /bin/sleep 10'"
@@ -302,6 +363,7 @@ def main() -> int:
 
         # 3. agent persistent NDJSON session parity (v1 + v2)
         compare_agent(args.rust, args.blood, str(td_path), str(ws), str(outside))
+        compare_agent_perf_edge_cases(args.rust, args.blood, str(td_path), str(ws))
 
     print("\nALL V2 CROSS-EDITION PARITY CHECKS PASSED")
     return 0
