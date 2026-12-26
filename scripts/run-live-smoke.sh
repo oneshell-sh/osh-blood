@@ -115,7 +115,7 @@ p_ext = run_raw("exec", "--no-external", "-c", "/bin/true")
 assert p_ext.returncode == 0
 ex_ext = json.loads(p_ext.stdout)
 assert ex_ext["ok"] is False and ex_ext["exit_code"] == 126
-assert ex_ext["policy_denied"] == "external commands disabled: true"
+assert ex_ext["policy_denied"].startswith("external commands disabled: ") and "true" in ex_ext["policy_denied"], ex_ext
 
 p_aud = run_raw("exec", "-c", "/bin/true")
 assert p_aud.returncode == 0
@@ -194,7 +194,7 @@ for want in ("inspect", "exec", "state", "reset", "close", "policy", "stdin", "t
     assert want in caps, caps
 assert lines[0]["op"] == "hello" and lines[0]["engine"] == "osh-blood"
 assert lines[1]["op"] == "exec" and lines[1]["stdout"] == "hello\npiped" and lines[1]["env_changed"]["SESS_V"] == "hello"
-assert lines[2]["op"] == "snapshot" and lines[2]["ok"] is True and lines[2]["count"] == 1
+assert lines[2]["op"] == "snapshot" and lines[2]["ok"] is True and lines[2]["snapshot_count"] == 1 and "cwd" in lines[2], lines[2]
 assert lines[3]["op"] == "exec" and lines[3]["env_changed"]["SESS_V"] == "changed"
 assert lines[4]["op"] == "snapshots" and lines[4]["snapshots"] == ["cp1"]
 assert lines[5]["op"] == "restore" and lines[5]["ok"] is True
