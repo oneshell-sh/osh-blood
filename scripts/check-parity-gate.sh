@@ -5,7 +5,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-8}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OSH_REF="${OSH_REF:-/home/xus/code/github.com/oneshell-sh/osh}"
+OSH_REF="${OSH_REF:-$ROOT/../osh}"
 ZTST_ROOT="${ZTST_ROOT:-/tmp/zsh-5.9.3-ztst}"
 cd "$ROOT"
 

@@ -3475,7 +3475,7 @@ int32_t osh_sys_lseek(int32_t fd, int64_t offset, int32_t whence, int64_t *out_o
     return 0;
 }
 
-/* --- Bash loadable builtins (`enable -f` / `enable -d`) & exported `strmatch` ABI --- */
+/* Bash loadable builtins (`enable -f` / `enable -d`) and exported `strmatch` ABI. */
 
 #define OSH_FNM_PATHNAME (1 << 0)
 #define OSH_FNM_NOESCAPE (1 << 1)

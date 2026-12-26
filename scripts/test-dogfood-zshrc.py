@@ -2,7 +2,7 @@
 """Dogfood verification for `osh-blood zsh` against ~/.zshenv + ~/.zshrc.
 
 Runs two sanitized checks with strict timeouts (never prints raw env values or
-potential secrets, and never touches `/home/xus/.local/bin/osh`):
+potential secrets, and never touches any installed `osh` binary):
   (a) Non-interactive `source ~/.zshenv && source ~/.zshrc`: exit rc, stderr
       error line count, elapsed ms, and sanitized blocker snippets.
   (b) Real interactive PTY `zsh -i` startup with sentinel command
