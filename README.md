@@ -66,7 +66,7 @@ See [docs/install.md](docs/install.md) for `--replace`, source builds, installer
 `osh mcp` runs a persistent, non-blocking stdio JSON-RPC 2.0 MCP server backed by a `poll`-based control-plane reactor and four lazily forked isolated shell worker slots (`bash`, `zsh`, `sh`, `dash`, selected per call via `"shell"`).
 
 - **Tools (8):** `inspect` (static parse + policy check), `exec` (persistent state, optional `background: true`), `snapshot`, `restore`, `state`, `snapshots`, `reset` (single shell or all active shells), and `job` (`list`, `status`, `output`, `kill` with non-blocking `wait_ms`).
-- **Safety & limits:** `--max-output <bytes>` (default `1048576`), `--max-job-output <bytes>` (default `16777216`, `0` = unlimited) enforced by a draining pipe supervisor that reports `stdout_truncated`/`stderr_truncated`, `--truncate <head|tail|middle>` (default `middle`), `--timeout-ms <ms>` (default `0`, off), plus `--no-external`, `--no-write-redir`, `--no-network`, `--allow-cmd`, `--deny-cmd`, and `--allow-write-dir`.
+- **Safety & limits:** `--max-output <bytes>` (default `1048576`), `--max-response-bytes <bytes>` (default `0`, off; hard cap on JSON-RPC response line), `--audit-log <path>` (optional `0600` JSONL log, or `OSH_MCP_AUDIT_LOG`), `--max-job-output <bytes>` (default `16777216`, `0` = unlimited) enforced by a draining pipe supervisor that reports `stdout_truncated`/`stderr_truncated`, `--truncate <head|tail|middle>` (default `middle`), `--timeout-ms <ms>` (default `0`, off), plus `--no-external`, `--no-write-redir`, `--no-network`, `--allow-cmd`, `--deny-cmd`, and `--allow-write-dir`. Policy flags enforce shell-level guards (redirections, multios, file-writing builtins, direct command names), not OS-level sandboxing of arbitrary external child processes; use Landlock or containers for hard isolation.
 - **Protocol features:** `initialize` instructions, `notifications/cancelled` (kills in-flight command without losing slot state), `notifications/progress` via `_meta.progressToken`, and crash isolation with automatic slot respawn.
 
 ```json
@@ -89,7 +89,7 @@ See the full protocol and flag reference in [oneshell-sh/osh `docs/agent.md`](ht
 | Suite | Result | Notes |
 | --- | --- | --- |
 | `blood check` and `blood lint` | `ok: check`, `0` errors, `0` warnings | Static layer DAG, FFI, LOC (`<= 720`), and `.unwrap(` guards pass |
-| `blood test` (full workspace) | `1,108 / 1,108` passed | `app` 7, `core` 11, `hir` 3, `pattern` 24, `parse` 171, `state` 48, `sys` 110, `jit` 46, `builtins` 175, `vm` 391, `zle` 122 |
+| `blood test` (full workspace) | `1,156 / 1,156` passed | Verified on Blood `0.0.25` (includes property fuzzing and `@budget` checks) |
 | `scripts/diff-posix.sh` | `65 / 65` passed | Both JIT ON and JIT OFF |
 | `scripts/run-rust-posix-tests.py` | `33 / 33` passed | Both JIT ON and JIT OFF |
 | GNU Bash 5.3 upstream suite | `86 / 86` passed | `0` differing lines (`--timeout 90`) |

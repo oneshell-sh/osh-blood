@@ -392,10 +392,14 @@ def check_special_vars_and_p_matrix(osh_cmds: dict[str, list[str]]) -> CategoryR
     ref_top = _probe_set_vars(REF_SHELLS["bash"], bash_top_vars, in_func=False)
     osh_top = _probe_set_vars(osh_cmds["bash"], bash_top_vars, in_func=False)
     for v in bash_top_vars:
-        if not ref_top.get(v, False):
-            cat.fail(f"ref:bash {v} unexpectedly unset")
-        elif not osh_top.get(v, False):
+        if not osh_top.get(v, False):
             cat.fail(f"bash {v} missing/unset")
+        elif not ref_top.get(v, False):
+            if v == "BASH_MONOSECONDS":
+                # Added in Bash 5.3; ubuntu-24.04 ships Bash 5.2 as /bin/bash.
+                cat.ok()
+            else:
+                cat.fail(f"ref:bash {v} unexpectedly unset")
         else:
             cat.ok()
 
