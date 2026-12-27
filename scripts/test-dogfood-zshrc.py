@@ -657,6 +657,50 @@ def print_startup_phase_profile(shell_path: str, home: str, timeout: float) -> N
     print("startup_phase_profile: " + " ".join(parts))
 
 
+def check_title_osc_parity(shell_path: str, home: str, timeout: float) -> bool:
+    termsupport = os.path.join(home, ".oh-my-zsh/lib/termsupport.zsh")
+    if not os.path.exists("/usr/bin/zsh") or not os.path.exists(termsupport):
+        print("title_osc_parity: skipped")
+        return True
+    cases = [
+        ("precmd", "omz_termsupport_precmd"),
+        ("preexec_ls", 'omz_termsupport_preexec "ls -la" "ls -la"'),
+        (
+            "preexec_cjk",
+            'omz_termsupport_preexec "FOO=1 sudo echo 你好" "FOO=1 sudo echo 你好"',
+        ),
+    ]
+    zdir, zbin = make_zsh_symlink(shell_path)
+    passed = 0
+    failures: list[str] = []
+    try:
+        env = make_env(zbin, home)
+        env["TERM"] = "xterm-rex"
+        for name, cmd in cases:
+            osh_out = subprocess.run(
+                [zbin, "-lic", cmd],
+                env=env,
+                capture_output=True,
+                timeout=timeout,
+            ).stdout
+            zsh_out = subprocess.run(
+                ["/usr/bin/zsh", "-lic", cmd],
+                env=env,
+                capture_output=True,
+                timeout=timeout,
+            ).stdout
+            if osh_out == zsh_out and b"\\>" not in osh_out and b"\\<" not in osh_out:
+                passed += 1
+            else:
+                failures.append(f"  title_mismatch[{name}]: osh={osh_out!r} zsh={zsh_out!r}")
+    finally:
+        shutil.rmtree(zdir, ignore_errors=True)
+    print(f"title_osc_parity: {passed}/{len(cases)} clean")
+    for line in failures:
+        print(line)
+    return passed == len(cases)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--shell", default="./osh-blood-release")
@@ -693,11 +737,13 @@ def main() -> int:
     print_startup_compare(shell_path, home, args.timeout)
     print_startup_phase_profile(shell_path, home, args.timeout)
     check_tpgid_compare(shell_path, home, args.timeout)
+    title_osc_ok = check_title_osc_parity(shell_path, home, args.timeout)
     if args.require_all_clean and (
         total_count == 0
         or clean_count != total_count
         or (lib_total > 0 and lib_clean != lib_total)
         or not main_hl_clean
+        or not title_osc_ok
     ):
         return 1
     if args.max_source_blockers is not None and source_blockers > args.max_source_blockers:
