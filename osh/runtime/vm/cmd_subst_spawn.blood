@@ -322,7 +322,7 @@ priv fn csf_exec_spawn_stage(
     stage: CsfSpawnStageSpec,
     path: osh.core.ByteStr,
     mut st: osh.state.ShellState,
-) -> Option<(u8, osh.core.ByteStr)> needs { osh.sys.FdIo, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+) -> Option<(u8, osh.core.ByteStr)> needs { osh.sys.FdIo, osh.sys.ProcessOps, osh.sys.ShellExtOps, osh.sys.SignalOps } {
     let (in_ok, in_fd) = open_posix_spawn_stdin_fd(stage.here_str, stage.in_null)
     if !in_ok { return .None }
     let p = match (try { osh.sys.FdIo.pipe(true)? }) {
@@ -366,7 +366,18 @@ priv fn csf_exec_spawn_stage(
             .Err(_) => break,
         }
     }
-    .Some((wait_status_code(wres.status), move out))
+    .Some((subst_status(wres.status, mut st), move out))
+}
+
+/// Decode both wait paths before SIGINT and an explicit exit 130 become indistinguishable.
+priv fn subst_status(status: osh.sys.WaitStatus, mut st: osh.state.ShellState) -> u8 needs { osh.sys.SignalOps } {
+    if status is .Signaled(2) {
+        mark_sigint_if_untrapped(mut st)
+        if st.core.sigint_abort { osh.sys.SignalOps.clear_sig(2) }
+    } else if status is .Exited(130u8) {
+        let _ = consume_pending_sigint_if_untrapped(mut st)
+    }
+    wait_status_code(status)
 }
 
 /// Zero-fork `posix_spawn` fast path for simple external command substitutions
@@ -375,7 +386,7 @@ priv fn csf_exec_spawn_stage(
 pub fn try_exec_posix_spawn_cmd_subst(
     src: [u8],
     mut st: osh.state.ShellState,
-) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps, osh.sys.SignalOps } {
     if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.options.restricted || st.core.has_host_abort() {
         return .None
     }
@@ -416,7 +427,7 @@ pub fn try_exec_posix_spawn_cmd_subst(
             let p1 = csf_stage_resolve_ext_path(lhs, mut st)?
             let p2 = csf_stage_resolve_ext_path(rhs, mut st)?
             let (rc1, out1) = csf_exec_spawn_stage(lhs, p1, mut st)?
-            if (op_is_and && rc1 != 0u8) || (!op_is_and && rc1 == 0u8) {
+            if st.core.sigint_abort || (op_is_and && rc1 != 0u8) || (!op_is_and && rc1 == 0u8) {
                 st.core.last_status = rc1
                 return .Some(out1.strip_trailing_newlines())
             }
@@ -435,12 +446,7 @@ pub fn finish_cmd_subst_parent_wait(
     mut st: osh.state.ShellState,
 ) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let wres = (try { osh.sys.waitpid_blocking(pid)? }).ok() ?? osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
-    if wres.status is .Signaled(2) {
-        mark_sigint_if_untrapped(mut st)
-    } else if wres.status is .Exited(130u8) {
-        let _ = consume_pending_sigint_if_untrapped(mut st)
-    }
-    let cs_code = wait_status_code(wres.status)
+    let cs_code = subst_status(wres.status, mut st)
     st.core.last_status = cs_code
     if wres.pid > 0 && (st.core.options.dialect is .Bash) && has_active_chld_trap(st) {
         let _ = dispatch_pending_traps_with_chld(mut st, .Some(1u64))

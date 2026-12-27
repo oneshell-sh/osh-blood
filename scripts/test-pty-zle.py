@@ -460,6 +460,86 @@ def run_bash_read_e_tty_edit_check(shell_path: str) -> tuple[bool, str]:
                 proc.wait(timeout=1.0)
 
 
+def run_prompt_interrupt_check(shell_path: str) -> tuple[bool, str]:
+    """Interrupt a real foreground substitution, synchronized by its stderr marker."""
+    shell = os.path.abspath(shell_path)
+    fallback = b"# " if os.geteuid() == 0 else b"$ "
+    with tempfile.TemporaryDirectory(prefix="osh-prompt-") as home:
+        with open(os.path.join(home, "prompt"), "w") as f:
+            f.write("""if test -f armed; then
+    rm armed
+    printf PARTIAL
+    echo INTERRUPT_HERE >&2
+    exec sleep 4
+fi
+printf READY
+""")
+        with open(os.path.join(home, "later"), "w") as f:
+            f.write("echo called >> calls\n")
+        for label, left, right, expected in (
+            ("external", "$(sh ./prompt)$(sh ./later)", "$(sh ./later)", fallback),
+            ("or-list", "$(sh ./prompt || sh ./later)", "", fallback),
+            ("backticks", "`sh ./prompt`$(sh ./later)", "", fallback),
+            ("compound", "$(printf prefix; sh ./prompt)$(sh ./later)", "", fallback),
+            ("continuation", "READY", "", b"> "),
+            ("right", "LEFT", "$(sh ./prompt)$(sh ./later)", b"LEFT"),
+        ):
+            with open(os.path.join(home, ".zshrc"), "w") as f:
+                f.write("PS2='$(sh ./prompt)$(sh ./later)'\n")
+                f.write(f"setopt promptsubst\nPROMPT='{left}'\nRPROMPT='{right}'\n")
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.chdir(home)
+                set_winsize(0, 24, 80)
+                os.execve(shell, [shell, "zsh", "-i"], {
+                    "HOME": home, "ZDOTDIR": home, "TERM": "xterm-256color",
+                    "PATH": "/usr/bin:/bin",
+                })
+            try:
+                if b"READY" not in read_until_quiet(fd, 2):
+                    return False, f"{label}: missing initial prompt"
+                open(os.path.join(home, "calls"), "w").close()
+                if label == "continuation":
+                    open(os.path.join(home, "armed"), "w").close()
+                    os.write(fd, b"if true; then\r")
+                else:
+                    os.write(fd, b"touch armed; false\r")
+                if b"INTERRUPT_HERE" not in wait_for_bytes(fd, b"INTERRUPT_HERE"):
+                    return False, f"{label}: substitution did not start"
+                os.write(fd, b"\x03")
+                frame = read_until_quiet(fd, 2)
+                if expected not in frame or b"PARTIAL" in frame or b"prefix" in frame:
+                    return False, f"{label}: expected {expected!r}, got {frame!r}"
+                if os.stat(os.path.join(home, "calls")).st_size:
+                    return False, f"{label}: later substitution ran after cancellation"
+                if label == "continuation":
+                    os.write(fd, b"echo STATUS=1 > proof; fi\r")
+                else:
+                    os.write(fd, b"echo STATUS=$? > proof\r")
+                if b"READY" not in read_until_quiet(fd, 2):
+                    return False, f"{label}: next prompt did not recover"
+                with open(os.path.join(home, "proof")) as f:
+                    if f.read().strip() != "STATUS=1":
+                        return False, f"{label}: previous command status lost"
+                if label == "external":
+                    with open(os.path.join(home, "status"), "w") as f:
+                        f.write("exit 130\n")
+                    for raw in ("", "$(true)", "$(false)", "$(sh ./status)"):
+                        os.write(fd, f"RPROMPT=''; PROMPT='{raw}'\r".encode())
+                        result = read_until_quiet(fd, 1)
+                        if not result or fallback in result or b"READY" in result:
+                            return False, f"unexpected fallback for {raw!r}: {result!r}"
+                    os.write(fd, b"echo done > checked\r")
+                    read_until_quiet(fd, 1)
+                    if not os.path.exists(os.path.join(home, "checked")):
+                        return False, "empty prompts stopped accepting input"
+            finally:
+                os.write(fd, b"exit\r")
+                os.close(fd)
+                os.waitpid(pid, 0)
+    return True, "cancelled partial prompts, skipped later substitutions and recovered"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shell", default="./osh-blood-release")
@@ -476,6 +556,7 @@ def main() -> int:
         return 1
     if args.mode == "zsh":
         for label, fn in (
+            ("prompt-interrupt", run_prompt_interrupt_check),
             ("starship-width", run_starship_width_check),
             ("default-bindkey", run_default_bindkey_check),
         ):
