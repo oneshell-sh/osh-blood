@@ -1,0 +1,119 @@
+namespace osh.builtins
+
+priv fn policy_parent_and_leaf(p: [u8]) -> ([u8], [u8]) {
+    let last_slash: u64 = 0u64
+    let found = false
+    for i in 0u64..p.len {
+        if p[i] == '/' {
+            last_slash = i
+            found = true
+        }
+    }
+    if !found {
+        let empty_b: [u8] = ""
+        return (empty_b, p)
+    }
+    if last_slash == 0u64 {
+        let root_b: [u8] = "/"
+        return (root_b, p[1u64..p.len])
+    }
+    (p[0u64..last_slash], p[(last_slash + 1u64)..p.len])
+}
+
+/// Resolves `raw` relative to `cwd`, following symlinks on the longest existing
+/// ancestor via `realpath` and lexically normalizing any remaining tail segments.
+pub fn resolve_policy_target_path(
+    raw: [u8],
+    cwd: [u8],
+) -> osh.core.ByteStr needs { osh.sys.ShellExtOps } {
+    let norm = osh.state.join_and_normalize_path(cwd, raw)
+    let cur = norm.clone()
+    let tail: Vec<osh.core.ByteStr> = []
+    let steps: u64 = 0u64
+    let symlink_hops: u64 = 0u64
+    while steps < 128u64 {
+        if (try { osh.sys.ShellExtOps.realpath(cur.as_slice())? }).ok() is .Some(real) {
+            if tail.len() == 0u64 {
+                return move real
+            }
+            let out = real
+            let i = tail.len()
+            while i > 0u64 {
+                i -= 1u64
+                if out.len() == 0u64 || out.as_slice()[out.len() - 1u64] != '/' {
+                    out.push_byte('/')
+                }
+                out.push_other(tail[i])
+            }
+            return osh.state.normalize_lexical_path(out.as_slice())
+        }
+        if symlink_hops < 40u64 {
+            if (try { osh.sys.ShellExtOps.readlink(cur.as_slice())? }).ok() is .Some(link_tgt) {
+                let target_base = if link_tgt.len() > 0u64 && link_tgt.byte_at(0u64) == '/' {
+                    link_tgt.clone()
+                } else {
+                    let (par, _) = policy_parent_and_leaf(cur.as_slice())
+                    let pbase = if par.len == 0u64 { "/" } else { std.text.from_utf8_lossy(par) }
+                    osh.state.join_and_normalize_path(pbase, link_tgt.as_slice())
+                }
+                cur = osh.state.normalize_lexical_path(target_base.as_slice())
+                symlink_hops += 1u64
+                continue
+            }
+        }
+        if cur.eq_str("/") || cur.is_empty() {
+            break
+        }
+        let (parent, leaf) = policy_parent_and_leaf(cur.as_slice())
+        if leaf.len > 0u64 {
+            tail.push(osh.core.ByteStr.from_bytes(leaf))
+        }
+        let next_parent = if parent.len == 0u64 { osh.core.ByteStr.from_str("/") } else { osh.core.ByteStr.from_bytes(parent) }
+        if osh.core.bytes_eq(next_parent.as_slice(), cur.as_slice()) {
+            break
+        }
+        cur = move next_parent
+        steps += 1u64
+    }
+    move norm
+}
+
+/// Checks `st.core.exec_policy` for any shell-level file write/mutation targeting `target`.
+/// Enforces `no_write_redir`, `no_network`, and `allow_write_dirs` (with symlink resolution).
+pub fn check_write_path_exec_policy(
+    target: osh.core.ByteStr,
+    mut st: osh.state.ShellState,
+) -> bool needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+    if st.core.exec_policy is .Some(pol) {
+        if pol.no_write_redir {
+            if pol.check_write_redir(target.as_slice()) is .Some(reason) {
+                st.core.last_policy_denied = .Some(reason.clone())
+                osh.sys.write_stderr("osh: policy denied: ${reason.to_str_lossy()}\n")
+                return false
+            }
+        }
+        if pol.check_network(target.as_slice()) is .Some(reason) {
+            st.core.last_policy_denied = .Some(reason.clone())
+            osh.sys.write_stderr("osh: policy denied: ${reason.to_str_lossy()}\n")
+            return false
+        }
+        if pol.allow_write_dirs.len() > 0u64 && !osh.state.is_network_path(target.as_slice()) {
+            let cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? st.session.logical_cwd.clone()
+            let resolved = resolve_policy_target_path(target.as_slice(), cwd.as_slice())
+            let allowed_ok = for d in pol.allow_write_dirs {
+                let resolved_d = resolve_policy_target_path(d.as_slice(), cwd.as_slice())
+                if osh.state.path_within_dir(resolved.as_slice(), resolved_d.as_slice()) {
+                    break true
+                }
+            } else { false }
+            if !allowed_ok {
+                let msg = osh.core.ByteStr.from_str("write outside allowed dirs: ")
+                msg.push_other(target)
+                st.core.last_policy_denied = .Some(msg.clone())
+                osh.sys.write_stderr("osh: policy denied: ${msg.to_str_lossy()}\n")
+                return false
+            }
+        }
+    }
+    true
+}
