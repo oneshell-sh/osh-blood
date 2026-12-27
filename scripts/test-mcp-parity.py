@@ -93,7 +93,7 @@ def check_cli_surface(rust_bin: str, blood_bin: str) -> None:
 def check_orphan_sleep_killed(label: str, bin_path: str) -> None:
     tag = f"osh_mcp_timeout_probe_{os.getpid()}_{int(time.time() * 1000)}"
     req = json.dumps(
-        tool(1, "exec", {"command": f"sh -c 'exec -a {tag} /bin/sleep 10'", "timeout_ms": 150})
+        tool(1, "exec", {"command": f"bash -c 'exec -a {tag} /bin/sleep 10'", "timeout_ms": 150})
     ) + "\n"
     t0 = time.monotonic()
     p = run_cmd(bin_path, ["mcp", "bash"], stdin=req, timeout=5)
@@ -352,7 +352,7 @@ def check_reactor_features(blood_bin: str) -> None:
         tag = f"osh_mcp_cancel_parity_{os.getpid()}_{int(time.time() * 1000)}"
         send_msg(proc, tool(110, "exec", {"command": "export KEEP=alive", "shell": "bash"}))
         assert read_until_id(proc, 110)["result"]["isError"] is False
-        send_msg(proc, tool(111, "exec", {"command": f"sh -c 'exec -a {tag} /bin/sleep 10'", "shell": "bash"}))
+        send_msg(proc, tool(111, "exec", {"command": f"bash -c 'exec -a {tag} /bin/sleep 10'", "shell": "bash"}))
         time.sleep(0.15)
         send_msg(proc, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 111}})
         send_msg(proc, tool(112, "exec", {"command": "echo $KEEP", "shell": "bash"}))

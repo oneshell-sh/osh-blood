@@ -362,7 +362,7 @@ try:
     tag = f"osh_mcp_cancel_probe_{os.getpid()}_{int(time.time() * 1000)}"
     cli.send(tool(110, "exec", {"command": "export KEEP=alive", "shell": "bash"}))
     assert sc_of(cli.read_until_id(110))[1] is False
-    cli.send(tool(111, "exec", {"command": f"sh -c 'exec -a {tag} /bin/sleep 10'", "shell": "bash"}))
+    cli.send(tool(111, "exec", {"command": f"bash -c 'exec -a {tag} /bin/sleep 10'", "shell": "bash"}))
     time.sleep(0.15)
     cli.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 111}})
     cli.send(tool(112, "exec", {"command": "echo $KEEP", "shell": "bash"}))
