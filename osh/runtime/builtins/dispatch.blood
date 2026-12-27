@@ -1,5 +1,52 @@
 namespace osh.builtins
 
+@cold
+priv fn ensure_zsh_lazy_for_decl_args(
+    args: Vec<osh.core.ByteStr>,
+    mut st: osh.state.ShellState,
+) needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+    let saw_name = false
+    let after_dd = false
+    for a in args {
+        let s = a.as_slice()
+        if !after_dd {
+            if a.eq_str("--") { after_dd = true; continue }
+            if s.len >= 2u64 && (s[0] == '-' || s[0] == '+') { continue }
+        }
+        saw_name = true
+        let eq_pos = a.find_byte('=', 0u64)
+        let is_plain_assign = false
+        let name_end = s.len
+        if eq_pos is .Some(ei) {
+            name_end = ei
+            is_plain_assign = ei == 0u64 || s[ei - 1u64] != '+'
+            if ei > 0u64 && s[ei - 1u64] == '+' { name_end = ei - 1u64 }
+        }
+        let nm = s[0u64..name_end]
+        if (st.session.zsh.lazy_init_mask & osh.state.ZLAZY_FPATH) != 0u8
+            && (osh.core.bytes_eq(nm, "fpath") || osh.core.bytes_eq(nm, "FPATH"))
+        {
+            if is_plain_assign {
+                st.session.zsh.lazy_init_mask = st.session.zsh.lazy_init_mask & (255u8 ^ osh.state.ZLAZY_FPATH)
+            } else {
+                ensure_default_zsh_fpath(mut st)
+            }
+        } else if (st.session.zsh.lazy_init_mask & osh.state.ZLAZY_HOST) != 0u8
+            && osh.core.bytes_eq(nm, "HOST")
+        {
+            if is_plain_assign {
+                st.session.zsh.lazy_init_mask = st.session.zsh.lazy_init_mask & (255u8 ^ osh.state.ZLAZY_HOST)
+            } else {
+                ensure_zsh_host(mut st)
+            }
+        }
+    }
+    if !saw_name {
+        ensure_default_zsh_fpath(mut st)
+        ensure_zsh_host(mut st)
+    }
+}
+
 @derive(Copy, Eq, Hash, Show)
 pub enum BuiltinKind {
     Colon
@@ -229,15 +276,28 @@ pub fn run_builtin(
         .Printf => .Done(builtin_printf_state_with_now(args, mut st, osh.sys.ProcessOps.clock_realtime_us().sec)),
         .Cd => .Done(builtin_cd(args, mut st)),
         .Pwd => .Done(builtin_pwd(args, st)),
-        .Export => .Done(builtin_export(args, mut st)),
-        .Readonly => .Done(builtin_readonly(args, mut st)),
+        .Export => {
+            if st.session.zsh.lazy_init_mask != 0u8 { ensure_zsh_lazy_for_decl_args(args, mut st) }
+            .Done(builtin_export(args, mut st))
+        },
+        .Readonly => {
+            if st.session.zsh.lazy_init_mask != 0u8 { ensure_zsh_lazy_for_decl_args(args, mut st) }
+            .Done(builtin_readonly(args, mut st))
+        },
         .Unset => .Done(builtin_unset(args, mut st)),
         .Local => {
+            if st.session.zsh.lazy_init_mask != 0u8 { ensure_zsh_lazy_for_decl_args(args, mut st) }
             let ro_abort = zsh_local_hits_unhidden_ro(args, st)
             let lrc = builtin_local(args, mut st)
             if ro_abort && lrc != 0u8 { .Control(.Return(lrc)) } else { .Done(lrc) }
         },
-        .Set => .Done(builtin_set(args, mut st)),
+        .Set => {
+            if st.session.zsh.lazy_init_mask != 0u8 && args.len() == 0u64 {
+                ensure_default_zsh_fpath(mut st)
+                ensure_zsh_host(mut st)
+            }
+            .Done(builtin_set(args, mut st))
+        },
         .Shift => .Done(builtin_shift(args, mut st)),
         .Return => builtin_return_state(args, st),
         .Break => builtin_break_state(args, false, st),
@@ -262,7 +322,10 @@ pub fn run_builtin(
         .Alias => .Done(builtin_alias(args, mut st)),
         .Unalias => .Done(builtin_unalias(args, mut st)),
         .Getopts => .Done(builtin_getopts(args, mut st)),
-        .Declare => builtin_declare_outcome(args, mut st),
+        .Declare => {
+            if st.session.zsh.lazy_init_mask != 0u8 { ensure_zsh_lazy_for_decl_args(args, mut st) }
+            builtin_declare_outcome(args, mut st)
+        },
         .Shopt => .Done(builtin_shopt(args, mut st)),
         .Let => builtin_let_state(args, st),
         .Pushd => .Done(builtin_pushd(args, mut st)),
@@ -321,6 +384,7 @@ pub fn run_builtin(
                 return zsh_exec_autoload_x(args, ai, has_d, mut st)
             }
             let fdirs = if (has_cap_r || has_r) && ai < args.len() {
+                ensure_default_zsh_fpath(mut st)
                 st.core.scopes.array_values(osh.core.ByteStr.from_str("fpath"))
             } else { [] }
             if has_cap_r && ai < args.len() {
@@ -404,7 +468,9 @@ pub fn run_builtin(
         .Zstyle => .Done(builtin_zstyle(args, mut st)),
         .Zmodload => .Done(builtin_zmodload(args, mut st)),
         .Print => {
-            let fh = if zsh_print_args_have_p(args) && st.core.scopes.get_str("HOST").is_none() && st.core.scopes.get_str("HOSTNAME").is_none() {
+            let has_p = zsh_print_args_have_p(args)
+            if has_p { ensure_zsh_host(mut st) }
+            let fh = if has_p && st.core.scopes.get_str("HOST").is_none() && st.core.scopes.get_str("HOSTNAME").is_none() {
                 try { osh.sys.ShellExtOps.gethostname()? } catch { osh.sys.SysError { .. } => osh.core.ByteStr.from_str("localhost") }
             } else {
                 osh.core.ByteStr.from_str("localhost")
@@ -429,6 +495,7 @@ pub fn run_builtin(
         .Float => .Done(builtin_float(args, mut st)),
         .Functions => {
             if args.len() >= 3u64 && args[0].eq_str("-c") && st.core.functions.get_view(args[1]).is_none() && st.session.zsh.autoloads.contains(args[1]) && st.session.zsh.autoload_paths.get_view(args[1]).is_none() {
+                ensure_default_zsh_fpath(mut st)
                 let fdirs = st.core.scopes.array_values(osh.core.ByteStr.from_str("fpath"))
                 let found_src = false
                 let fi: u64 = 0u64
