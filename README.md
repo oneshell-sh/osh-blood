@@ -42,15 +42,13 @@
 
 ## Install
 
-> **Experimental alpha:** Do not set `osh-blood` as your default login shell yet. For daily use, install the stable Rust edition at [oneshell-sh/osh](https://github.com/oneshell-sh/osh).
+**Script** (Linux x86-64/arm64, macOS arm64):
 
-**Script (isolated by default)** (Linux x86-64/arm64, macOS arm64):
-
-Installs to `~/.local/opt/osh-blood/bin/osh` with `--no-shims`, leaving any existing Rust `osh` installation untouched.
+Installs to `~/.local/bin/osh` with multicall shims in `~/.local/libexec/osh` (same layout as the default installer). Pass `--dest <dir>` and `--no-shims` for a side-by-side install.
 
 ```sh
 curl -fsSL https://oneshell.sh/install.sh | bash -s -- --blood
-~/.local/opt/osh-blood/bin/osh zsh
+osh zsh
 ```
 
 **Homebrew** (Homebrew 6.0+ requires `brew trust`; omit on older Homebrew):
@@ -59,7 +57,7 @@ curl -fsSL https://oneshell.sh/install.sh | bash -s -- --blood
 brew tap oneshell-sh/tap && brew trust oneshell-sh/tap && brew install osh-blood
 ```
 
-See [docs/install.md](docs/install.md) for `--replace`, source builds, installer flags, and uninstallation.
+See [docs/install.md](docs/install.md) for side-by-side installs, source builds, installer flags, and uninstallation.
 
 ## Native MCP Server (`osh mcp`)
 
