@@ -116,7 +116,15 @@ if [ -n "$version_hits" ]; then
   status=1
 fi
 
+# 8. Negated dialect check guard (use DialectCaps / caps() instead of negative dialect branches)
+neg_dialect_hits="$(rg -n 'dialect\s*!=\s*\.(?:Zsh|Bash|Posix)|!\s*\([^)]*dialect\s+(?:is|==)\s*\.(?:Zsh|Bash|Posix)' app osh --glob '*.blood' --glob '!*_tests.blood' --glob '!osh/core/dialect_caps.blood' | rg -v ':[0-9]+:[[:space:]]*//' || true)"
+if [ -n "$neg_dialect_hits" ]; then
+  echo "FAIL: negated dialect check(s) found (use DialectCaps / caps() instead of negative dialect branches):" >&2
+  echo "$neg_dialect_hits" >&2
+  status=1
+fi
+
 if (( status == 0 )); then
-  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str)"
+  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps)"
 fi
 exit "$status"
