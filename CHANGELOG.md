@@ -4,6 +4,18 @@ All notable changes to `osh-blood` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Native non-blocking multi-shell `osh mcp` stdio JSON-RPC 2.0 reactor with four isolated shell slots (`bash`, `zsh`, `sh`, `dash`), `notifications/cancelled`, `notifications/progress`, worker crash respawn, and detached background jobs via `exec(background=true)` and `job`.
+- Background job per-stream disk quota via `--max-job-output <bytes>` (default `16777216`, `0` = unlimited) enforced by a draining pipe supervisor (`app/agent_mcp_bg.blood`), emitting `stdout_truncated` and `stderr_truncated` in `job(status/output)`.
+- `initialize.instructions` emitted by `osh mcp`, matching the Rust edition.
+- "Native MCP Server (`osh mcp`)" section in `README.md`.
+
+### Changed
+- Changed default `--truncate` mode for `osh mcp` from `head` to `middle` (`app/agent_cli.blood`).
+
+### Performance
+- Pre-reserved output buffer and switched escape-mode `echo` to contiguous run scanning up to `'\\'` (`osh/runtime/builtins/echo_builtin.blood`).
+
 ## [0.1.0-alpha.2] - 2026-12-26
 
 ### Added
