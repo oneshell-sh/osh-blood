@@ -1,0 +1,317 @@
+namespace osh_cli
+
+priv fn write_mcp_error(
+    fd: i32,
+    mut out: JsonWriter,
+    id_val: JsonValue,
+    code: i64,
+    msg: str,
+) -> bool needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    out.clear()
+    out.raw("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.value(id_val)
+    out.raw(",\"error\":{\"code\":")
+    out.i64_val(code)
+    out.raw(",\"message\":")
+    out.str_val(msg)
+    out.raw("}}")
+    write_agent_line_checked(fd, mut out)
+}
+
+priv fn write_mcp_result_raw(
+    fd: i32,
+    mut out: JsonWriter,
+    id_val: JsonValue,
+    result_json: str,
+) -> bool needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    out.clear()
+    out.raw("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.value(id_val)
+    out.raw(",\"result\":")
+    out.raw(result_json)
+    out.raw_byte('}')
+    write_agent_line_checked(fd, mut out)
+}
+
+priv fn write_mcp_initialize(
+    fd: i32,
+    mut out: JsonWriter,
+    id_val: JsonValue,
+    protocol_version: str,
+) -> bool needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    out.clear()
+    out.raw("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.value(id_val)
+    out.raw(",\"result\":{\"protocolVersion\":")
+    out.str_val(protocol_version)
+    out.raw(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":")
+    out.str_val(MCP_SERVER_NAME)
+    out.raw(",\"version\":")
+    out.str_val(version_str())
+    out.raw("}}}")
+    write_agent_line_checked(fd, mut out)
+}
+
+priv fn write_mcp_tool_result(
+    fd: i32,
+    mut out: JsonWriter,
+    id_val: JsonValue,
+    payload: [u8],
+    is_error: bool,
+) -> bool needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    out.clear()
+    out.raw("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.value(id_val)
+    out.raw(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    out.bytes_str_val(payload)
+    out.raw("}],\"structuredContent\":")
+    out.raw_slice(payload)
+    out.raw(",\"isError\":")
+    out.bool_val(is_error)
+    out.raw("}}")
+    write_agent_line_checked(fd, mut out)
+}
+
+priv fn resolve_target_slot(
+    shell_opt: Option<(osh.core.DialectId, str)>,
+    pool: ShellPool,
+) -> (u64, osh.core.DialectId, str) {
+    match shell_opt {
+        .Some((d_id, d_name)) => (shell_slot_index(d_name), d_id, d_name.clone()),
+        .None => {
+            let (d_id, d_name) = shell_slot_info(pool.default_slot)
+            (pool.default_slot, d_id, d_name)
+        },
+    }
+}
+
+priv fn dispatch_mcp_tool(
+    call: McpValidatedCall,
+    mut pool: ShellPool,
+    mut ctx: AgentSessionCtx,
+) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime, osh.sys.WcharLocaleOps } {
+    match call {
+        .Inspect { command, shell } => {
+            let (_, d_id, d_name) = resolve_target_slot(shell, pool)
+            inspect_agent_op(command, d_id, d_name, pool.opts.policy.clone_policy(), mut ctx)
+        },
+        .Exec { command, shell, stdin, max_output, timeout_ms, truncate, cwd, env } => {
+            let (slot, _, sh_name) = resolve_target_slot(shell, pool)
+            switch_active_slot(mut pool, slot, mut ctx)
+            let max_out = max_output ?? pool.opts.max_output
+            let to_ms = timeout_ms ?? pool.opts.timeout_ms
+            let trunc = truncate ?? pool.opts.truncate_mode
+            exec_agent_op(
+                sh_name, command, stdin, max_out, to_ms, trunc, cwd, env,
+                mut pool.active_st, pool.caps, mut ctx,
+            )
+        },
+        .Snapshot { name, shell } => {
+            let (slot, _, sh_name) = resolve_target_slot(shell, pool)
+            switch_active_slot(mut pool, slot, mut ctx)
+            snapshot_agent_op(sh_name, name, mut pool.active_st, mut pool.active_snaps, mut ctx)
+        },
+        .Restore { name, shell } => {
+            let (slot, _, sh_name) = resolve_target_slot(shell, pool)
+            switch_active_slot(mut pool, slot, mut ctx)
+            restore_agent_op(sh_name, name, mut pool.active_st, pool.active_snaps, mut ctx)
+        },
+        .State { include_env, shell } => {
+            let (slot, _, sh_name) = resolve_target_slot(shell, pool)
+            switch_active_slot(mut pool, slot, mut ctx)
+            let cur_cwd = ctx.sync_cwd()
+            ctx.writer.clear()
+            write_state_json(mut ctx.writer, sh_name, cur_cwd, pool.active_st, include_env)
+            true
+        },
+        .Snapshots { shell } => {
+            let (slot, _, sh_name) = resolve_target_slot(shell, pool)
+            pool_snapshots_op(slot, sh_name, pool, mut ctx)
+        },
+        .Reset { shell } => {
+            let target_opt: Option<(u64, str)> = match shell {
+                .Some((_, sh_name)) => .Some((shell_slot_index(sh_name), sh_name.clone())),
+                .None => .None,
+            }
+            pool_reset_op(target_opt, mut pool, mut ctx)
+        },
+    }
+}
+
+/// Runs the native persistent multi-shell stdio JSON-RPC 2.0 MCP server (`osh mcp`).
+pub fn run_mcp_server(
+    move opts: AgentCliOpts,
+    move arg0: osh.core.ByteStr,
+    pid: i32,
+    initial_cwd: osh.core.ByteStr,
+    move startup_env: Vec<osh.core.ByteStr>,
+) -> u8 needs { osh.sys.ShellVmSys, osh.jit.JitRuntime, osh.sys.WcharLocaleOps } {
+    let session_cwd = initial_cwd.clone()
+    if opts.cwd is .Some(dir) {
+        if try { osh.sys.FsOps.chdir(dir.as_slice())? } is .Err(e) {
+            osh.sys.write_stderr("osh mcp: ${dir.to_str_lossy()}: ${e.kind.message()}\n")
+            return 2u8
+        }
+        session_cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? dir.clone()
+    }
+    let proto_in = match try { osh.sys.FdIo.dup_above(0, 10, true)? } {
+        .Ok(f) => f,
+        .Err(e) => {
+            osh.sys.write_stderr("osh mcp: dup stdin: ${e.kind.message()}\n")
+            return 1u8
+        },
+    }
+    let proto_out = match try { osh.sys.FdIo.dup_above(1, 10, true)? } {
+        .Ok(f) => f,
+        .Err(e) => {
+            close_quiet(proto_in)
+            osh.sys.write_stderr("osh mcp: dup stdout: ${e.kind.message()}\n")
+            return 1u8
+        },
+    }
+    let proto_err = save_one_stdio(2)
+    let caps = match open_reusable_caps() {
+        .Some(c) => c,
+        .None => {
+            close_quiet(proto_in)
+            close_quiet(proto_out)
+            close_quiet(proto_err)
+            osh.sys.write_stderr("osh mcp: failed to allocate capture fds\n")
+            return 1u8
+        },
+    }
+    let pool = ShellPool.new(
+        move opts, move arg0, pid, session_cwd, move startup_env,
+        proto_in, proto_out, proto_err, caps,
+    )
+    if caps.devnull_fd >= 0 {
+        if (try { osh.sys.FdIo.dup2(caps.devnull_fd, 0)? }).is_err() {}
+    }
+    if (try { osh.sys.FdIo.dup2(caps.out_fd, 1)? }).is_err() {}
+    if (try { osh.sys.FdIo.dup2(caps.err_fd, 2)? }).is_err() {}
+
+    let reader = ProtoLineReader.new(proto_in)
+    let ctx = AgentSessionCtx.new(session_cwd.clone(), osh.sys.ShellExtOps.cwd_epoch(), true)
+    let mcp_out = JsonWriter.new()
+
+    loop {
+        let line = match reader.read_line() {
+            .Some(l) => l,
+            .None => break,
+        }
+        if !is_valid_utf8(line.as_slice()) {
+            if !write_mcp_error(proto_out, mut mcp_out, .Null, MCP_ERR_PARSE, "Parse error: invalid UTF-8") {
+                break
+            }
+            continue
+        }
+        if is_blank_json_line(line.as_slice()) { continue }
+        let req = match try { parse_mcp_request(line.as_slice())? } {
+            .Ok(v) => v,
+            .Err(JsonError { msg }) => {
+                if !write_mcp_error(proto_out, mut mcp_out, .Null, MCP_ERR_PARSE, "Parse error: ${msg}") {
+                    break
+                }
+                continue
+            },
+        }
+        if !req.is_object {
+            if !write_mcp_error(proto_out, mut mcp_out, .Null, MCP_ERR_INVALID_REQUEST, "Invalid Request: expected JSON object") {
+                break
+            }
+            continue
+        }
+        let err_id: JsonValue = if req.has_id { std.mem.replace(mut req.id, .Null) } else { .Null }
+        if req.has_jsonrpc && !req.jsonrpc_ok {
+            if !write_mcp_error(proto_out, mut mcp_out, err_id, MCP_ERR_INVALID_REQUEST, "Invalid Request: jsonrpc must be '2.0'") {
+                break
+            }
+            continue
+        }
+        let method_bs = match std.mem.replace(mut req.method, .None) {
+            .Some(s) if !s.is_empty() => s,
+            _ => {
+                if !write_mcp_error(proto_out, mut mcp_out, err_id, MCP_ERR_INVALID_REQUEST, "Invalid Request: missing string method") {
+                    break
+                }
+                continue
+            },
+        }
+        if req.has_params && !req.params_is_obj {
+            if req.has_id {
+                if !write_mcp_error(proto_out, mut mcp_out, err_id, MCP_ERR_INVALID_PARAMS, "Invalid params: params must be an object") {
+                    break
+                }
+            }
+            continue
+        }
+        if !req.has_id {
+            continue
+        }
+        let id_val = move err_id
+        if method_bs.eq_str("initialize") {
+            if req.has_protocol_version && (req.protocol_version_bad_type || req.protocol_version.is_none()) {
+                if !write_mcp_error(proto_out, mut mcp_out, id_val, MCP_ERR_INVALID_PARAMS, "Invalid params: protocolVersion must be a string") {
+                    break
+                }
+                continue
+            }
+            let ver = negotiate_mcp_protocol(std.mem.replace(mut req.protocol_version, .None))
+            if !write_mcp_initialize(proto_out, mut mcp_out, id_val, ver) {
+                break
+            }
+        } else if method_bs.eq_str("ping") {
+            if !write_mcp_result_raw(proto_out, mut mcp_out, id_val, "{}") {
+                break
+            }
+        } else if method_bs.eq_str("tools/list") {
+            if !write_mcp_result_raw(proto_out, mut mcp_out, id_val, MCP_TOOLS_LIST_RESULT_JSON) {
+                break
+            }
+        } else if method_bs.eq_str("tools/call") {
+            if !req.params_is_obj {
+                if !write_mcp_error(proto_out, mut mcp_out, id_val, MCP_ERR_INVALID_PARAMS, "Invalid params: tools/call requires params object") {
+                    break
+                }
+                continue
+            }
+            let tool_name = match std.mem.replace(mut req.tool_name, .None) {
+                .Some(s) if !req.tool_name_bad_type && !s.is_empty() => s,
+                _ => {
+                    if !write_mcp_error(proto_out, mut mcp_out, id_val, MCP_ERR_INVALID_PARAMS, "Invalid params: tools/call requires string name") {
+                        break
+                    }
+                    continue
+                },
+            }
+            if req.args_bad_type {
+                if !write_mcp_error(proto_out, mut mcp_out, id_val, MCP_ERR_INVALID_PARAMS, "Invalid params: tool arguments must be an object") {
+                    break
+                }
+                continue
+            }
+            let call = match try { validate_mcp_tool_call(tool_name, mut req.args)? } {
+                .Ok(c) => c,
+                .Err(McpParamError { msg }) => {
+                    if !write_mcp_error(proto_out, mut mcp_out, id_val, MCP_ERR_INVALID_PARAMS, "Invalid params: ${msg}") {
+                        break
+                    }
+                    continue
+                },
+            }
+            let ok = dispatch_mcp_tool(call, mut pool, mut ctx)
+            if !write_mcp_tool_result(proto_out, mut mcp_out, id_val, ctx.writer.buf.as_slice(), !ok) {
+                break
+            }
+        } else {
+            if !write_mcp_error(proto_out, mut mcp_out, id_val, MCP_ERR_METHOD_NOT_FOUND, "Method not found: ${method_bs.to_str_lossy()}") {
+                break
+            }
+        }
+    }
+    close_reusable_caps(caps)
+    close_quiet(proto_in)
+    close_quiet(proto_out)
+    close_quiet(proto_err)
+    0u8
+}

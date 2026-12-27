@@ -1,9 +1,14 @@
 namespace osh_cli
 
-priv const MAX_AGENT_SNAPSHOTS: u64 = 16u64
+pub const MAX_AGENT_SNAPSHOTS: u64 = 16u64
+pub const SLOT_BASH: u64 = 0u64
+pub const SLOT_ZSH: u64 = 1u64
+pub const SLOT_SH: u64 = 2u64
+pub const SLOT_DASH: u64 = 3u64
+pub const SHELL_SLOT_COUNT: u64 = 4u64
 priv const PROTO_READ_BUF_CAP: u64 = 32768u64
 
-priv struct ProtoLineReader {
+pub struct ProtoLineReader {
     fd: i32
     buf: std.bytes.Bytes
     pos: u64
@@ -11,7 +16,7 @@ priv struct ProtoLineReader {
     eof: bool
 }
 
-priv fn ProtoLineReader.new(fd: i32) -> ProtoLineReader {
+pub fn ProtoLineReader.new(fd: i32) -> ProtoLineReader {
     ProtoLineReader {
         fd,
         buf: std.bytes.Bytes.zeroed(PROTO_READ_BUF_CAP),
@@ -21,7 +26,7 @@ priv fn ProtoLineReader.new(fd: i32) -> ProtoLineReader {
     }
 }
 
-priv fn ProtoLineReader.read_line(
+pub fn ProtoLineReader.read_line(
     mut r: ProtoLineReader,
 ) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo } {
     let out = osh.core.ByteStr.empty()
@@ -63,61 +68,198 @@ priv fn ProtoLineReader.read_line(
     }
 }
 
-priv struct NamedSnapshot {
-    name: osh.core.ByteStr
-    snap: osh.state.ShellSnapshot
+pub struct NamedSnapshot {
+    pub name: osh.core.ByteStr
+    pub snap: osh.state.ShellSnapshot
 }
 
-priv struct SavedTurnVar {
-    key: osh.core.ByteStr
-    prev: Option<(u64, bool, bool, osh.core.ByteStr)>
+pub struct SavedTurnVar {
+    pub key: osh.core.ByteStr
+    pub prev: Option<(u64, bool, bool, osh.core.ByteStr)>
 }
 
-priv fn is_blank_json_line(bs: [u8]) -> bool {
+pub struct ParkedSlot {
+    pub initialized: bool
+    pub st: Option<osh.state.ShellState>
+    pub cwd: osh.core.ByteStr
+    pub snapshots: Vec<NamedSnapshot>
+}
+
+pub struct ShellPool {
+    pub default_slot: u64
+    pub active_slot: u64
+    pub active_st: osh.state.ShellState
+    pub active_snaps: Vec<NamedSnapshot>
+    pub parked: Vec<ParkedSlot>
+    pub initial_cwd: osh.core.ByteStr
+    pub opts: AgentCliOpts
+    pub arg0: osh.core.ByteStr
+    pub pid: i32
+    pub startup_env: Vec<osh.core.ByteStr>
+    pub proto_in: i32
+    pub proto_out: i32
+    pub proto_err: i32
+    pub caps: CaptureFds
+}
+
+pub fn shell_slot_index(name: str) -> u64 {
+    match name {
+        "bash" => SLOT_BASH,
+        "zsh" => SLOT_ZSH,
+        "sh" => SLOT_SH,
+        "dash" => SLOT_DASH,
+        _ => SLOT_BASH,
+    }
+}
+
+pub fn shell_slot_info(idx: u64) -> (osh.core.DialectId, str) {
+    let name: str = match idx {
+        0u64 => "bash",
+        1u64 => "zsh",
+        2u64 => "sh",
+        _ => "dash",
+    }
+    let info = resolve_applet_info(name)
+    (info.dialect, name)
+}
+
+priv fn make_slot_state(
+    opts: AgentCliOpts,
+    dialect: osh.core.DialectId,
+    arg0: osh.core.ByteStr,
+    pid: i32,
+    initial_cwd: osh.core.ByteStr,
+    startup_env: Vec<osh.core.ByteStr>,
+    proto_in: i32,
+    proto_out: i32,
+    proto_err: i32,
+    caps: CaptureFds,
+) -> osh.state.ShellState needs { osh.sys.ProcessOps, osh.sys.WcharLocaleOps } {
+    let st = init_agent_state(
+        opts, dialect, arg0, pid, initial_cwd,
+        startup_env, proto_in, proto_out, proto_err,
+    )
+    st.core.private_fds.register_private(caps.out_fd)
+    st.core.private_fds.register_private(caps.err_fd)
+    if caps.devnull_fd >= 0 {
+        st.core.private_fds.register_private(caps.devnull_fd)
+    }
+    move st
+}
+
+pub fn ShellPool.new(
+    move opts: AgentCliOpts,
+    move arg0: osh.core.ByteStr,
+    pid: i32,
+    initial_cwd: osh.core.ByteStr,
+    move startup_env: Vec<osh.core.ByteStr>,
+    proto_in: i32,
+    proto_out: i32,
+    proto_err: i32,
+    caps: CaptureFds,
+) -> ShellPool needs { osh.sys.ProcessOps, osh.sys.WcharLocaleOps } {
+    let default_slot = shell_slot_index(opts.shell_name)
+    let (def_dialect, _) = shell_slot_info(default_slot)
+    let active_st = make_slot_state(
+        opts, def_dialect, arg0, pid, initial_cwd,
+        startup_env, proto_in, proto_out, proto_err, caps,
+    )
+    let parked: Vec<ParkedSlot> = Vec.with_capacity(SHELL_SLOT_COUNT)
+    for i in 0u64..SHELL_SLOT_COUNT {
+        parked.push(ParkedSlot {
+            initialized: i == default_slot,
+            st: .None,
+            cwd: initial_cwd.clone(),
+            snapshots: [],
+        })
+    }
+    ShellPool {
+        default_slot,
+        active_slot: default_slot,
+        active_st: move active_st,
+        active_snaps: [],
+        parked: move parked,
+        initial_cwd: initial_cwd.clone(),
+        opts: move opts,
+        arg0: move arg0,
+        pid,
+        startup_env: move startup_env,
+        proto_in,
+        proto_out,
+        proto_err,
+        caps,
+    }
+}
+
+/// Switches the active shell slot in place; same-slot calls take a 1-integer fast path.
+pub fn switch_active_slot(
+    mut pool: ShellPool,
+    target: u64,
+    mut ctx: AgentSessionCtx,
+) needs { osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps, osh.sys.WcharLocaleOps } {
+    if pool.active_slot == target { return }
+    let prev = pool.active_slot
+    let prev_cwd = ctx.sync_cwd()
+    let (target_dialect, _) = shell_slot_info(target)
+    let was_init = pool.parked[target].initialized
+    let target_st = if was_init {
+        match std.mem.replace(mut pool.parked[target].st, .None) {
+            .Some(s) => s,
+            .None => make_slot_state(
+                pool.opts, target_dialect, pool.arg0, pool.pid, pool.initial_cwd,
+                pool.startup_env, pool.proto_in, pool.proto_out, pool.proto_err, pool.caps,
+            ),
+        }
+    } else {
+        make_slot_state(
+            pool.opts, target_dialect, pool.arg0, pool.pid, pool.initial_cwd,
+            pool.startup_env, pool.proto_in, pool.proto_out, pool.proto_err, pool.caps,
+        )
+    }
+    let old_st = std.mem.replace(mut pool.active_st, move target_st)
+    pool.parked[prev].st = .Some(move old_st)
+    pool.parked[prev].initialized = true
+    pool.parked[prev].cwd = prev_cwd.clone()
+
+    let next_snaps = std.mem.replace(mut pool.parked[target].snapshots, [])
+    let old_snaps = std.mem.replace(mut pool.active_snaps, move next_snaps)
+    pool.parked[prev].snapshots = move old_snaps
+
+    let target_cwd = if was_init {
+        pool.parked[target].cwd.clone()
+    } else {
+        pool.initial_cwd.clone()
+    }
+    pool.parked[target].initialized = true
+    pool.active_slot = target
+
+    if !osh.core.bytes_eq(prev_cwd.as_slice(), target_cwd.as_slice()) {
+        if (try { osh.sys.FsOps.chdir(target_cwd.as_slice())? }).is_err() {}
+        ctx.cur_cwd = target_cwd
+        ctx.cur_cwd_epoch = osh.sys.ShellExtOps.cwd_epoch()
+    }
+    ctx.eval_cache.clear()
+}
+
+pub fn is_blank_json_line(bs: [u8]) -> bool {
     for b in bs {
         if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return false }
     }
     true
 }
 
-priv fn write_agent_error(fd: i32, mut w: JsonWriter, id_val: JsonValue, msg: str) needs { osh.sys.FdIo } {
+pub fn write_tool_error_json(mut w: JsonWriter, shell_name: str, msg: str) {
     w.clear()
-    w.raw_byte('{')
-    w.kv_raw_key("schema"); w.str_val("osh.agent.v1"); w.raw_byte(',')
-    w.kv_raw_key("id"); w.value(id_val); w.raw_byte(',')
-    w.kv_raw_key("op"); w.str_val("error"); w.raw_byte(',')
-    w.kv_raw_key("ok"); w.bool_val(false); w.raw_byte(',')
-    w.kv_raw_key("error"); w.str_val(msg)
-    w.raw_byte('}')
-    write_agent_line(fd, mut w)
-}
-
-priv fn write_hello_json(
-    mut w: JsonWriter,
-    id_val: JsonValue,
-    op_name: str,
-    dialect_name: str,
-    cwd: osh.core.ByteStr,
-    pid: i32,
-) {
-    w.raw_byte('{')
-    w.kv_raw_key("schema"); w.str_val("osh.agent.v1"); w.raw_byte(',')
-    w.kv_raw_key("id"); w.value(id_val); w.raw_byte(',')
-    w.kv_raw_key("op"); w.str_val(op_name); w.raw_byte(',')
-    w.kv_raw_key("ok"); w.bool_val(true); w.raw_byte(',')
-    w.kv_raw_key("engine"); w.str_val("osh-blood"); w.raw_byte(',')
-    w.kv_raw_key("version"); w.str_val(version_str()); w.raw_byte(',')
-    w.kv_raw_key("dialect"); w.str_val(dialect_name); w.raw_byte(',')
-    w.kv_raw_key("cwd"); w.bytes_str_val(cwd.as_slice()); w.raw_byte(',')
-    w.kv_raw_key("pid"); w.i64_val(pid.to_i64()); w.raw_byte(',')
-    w.kv_raw_key("capabilities"); w.raw("[\"inspect\",\"exec\",\"state\",\"reset\",\"close\",\"policy\",\"stdin\",\"timeout\",\"truncate\",\"snapshot\",\"audit\"]")
+    w.raw("{\"ok\":false,\"shell\":")
+    w.str_val(shell_name)
+    w.raw(",\"error\":")
+    w.str_val(msg)
     w.raw_byte('}')
 }
 
-priv fn write_state_json(
+pub fn write_state_json(
     mut w: JsonWriter,
-    id_val: JsonValue,
-    dialect_name: str,
+    shell_name: str,
     cwd: osh.core.ByteStr,
     st: osh.state.ShellState,
     include_env: bool,
@@ -130,32 +272,29 @@ priv fn write_state_json(
     for k in st.core.aliases.keys_view() { aliases.push(k.clone()) }
     aliases.sort()
 
-    w.raw_byte('{')
-    w.kv_raw_key("schema"); w.str_val("osh.agent.v1"); w.raw_byte(',')
-    w.kv_raw_key("id"); w.value(id_val); w.raw_byte(',')
-    w.kv_raw_key("op"); w.str_val("state"); w.raw_byte(',')
-    w.kv_raw_key("ok"); w.bool_val(true); w.raw_byte(',')
-    w.kv_raw_key("dialect"); w.str_val(dialect_name); w.raw_byte(',')
-    w.kv_raw_key("cwd"); w.bytes_str_val(cwd.as_slice()); w.raw_byte(',')
-    w.kv_raw_key("exit_code"); w.u64_val(st.core.last_status.to_u64()); w.raw_byte(',')
-    w.kv_raw_key("exported_env_count"); w.u64_val(env_pairs.len()); w.raw_byte(',')
-    w.kv_raw_key("functions"); w.raw_byte('[')
+    w.raw("{\"ok\":true,\"shell\":")
+    w.str_val(shell_name)
+    w.raw(",\"cwd\":")
+    w.bytes_str_val(cwd.as_slice())
+    w.raw(",\"exit_code\":")
+    w.u64_val(st.core.last_status.to_u64())
+    w.raw(",\"exported_env_count\":")
+    w.u64_val(env_pairs.len())
+    w.raw(",\"functions\":[")
     let fi: u64 = 0u64
     for f in funcs {
         if fi > 0u64 { w.raw_byte(',') }
         w.bytes_str_val(f.as_slice())
         fi += 1u64
     }
-    w.raw("],")
-    w.kv_raw_key("aliases"); w.raw_byte('[')
+    w.raw("],\"aliases\":[")
     let ai: u64 = 0u64
     for a in aliases {
         if ai > 0u64 { w.raw_byte(',') }
         w.bytes_str_val(a.as_slice())
         ai += 1u64
     }
-    w.raw("],")
-    w.kv_raw_key("env")
+    w.raw("],\"env\":")
     if include_env {
         write_env_object(mut w, env_pairs)
     } else {
@@ -164,7 +303,7 @@ priv fn write_state_json(
     w.raw_byte('}')
 }
 
-priv fn save_and_apply_turn_env(
+pub fn save_and_apply_turn_env(
     mut st: osh.state.ShellState,
     env_obj: JsonValue,
 ) -> Option<Vec<SavedTurnVar>> {
@@ -174,6 +313,10 @@ priv fn save_and_apply_turn_env(
     }
     let saved: Vec<SavedTurnVar> = []
     for ent in entries {
+        if ent.key.is_empty() || ent.key.contains_byte('=') {
+            restore_turn_env(mut st, saved)
+            return .None
+        }
         let val = match json_as_str(ent.val) {
             .Some(v) => v,
             .None => {
@@ -189,7 +332,7 @@ priv fn save_and_apply_turn_env(
     .Some(move saved)
 }
 
-priv fn restore_turn_env(mut st: osh.state.ShellState, saved: Vec<SavedTurnVar>) {
+pub fn restore_turn_env(mut st: osh.state.ShellState, saved: Vec<SavedTurnVar>) {
     let i = saved.len()
     while i > 0u64 {
         i -= 1u64
@@ -206,70 +349,29 @@ priv fn restore_turn_env(mut st: osh.state.ShellState, saved: Vec<SavedTurnVar>)
     }
 }
 
-priv fn handle_agent_exec(
-    mut req: ParsedAgentReq,
-    opts: AgentCliOpts,
+/// Executes one `exec` tool call and writes the MCP-native JSON object into `ctx.writer`.
+pub fn exec_agent_op(
+    shell_name: str,
+    cmd_bs: osh.core.ByteStr,
+    stdin_opt: Option<osh.core.ByteStr>,
+    max_out: u64,
+    timeout_ms: u64,
+    trunc_mode: TruncateMode,
+    cwd_opt: Option<osh.core.ByteStr>,
+    env_opt: Option<JsonValue>,
     mut st: osh.state.ShellState,
     caps: CaptureFds,
     mut ctx: AgentSessionCtx,
-    proto_out: i32,
-) needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
-    let id_val = std.mem.replace(mut req.id, .Null)
-    let cmd_bs = match std.mem.replace(mut req.command, .None) {
-        .Some(s) => s,
-        .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "exec requires string 'command'"); return },
-    }
-    let stdin_opt = std.mem.replace(mut req.stdin, .None)
-    let max_out = opts.max_output
-    if req.max_output_bad_type {
-        write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'max_output' field")
-        return
-    }
-    if req.max_output is .Some(n) {
-        if n >= 0i64 {
-            max_out = n.to_u64()
-        } else {
-            write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'max_output' field")
-            return
-        }
-    }
-    let timeout_ms = opts.timeout_ms
-    if req.timeout_ms_bad_type {
-        write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'timeout_ms' field")
-        return
-    }
-    if req.timeout_ms is .Some(n) {
-        if n >= 0i64 {
-            timeout_ms = n.to_u64()
-        } else {
-            write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'timeout_ms' field")
-            return
-        }
-    }
-    let trunc_mode = opts.truncate_mode
-    if req.truncate_bad_type {
-        write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'truncate' field")
-        return
-    }
-    if req.truncate is .Some(ts) {
-        match parse_truncate_mode(ts.as_slice()) {
-            .Some(m) => trunc_mode = m,
-            .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'truncate' field"); return },
-        }
-    }
+) -> bool needs { osh.sys.ShellVmSys, osh.jit.JitRuntime } {
     let prev_cwd: Option<osh.core.ByteStr> = .None
     let prev_logical_cwd: Option<osh.core.ByteStr> = .None
     let prev_pwd_var: Option<SavedTurnVar> = .None
-    if req.cwd_bad_type {
-        write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'cwd' field")
-        return
-    }
-    if req.cwd is .Some(dir) {
+    if cwd_opt is .Some(dir) {
         let saved_c = ctx.sync_cwd()
         let saved_lc = st.session.logical_cwd.clone()
         if try { osh.sys.FsOps.chdir(dir.as_slice())? } is .Err(e) {
-            write_agent_error(proto_out, mut ctx.writer, id_val, "chdir failed: ${e.kind.message()}")
-            return
+            write_tool_error_json(mut ctx.writer, shell_name, "chdir failed: ${e.kind.message()}")
+            return false
         }
         let eff_c = ctx.sync_cwd()
         let pwd_key = osh.core.ByteStr.from_str("PWD")
@@ -280,7 +382,7 @@ priv fn handle_agent_exec(
         prev_logical_cwd = .Some(move saved_lc)
     }
     let saved_env: Option<Vec<SavedTurnVar>> = .None
-    if std.mem.replace(mut req.env, .None) is .Some(ev) {
+    if env_opt is .Some(ev) {
         match save_and_apply_turn_env(mut st, ev) {
             .Some(sv) => saved_env = .Some(move sv),
             .None => {
@@ -294,15 +396,15 @@ priv fn handle_agent_exec(
                     if (try { osh.sys.FsOps.chdir(pc.as_slice())? }).is_err() {}
                     let _ = ctx.sync_cwd()
                 }
-                write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'env' field (expected object of strings)")
-                return
+                write_tool_error_json(mut ctx.writer, shell_name, "invalid 'env' field (expected object of strings)")
+                return false
             },
         }
     }
     let resp = exec_in_state_opts(
         mut st,
         cmd_bs.as_slice(),
-        opts.dialect_name,
+        shell_name,
         stdin_opt,
         max_out,
         timeout_ms,
@@ -326,12 +428,229 @@ priv fn handle_agent_exec(
             ctx.cur_cwd_epoch = osh.sys.ShellExtOps.cwd_epoch()
         }
     }
+    let ok = resp.ok
     ctx.writer.clear()
-    write_exec_json(mut ctx.writer, resp, .Some(move id_val))
-    write_agent_line(proto_out, mut ctx.writer)
+    write_exec_json(mut ctx.writer, resp)
+    ok
 }
 
-priv fn open_reusable_caps() -> Option<CaptureFds> needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
+/// Executes one `inspect` tool call without initializing or switching any shell slot.
+pub fn inspect_agent_op(
+    cmd_bs: osh.core.ByteStr,
+    d_id: osh.core.DialectId,
+    d_name: str,
+    policy: osh.state.ExecPolicy,
+    mut ctx: AgentSessionCtx,
+) -> bool {
+    let rep = inspect_source(cmd_bs.as_slice(), d_id, d_name, policy)
+    let ok = rep.ok && rep.policy.allowed
+    ctx.writer.clear()
+    write_inspect_json(mut ctx.writer, rep)
+    ok
+}
+
+/// Saves a named snapshot in the active shell slot.
+pub fn snapshot_agent_op(
+    shell_name: str,
+    name_bs: osh.core.ByteStr,
+    mut st: osh.state.ShellState,
+    mut snapshots: Vec<NamedSnapshot>,
+    mut ctx: AgentSessionCtx,
+) -> bool needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+    if name_bs.is_empty() {
+        write_tool_error_json(mut ctx.writer, shell_name, "snapshot requires non-empty string 'name'")
+        return false
+    }
+    let cur_cwd = ctx.sync_cwd()
+    let existing_idx: Option<u64> = .None
+    for i in 0u64..snapshots.len() {
+        if osh.core.bytes_eq(snapshots[i].name.as_slice(), name_bs.as_slice()) {
+            existing_idx = .Some(i)
+            break
+        }
+    }
+    if existing_idx is .Some(ei) {
+        let snap = st.capture_snapshot(cur_cwd)
+        snapshots[ei] = NamedSnapshot { name: name_bs.clone(), snap: move snap }
+    } else {
+        if snapshots.len() >= MAX_AGENT_SNAPSHOTS {
+            write_tool_error_json(mut ctx.writer, shell_name, "snapshot limit reached (max 16)")
+            return false
+        }
+        let snap = st.capture_snapshot(cur_cwd)
+        snapshots.push(NamedSnapshot { name: name_bs.clone(), snap: move snap })
+    }
+    ctx.writer.clear()
+    ctx.writer.raw("{\"ok\":true,\"shell\":")
+    ctx.writer.str_val(shell_name)
+    ctx.writer.raw(",\"name\":")
+    ctx.writer.bytes_str_val(name_bs.as_slice())
+    ctx.writer.raw(",\"cwd\":")
+    ctx.writer.bytes_str_val(cur_cwd.as_slice())
+    ctx.writer.raw(",\"snapshot_count\":")
+    ctx.writer.u64_val(snapshots.len())
+    ctx.writer.raw_byte('}')
+    true
+}
+
+/// Restores a named snapshot in the active shell slot.
+pub fn restore_agent_op(
+    shell_name: str,
+    name_bs: osh.core.ByteStr,
+    mut st: osh.state.ShellState,
+    snapshots: Vec<NamedSnapshot>,
+    mut ctx: AgentSessionCtx,
+) -> bool needs { osh.sys.FsOps, osh.sys.ShellExtOps } {
+    if name_bs.is_empty() {
+        write_tool_error_json(mut ctx.writer, shell_name, "restore requires non-empty string 'name'")
+        return false
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..snapshots.len() {
+        if osh.core.bytes_eq(snapshots[i].name.as_slice(), name_bs.as_slice()) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    match found_idx {
+        .Some(idx) => {
+            let target_cwd = snapshots[idx].snap.cwd.clone()
+            let cur_cwd = ctx.sync_cwd()
+            if !osh.core.bytes_eq(cur_cwd.as_slice(), target_cwd.as_slice()) {
+                if (try { osh.sys.FsOps.chdir(target_cwd.as_slice())? }).is_err() {}
+                ctx.cur_cwd = target_cwd.clone()
+                ctx.cur_cwd_epoch = osh.sys.ShellExtOps.cwd_epoch()
+            }
+            st.restore_snapshot(snapshots[idx].snap)
+            ctx.eval_cache.clear()
+            ctx.writer.clear()
+            ctx.writer.raw("{\"ok\":true,\"shell\":")
+            ctx.writer.str_val(shell_name)
+            ctx.writer.raw(",\"name\":")
+            ctx.writer.bytes_str_val(name_bs.as_slice())
+            ctx.writer.raw(",\"cwd\":")
+            ctx.writer.bytes_str_val(target_cwd.as_slice())
+            ctx.writer.raw_byte('}')
+            true
+        },
+        .None => {
+            write_tool_error_json(mut ctx.writer, shell_name, "unknown snapshot: ${name_bs.to_str_lossy()}")
+            false
+        },
+    }
+}
+
+/// Lists saved snapshot names in sorted order for a slot without initializing uninitialized slots.
+pub fn pool_snapshots_op(
+    target: u64,
+    shell_name: str,
+    pool: ShellPool,
+    mut ctx: AgentSessionCtx,
+) -> bool {
+    let src_snaps = if target == pool.active_slot {
+        pool.active_snaps
+    } else if pool.parked[target].initialized {
+        pool.parked[target].snapshots
+    } else {
+        ctx.writer.clear()
+        ctx.writer.raw("{\"ok\":true,\"shell\":")
+        ctx.writer.str_val(shell_name)
+        ctx.writer.raw(",\"snapshots\":[]}")
+        return true
+    }
+    let names: Vec<osh.core.ByteStr> = Vec.with_capacity(src_snaps.len())
+    for entry in src_snaps {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    ctx.writer.clear()
+    ctx.writer.raw("{\"ok\":true,\"shell\":")
+    ctx.writer.str_val(shell_name)
+    ctx.writer.raw(",\"snapshots\":[")
+    let si: u64 = 0u64
+    for nm in names {
+        if si > 0u64 { ctx.writer.raw_byte(',') }
+        ctx.writer.bytes_str_val(nm.as_slice())
+        si += 1u64
+    }
+    ctx.writer.raw("]}")
+    true
+}
+
+/// Resets one target slot or all initialized slots back to startup defaults.
+pub fn pool_reset_op(
+    target_opt: Option<(u64, str)>,
+    mut pool: ShellPool,
+    mut ctx: AgentSessionCtx,
+) -> bool needs { osh.sys.ShellVmSys, osh.sys.WcharLocaleOps } {
+    let resp_shell: str = match target_opt {
+        .Some((target, sh_name)) => {
+            if target == pool.active_slot {
+                if !osh.core.bytes_eq(ctx.sync_cwd().as_slice(), pool.initial_cwd.as_slice()) {
+                    if (try { osh.sys.FsOps.chdir(pool.initial_cwd.as_slice())? }).is_err() {}
+                    ctx.cur_cwd = pool.initial_cwd.clone()
+                    ctx.cur_cwd_epoch = osh.sys.ShellExtOps.cwd_epoch()
+                }
+                let (d_id, _) = shell_slot_info(target)
+                pool.active_st = make_slot_state(
+                    pool.opts, d_id, pool.arg0, pool.pid, pool.initial_cwd,
+                    pool.startup_env, pool.proto_in, pool.proto_out, pool.proto_err, pool.caps,
+                )
+                pool.active_snaps = []
+                ctx.eval_cache.clear()
+                ctx.policy_cache.clear()
+            } else if target == pool.default_slot {
+                let (d_id, _) = shell_slot_info(target)
+                pool.parked[target].st = .Some(make_slot_state(
+                    pool.opts, d_id, pool.arg0, pool.pid, pool.initial_cwd,
+                    pool.startup_env, pool.proto_in, pool.proto_out, pool.proto_err, pool.caps,
+                ))
+                pool.parked[target].initialized = true
+                pool.parked[target].cwd = pool.initial_cwd.clone()
+                pool.parked[target].snapshots = []
+            } else {
+                pool.parked[target].st = .None
+                pool.parked[target].initialized = false
+                pool.parked[target].cwd = pool.initial_cwd.clone()
+                pool.parked[target].snapshots = []
+            }
+            sh_name
+        },
+        .None => {
+            for i in 0u64..SHELL_SLOT_COUNT {
+                pool.parked[i].st = .None
+                pool.parked[i].initialized = false
+                pool.parked[i].cwd = pool.initial_cwd.clone()
+                pool.parked[i].snapshots = []
+            }
+            if !osh.core.bytes_eq(ctx.sync_cwd().as_slice(), pool.initial_cwd.as_slice()) {
+                if (try { osh.sys.FsOps.chdir(pool.initial_cwd.as_slice())? }).is_err() {}
+                ctx.cur_cwd = pool.initial_cwd.clone()
+                ctx.cur_cwd_epoch = osh.sys.ShellExtOps.cwd_epoch()
+            }
+            let (d_id, def_name) = shell_slot_info(pool.default_slot)
+            pool.active_st = make_slot_state(
+                pool.opts, d_id, pool.arg0, pool.pid, pool.initial_cwd,
+                pool.startup_env, pool.proto_in, pool.proto_out, pool.proto_err, pool.caps,
+            )
+            pool.active_snaps = []
+            pool.active_slot = pool.default_slot
+            pool.parked[pool.default_slot].initialized = true
+            ctx.eval_cache.clear()
+            ctx.policy_cache.clear()
+            def_name
+        },
+    }
+    ctx.writer.clear()
+    ctx.writer.raw("{\"ok\":true,\"shell\":")
+    ctx.writer.str_val(resp_shell)
+    ctx.writer.raw(",\"cwd\":")
+    ctx.writer.bytes_str_val(pool.initial_cwd.as_slice())
+    ctx.writer.raw_byte('}')
+    true
+}
+
+pub fn open_reusable_caps() -> Option<CaptureFds> needs { osh.sys.FdIo, osh.sys.ShellExtOps } {
     let out_fd = (try { osh.sys.ShellExtOps.memfd_create("osh_agent_out", true)? }).ok() ?? -1
     if out_fd < 0 { return .None }
     let err_fd = (try { osh.sys.ShellExtOps.memfd_create("osh_agent_err", true)? }).ok() ?? -1
@@ -343,259 +662,8 @@ priv fn open_reusable_caps() -> Option<CaptureFds> needs { osh.sys.FdIo, osh.sys
     .Some(CaptureFds { out_fd, err_fd, devnull_fd })
 }
 
-priv fn close_reusable_caps(caps: CaptureFds) needs { osh.sys.FdIo } {
+pub fn close_reusable_caps(caps: CaptureFds) needs { osh.sys.FdIo } {
     close_quiet(caps.out_fd)
     close_quiet(caps.err_fd)
     close_quiet(caps.devnull_fd)
-}
-
-/// Runs the persistent NDJSON stateful session server (`osh agent`).
-pub fn run_agent_server(
-    opts: AgentCliOpts,
-    arg0: osh.core.ByteStr,
-    pid: i32,
-    initial_cwd: osh.core.ByteStr,
-    startup_env: Vec<osh.core.ByteStr>,
-) -> u8 needs { osh.sys.ShellVmSys, osh.jit.JitRuntime, osh.sys.WcharLocaleOps } {
-    let session_cwd = initial_cwd.clone()
-    if opts.cwd is .Some(dir) {
-        if try { osh.sys.FsOps.chdir(dir.as_slice())? } is .Err(e) {
-            osh.sys.write_stderr("osh agent: ${dir.to_str_lossy()}: ${e.kind.message()}\n")
-            return 2u8
-        }
-        session_cwd = (try { osh.sys.FsOps.getcwd()? }).ok() ?? dir.clone()
-    }
-    let proto_in = match try { osh.sys.FdIo.dup_above(0, 10, true)? } {
-        .Ok(f) => f,
-        .Err(e) => {
-            osh.sys.write_stderr("osh agent: dup stdin: ${e.kind.message()}\n")
-            return 1u8
-        },
-    }
-    let proto_out = match try { osh.sys.FdIo.dup_above(1, 10, true)? } {
-        .Ok(f) => f,
-        .Err(e) => {
-            close_quiet(proto_in)
-            osh.sys.write_stderr("osh agent: dup stdout: ${e.kind.message()}\n")
-            return 1u8
-        },
-    }
-    let proto_err = save_one_stdio(2)
-    let caps = match open_reusable_caps() {
-        .Some(c) => c,
-        .None => {
-            close_quiet(proto_in)
-            close_quiet(proto_out)
-            close_quiet(proto_err)
-            osh.sys.write_stderr("osh agent: failed to allocate capture fds\n")
-            return 1u8
-        },
-    }
-    let st = init_agent_state(opts, arg0, pid, session_cwd, startup_env, proto_in, proto_out, proto_err)
-    st.core.private_fds.register_private(caps.out_fd)
-    st.core.private_fds.register_private(caps.err_fd)
-    if caps.devnull_fd >= 0 {
-        st.core.private_fds.register_private(caps.devnull_fd)
-        if (try { osh.sys.FdIo.dup2(caps.devnull_fd, 0)? }).is_err() {}
-    }
-    if (try { osh.sys.FdIo.dup2(caps.out_fd, 1)? }).is_err() {}
-    if (try { osh.sys.FdIo.dup2(caps.err_fd, 2)? }).is_err() {}
-
-    let reader = ProtoLineReader.new(proto_in)
-    let ctx = AgentSessionCtx.new(session_cwd.clone(), osh.sys.ShellExtOps.cwd_epoch(), true)
-    let snapshots: Vec<NamedSnapshot> = []
-
-    loop {
-        let line = match reader.read_line() {
-            .Some(l) => l,
-            .None => break,
-        }
-        if is_blank_json_line(line.as_slice()) { continue }
-        let req = match try { parse_agent_request(line.as_slice())? } {
-            .Ok(v) => v,
-            .Err(JsonError { msg }) => {
-                write_agent_error(proto_out, mut ctx.writer, .Null, "malformed json: ${msg}")
-                continue
-            },
-        }
-        let op_bs = match std.mem.replace(mut req.op, .None) {
-            .Some(s) => s,
-            .None => {
-                let id_val = std.mem.replace(mut req.id, .Null)
-                write_agent_error(proto_out, mut ctx.writer, id_val, "missing or invalid 'op' field")
-                continue
-            },
-        }
-        if op_bs.eq_str("exec") {
-            handle_agent_exec(mut req, opts, mut st, caps, mut ctx, proto_out)
-        } else if op_bs.eq_str("inspect") {
-            let id_val = std.mem.replace(mut req.id, .Null)
-            let cmd_bs = match std.mem.replace(mut req.command, .None) {
-                .Some(s) => s,
-                .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "inspect requires string 'command'"); continue },
-            }
-            let d_id = opts.dialect
-            let d_name = opts.dialect_name.clone()
-            if req.dialect_bad_type {
-                write_agent_error(proto_out, mut ctx.writer, id_val, "invalid 'dialect' field")
-                continue
-            }
-            if req.dialect is .Some(ds) {
-                match parse_dialect_arg(ds.as_slice()) {
-                    .Some((pd, pn)) => { d_id = pd; d_name = pn },
-                    .None => { write_agent_error(proto_out, mut ctx.writer, id_val, "invalid dialect: ${ds.to_str_lossy()}"); continue },
-                }
-            }
-            let rep = inspect_source(cmd_bs.as_slice(), d_id, d_name, opts.policy.clone_policy())
-            ctx.writer.clear()
-            write_inspect_json(mut ctx.writer, rep, .Some(move id_val))
-            write_agent_line(proto_out, mut ctx.writer)
-        } else if op_bs.eq_str("hello") || op_bs.eq_str("ping") {
-            let id_val = std.mem.replace(mut req.id, .Null)
-            let op_s = if op_bs.eq_str("hello") { "hello" } else { "ping" }
-            let cur_cwd = ctx.sync_cwd()
-            ctx.writer.clear()
-            write_hello_json(mut ctx.writer, id_val, op_s, opts.dialect_name, cur_cwd, pid)
-            write_agent_line(proto_out, mut ctx.writer)
-        } else if op_bs.eq_str("state") {
-            let id_val = std.mem.replace(mut req.id, .Null)
-            let cur_cwd = ctx.sync_cwd()
-            ctx.writer.clear()
-            write_state_json(mut ctx.writer, id_val, opts.dialect_name, cur_cwd, st, req.include_env)
-            write_agent_line(proto_out, mut ctx.writer)
-        } else if op_bs.eq_str("snapshot") {
-            let id_val = std.mem.replace(mut req.id, .Null)
-            let name_bs = match std.mem.replace(mut req.name, .None) {
-                .Some(s) if !s.is_empty() => s,
-                _ => { write_agent_error(proto_out, mut ctx.writer, id_val, "snapshot requires non-empty string 'name'"); continue },
-            }
-            let cur_cwd = ctx.sync_cwd()
-            let existing_idx: Option<u64> = .None
-            for i in 0u64..snapshots.len() {
-                if osh.core.bytes_eq(snapshots[i].name.as_slice(), name_bs.as_slice()) {
-                    existing_idx = .Some(i)
-                    break
-                }
-            }
-            if existing_idx is .Some(ei) {
-                let snap = st.capture_snapshot(cur_cwd)
-                snapshots[ei] = NamedSnapshot { name: name_bs.clone(), snap: move snap }
-            } else {
-                if snapshots.len() >= MAX_AGENT_SNAPSHOTS {
-                    write_agent_error(proto_out, mut ctx.writer, id_val, "snapshot limit reached (max 16)")
-                    continue
-                }
-                let snap = st.capture_snapshot(cur_cwd)
-                snapshots.push(NamedSnapshot { name: name_bs.clone(), snap: move snap })
-            }
-            ctx.writer.clear()
-            ctx.writer.raw_byte('{')
-            ctx.writer.kv_raw_key("schema"); ctx.writer.str_val("osh.agent.v1"); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("id"); ctx.writer.value(id_val); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("op"); ctx.writer.str_val("snapshot"); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("ok"); ctx.writer.bool_val(true); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("name"); ctx.writer.bytes_str_val(name_bs.as_slice()); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("cwd"); ctx.writer.bytes_str_val(cur_cwd.as_slice()); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("snapshot_count"); ctx.writer.u64_val(snapshots.len())
-            ctx.writer.raw_byte('}')
-            write_agent_line(proto_out, mut ctx.writer)
-        } else if op_bs.eq_str("restore") {
-            let id_val = std.mem.replace(mut req.id, .Null)
-            let name_bs = match std.mem.replace(mut req.name, .None) {
-                .Some(s) if !s.is_empty() => s,
-                _ => { write_agent_error(proto_out, mut ctx.writer, id_val, "restore requires non-empty string 'name'"); continue },
-            }
-            let found_idx: Option<u64> = .None
-            for i in 0u64..snapshots.len() {
-                if osh.core.bytes_eq(snapshots[i].name.as_slice(), name_bs.as_slice()) {
-                    found_idx = .Some(i)
-                    break
-                }
-            }
-            match found_idx {
-                .Some(idx) => {
-                    let target_cwd = snapshots[idx].snap.cwd.clone()
-                    let cur_cwd = ctx.sync_cwd()
-                    if !osh.core.bytes_eq(cur_cwd.as_slice(), target_cwd.as_slice()) {
-                        if (try { osh.sys.FsOps.chdir(target_cwd.as_slice())? }).is_err() {}
-                        ctx.cur_cwd = target_cwd.clone()
-                        ctx.cur_cwd_epoch = osh.sys.ShellExtOps.cwd_epoch()
-                    }
-                    st.restore_snapshot(snapshots[idx].snap)
-                    ctx.eval_cache.clear()
-                    ctx.writer.clear()
-                    ctx.writer.raw_byte('{')
-                    ctx.writer.kv_raw_key("schema"); ctx.writer.str_val("osh.agent.v1"); ctx.writer.raw_byte(',')
-                    ctx.writer.kv_raw_key("id"); ctx.writer.value(id_val); ctx.writer.raw_byte(',')
-                    ctx.writer.kv_raw_key("op"); ctx.writer.str_val("restore"); ctx.writer.raw_byte(',')
-                    ctx.writer.kv_raw_key("ok"); ctx.writer.bool_val(true); ctx.writer.raw_byte(',')
-                    ctx.writer.kv_raw_key("name"); ctx.writer.bytes_str_val(name_bs.as_slice()); ctx.writer.raw_byte(',')
-                    ctx.writer.kv_raw_key("cwd"); ctx.writer.bytes_str_val(target_cwd.as_slice())
-                    ctx.writer.raw_byte('}')
-                    write_agent_line(proto_out, mut ctx.writer)
-                },
-                .None => write_agent_error(proto_out, mut ctx.writer, id_val, "unknown snapshot: ${name_bs.to_str_lossy()}"),
-            }
-        } else if op_bs.eq_str("snapshots") {
-            let id_val = std.mem.replace(mut req.id, .Null)
-            ctx.writer.clear()
-            ctx.writer.raw_byte('{')
-            ctx.writer.kv_raw_key("schema"); ctx.writer.str_val("osh.agent.v1"); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("id"); ctx.writer.value(id_val); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("op"); ctx.writer.str_val("snapshots"); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("ok"); ctx.writer.bool_val(true); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("snapshots"); ctx.writer.raw_byte('[')
-            let si: u64 = 0u64
-            for entry in snapshots {
-                if si > 0u64 { ctx.writer.raw_byte(',') }
-                ctx.writer.bytes_str_val(entry.name.as_slice())
-                si += 1u64
-            }
-            ctx.writer.raw("]}")
-            write_agent_line(proto_out, mut ctx.writer)
-        } else if op_bs.eq_str("reset") {
-            let id_val = std.mem.replace(mut req.id, .Null)
-            if !osh.core.bytes_eq(ctx.sync_cwd().as_slice(), session_cwd.as_slice()) {
-                if (try { osh.sys.FsOps.chdir(session_cwd.as_slice())? }).is_err() {}
-                ctx.cur_cwd = session_cwd.clone()
-                ctx.cur_cwd_epoch = osh.sys.ShellExtOps.cwd_epoch()
-            }
-            st = init_agent_state(opts, arg0, pid, session_cwd, startup_env, proto_in, proto_out, proto_err)
-            st.core.private_fds.register_private(caps.out_fd)
-            st.core.private_fds.register_private(caps.err_fd)
-            if caps.devnull_fd >= 0 { st.core.private_fds.register_private(caps.devnull_fd) }
-            snapshots = []
-            ctx.eval_cache.clear()
-            ctx.policy_cache.clear()
-            ctx.writer.clear()
-            ctx.writer.raw_byte('{')
-            ctx.writer.kv_raw_key("schema"); ctx.writer.str_val("osh.agent.v1"); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("id"); ctx.writer.value(id_val); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("op"); ctx.writer.str_val("reset"); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("ok"); ctx.writer.bool_val(true); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("dialect"); ctx.writer.str_val(opts.dialect_name); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("cwd"); ctx.writer.bytes_str_val(session_cwd.as_slice())
-            ctx.writer.raw_byte('}')
-            write_agent_line(proto_out, mut ctx.writer)
-        } else if op_bs.eq_str("close") {
-            let id_val = std.mem.replace(mut req.id, .Null)
-            ctx.writer.clear()
-            ctx.writer.raw_byte('{')
-            ctx.writer.kv_raw_key("schema"); ctx.writer.str_val("osh.agent.v1"); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("id"); ctx.writer.value(id_val); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("op"); ctx.writer.str_val("close"); ctx.writer.raw_byte(',')
-            ctx.writer.kv_raw_key("ok"); ctx.writer.bool_val(true)
-            ctx.writer.raw_byte('}')
-            write_agent_line(proto_out, mut ctx.writer)
-            break
-        } else {
-            let id_val = std.mem.replace(mut req.id, .Null)
-            write_agent_error(proto_out, mut ctx.writer, id_val, "unknown op: ${op_bs.to_str_lossy()}")
-        }
-    }
-    close_reusable_caps(caps)
-    close_quiet(proto_in)
-    close_quiet(proto_out)
-    close_quiet(proto_err)
-    0u8
 }
