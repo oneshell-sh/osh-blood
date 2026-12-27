@@ -4,17 +4,28 @@ All notable changes to `osh-blood` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.3] - 2026-12-27
+
 ### Added
 - Native non-blocking multi-shell `osh mcp` stdio JSON-RPC 2.0 reactor with four isolated shell slots (`bash`, `zsh`, `sh`, `dash`), `notifications/cancelled`, `notifications/progress`, worker crash respawn, and detached background jobs via `exec(background=true)` and `job`.
 - Background job per-stream disk quota via `--max-job-output <bytes>` (default `16777216`, `0` = unlimited) enforced by a draining pipe supervisor (`app/agent_mcp_bg.blood`), emitting `stdout_truncated` and `stderr_truncated` in `job(status/output)`.
+- Added `--max-response-bytes` JSON-aware output capping and optional `--audit-log` JSONL plus `doctor` MCP diagnostics.
 - `initialize.instructions` emitted by `osh mcp`, matching the Rust edition.
+- Added dialect isolation, MCP contract, and dogfood PTY CI gates.
 - "Native MCP Server (`osh mcp`)" section in `README.md`.
 
 ### Changed
+- Upgraded Blood toolchain and dependencies to `0.0.25`.
 - Changed default `--truncate` mode for `osh mcp` from `head` to `middle` (`app/agent_cli.blood`).
+- Aligned `--blood` install docs and `README.md` with the default homepage layout (`~/.local/bin/osh` + shims).
 
 ### Performance
 - Pre-reserved output buffer and switched escape-mode `echo` to contiguous run scanning up to `'\\'` (`osh/runtime/builtins/echo_builtin.blood`).
+- Deduplicated interactive OBC1 cache keys, throttled eviction scans, and avoided redundant `stat`+`access` syscalls on `PATH` misses.
+
+### Fixed
+- Unified write-path `ExecPolicy` enforcement, enforced strict response caps, and hardened MCP reactor/audit paths.
+- Restored empty positional parameters in `source` and synced OBC1 alias/dialect keys.
 
 ## [0.1.0-alpha.2] - 2026-12-26
 
