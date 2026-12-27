@@ -37,7 +37,7 @@
     <img src="docs/assets/bench-blood-light.svg" alt="osh-blood benchmark comparison against Rust osh 0.1.2: Dash glob and trim 1.90x faster, Dash calls 1.80x faster, startup 1.43x faster, Zsh calls 1.36x faster" width="720" />
   </picture>
   <br />
-  <sub>osh-blood v0.1.0-alpha.2 (Blood v0.0.23, 7.85 MiB LTO full, no LLVM runtime) vs Rust osh 0.1.2, Linux x86-64, performance governor, median of 9 runs. Lower is better.</sub>
+  <sub>osh-blood vs Rust osh on Linux x86-64 · Lower is faster.</sub>
 </p>
 
 ## Install
@@ -82,24 +82,23 @@ See the full protocol and flag reference in [oneshell-sh/osh `docs/agent.md`](ht
 
 ## Compatibility
 
-`osh-blood` is a BusyBox-style multicall binary written in [Blood](https://github.com/anomalyco/blood) (`0.0.25`), with a pure-Blood Tier-2 x86-64 OSR JIT (`osh.jit`, Tier-1 VM fallback on ARM64) and a pure-Blood interactive line editor (`osh.zle`). Verification results below reflect `./osh-blood-release` (`7.85 MiB`, LTO full, zero LLVM runtime dependency).
+`osh-blood` is a BusyBox-style multicall binary written in [Blood](https://github.com/anomalyco/blood) (`0.0.25`), with a pure-Blood Tier-2 x86-64 OSR JIT (`osh.jit`, Tier-1 VM fallback on ARM64) and a pure-Blood interactive line editor (`osh.zle`).
 
 | Suite | Result | Notes |
 | --- | --- | --- |
-| `blood check` and `blood lint` | `ok: check`, `0` errors, `0` warnings | Static layer DAG, FFI, LOC (`<= 720`), and `.unwrap(` guards pass |
-| `blood test` (full workspace) | `1,156 / 1,156` passed | Verified on Blood `0.0.25` (includes property fuzzing and `@budget` checks) |
-| `scripts/diff-posix.sh` | `65 / 65` passed | Both JIT ON and JIT OFF |
-| `scripts/run-rust-posix-tests.py` | `33 / 33` passed | Both JIT ON and JIT OFF |
-| GNU Bash 5.3 upstream suite | `86 / 86` passed | `0` differing lines (`--timeout 90`) |
-| Zsh 5.9.3 differential (`.ztst`) | `1,454 / 1,454` executed (`100.0%`) | `0` failures, `384` env skips, `0` timeouts |
-| Upstream `Test/ztst.zsh` (65 files) | `60 pass, 1 skip, 4 tracked` | Skip: `P01privileged.ztst`; tracked: `A05execution.ztst`, `D03procsubst.ztst`, `D04parameter.ztst`, `E03posix.ztst`; `0` timeouts |
-| Live PTY regression suites | `4 / 4` passed | `test-pty-zle.py`, `test-pty-jobctl.py`, `test-pty-autosuggest.py`, `test-pty-atuin.py` |
-| Formal verification | `5` TLA+ specs, `11` mutants | Plus `8` `Spec.conform` suites, `23` `verify.breaks` mutants, and 3-way JIT checks |
+| `blood check` & `blood lint` | `0` errors, `0` warnings | Static architecture and safety checks pass |
+| `blood test` (full workspace) | `1,156 / 1,156` passed | Unit, property, and budget tests |
+| POSIX differential suites | `98 / 98` passed | Verified with JIT on and off |
+| GNU Bash 5.3 upstream suite | `86 / 86` passed | `0` differing lines |
+| Zsh 5.9.3 differential (`.ztst`) | `1,454 / 1,454` executed (`100.0%`) | `0` failures |
+| Upstream `Test/ztst.zsh` (65 files) | `60 pass` | `1` privileged skip, `4` tracked |
+| Live PTY regression suites | `4 / 4` passed | ZLE, job control, autosuggestions, atuin |
+| Formal verification | `5` TLA+ specs | Model checking, conformance suites, and JIT equivalence |
 
 <details>
-<summary>Benchmark breakdown (Blood v0.0.23 vs Rust osh 0.1.2 and native shells)</summary>
+<summary>Benchmark breakdown (osh-blood vs Rust osh and native shells)</summary>
 
-Linux x86-64, performance governor, median of 9 interleaved runs, identical stdout. Regenerate with `scripts/bench-vs-rust.py`.
+Linux x86-64 · Lower is faster. Regenerate with `scripts/bench-vs-rust.py`.
 
 | Dialect | Workload | `osh-blood` | `osh` (Rust 0.1.2) | vs Rust | Native | vs Native |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
