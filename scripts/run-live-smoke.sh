@@ -487,7 +487,24 @@ PY
 OSH_NO_JIT=1 ./scripts/diff-posix.sh "$BIN"
 python3 ./scripts/run-rust-posix-tests.py --shell "$BIN" --prefix sh --label "${LABEL_PREFIX} (JIT ON)"
 python3 ./scripts/run-rust-posix-tests.py --shell "$BIN" --no-jit --prefix sh --env OSH_NO_JIT=1 --label "${LABEL_PREFIX} (JIT OFF)"
-python3 ./scripts/test-pty-zle.py --shell "$BIN" --mode zsh --expect-ghost
-python3 ./scripts/test-pty-jobctl.py --shell "$BIN"
-python3 ./scripts/test-pty-autosuggest.py --shell "$BIN"
-python3 ./scripts/test-pty-atuin.py --shell "$BIN"
+PTY_TMP="$(mktemp -d "${TMPDIR:-/tmp}/osh-live-pty.XXXXXX")"
+trap 'rm -rf "$PTY_TMP"' EXIT
+
+python3 ./scripts/test-pty-zle.py --shell "$BIN" --mode zsh --expect-ghost >"$PTY_TMP/zle.log" 2>&1 &
+PID_ZLE=$!
+python3 ./scripts/test-pty-jobctl.py --shell "$BIN" >"$PTY_TMP/jobctl.log" 2>&1 &
+PID_JOBCTL=$!
+python3 ./scripts/test-pty-autosuggest.py --shell "$BIN" >"$PTY_TMP/autosuggest.log" 2>&1 &
+PID_AUTOSUGGEST=$!
+python3 ./scripts/test-pty-atuin.py --shell "$BIN" >"$PTY_TMP/atuin.log" 2>&1 &
+PID_ATUIN=$!
+
+PTY_FAIL=0
+wait "$PID_ZLE"; RC_ZLE=$?; cat "$PTY_TMP/zle.log"; [[ "$RC_ZLE" -eq 0 ]] || PTY_FAIL=1
+wait "$PID_JOBCTL"; RC_JOBCTL=$?; cat "$PTY_TMP/jobctl.log"; [[ "$RC_JOBCTL" -eq 0 ]] || PTY_FAIL=1
+wait "$PID_AUTOSUGGEST"; RC_AUTOSUGGEST=$?; cat "$PTY_TMP/autosuggest.log"; [[ "$RC_AUTOSUGGEST" -eq 0 ]] || PTY_FAIL=1
+wait "$PID_ATUIN"; RC_ATUIN=$?; cat "$PTY_TMP/atuin.log"; [[ "$RC_ATUIN" -eq 0 ]] || PTY_FAIL=1
+if [[ "$PTY_FAIL" -ne 0 ]]; then
+  echo "error: one or more PTY smoke suites failed (zle=$RC_ZLE jobctl=$RC_JOBCTL autosuggest=$RC_AUTOSUGGEST atuin=$RC_ATUIN)" >&2
+  exit 1
+fi
