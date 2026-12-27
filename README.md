@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/oneshell-sh/osh-blood/releases"><img src="https://img.shields.io/github/v/release/oneshell-sh/osh-blood?include_prereleases&style=flat&label=alpha&labelColor=18181B&color=DC1F3A" alt="alpha release" /></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/blood-0.0.23-52525B?style=flat&labelColor=18181B" alt="blood 0.0.23" /></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/blood-0.0.25-52525B?style=flat&labelColor=18181B" alt="blood 0.0.25" /></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-52525B?style=flat&labelColor=18181B" alt="license" /></a>
 </p>
 
@@ -84,7 +84,7 @@ See the full protocol and flag reference in [oneshell-sh/osh `docs/agent.md`](ht
 
 ## Compatibility
 
-`osh-blood` is a BusyBox-style multicall binary written in [Blood](https://github.com/anomalyco/blood) (`0.0.23`), with a pure-Blood Tier-2 x86-64 OSR JIT (`osh.jit`, Tier-1 VM fallback on ARM64) and a pure-Blood interactive line editor (`osh.zle`). Verification results below reflect `./osh-blood-release` (`7.85 MiB`, LTO full, zero LLVM runtime dependency).
+`osh-blood` is a BusyBox-style multicall binary written in [Blood](https://github.com/anomalyco/blood) (`0.0.25`), with a pure-Blood Tier-2 x86-64 OSR JIT (`osh.jit`, Tier-1 VM fallback on ARM64) and a pure-Blood interactive line editor (`osh.zle`). Verification results below reflect `./osh-blood-release` (`7.85 MiB`, LTO full, zero LLVM runtime dependency).
 
 | Suite | Result | Notes |
 | --- | --- | --- |
@@ -161,7 +161,7 @@ Linux x86-64, performance governor, median of 9 interleaved runs, identical stdo
 
 ## Building from source
 
-Requires Blood `0.0.23` (pinned in `workspace.blood`) and Clang 16 or newer on Linux x86-64/arm64 or macOS arm64. Tier-2 JIT execution currently targets x86-64; other architectures fall back to the Tier-1 VM via `JitRuntime.arch_supported()`.
+Requires Blood `0.0.25` (pinned in `workspace.blood`) and Clang 16 or newer on Linux x86-64/arm64 or macOS arm64. Tier-2 JIT execution currently targets x86-64; other architectures fall back to the Tier-1 VM via `JitRuntime.arch_supported()`.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
