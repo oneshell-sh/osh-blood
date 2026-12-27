@@ -1,38 +1,34 @@
 # Installing and managing `osh-blood`
 
-> **Experimental alpha:** Do not set `osh-blood` as your default login shell yet. For daily use or `chsh`, install the stable Rust edition from [oneshell-sh/osh](https://github.com/oneshell-sh/osh).
-
-This guide covers isolated prebuilt installation, `--replace` mode, Homebrew, source builds, non-destructive verification, upgrades, and uninstallation.
+This guide covers prebuilt installation, side-by-side installs, Homebrew, source builds, non-destructive verification, upgrades, and uninstallation.
 
 ## Install a prebuilt release
 
-### Hosted installer script (isolated by default)
+### Hosted installer script
 
-The `--blood` installer downloads a GitHub pre-release archive from `oneshell-sh/osh-blood`, verifies its SHA256 checksum, validates the staged binary, and installs `osh` into `~/.local/opt/osh-blood/bin/osh` with `--no-shims`. Any existing Rust `osh` installation in `~/.local/bin` stays untouched.
+The `--blood` installer downloads a GitHub pre-release archive from `oneshell-sh/osh-blood`, verifies its SHA256 checksum, validates the staged binary, and installs `osh` into `~/.local/bin/osh` with multicall shims in `~/.local/libexec/osh` (matching the default installer layout).
 
 ```sh
 curl -fsSL https://oneshell.sh/install.sh | bash -s -- --blood
-~/.local/opt/osh-blood/bin/osh zsh
+osh zsh
 ```
 
-To explicitly replace an existing `osh` binary in `~/.local/bin`, pass `--dest "$HOME/.local/bin" --replace`:
+To keep a side-by-side install without modifying `~/.local/bin`, pass `--dest <dir>` and `--no-shims`:
 
 ```sh
-curl -fsSL https://oneshell.sh/install.sh | bash -s -- --blood --dest "$HOME/.local/bin" --replace
+curl -fsSL https://oneshell.sh/install.sh | bash -s -- --blood --dest "$HOME/.local/opt/osh-blood/bin" --no-shims
 ```
-
-The installer refuses to overwrite an active login shell (exit 1) and refuses to overwrite an existing non-Blood `osh` binary without `--replace` (exit 2).
 
 Supported flags and environment variables:
 
 | Flag / variable | Description |
 | --- | --- |
-| `--blood` | Install the experimental Blood edition from `oneshell-sh/osh-blood` (isolated to `~/.local/opt/osh-blood/bin` with `--no-shims` by default; includes pre-releases) |
-| `--replace` | Allow `--blood` to overwrite an existing non-Blood `osh` binary at `--dest` (still refuses overwriting an active login shell) |
+| `--blood` | Install the Blood edition from `oneshell-sh/osh-blood` into `~/.local/bin` with shims (includes pre-releases) |
+| `--replace` | Backward-compatible no-op (`--blood` now installs into `--dest` directly) |
 | `--version <tag\|latest>` | Install a specific release tag (default: `latest`) |
-| `--dest <dir>` | Binary install directory (default with `--blood`: `~/.local/opt/osh-blood/bin`) |
+| `--dest <dir>` | Binary install directory (default: `~/.local/bin`) |
 | `--shims-dir <dir>` | Override the multicall shims directory |
-| `--no-shims` | Skip creating `zsh`, `bash`, `rbash`, `sh`, and `dash` shims (default with `--blood`) |
+| `--no-shims` | Skip creating `zsh`, `bash`, `rbash`, `sh`, and `dash` shims |
 | `--dry-run` | Print planned actions without network requests or writes |
 | `--uninstall` | Remove `osh` and matching symlinks from the shims directory |
 | `GITHUB_TOKEN` / `GH_TOKEN` | Avoid GitHub API rate limits or download from a private repository |
@@ -71,7 +67,7 @@ See [CONTRIBUTING.md](../CONTRIBUTING.md) for static guardrails and the full ver
 Invoke each dialect explicitly without changing `PATH` or your login shell:
 
 ```sh
-OSH_BIN="$HOME/.local/opt/osh-blood/bin/osh"
+OSH_BIN="$HOME/.local/bin/osh"
 "$OSH_BIN" --version
 "$OSH_BIN" zsh -fc 'print -l $ZSH_VERSION'
 "$OSH_BIN" bash -c 'echo $BASH_VERSION'
@@ -93,6 +89,6 @@ Re-run the command matching your install method:
 
 Remove the package matching your install method:
 
-- Hosted installer (isolated default): `curl -fsSL https://oneshell.sh/install.sh | bash -s -- --blood --uninstall`
+- Hosted installer (default): `curl -fsSL https://oneshell.sh/install.sh | bash -s -- --blood --uninstall`
 - Hosted installer (custom `--dest`): pass the same `--dest <dir>` flag with `--blood --uninstall`
 - Homebrew: `brew uninstall osh-blood`
