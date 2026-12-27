@@ -4,32 +4,13 @@ priv const PROGRESS_INTERVAL_NS: i64 = 250000000i64
 priv const CANCEL_KILL_GRACE_NS: i64 = 500000000i64
 priv const JOB_WAIT_POLL_MS: i32 = 25
 
-priv fn reap_nohang_or_kill(pid: i32) needs { osh.sys.ProcessOps } {
-    if pid <= 0 { return }
-    let reaped = match try { osh.sys.ProcessOps.waitpid(pid, true)? } {
-        .Ok(wr) => wr.pid > 0,
-        _ => true,
-    }
-    if !reaped {
-        let _ = try { osh.sys.ProcessOps.kill(-pid, 9)?; true } catch { osh.sys.SysError { .. } => false }
-        let _ = try { osh.sys.ProcessOps.kill(pid, 9)?; true } catch { osh.sys.SysError { .. } => false }
-        loop {
-            match try { osh.sys.ProcessOps.waitpid(pid, false)? } {
-                .Ok(_) => break,
-                .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
-                .Err(_) => break,
-            }
-        }
-    }
-}
-
-priv fn close_slot_worker(mut slot: WorkerSlot) needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+priv fn close_slot_worker(mut slot: WorkerSlot, graceful: bool) needs { osh.sys.FdIo, osh.sys.ProcessOps, osh.sys.ZselectOps } {
     close_quiet(slot.req_w)
     close_quiet(slot.resp_r)
     slot.req_w = -1
     slot.resp_r = -1
     if slot.pid > 0 {
-        reap_nohang_or_kill(slot.pid)
+        reap_worker_pid(slot.pid, graceful)
         slot.pid = -1
     }
     slot.nb_resp.reset()
@@ -63,7 +44,8 @@ priv fn spawn_slot_worker(
             slot_idx, req_p.read_fd, resp_p.write_fd, close_fds,
             rs.opts, rs.arg0, rs.initial_cwd, rs.startup_env,
         )
-        osh.sys.ProcessOps.exit_raw(0)
+        rs.is_worker_child = true
+        rs.io_dead = true
         return false
     }
     close_quiet(req_p.read_fd)
@@ -86,6 +68,7 @@ priv fn dispatch_slot_queue(
             .Err(_) => break,
         }
         if !spawn_slot_worker(mut rs, slot_idx) {
+            if rs.is_worker_child { return }
             if !q.is_reset_all_part {
                 write_tool_error_json(mut rs.work, rs.slots[slot_idx].name, "failed to spawn shell worker")
                 if !write_mcp_tool_result(rs.proto_out, mut rs.out, q.req_id, rs.work.buf.as_slice(), true) { rs.io_dead = true }
@@ -95,7 +78,7 @@ priv fn dispatch_slot_queue(
             continue
         }
         if !ipc_write_all_blocking(rs.slots[slot_idx].req_w, q.frame.as_slice()) {
-            close_slot_worker(mut rs.slots[slot_idx])
+            close_slot_worker(mut rs.slots[slot_idx], false)
             if !q.is_reset_all_part {
                 write_tool_error_json(mut rs.work, rs.slots[slot_idx].name, "shell worker terminated unexpectedly")
                 if !write_mcp_tool_result(rs.proto_out, mut rs.out, q.req_id, rs.work.buf.as_slice(), true) { rs.io_dead = true }
@@ -385,6 +368,7 @@ priv fn handle_mcp_line(
                                 qr.is_reset_all_part = true
                                 rs.slots[si].queue.push(move qr)
                                 dispatch_slot_queue(mut rs, si)
+                                if rs.is_worker_child { return }
                             }
                         }
                     }
@@ -475,10 +459,11 @@ priv fn drain_slot_responses(
                     }
                 }
                 dispatch_slot_queue(mut rs, slot_idx)
+                if rs.is_worker_child { return }
             },
             .NeedMore => break,
             .Eof => {
-                close_slot_worker(mut rs.slots[slot_idx])
+                close_slot_worker(mut rs.slots[slot_idx], false)
                 let inf_opt = std.mem.replace(mut rs.slots[slot_idx].inflight, .None)
                 if inf_opt is .Some(inf) {
                     if inf.req.is_reset_all_part {
@@ -650,7 +635,7 @@ pub fn run_mcp_reactor(
     }
     let _ = try { osh.sys.FdNonblockOps.set_nonblock(proto_in, true)?; true } catch { osh.sys.SysError { .. } => false }
     let rs = ReactorState {
-        proto_in, proto_out, proto_err, stdin_eof: false, io_dead: false, default_slot,
+        proto_in, proto_out, proto_err, stdin_eof: false, io_dead: false, is_worker_child: false, default_slot,
         opts: move opts, arg0: move arg0, initial_cwd: initial_cwd.clone(), startup_env: move startup_env,
         cancel_sig: mcp_cancel_sig(), slots: move slots, jobs: JobRegistry.new(server_pid),
         pending_reset_all: .None, out: JsonWriter.new(), work: JsonWriter.new(),
@@ -696,18 +681,27 @@ pub fn run_mcp_reactor(
                 let ri = base + mi
                 if ri < pr.revents.len() && pr.revents[ri] != 0u8 {
                     drain_slot_responses(mut rs, slot_map[mi])
+                    if rs.io_dead { break }
                 }
             }
-            tick_timers_and_waiters(mut rs)
+            if !rs.io_dead { tick_timers_and_waiters(mut rs) }
         }
     }
 
-    cleanup_all_jobs(mut rs.jobs)
-    for si in 0u64..rs.slots.len() {
-        close_slot_worker(mut rs.slots[si])
+    if !rs.is_worker_child {
+        cleanup_all_jobs(mut rs.jobs)
+        for si in 0u64..rs.slots.len() {
+            close_quiet(rs.slots[si].req_w)
+            close_quiet(rs.slots[si].resp_r)
+            rs.slots[si].req_w = -1
+            rs.slots[si].resp_r = -1
+        }
+        for si in 0u64..rs.slots.len() {
+            close_slot_worker(mut rs.slots[si], rs.slots[si].inflight.is_none())
+        }
+        close_quiet(proto_in)
+        close_quiet(proto_out)
+        close_quiet(proto_err)
     }
-    close_quiet(proto_in)
-    close_quiet(proto_out)
-    close_quiet(proto_err)
     0u8
 }
