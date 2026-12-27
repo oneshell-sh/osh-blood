@@ -82,6 +82,7 @@ run_py_tool() {
     python3 - "$@" <<'PY'
 import json
 import os
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -494,6 +495,25 @@ def main() -> None:
         self_check()
         return
 
+    if cmd == "inventory":
+        root = Path(sys.argv[2])
+        out_path = Path(sys.argv[3])
+        choices: list[dict[str, str]] = []
+        ns_re = re.compile(r"^namespace\s+([A-Za-z0-9_.]+)", re.M)
+        test_re = re.compile(r'^test\s+"([^"]+)"', re.M)
+        for sub in ("osh", "app"):
+            base = root / sub
+            if not base.is_dir():
+                continue
+            for path in sorted(base.rglob("*.blood")):
+                txt = path.read_text(encoding="utf-8", errors="replace")
+                m = ns_re.search(txt)
+                ns = m.group(1) if m else "unknown"
+                for title in test_re.findall(txt):
+                    choices.append({"name": f"{ns}.{title}"})
+        out_path.write_text(json.dumps({"choices": choices}) + "\n", encoding="utf-8")
+        return
+
     if cmd == "report":
         prof_show_path = Path(sys.argv[2])
         unit_json_path = Path(sys.argv[3])
@@ -631,6 +651,6 @@ echo "==> Merging ${#PROFRAW_FILES[@]} profile file(s)"
 "$LLVM_PROFDATA" show --all-functions --counts "$TMP_DIR/merged.profdata" > "$TMP_DIR/prof-show.txt"
 
 echo "==> Collecting Layer B unit test inventory"
-blood test --list --json > "$TMP_DIR/unit-tests.json"
+run_py_tool inventory "$ROOT" "$TMP_DIR/unit-tests.json"
 
 run_py_tool report "$TMP_DIR/prof-show.txt" "$TMP_DIR/unit-tests.json" "$BASELINE" "$SUITE" "$REPORT_ONLY" "$WRITE_BASELINE" "$JSON_OUT"
