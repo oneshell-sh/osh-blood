@@ -228,7 +228,37 @@ def compare_mcp_session(rust_bin: str, blood_bin: str, cwd: str, allow_dir: str,
     if len(r_lines) != len(b_lines):
         raise AssertionError(f"[mcp] response count mismatch: rust={len(r_lines)} blood={len(b_lines)}")
 
-    for idx, (rj, bj) in enumerate(zip(r_lines, b_lines)):
+    def pair_responses(lines_a: list[dict[str, Any]], lines_b: list[dict[str, Any]]) -> list[tuple[Any, dict[str, Any], dict[str, Any]]]:
+        null_a = [m for m in lines_a if m.get("id") is None]
+        null_b = [m for m in lines_b if m.get("id") is None]
+        if len(null_a) != len(null_b):
+            raise AssertionError(f"[mcp] null-id count mismatch: rust={len(null_a)} blood={len(null_b)}")
+        by_id_a: dict[Any, dict[str, Any]] = {}
+        by_id_b: dict[Any, dict[str, Any]] = {}
+        for m in lines_a:
+            if m.get("id") is not None:
+                mid = m["id"]
+                if mid in by_id_a:
+                    raise AssertionError(f"[mcp] duplicate rust id {mid!r}")
+                by_id_a[mid] = m
+        for m in lines_b:
+            if m.get("id") is not None:
+                mid = m["id"]
+                if mid in by_id_b:
+                    raise AssertionError(f"[mcp] duplicate blood id {mid!r}")
+                by_id_b[mid] = m
+        if set(by_id_a.keys()) != set(by_id_b.keys()):
+            raise AssertionError(
+                f"[mcp] id set mismatch: only_rust={set(by_id_a) - set(by_id_b)} only_blood={set(by_id_b) - set(by_id_a)}"
+            )
+        pairs: list[tuple[Any, dict[str, Any], dict[str, Any]]] = [
+            (f"null#{i}", ra, rb) for i, (ra, rb) in enumerate(zip(null_a, null_b))
+        ]
+        for mid in sorted(by_id_a.keys(), key=lambda x: (type(x).__name__, str(x))):
+            pairs.append((mid, by_id_a[mid], by_id_b[mid]))
+        return pairs
+
+    for idx, rj, bj in pair_responses(r_lines, b_lines):
         if rj.get("id") != bj.get("id") or rj.get("jsonrpc") != bj.get("jsonrpc"):
             raise AssertionError(f"[mcp[{idx}]] envelope mismatch:\n  rust : {rj}\n  blood: {bj}")
         if "error" in rj or "error" in bj:
