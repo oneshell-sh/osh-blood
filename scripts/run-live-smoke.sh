@@ -490,20 +490,30 @@ python3 ./scripts/run-rust-posix-tests.py --shell "$BIN" --no-jit --prefix sh --
 PTY_TMP="$(mktemp -d "${TMPDIR:-/tmp}/osh-live-pty.XXXXXX")"
 trap 'rm -rf "$PTY_TMP"' EXIT
 
-python3 ./scripts/test-pty-zle.py --shell "$BIN" --mode zsh --expect-ghost >"$PTY_TMP/zle.log" 2>&1 &
+run_pty() {
+  local log="$1"; shift
+  python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGQUIT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+    python3 "$@" >"$log" 2>&1
+}
+
+run_pty "$PTY_TMP/zle.log" ./scripts/test-pty-zle.py --shell "$BIN" --mode zsh --expect-ghost &
 PID_ZLE=$!
-python3 ./scripts/test-pty-jobctl.py --shell "$BIN" >"$PTY_TMP/jobctl.log" 2>&1 &
+run_pty "$PTY_TMP/jobctl.log" ./scripts/test-pty-jobctl.py --shell "$BIN" &
 PID_JOBCTL=$!
-python3 ./scripts/test-pty-autosuggest.py --shell "$BIN" >"$PTY_TMP/autosuggest.log" 2>&1 &
+run_pty "$PTY_TMP/autosuggest.log" ./scripts/test-pty-autosuggest.py --shell "$BIN" &
 PID_AUTOSUGGEST=$!
-python3 ./scripts/test-pty-atuin.py --shell "$BIN" >"$PTY_TMP/atuin.log" 2>&1 &
+run_pty "$PTY_TMP/atuin.log" ./scripts/test-pty-atuin.py --shell "$BIN" &
 PID_ATUIN=$!
 
 PTY_FAIL=0
-wait "$PID_ZLE"; RC_ZLE=$?; cat "$PTY_TMP/zle.log"; [[ "$RC_ZLE" -eq 0 ]] || PTY_FAIL=1
-wait "$PID_JOBCTL"; RC_JOBCTL=$?; cat "$PTY_TMP/jobctl.log"; [[ "$RC_JOBCTL" -eq 0 ]] || PTY_FAIL=1
-wait "$PID_AUTOSUGGEST"; RC_AUTOSUGGEST=$?; cat "$PTY_TMP/autosuggest.log"; [[ "$RC_AUTOSUGGEST" -eq 0 ]] || PTY_FAIL=1
-wait "$PID_ATUIN"; RC_ATUIN=$?; cat "$PTY_TMP/atuin.log"; [[ "$RC_ATUIN" -eq 0 ]] || PTY_FAIL=1
+if wait "$PID_ZLE"; then RC_ZLE=0; else RC_ZLE=$?; fi
+cat "$PTY_TMP/zle.log"; [[ "$RC_ZLE" -eq 0 ]] || PTY_FAIL=1
+if wait "$PID_JOBCTL"; then RC_JOBCTL=0; else RC_JOBCTL=$?; fi
+cat "$PTY_TMP/jobctl.log"; [[ "$RC_JOBCTL" -eq 0 ]] || PTY_FAIL=1
+if wait "$PID_AUTOSUGGEST"; then RC_AUTOSUGGEST=0; else RC_AUTOSUGGEST=$?; fi
+cat "$PTY_TMP/autosuggest.log"; [[ "$RC_AUTOSUGGEST" -eq 0 ]] || PTY_FAIL=1
+if wait "$PID_ATUIN"; then RC_ATUIN=0; else RC_ATUIN=$?; fi
+cat "$PTY_TMP/atuin.log"; [[ "$RC_ATUIN" -eq 0 ]] || PTY_FAIL=1
 if [[ "$PTY_FAIL" -ne 0 ]]; then
   echo "error: one or more PTY smoke suites failed (zle=$RC_ZLE jobctl=$RC_JOBCTL autosuggest=$RC_AUTOSUGGEST atuin=$RC_ATUIN)" >&2
   exit 1
