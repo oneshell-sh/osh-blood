@@ -1,0 +1,120 @@
+namespace osh_cli
+
+priv const AUDIT_CMD_PREVIEW_CAP: u64 = 120u64
+
+/// Formats a single compact JSONL audit record for one `osh mcp` `exec` turn.
+pub fn format_mcp_audit_exec_line(
+    ts_sec: i64,
+    pid: i32,
+    shell_name: str,
+    cmd: [u8],
+    resp: ExecResponse,
+) -> osh.core.ByteStr {
+    let w = JsonWriter.new()
+    w.raw_byte('{')
+    w.kv_raw_key("ts"); w.i64_val(ts_sec); w.raw_byte(',')
+    w.kv_raw_key("pid"); w.i64_val(pid.to_i64()); w.raw_byte(',')
+    w.kv_raw_key("shell"); w.str_val(shell_name); w.raw_byte(',')
+    w.kv_raw_key("tool"); w.str_val("exec"); w.raw_byte(',')
+    w.kv_raw_key("ok"); w.bool_val(resp.ok); w.raw_byte(',')
+    w.kv_raw_key("rc"); w.u64_val(resp.exit_code.to_u64()); w.raw_byte(',')
+    w.kv_raw_key("duration_ms"); w.u64_val(resp.duration_ms); w.raw_byte(',')
+    w.kv_raw_key("stdout_bytes"); w.u64_val(resp.stdout_bytes); w.raw_byte(',')
+    w.kv_raw_key("stderr_bytes"); w.u64_val(resp.stderr_bytes); w.raw_byte(',')
+    w.kv_raw_key("truncated"); w.bool_val(resp.stdout_truncated || resp.stderr_truncated); w.raw_byte(',')
+    w.kv_raw_key("policy_denied"); w.bool_val(resp.policy_denied.is_some()); w.raw_byte(',')
+    let n = if cmd.len > AUDIT_CMD_PREVIEW_CAP { AUDIT_CMD_PREVIEW_CAP } else { cmd.len }
+    w.kv_raw_key("cmd"); w.bytes_str_val(cmd[0u64..n])
+    w.raw("}\n")
+    move w.buf
+}
+
+/// Best-effort append of one JSONL audit line (`0600`) to `log_path`.
+pub fn append_mcp_audit_exec(
+    log_path: Option<osh.core.ByteStr>,
+    pid: i32,
+    shell_name: str,
+    cmd: [u8],
+    resp: ExecResponse,
+) needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let path = match log_path {
+        .Some(p) if !p.is_empty() => p,
+        _ => return,
+    }
+    let ts_sec = osh.sys.ProcessOps.clock_realtime_us().sec
+    let line = format_mcp_audit_exec_line(ts_sec, pid, shell_name, cmd, resp)
+    let flags = osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_APPEND
+    let fd = match try { osh.sys.FdIo.open(path.as_slice(), flags, 0o600u32)? } {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    defer { if (try { osh.sys.FdIo.close(fd)? }).is_err() {} }
+    if (try { osh.sys.write_all(fd, line.as_slice())? }).is_err() {}
+}
+
+priv fn all_digits_bytes(bs: [u8]) -> bool {
+    if bs.len == 0u64 { return false }
+    for b in bs {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn cmdline_is_osh_mcp(raw: [u8]) -> bool {
+    let has_osh = false
+    let has_mcp = false
+    let start: u64 = 0u64
+    for i in 0u64..=raw.len {
+        if i == raw.len || raw[i] == 0u8 {
+            if i > start {
+                let tok = raw[start..i]
+                if osh.core.bytes_eq(tok, "mcp") {
+                    has_mcp = true
+                } else if osh.core.bytes_eq(tok, "osh") || osh.core.bytes_eq(tok, "osh-blood")
+                    || osh.parse.bytes_ends_with(tok, "/osh")
+                    || osh.parse.bytes_ends_with(tok, "/osh-blood")
+                {
+                    has_osh = true
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    has_osh && has_mcp
+}
+
+/// Best-effort scan of `/proc` for live `osh mcp` processes and stale `(deleted)` binaries.
+/// Returns `(available, total_count, stale_count)`.
+pub fn inspect_live_mcp_procs() -> (bool, u64, u64) needs { osh.sys.FsOps, osh.sys.FdIo, osh.sys.ShellExtOps } {
+    let entries = match try { osh.sys.FsOps.readdir("/proc")? } {
+        .Ok(v) => v,
+        .Err(_) => return (false, 0u64, 0u64),
+    }
+    let total: u64 = 0u64
+    let stale: u64 = 0u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(512u64)
+    for nm in entries {
+        let nb = nm.as_slice()
+        if !all_digits_bytes(nb) { continue }
+        let cp = osh.core.ByteStr.from_str("/proc/")
+        cp.push_slice(nb)
+        cp.push_str("/cmdline")
+        let fd = match try { osh.sys.FdIo.open(cp.as_slice(), osh.sys.O_RDONLY, 0u32)? } {
+            .Ok(f) => f,
+            .Err(_) => continue,
+        }
+        let n = (try { osh.sys.FdIo.read(fd, mut buf.slice_mut(0u64, 512u64))? }).ok() ?? 0u64
+        if (try { osh.sys.FdIo.close(fd)? }).is_err() {}
+        if n == 0u64 || !cmdline_is_osh_mcp(buf.view_of()[0u64..n]) { continue }
+        total += 1u64
+        let ep = osh.core.ByteStr.from_str("/proc/")
+        ep.push_slice(nb)
+        ep.push_str("/exe")
+        if (try { osh.sys.ShellExtOps.readlink(ep.as_slice())? }).ok() is .Some(tgt) {
+            if osh.parse.bytes_ends_with(tgt.as_slice(), " (deleted)") {
+                stale += 1u64
+            }
+        }
+    }
+    (true, total, stale)
+}
