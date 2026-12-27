@@ -147,7 +147,7 @@ def check_source_rc(shell_path: str, home: str, timeout: float) -> tuple[int, in
     return len(blockers), len(stderr_lines)
 
 
-def check_interactive_pty(shell_path: str, home: str, timeout: float, no_rcs: bool) -> None:
+def check_interactive_pty(shell_path: str, home: str, timeout: float, no_rcs: bool) -> bool:
     master_fd, slave_fd = pty.openpty()
     proc = None
     t0 = time.monotonic()
@@ -235,6 +235,7 @@ def check_interactive_pty(shell_path: str, home: str, timeout: float, no_rcs: bo
     )
     for i, b in enumerate(blockers, 1):
         print(f"  pty_blocker[{i}]: {b}")
+    return sentinel_ok and tpgid_ok and (not timed_out) and rc == 0 and len(blockers) == 0
 
 
 def make_zsh_symlink(shell_path: str) -> tuple[str, str]:
@@ -592,10 +593,10 @@ def probe_tpgid_handover(
             proc.wait(timeout=2)
 
 
-def check_tpgid_compare(shell_path: str, home: str, timeout: float) -> None:
+def check_tpgid_compare(shell_path: str, home: str, timeout: float) -> bool:
     if not os.path.exists("/proc/self/stat"):
         print("tpgid_compare: skipped (no /proc)")
-        return
+        return True
     zdir, zbin = make_zsh_symlink(shell_path)
     tmpdir = tempfile.mkdtemp(prefix="osh_dogfood_tpgid_")
     probe_path = os.path.join(tmpdir, "probe.py")
@@ -621,6 +622,7 @@ def check_tpgid_compare(shell_path: str, home: str, timeout: float) -> None:
         shutil.rmtree(tmpdir, ignore_errors=True)
         shutil.rmtree(zdir, ignore_errors=True)
     print(f"tpgid_compare: osh={osh_res} zsh={zsh_res}")
+    return osh_res == "ok(idle=True,handover=True,reclaim=True,zombies=0)"
 
 
 def print_startup_phase_profile(shell_path: str, home: str, timeout: float) -> None:
@@ -732,11 +734,11 @@ def main() -> int:
     clean_count, total_count = check_parse_files(shell_path, home, args.timeout)
     lib_clean, lib_total, main_hl_clean = check_extra_parse_files(shell_path, home, args.timeout)
     source_blockers, stderr_count = check_source_rc(shell_path, home, args.timeout)
-    check_interactive_pty(shell_path, home, args.timeout, no_rcs=True)
-    check_interactive_pty(shell_path, home, args.timeout, no_rcs=False)
+    pty_norcs_ok = check_interactive_pty(shell_path, home, args.timeout, no_rcs=True)
+    pty_zshrc_ok = check_interactive_pty(shell_path, home, args.timeout, no_rcs=False)
     print_startup_compare(shell_path, home, args.timeout)
     print_startup_phase_profile(shell_path, home, args.timeout)
-    check_tpgid_compare(shell_path, home, args.timeout)
+    tpgid_ok = check_tpgid_compare(shell_path, home, args.timeout)
     title_osc_ok = check_title_osc_parity(shell_path, home, args.timeout)
     if args.require_all_clean and (
         total_count == 0
@@ -744,6 +746,9 @@ def main() -> int:
         or (lib_total > 0 and lib_clean != lib_total)
         or not main_hl_clean
         or not title_osc_ok
+        or not pty_norcs_ok
+        or not pty_zshrc_ok
+        or not tpgid_ok
     ):
         return 1
     if args.max_source_blockers is not None and source_blockers > args.max_source_blockers:
