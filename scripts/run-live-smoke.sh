@@ -55,73 +55,104 @@ import time
 bin_path = sys.argv[1]
 
 def run_raw(*args, stdin=None):
-    return subprocess.run([bin_path, *args], input=stdin, text=True, capture_output=True, timeout=10)
+    return subprocess.run([bin_path, *args], input=stdin, text=True, capture_output=True, timeout=15)
 
-# 0. per-subcommand --help
-for sub in ("inspect", "exec", "agent"):
-    ph = run_raw(sub, "--help")
-    assert ph.returncode == 0 and f"osh {sub}" in ph.stdout, (sub, ph.returncode, ph.stdout, ph.stderr)
+def mcp_call(cli_args, requests):
+    # Send one-by-one when sequential ordering matters; return responses ordered by request order (matched by id).
+    payload = "\n".join(r if isinstance(r, str) else json.dumps(r) for r in requests) + "\n"
+    p = run_raw("mcp", *cli_args, stdin=payload)
+    assert p.returncode == 0, f"mcp rc={p.returncode} stderr={p.stderr!r}"
+    return [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
 
-# 1. inspect: basic + nested $(...) + close target:null + dialect echo + policy denial exit 1 + CLI error exit 2
-p = run_raw("inspect", "--dialect=bash", "-c", "X=1 echo hi $(ls /tmp) 2>&-")
-assert p.returncode == 0, p.stderr
-rep = json.loads(p.stdout)
-assert rep["schema"] == "osh.inspect.v1" and rep["engine"] == "osh-blood"
-assert rep["dialect"] == "bash" and rep["ok"] is True and rep["policy"]["allowed"] is True
-assert rep["features"]["has_cmd_subst"] is True
-assert len(rep["commands"]) == 2 and rep["commands"][1]["in_cmd_subst"] is True
-assert rep["commands"][0]["head"] == "echo" and rep["commands"][1]["head"] == "ls"
-assert any(r["op"] == "close" and r["fd"] == 2 and r["target"] is None for r in rep["redirs"])
+def mcp_session(cli_args, requests):
+    import select
+    proc = subprocess.Popen(
+        [bin_path, "mcp", *cli_args],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    buf = b""
+    out = []
+    try:
+        for req in requests:
+            raw = (req if isinstance(req, str) else json.dumps(req)) + "\n"
+            proc.stdin.write(raw.encode("utf-8"))
+            proc.stdin.flush()
+            dl = time.monotonic() + 10.0
+            got = None
+            while time.monotonic() < dl:
+                if b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if line.strip():
+                        got = json.loads(line.decode("utf-8"))
+                        break
+                    continue
+                r, _, _ = select.select([proc.stdout.fileno()], [], [], max(0.05, dl - time.monotonic()))
+                if not r:
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise AssertionError(f"EOF waiting for response to {req!r}")
+                buf += chunk
+            assert got is not None, f"timeout waiting for {req!r}"
+            out.append(got)
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0, proc.stderr.read().decode("utf-8", "replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    return out
 
-p_ps = run_raw("inspect", "--dialect", "bash", "-c", "diff <(echo a) >(cat)")
-assert p_ps.returncode == 0
-assert [c["head"] for c in json.loads(p_ps.stdout)["commands"]] == ["diff", "echo", "cat"]
+def tool(req_id, name, arguments=None):
+    params = {"name": name}
+    if arguments is not None:
+        params["arguments"] = arguments
+    return {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": params}
 
-p_sh = run_raw("inspect", "--dialect", "dash", "-c", "echo ok")
-assert p_sh.returncode == 0 and json.loads(p_sh.stdout)["dialect"] == "dash"
+def sc_of(resp):
+    res = resp["result"]
+    sc = res["structuredContent"]
+    assert json.loads(res["content"][0]["text"]) == sc
+    for banned in ("schema", "engine", "id", "op"):
+        assert banned not in sc, (banned, sc)
+    return sc, res["isError"]
 
-p_deny = run_raw("inspect", "--no-write-redir", "--no-network", "-c", "echo x >/tmp/a >/dev/tcp/1.2.3.4/80")
-assert p_deny.returncode == 1
-r_deny = json.loads(p_deny.stdout)
-assert r_deny["ok"] is True and r_deny["policy"]["allowed"] is False and len(r_deny["policy"]["violations"]) >= 2
-assert "write redirection denied: /tmp/a" in r_deny["policy"]["violations"]
-assert "network access denied: /dev/tcp/1.2.3.4/80" in r_deny["policy"]["violations"]
+# 0. CLI surface: help only lists mcp, removed host commands exit 2 (via `osh` multicall), --dialect rejected
+help_out = run_raw("help").stdout
+assert "mcp [opts]" in help_out
+with tempfile.TemporaryDirectory() as sym_td:
+    osh_sym = os.path.join(sym_td, "osh")
+    os.symlink(os.path.realpath(bin_path), osh_sym)
+    for removed in ("inspect", "exec", "agent"):
+        assert f"  {removed} " not in help_out, (removed, help_out)
+        pr = subprocess.run([osh_sym, removed, "--help"], text=True, capture_output=True, timeout=10)
+        assert pr.returncode == 2, (removed, pr.returncode, pr.stderr)
+        assert "unknown applet" in pr.stderr, (removed, pr.stderr)
 
-p_cli = run_raw("inspect", "-c", "echo", "--file", "/tmp/nonexistent")
-assert p_cli.returncode == 2
-assert run_raw("exec", "--env", "NOEQ").returncode == 2
+assert run_raw("mcp", "--help").returncode == 0
+assert "osh mcp" in run_raw("mcp", "--help").stdout
+assert run_raw("mcp", "bash", "--help").returncode == 0
+for bad_args in (
+    ("mcp", "--dialect", "bash"),
+    ("mcp", "--dialect=zsh"),
+    ("mcp", "fish"),
+    ("mcp", "bash", "zsh"),
+    ("mcp", "-c", "echo"),
+    ("mcp", "--file", "/dev/null"),
+    ("mcp", "--max-output=-1"),
+    ("mcp", "--timeout-ms=-1"),
+    ("mcp", "--truncate=bogus"),
+    ("mcp", "--env=NOEQ"),
+):
+    pb = run_raw(*bad_args)
+    assert pb.returncode == 2, (bad_args, pb.returncode, pb.stderr)
+    if "--dialect" in " ".join(bad_args):
+        assert "--dialect is removed; pass 'shell' per MCP tool call or optionally as 'osh mcp <shell> ...'" in pb.stderr, pb.stderr
 
-# 2. exec: env diff, policy denial fast-fail & runtime, allow-write-dir, clear-env/env, timeout, truncation, audit
-p_ex = run_raw("exec", "--dialect", "bash", "-c", "export OSH_AGENT_T=42; printf 'out'; printf 'err' >&2")
-assert p_ex.returncode == 0, p_ex.stderr
-ex = json.loads(p_ex.stdout)
-assert ex["schema"] == "osh.exec.v1" and ex["engine"] == "osh-blood" and ex["ok"] is True
-assert ex["exit_code"] == 0 and ex["timed_out"] is False
-assert ex["stdout"] == "out" and ex["stderr"] == "err"
-assert ex["stdout_bytes"] == 3 and ex["stderr_bytes"] == 3
-assert ex["env_changed"].get("OSH_AGENT_T") == "42" and "_" not in ex["env_changed"]
-
-p_env = run_raw("exec", "--clear-env", "--env", "ONLY_ONE=yes", "-c", "printf '%s|%s' \"$ONLY_ONE\" \"${PATH-unset}\"")
-assert p_env.returncode == 0
-assert json.loads(p_env.stdout)["stdout"] == "yes|unset"
-
-p_wr = run_raw("exec", "--no-write-redir", "-c", "echo hi >/tmp/should_not_exist")
-assert p_wr.returncode == 0
-ex_wr = json.loads(p_wr.stdout)
-assert ex_wr["ok"] is False and ex_wr["exit_code"] == 126
-assert ex_wr["policy_denied"] == "write redirection denied: /tmp/should_not_exist"
-
-p_ext = run_raw("exec", "--no-external", "-c", "/bin/true")
-assert p_ext.returncode == 0
-ex_ext = json.loads(p_ext.stdout)
-assert ex_ext["ok"] is False and ex_ext["exit_code"] == 126
-assert ex_ext["policy_denied"].startswith("external commands disabled: ") and "true" in ex_ext["policy_denied"], ex_ext
-
-p_aud = run_raw("exec", "-c", "/bin/true")
-assert p_aud.returncode == 0
-ex_aud = json.loads(p_aud.stdout)
-assert "/bin/true" in ex_aud["spawned"], ex_aud
-
+# 1. tools/list + multi-shell isolation + lazy snapshots + single & full reset
 with tempfile.TemporaryDirectory() as td:
     allowed = os.path.join(td, "ws")
     outside = os.path.join(td, "ws2")
@@ -130,84 +161,285 @@ with tempfile.TemporaryDirectory() as td:
     escape_link = os.path.join(allowed, "escape")
     os.symlink(outside, escape_link)
 
-    ok_w = run_raw("exec", "--allow-write-dir", allowed, "-c", f"echo ok >'{allowed}/ok.txt'")
-    assert json.loads(ok_w.stdout)["ok"] is True
-    bad_out = run_raw("exec", "--allow-write-dir", allowed, "-c", f"echo x >'{outside}/bad.txt'")
-    assert json.loads(bad_out.stdout)["policy_denied"].startswith("write outside allowed dirs:")
-    bad_dot = run_raw("exec", "--allow-write-dir", allowed, "-c", f"echo x >'{allowed}/../ws2/bad2.txt'")
-    assert json.loads(bad_dot.stdout)["policy_denied"].startswith("write outside allowed dirs:")
-    bad_sym = run_raw("exec", "--allow-write-dir", allowed, "-c", f"echo x >'{escape_link}/bad3.txt'")
-    assert json.loads(bad_sym.stdout)["policy_denied"].startswith("write outside allowed dirs:")
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        # Uninitialized slot snapshots returns [] cleanly without initializing
+        tool(3, "snapshots", {"shell": "zsh"}),
+        tool(4, "snapshots", {"shell": "dash"}),
+        # Inspect across shells
+        tool(5, "inspect", {"command": "X=1 echo hi $(ls /tmp) 2>&-"}),
+        tool(6, "inspect", {"command": "zmodload zsh/net/tcp", "shell": "zsh"}),
+        # Exec & isolate all 4 shells
+        tool(7, "exec", {"command": "export V=bash_val; echo $V"}),
+        tool(8, "exec", {"command": "export V=zsh_val; print -r -- ${(U)V}", "shell": "zsh"}),
+        tool(9, "exec", {"command": "export V=sh_val; echo $V", "shell": "sh"}),
+        tool(10, "exec", {"command": "export V=dash_val; echo $V", "shell": "dash"}),
+        # Verify isolation after switching back
+        tool(11, "exec", {"command": "echo $V", "shell": "bash"}),
+        tool(12, "exec", {"command": "echo $V", "shell": "zsh"}),
+        tool(13, "exec", {"command": "echo $V", "shell": "sh"}),
+        tool(14, "exec", {"command": "echo $V", "shell": "dash"}),
+        # Snapshot isolation & sorted order
+        tool(15, "snapshot", {"name": "b_snap", "shell": "bash"}),
+        tool(16, "snapshot", {"name": "a_snap", "shell": "bash"}),
+        tool(17, "snapshot", {"name": "z_snap", "shell": "zsh"}),
+        tool(18, "snapshots", {"shell": "bash"}),
+        tool(19, "snapshots", {"shell": "zsh"}),
+        tool(20, "exec", {"command": "export V=bash_mut; cd /", "shell": "bash"}),
+        tool(21, "restore", {"name": "a_snap", "shell": "bash"}),
+        tool(22, "exec", {"command": "echo $V:$PWD", "shell": "bash"}),
+        # State with include_env
+        tool(23, "state", {"shell": "zsh", "include_env": True}),
+        # Single-shell reset resets ONLY zsh
+        tool(24, "reset", {"shell": "zsh"}),
+        tool(25, "exec", {"command": "echo ${V:-unset}", "shell": "zsh"}),
+        tool(26, "snapshots", {"shell": "zsh"}),
+        tool(27, "exec", {"command": "echo $V", "shell": "bash"}),
+        # Full reset resets all shells
+        tool(28, "reset", {}),
+        tool(29, "exec", {"command": "echo ${V:-unset}", "shell": "bash"}),
+        tool(30, "snapshots", {"shell": "bash"}),
+        tool(31, "exec", {"command": "echo ${V:-unset}", "shell": "sh"}),
+        tool(32, "exec", {"command": "echo ${V:-unset}", "shell": "dash"}),
+        # Per-turn cwd/env + stdin + exit_requested + truncation + timeout
+        tool(33, "exec", {"command": "printf '%s|%s|' \"$TK\" \"$PWD\"; cat", "cwd": "/", "env": {"TK": "tv"}, "stdin": "in"}),
+        tool(34, "exec", {"command": "exit 42"}),
+        tool(35, "exec", {"command": "printf '0123456789'", "max_output": 5, "truncate": "head"}),
+        tool(36, "exec", {"command": "printf '0123456789'", "max_output": 5, "truncate": "tail"}),
+        tool(37, "exec", {"command": "printf '" + ("A" * 60) + ("Z" * 60) + "'", "max_output": 60, "truncate": "middle"}),
+        tool(38, "exec", {"command": "while :; do :; done", "timeout_ms": 150}),
+        # Runtime error cases
+        tool(39, "restore", {"name": "missing", "shell": "bash"}),
+        tool(40, "exec", {"command": "echo x", "cwd": os.path.join(td, "no_such_dir")}),
+        # Policy + allow-write-dir + symlink/dotdot
+        tool(41, "exec", {"command": f"echo ok >'{allowed}/ok.txt'"}),
+        tool(42, "exec", {"command": f"echo no >'{outside}/bad.txt'"}),
+        tool(43, "exec", {"command": f"echo no >'{allowed}/../ws2/bad2.txt'"}),
+        tool(44, "exec", {"command": f"echo no >'{escape_link}/bad3.txt'"}),
+        tool(45, "inspect", {"command": f"echo no >'{outside}/x'"}),
+        # Removed dialect arg rejected with -32602
+        tool(46, "exec", {"command": "echo hi", "dialect": "bash"}),
+    ]
+    resps = mcp_session([f"--cwd={td}", f"--allow-write-dir={allowed}"], reqs)
+    assert len(resps) == len(reqs), (len(resps), len(reqs))
+    assert resps[0]["result"]["protocolVersion"] == "2024-11-05"
+    tools = resps[1]["result"]["tools"]
+    assert [t["name"] for t in tools] == ["inspect", "exec", "snapshot", "restore", "state", "snapshots", "reset", "job"]
+    for t in tools[:7]:
+        assert "shell" in t["inputSchema"]["properties"]
+    assert "background" in tools[1]["inputSchema"]["properties"]
+    assert "action" in tools[7]["inputSchema"]["properties"]
 
-t0 = time.monotonic()
-p_to_loop = run_raw("exec", "--timeout-ms=150", "-c", "while :; do :; done")
-dt_loop = time.monotonic() - t0
-ex_to_loop = json.loads(p_to_loop.stdout)
-assert ex_to_loop["ok"] is False and ex_to_loop["timed_out"] is True and ex_to_loop["exit_code"] == 124
-assert dt_loop < 3.0, dt_loop
+    assert sc_of(resps[2]) == ({"ok": True, "shell": "zsh", "snapshots": []}, False)
+    assert sc_of(resps[3]) == ({"ok": True, "shell": "dash", "snapshots": []}, False)
+    ins_b, err = sc_of(resps[4])
+    assert not err and ins_b["shell"] == "bash" and ins_b["features"]["has_cmd_subst"] is True
+    ins_z, err = sc_of(resps[5])
+    assert not err and ins_z["shell"] == "zsh" and ins_z["features"]["has_network_access"] is True
 
-t0 = time.monotonic()
-p_to_slp = run_raw("exec", "--timeout-ms", "150", "-c", "sleep 10")
-dt_slp = time.monotonic() - t0
-ex_to_slp = json.loads(p_to_slp.stdout)
-assert ex_to_slp["ok"] is False and ex_to_slp["timed_out"] is True and ex_to_slp["exit_code"] == 124
-assert dt_slp < 3.0, dt_slp
+    assert sc_of(resps[6])[0]["stdout"] == "bash_val\n"
+    assert sc_of(resps[7])[0]["stdout"] == "ZSH_VAL\n"
+    assert sc_of(resps[8])[0]["stdout"] == "sh_val\n"
+    assert sc_of(resps[9])[0]["stdout"] == "dash_val\n"
+    assert sc_of(resps[10])[0]["stdout"] == "bash_val\n"
+    assert sc_of(resps[11])[0]["stdout"] == "zsh_val\n"
+    assert sc_of(resps[12])[0]["stdout"] == "sh_val\n"
+    assert sc_of(resps[13])[0]["stdout"] == "dash_val\n"
 
-p_th = run_raw("exec", "--max-output", "5", "--truncate", "head", "-c", "printf '0123456789'")
-ex_th = json.loads(p_th.stdout)
-assert ex_th["stdout"] == "01234" and ex_th["stdout_truncated"] is True and ex_th["stdout_bytes"] == 10
+    assert sc_of(resps[17])[0]["snapshots"] == ["a_snap", "b_snap"]
+    assert sc_of(resps[18])[0]["snapshots"] == ["z_snap"]
+    assert sc_of(resps[21])[0]["stdout"] == f"bash_val:{os.path.realpath(td)}\n"
+    st_z, err = sc_of(resps[22])
+    assert not err and st_z["shell"] == "zsh" and st_z["env"]["V"] == "zsh_val"
+    assert sc_of(resps[23])[0]["shell"] == "zsh"
+    assert sc_of(resps[24])[0]["stdout"] == "unset\n"
+    assert sc_of(resps[25])[0]["snapshots"] == []
+    assert sc_of(resps[26])[0]["stdout"] == "bash_val\n"
+    assert sc_of(resps[27])[0]["shell"] == "bash"
+    assert sc_of(resps[28])[0]["stdout"] == "unset\n"
+    assert sc_of(resps[29])[0]["snapshots"] == []
+    assert sc_of(resps[30])[0]["stdout"] == "unset\n"
+    assert sc_of(resps[31])[0]["stdout"] == "unset\n"
 
-p_tt = run_raw("exec", "--max-output", "5", "--truncate", "tail", "-c", "printf '0123456789'")
-ex_tt = json.loads(p_tt.stdout)
-assert ex_tt["stdout"] == "56789" and ex_tt["stdout_truncated"] is True and ex_tt["stdout_bytes"] == 10
+    assert sc_of(resps[32])[0]["stdout"] == "tv|/|in"
+    ex42, err = sc_of(resps[33])
+    assert not err and ex42["exit_code"] == 42 and ex42["exit_requested"] is True
+    assert sc_of(resps[34])[0]["stdout"] == "01234"
+    assert sc_of(resps[35])[0]["stdout"] == "56789"
+    mid = sc_of(resps[36])[0]
+    assert mid["stdout_truncated"] is True and len(mid["stdout"]) <= 60 and "truncated" in mid["stdout"]
+    to_sc, to_err = sc_of(resps[37])
+    assert to_err is True and to_sc["timed_out"] is True and to_sc["exit_code"] == 124
+    assert sc_of(resps[38])[1] is True and "unknown snapshot" in sc_of(resps[38])[0]["error"]
+    assert sc_of(resps[39])[1] is True
+    assert sc_of(resps[40])[1] is False
+    for idx in (41, 42, 43):
+        sc_p, err_p = sc_of(resps[idx])
+        assert err_p is True and sc_p["policy_denied"].startswith("write outside allowed dirs:")
+    ins_deny, ins_err = sc_of(resps[44])
+    assert ins_err is True and ins_deny["policy"]["allowed"] is False
+    assert resps[45]["error"]["code"] == -32602
+    assert not os.listdir(outside)
 
-big_cmd = "printf '" + ("A" * 60) + ("Z" * 60) + "'"
-p_tm = run_raw("exec", "--max-output", "60", "--truncate", "middle", "-c", big_cmd)
-ex_tm = json.loads(p_tm.stdout)
-assert ex_tm["stdout_truncated"] is True and ex_tm["stdout_bytes"] == 120
-assert len(ex_tm["stdout"]) <= 60 and "truncated" in ex_tm["stdout"] and ex_tm["stdout"].startswith("A") and ex_tm["stdout"].endswith("Z")
+# 2. Policy flags (--no-external, --no-write-redir, --no-network, --clear-env)
+p_pol = mcp_session(
+    ["--no-external", "--no-write-redir", "--no-network", "--clear-env", "--env=ONLY=yes"],
+    [
+        tool(1, "exec", {"command": "printf '%s|%s' \"$ONLY\" \"${PATH-unset}\""}),
+        tool(2, "exec", {"command": "/bin/true"}),
+        tool(3, "exec", {"command": "echo hi >/tmp/should_not_exist"}),
+    ],
+)
+assert sc_of(p_pol[0])[0]["stdout"] == "yes|unset"
+assert sc_of(p_pol[1])[1] is True and sc_of(p_pol[1])[0]["exit_code"] == 126
+assert sc_of(p_pol[2])[1] is True and sc_of(p_pol[2])[0]["policy_denied"] == "write redirection denied: /tmp/should_not_exist"
 
-# 3. agent: persistent NDJSON session + snapshot/restore/snapshots + per-turn overrides + capabilities
-reqs = [
-    {"id": 1, "op": "hello"},
-    {"id": 2, "op": "exec", "command": "export SESS_V=hello; fn_a() { echo $SESS_V; }; fn_a; cat", "stdin": "piped"},
-    {"id": 3, "op": "snapshot", "name": "cp1"},
-    {"id": 4, "op": "exec", "command": "export SESS_V=changed; export TEMP_DROP=1; fn_b() { echo b; }"},
-    {"id": 5, "op": "snapshots"},
-    {"id": 6, "op": "restore", "name": "cp1"},
-    {"id": 7, "op": "state", "include_env": True},
-    {"id": 8, "op": "exec", "command": "printf '%s|%s' \"$TURN_K\" \"$PWD\"", "cwd": "/", "env": {"TURN_K": "tv"}},
-    {"id": 9, "op": "exec", "command": "exit 42"},
-    {"id": 10, "op": "exec", "command": "echo no_env_change"},
-    {"id": 11, "op": "inspect", "command": "eval 'echo z'", "dialect": "zsh"},
-    {"id": 12, "op": "reset"},
-    {"id": 13, "op": "state", "include_env": True},
-    {"id": 14, "op": "close"},
-]
-payload = "\n".join(json.dumps(r) for r in reqs[:-1]) + "\n{bad\n" + json.dumps(reqs[-1]) + "\n"
-p_ag = run_raw("agent", "--dialect", "bash", stdin=payload)
-assert p_ag.returncode == 0, p_ag.stderr
-lines = [json.loads(ln) for ln in p_ag.stdout.strip().splitlines()]
-assert len(lines) == 15, lines
-caps = lines[0]["capabilities"]
-for want in ("inspect", "exec", "state", "reset", "close", "policy", "stdin", "timeout", "truncate", "snapshot", "audit"):
-    assert want in caps, caps
-assert lines[0]["op"] == "hello" and lines[0]["engine"] == "osh-blood"
-assert lines[1]["op"] == "exec" and lines[1]["stdout"] == "hello\npiped" and lines[1]["env_changed"]["SESS_V"] == "hello"
-assert lines[2]["op"] == "snapshot" and lines[2]["ok"] is True and lines[2]["snapshot_count"] == 1 and "cwd" in lines[2], lines[2]
-assert lines[3]["op"] == "exec" and lines[3]["env_changed"]["SESS_V"] == "changed"
-assert lines[4]["op"] == "snapshots" and lines[4]["snapshots"] == ["cp1"]
-assert lines[5]["op"] == "restore" and lines[5]["ok"] is True
-assert lines[6]["op"] == "state" and "fn_a" in lines[6]["functions"] and "fn_b" not in lines[6]["functions"]
-assert lines[6]["env"]["SESS_V"] == "hello" and "TEMP_DROP" not in lines[6]["env"]
-assert lines[7]["op"] == "exec" and lines[7]["stdout"] == "tv|/"
-assert lines[8]["op"] == "exec" and lines[8]["exit_code"] == 42 and lines[8]["exit_requested"] is True
-assert lines[9]["op"] == "exec" and lines[9]["env_changed"] == {} and lines[9]["env_unset"] == []
-assert lines[10]["op"] == "inspect" and lines[10]["dialect"] == "zsh" and lines[10]["features"]["has_eval_or_source"] is True
-assert lines[11]["op"] == "reset" and lines[11]["ok"] is True
-assert lines[12]["op"] == "state" and "fn_a" not in lines[12]["functions"] and "SESS_V" not in lines[12]["env"]
-assert lines[13]["op"] == "error" and lines[13]["ok"] is False
-assert lines[14]["op"] == "close" and lines[14]["ok"] is True
+# 3. Non-blocking reactor: control-plane ping/inspect, multi-shell concurrency,
+#    notifications/cancelled (state preserved + zero orphan), notifications/progress,
+#    worker crash isolation & respawn, and detached background jobs inheriting live state.
+class McpClient:
+    def __init__(self, *cli_args):
+        self.proc = subprocess.Popen(
+            [bin_path, "mcp", *cli_args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        self.buf = b""
+
+    def send(self, obj):
+        self.proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
+
+    def read_until_id(self, target_id, notes=None, timeout=8.0):
+        import select
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            while b"\n" in self.buf:
+                line, self.buf = self.buf.split(b"\n", 1)
+                if not line.strip():
+                    continue
+                msg = json.loads(line.decode("utf-8"))
+                if msg.get("id") == target_id:
+                    return msg
+                if notes is not None:
+                    notes.append(msg)
+            rem = max(0.05, deadline - time.monotonic())
+            rlist, _, _ = select.select([self.proc.stdout.fileno()], [], [], rem)
+            if not rlist:
+                continue
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise AssertionError(f"EOF waiting for id={target_id}")
+            self.buf += chunk
+        raise AssertionError(f"timeout waiting for id={target_id}")
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+
+cli = McpClient("bash")
+try:
+    notes = []
+    # (1) Control-plane non-blocking + (2) multi-shell concurrency (zsh replies before bash sleep finishes)
+    cli.send(tool(100, "exec", {"command": "sleep 1.2; echo bash_done", "shell": "bash"}))
+    t0 = time.monotonic()
+    cli.send({"jsonrpc": "2.0", "id": 101, "method": "ping"})
+    assert cli.read_until_id(101, notes)["result"] == {}
+    cli.send(tool(102, "inspect", {"command": "echo hi", "shell": "bash"}))
+    assert sc_of(cli.read_until_id(102, notes))[1] is False
+    cli.send(tool(103, "exec", {"command": "echo zsh_fast", "shell": "zsh"}))
+    z_resp = cli.read_until_id(103, notes)
+    assert sc_of(z_resp)[0]["stdout"] == "zsh_fast\n"
+    dt_fast = time.monotonic() - t0
+    assert dt_fast < 0.9, f"control-plane/zsh blocked on bash sleep: {dt_fast:.2f}s"
+    assert sc_of(cli.read_until_id(100, notes))[0]["stdout"] == "bash_done\n"
+
+    # (3) notifications/cancelled preserves state + zero orphan child
+    tag = f"osh_mcp_cancel_probe_{os.getpid()}_{int(time.time() * 1000)}"
+    cli.send(tool(110, "exec", {"command": "export KEEP=alive", "shell": "bash"}))
+    assert sc_of(cli.read_until_id(110))[1] is False
+    cli.send(tool(111, "exec", {"command": f"bash -c 'exec -a {tag} /bin/sleep 10'", "shell": "bash"}))
+    time.sleep(0.15)
+    cli.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 111}})
+    cli.send(tool(112, "exec", {"command": "echo $KEEP", "shell": "bash"}))
+    post_notes = []
+    r112 = cli.read_until_id(112, post_notes, timeout=5.0)
+    assert all(m.get("id") != 111 for m in post_notes), f"cancelled req 111 emitted reply: {post_notes}"
+    assert sc_of(r112)[0]["stdout"] == "alive\n"
+    time.sleep(0.1)
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            cmdline = open(f"/proc/{entry}/cmdline", "rb").read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        assert tag not in cmdline, f"orphan cancelled child PID {entry}: {cmdline!r}"
+
+    # (4) notifications/progress
+    prog_notes = []
+    cli.send({
+        "jsonrpc": "2.0", "id": 120, "method": "tools/call",
+        "params": {
+            "name": "exec",
+            "arguments": {"command": "sleep 0.65; echo prog_done", "shell": "bash"},
+            "_meta": {"progressToken": "p-tok-1"},
+        },
+    })
+    r120 = cli.read_until_id(120, prog_notes, timeout=5.0)
+    assert sc_of(r120)[0]["stdout"] == "prog_done\n"
+    p_msgs = [m for m in prog_notes if m.get("method") == "notifications/progress" and m["params"]["progressToken"] == "p-tok-1"]
+    assert len(p_msgs) >= 2, f"expected progress ticks, got {prog_notes}"
+
+    # (5) Worker crash fault isolation & respawn
+    cli.send(tool(130, "exec", {"command": "export ZKEEP=ok", "shell": "zsh"}))
+    assert sc_of(cli.read_until_id(130))[1] is False
+    cli.send(tool(131, "exec", {"command": "kill -9 $$", "shell": "bash"}))
+    crash_sc, crash_err = sc_of(cli.read_until_id(131))
+    assert crash_err is True and "terminated unexpectedly" in crash_sc["error"], crash_sc
+    cli.send(tool(132, "exec", {"command": "echo $ZKEEP", "shell": "zsh"}))
+    assert sc_of(cli.read_until_id(132))[0]["stdout"] == "ok\n"
+    cli.send(tool(133, "exec", {"command": "echo respawned", "shell": "bash"}))
+    assert sc_of(cli.read_until_id(133))[0]["stdout"] == "respawned\n"
+
+    # (6) Background jobs inherit live slot vars + incremental output + wait_ms + list + kill
+    cli.send(tool(140, "exec", {"command": "export BGV=from_bash", "shell": "bash"}))
+    assert sc_of(cli.read_until_id(140))[1] is False
+    cli.send(tool(141, "exec", {"command": "echo $BGV; sleep 0.2; echo end_bg", "shell": "bash", "background": True}))
+    bg_sc, bg_err = sc_of(cli.read_until_id(141))
+    assert not bg_err and bg_sc["status"] == "running" and bg_sc["pid"] == bg_sc["pgid"]
+    jid = bg_sc["job_id"]
+    cli.send(tool(142, "job", {"action": "list"}))
+    lst_sc, lst_err = sc_of(cli.read_until_id(142))
+    assert not lst_err and any(j["job_id"] == jid for j in lst_sc["jobs"])
+    cli.send(tool(143, "job", {"action": "output", "job_id": jid, "wait_ms": 2000}))
+    out1, _ = sc_of(cli.read_until_id(143))
+    cli.send(tool(144, "job", {"action": "status", "job_id": jid, "wait_ms": 2000}))
+    st_done, _ = sc_of(cli.read_until_id(144))
+    assert st_done["status"] == "exited" and st_done["exit_code"] == 0, st_done
+    cli.send(tool(145, "job", {"action": "output", "job_id": jid, "stdout_offset": out1["stdout_offset"], "wait_ms": 1000}))
+    out2, _ = sc_of(cli.read_until_id(145))
+    combined = out1["stdout"] + out2["stdout"]
+    assert combined == "from_bash\nend_bg\n", repr(combined)
+
+    # Kill running background job
+    cli.send(tool(146, "exec", {"command": "sleep 30", "shell": "bash", "background": True}))
+    kj_id = sc_of(cli.read_until_id(146))[0]["job_id"]
+    cli.send(tool(147, "job", {"action": "kill", "job_id": kj_id}))
+    k_sc, k_err = sc_of(cli.read_until_id(147))
+    assert not k_err and k_sc["status"] == "killed"
+    cli.send(tool(148, "job", {"action": "status", "job_id": 99999}))
+    uk_sc, uk_err = sc_of(cli.read_until_id(148))
+    assert uk_err is True and "unknown job_id" in uk_sc["error"]
+
+    cli.proc.stdin.close()
+    assert cli.proc.wait(timeout=5) == 0
+finally:
+    cli.close()
 PY
 
 ./scripts/diff-posix.sh "$BIN"

@@ -1,0 +1,558 @@
+namespace osh_cli
+
+pub const IPC_OP_EXEC: u8 = 1u8
+pub const IPC_OP_SNAPSHOT: u8 = 2u8
+pub const IPC_OP_RESTORE: u8 = 3u8
+pub const IPC_OP_STATE: u8 = 4u8
+pub const IPC_OP_SNAPSHOTS: u8 = 5u8
+pub const IPC_OP_RESET: u8 = 6u8
+pub const IPC_OP_SPAWN_BG: u8 = 7u8
+
+pub const IPC_RESP_RESULT: u8 = 0u8
+pub const IPC_RESP_CANCELLED: u8 = 1u8
+pub const IPC_RESP_BG_SPAWNED: u8 = 2u8
+
+pub const IPC_MAX_FRAME_BYTES: u64 = 67108864u64
+
+/// Portable cancel signal number (`SIGUSR2`, fallback `12` on Linux).
+pub fn mcp_cancel_sig() -> i32 needs { osh.sys.SignalOps } {
+    osh.sys.SignalOps.sig_num_by_name("USR2") ?? 12
+}
+
+/// Encodes a little-endian `u32` into `out`.
+pub fn ipc_push_u32_le(mut out: osh.core.ByteStr, v: u32) {
+    out.push_byte((v & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Encodes a little-endian `u64` into `out`.
+pub fn ipc_push_u64_le(mut out: osh.core.ByteStr, v: u64) {
+    ipc_push_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    ipc_push_u32_le(mut out, (v >> 32u64).to_u32())
+}
+
+pub fn ipc_push_bytes(mut out: osh.core.ByteStr, s: [u8]) {
+    ipc_push_u32_le(mut out, s.len.to_u32())
+    if s.len > 0u64 { out.push_slice(s) }
+}
+
+pub fn ipc_push_opt_bs(mut out: osh.core.ByteStr, opt: Option<osh.core.ByteStr>) {
+    match opt {
+        .Some(s) => {
+            out.push_byte(1u8)
+            ipc_push_bytes(mut out, s.as_slice())
+        },
+        .None => out.push_byte(0u8),
+    }
+}
+
+pub fn ipc_push_opt_u64(mut out: osh.core.ByteStr, opt: Option<u64>) {
+    match opt {
+        .Some(n) => {
+            out.push_byte(1u8)
+            ipc_push_u64_le(mut out, n)
+        },
+        .None => out.push_byte(0u8),
+    }
+}
+
+pub fn ipc_push_env_pairs(mut out: osh.core.ByteStr, env_opt: Option<JsonValue>) {
+    match env_opt {
+        .Some(.Object(entries)) => {
+            out.push_byte(1u8)
+            ipc_push_u32_le(mut out, entries.len().to_u32())
+            for ent in entries {
+                ipc_push_bytes(mut out, ent.key.as_slice())
+                let vs = json_as_str(ent.val) ?? osh.core.ByteStr.empty()
+                ipc_push_bytes(mut out, vs.as_slice())
+            }
+        },
+        _ => out.push_byte(0u8),
+    }
+}
+
+/// Decodes a little-endian `u32` from `buf[off..off+4]`.
+pub fn ipc_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+/// Decodes a little-endian `i32` from `buf[off..off+4]`.
+pub fn ipc_read_i32_le(buf: [u8], off: u64) -> i32 {
+    ipc_read_u32_le(buf, off).to_i32()
+}
+
+pub struct IpcCursor {
+    pub src: [u8]
+    pub pos: u64
+}
+
+pub fn IpcCursor.take_u8(mut c: IpcCursor) -> Option<u8> {
+    if c.pos >= c.src.len { return .None }
+    let v = c.src[c.pos]
+    c.pos += 1u64
+    .Some(v)
+}
+
+pub fn IpcCursor.take_u32(mut c: IpcCursor) -> Option<u32> {
+    if c.pos + 4u64 > c.src.len { return .None }
+    let v = ipc_read_u32_le(c.src, c.pos)
+    c.pos += 4u64
+    .Some(v)
+}
+
+pub fn IpcCursor.take_u64(mut c: IpcCursor) -> Option<u64> {
+    let lo = c.take_u32()?
+    let hi = c.take_u32()?
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+pub fn IpcCursor.take_bs(mut c: IpcCursor) -> Option<osh.core.ByteStr> {
+    let n = c.take_u32()?.to_u64()
+    if c.pos + n > c.src.len { return .None }
+    let s = osh.core.ByteStr.from_bytes(c.src[c.pos..(c.pos + n)])
+    c.pos += n
+    .Some(move s)
+}
+
+pub fn IpcCursor.take_opt_bs(mut c: IpcCursor) -> Option<Option<osh.core.ByteStr>> {
+    let tag = c.take_u8()?
+    if tag == 0u8 { return .Some(.None) }
+    .Some(.Some(c.take_bs()?))
+}
+
+pub fn IpcCursor.take_opt_u64(mut c: IpcCursor) -> Option<Option<u64>> {
+    let tag = c.take_u8()?
+    if tag == 0u8 { return .Some(.None) }
+    .Some(.Some(c.take_u64()?))
+}
+
+pub fn IpcCursor.take_env_pairs(mut c: IpcCursor) -> Option<Option<Vec<EnvPair>>> {
+    let tag = c.take_u8()?
+    if tag == 0u8 { return .Some(.None) }
+    let cnt = c.take_u32()?.to_u64()
+    let pairs: Vec<EnvPair> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let k = c.take_bs()?
+        let v = c.take_bs()?
+        pairs.push(EnvPair { key: move k, val: move v })
+    }
+    .Some(.Some(move pairs))
+}
+
+/// Wraps a raw IPC body as `[u32_le body_len][body]`.
+pub fn ipc_frame_req(body: osh.core.ByteStr) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(4u64 + body.len())
+    ipc_push_u32_le(mut out, body.len().to_u32())
+    out.push_slice(body.as_slice())
+    move out
+}
+
+/// Wraps a worker response as `[u8 kind][u8 is_error][u32_le payload_len][payload]`.
+pub fn ipc_frame_resp(kind: u8, is_error: bool, payload: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(6u64 + payload.len)
+    out.push_byte(kind)
+    out.push_byte(if is_error { 1u8 } else { 0u8 })
+    ipc_push_u32_le(mut out, payload.len.to_u32())
+    if payload.len > 0u64 { out.push_slice(payload) }
+    move out
+}
+
+pub fn ipc_truncate_to_u8(m: Option<TruncateMode>) -> u8 {
+    match m { .None => 0u8, .Some(.Head) => 1u8, .Some(.Tail) => 2u8, .Some(.Middle) => 3u8 }
+}
+
+pub fn ipc_u8_to_truncate(v: u8) -> Option<TruncateMode> {
+    match v { 1u8 => .Some(.Head), 2u8 => .Some(.Tail), 3u8 => .Some(.Middle), _ => .None }
+}
+
+pub fn ipc_encode_exec_req(
+    command: osh.core.ByteStr,
+    stdin_opt: Option<osh.core.ByteStr>,
+    max_output: Option<u64>,
+    timeout_ms: Option<u64>,
+    truncate: Option<TruncateMode>,
+    cwd: Option<osh.core.ByteStr>,
+    env: Option<JsonValue>,
+) -> osh.core.ByteStr {
+    let body = osh.core.ByteStr.empty()
+    body.push_byte(IPC_OP_EXEC)
+    ipc_push_bytes(mut body, command.as_slice())
+    ipc_push_opt_bs(mut body, stdin_opt)
+    ipc_push_opt_u64(mut body, max_output)
+    ipc_push_opt_u64(mut body, timeout_ms)
+    body.push_byte(ipc_truncate_to_u8(truncate))
+    ipc_push_opt_bs(mut body, cwd)
+    ipc_push_env_pairs(mut body, env)
+    ipc_frame_req(body)
+}
+
+pub fn ipc_encode_spawn_bg_req(
+    command: osh.core.ByteStr,
+    stdin_opt: Option<osh.core.ByteStr>,
+    timeout_ms: Option<u64>,
+    cwd: Option<osh.core.ByteStr>,
+    env: Option<JsonValue>,
+    out_path: osh.core.ByteStr,
+    err_path: osh.core.ByteStr,
+    status_path: osh.core.ByteStr,
+) -> osh.core.ByteStr {
+    let body = osh.core.ByteStr.empty()
+    body.push_byte(IPC_OP_SPAWN_BG)
+    ipc_push_bytes(mut body, command.as_slice())
+    ipc_push_opt_bs(mut body, stdin_opt)
+    ipc_push_opt_u64(mut body, timeout_ms)
+    ipc_push_opt_bs(mut body, cwd)
+    ipc_push_env_pairs(mut body, env)
+    ipc_push_bytes(mut body, out_path.as_slice())
+    ipc_push_bytes(mut body, err_path.as_slice())
+    ipc_push_bytes(mut body, status_path.as_slice())
+    ipc_frame_req(body)
+}
+
+pub fn ipc_encode_name_req(op: u8, name: osh.core.ByteStr) -> osh.core.ByteStr {
+    let body = osh.core.ByteStr.empty()
+    body.push_byte(op)
+    ipc_push_bytes(mut body, name.as_slice())
+    ipc_frame_req(body)
+}
+
+pub fn ipc_encode_state_req(include_env: bool) -> osh.core.ByteStr {
+    let body = osh.core.ByteStr.empty()
+    body.push_byte(IPC_OP_STATE)
+    body.push_byte(if include_env { 1u8 } else { 0u8 })
+    ipc_frame_req(body)
+}
+
+pub fn ipc_encode_simple_req(op: u8) -> osh.core.ByteStr {
+    let body = osh.core.ByteStr.empty()
+    body.push_byte(op)
+    ipc_frame_req(body)
+}
+
+pub fn ipc_read_exact_blocking(fd: i32, count: u64) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo } {
+    let out = osh.core.ByteStr.with_capacity(count)
+    if count == 0u64 { return .Some(move out) }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(16384u64)
+    while out.len() < count {
+        let rem = count - out.len()
+        let want = if rem < 16384u64 { rem } else { 16384u64 }
+        let n = match try { osh.sys.FdIo.read(fd, mut chunk.slice_mut(0u64, want))? } {
+            .Ok(rn) => rn,
+            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+            .Err(_) => return .None,
+        }
+        if n == 0u64 { return .None }
+        out.push_slice(chunk.view_of()[0u64..n])
+    }
+    .Some(move out)
+}
+
+pub fn ipc_write_all_blocking(fd: i32, data: [u8]) -> bool needs { osh.sys.FdIo } {
+    (try { osh.sys.write_all(fd, data)? }).is_ok()
+}
+
+pub fn json_id_eq(a: JsonValue, b: JsonValue) -> bool {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x == y,
+        (.Str(x), .Str(y)) => osh.core.bytes_eq(x.as_slice(), y.as_slice()),
+        (.Null, .Null) => true,
+        _ => false,
+    }
+}
+
+pub fn json_val_clone_id(v: JsonValue) -> JsonValue {
+    match v {
+        .Int(n) => .Int(n),
+        .Str(s) => .Str(s.clone()),
+        .Float(f) => .Float(f.clone()),
+        .Bool(b) => .Bool(b),
+        _ => .Null,
+    }
+}
+
+pub fn write_mcp_error(
+    fd: i32,
+    mut out: JsonWriter,
+    id_val: JsonValue,
+    code: i64,
+    msg: str,
+) -> bool needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    out.clear()
+    out.raw("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.value(id_val)
+    out.raw(",\"error\":{\"code\":")
+    out.i64_val(code)
+    out.raw(",\"message\":")
+    out.str_val(msg)
+    out.raw("}}")
+    write_agent_line_checked(fd, mut out)
+}
+
+pub fn write_mcp_result_raw(
+    fd: i32,
+    mut out: JsonWriter,
+    id_val: JsonValue,
+    result_json: str,
+) -> bool needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    out.clear()
+    out.raw("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.value(id_val)
+    out.raw(",\"result\":")
+    out.raw(result_json)
+    out.raw_byte('}')
+    write_agent_line_checked(fd, mut out)
+}
+
+pub fn write_mcp_initialize(
+    fd: i32,
+    mut out: JsonWriter,
+    id_val: JsonValue,
+    protocol_version: str,
+) -> bool needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    out.clear()
+    out.raw("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.value(id_val)
+    out.raw(",\"result\":{\"protocolVersion\":")
+    out.str_val(protocol_version)
+    out.raw(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":")
+    out.str_val(MCP_SERVER_NAME)
+    out.raw(",\"version\":")
+    out.str_val(version_str())
+    out.raw("}}}")
+    write_agent_line_checked(fd, mut out)
+}
+
+pub fn write_mcp_tool_result(
+    fd: i32,
+    mut out: JsonWriter,
+    id_val: JsonValue,
+    payload: [u8],
+    is_error: bool,
+) -> bool needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    out.clear()
+    out.raw("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.value(id_val)
+    out.raw(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    out.bytes_str_val(payload)
+    out.raw("}],\"structuredContent\":")
+    out.raw_slice(payload)
+    out.raw(",\"isError\":")
+    out.bool_val(is_error)
+    out.raw("}}")
+    write_agent_line_checked(fd, mut out)
+}
+
+pub fn write_mcp_progress(
+    fd: i32,
+    mut out: JsonWriter,
+    token: JsonValue,
+    progress_ms: u64,
+    shell_name: str,
+) -> bool needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    out.clear()
+    out.raw("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":")
+    out.value(token)
+    out.raw(",\"progress\":")
+    out.u64_val(progress_ms)
+    out.raw(",\"message\":\"running (")
+    out.raw(shell_name)
+    out.raw(")\"}}")
+    write_agent_line_checked(fd, mut out)
+}
+
+pub enum NbLineRes {
+    Line(osh.core.ByteStr)
+    NeedMore
+    Eof
+}
+
+pub struct NbLineReader {
+    fd: i32
+    buf: osh.core.ByteStr
+    pos: u64
+    eof: bool
+}
+
+pub fn NbLineReader.new(fd: i32) -> NbLineReader {
+    NbLineReader { fd, buf: osh.core.ByteStr.empty(), pos: 0u64, eof: false }
+}
+
+pub fn NbLineReader.fill(mut r: NbLineReader) needs { osh.sys.FdIo } {
+    if r.eof { return }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(16384u64)
+    loop {
+        let n = match try { osh.sys.FdIo.read(r.fd, mut chunk.slice_mut(0u64, 16384u64))? } {
+            .Ok(rn) => rn,
+            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+            .Err(osh.sys.SysError { kind: .WouldBlock, .. }) => return,
+            .Err(_) => { r.eof = true; return },
+        }
+        if n == 0u64 { r.eof = true; return }
+        r.buf.push_slice(chunk.view_of()[0u64..n])
+    }
+}
+
+pub fn NbLineReader.next_line(mut r: NbLineReader) -> NbLineRes {
+    let view = r.buf.as_slice()
+    for i in r.pos..view.len {
+        if view[i] == '\n' {
+            let line = osh.core.ByteStr.from_bytes(view[r.pos..i])
+            r.pos = i + 1u64
+            if r.pos >= view.len {
+                r.buf.clear(); r.pos = 0u64
+            } else if r.pos > 32768u64 {
+                let rem = osh.core.ByteStr.from_bytes(view[r.pos..view.len])
+                r.buf = move rem; r.pos = 0u64
+            }
+            return .Line(move line)
+        }
+    }
+    if r.eof {
+        if r.pos < view.len {
+            let tail = osh.core.ByteStr.from_bytes(view[r.pos..view.len])
+            r.buf.clear(); r.pos = 0u64
+            return .Line(move tail)
+        }
+        return .Eof
+    }
+    .NeedMore
+}
+
+pub enum NbRespRes {
+    Frame { kind: u8, is_error: bool, payload: osh.core.ByteStr }
+    NeedMore
+    Eof
+}
+
+pub struct NbRespReader {
+    buf: osh.core.ByteStr
+    pos: u64
+    eof: bool
+}
+
+pub fn NbRespReader.new() -> NbRespReader {
+    NbRespReader { buf: osh.core.ByteStr.empty(), pos: 0u64, eof: false }
+}
+
+pub fn NbRespReader.reset(mut r: NbRespReader) {
+    r.buf.clear(); r.pos = 0u64; r.eof = false
+}
+
+pub fn NbRespReader.fill(mut r: NbRespReader, fd: i32) needs { osh.sys.FdIo } {
+    if r.eof || fd < 0 { return }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(16384u64)
+    loop {
+        let n = match try { osh.sys.FdIo.read(fd, mut chunk.slice_mut(0u64, 16384u64))? } {
+            .Ok(rn) => rn,
+            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+            .Err(osh.sys.SysError { kind: .WouldBlock, .. }) => return,
+            .Err(_) => { r.eof = true; return },
+        }
+        if n == 0u64 { r.eof = true; return }
+        r.buf.push_slice(chunk.view_of()[0u64..n])
+    }
+}
+
+pub fn NbRespReader.next_frame(mut r: NbRespReader) -> NbRespRes {
+    let view = r.buf.as_slice()
+    let avail = view.len - r.pos
+    if avail >= 6u64 {
+        let kind = view[r.pos]
+        let is_err = view[r.pos + 1u64] != 0u8
+        let plen = ipc_read_u32_le(view, r.pos + 2u64).to_u64()
+        if avail >= 6u64 + plen {
+            let start = r.pos + 6u64
+            let payload = osh.core.ByteStr.from_bytes(view[start..(start + plen)])
+            r.pos = start + plen
+            if r.pos >= view.len {
+                r.buf.clear(); r.pos = 0u64
+            } else if r.pos > 32768u64 {
+                let rem = osh.core.ByteStr.from_bytes(view[r.pos..view.len])
+                r.buf = move rem; r.pos = 0u64
+            }
+            return .Frame { kind, is_error: is_err, payload: move payload }
+        }
+    }
+    if r.eof { return .Eof }
+    .NeedMore
+}
+
+pub struct QueuedSlotReq {
+    pub req_id: JsonValue
+    pub op: u8
+    pub frame: osh.core.ByteStr
+    pub progress_token: Option<JsonValue>
+    pub is_reset_all_part: bool
+    pub is_bg_spawn: bool
+    pub bg_job_id: u64
+    pub bg_cmd: osh.core.ByteStr
+    pub bg_out: osh.core.ByteStr
+    pub bg_err: osh.core.ByteStr
+    pub bg_status: osh.core.ByteStr
+}
+
+pub struct InflightSlotReq {
+    pub req: QueuedSlotReq
+    pub started_ns: i64
+    pub next_progress_ns: i64
+    pub cancel_requested: bool
+    pub cancel_kill_ns: i64
+}
+
+pub struct WorkerSlot {
+    pub idx: u64
+    pub name: str
+    pub pid: i32
+    pub req_w: i32
+    pub resp_r: i32
+    pub nb_resp: NbRespReader
+    pub inflight: Option<InflightSlotReq>
+    pub queue: Vec<QueuedSlotReq>
+}
+
+pub struct PendingResetAll {
+    pub req_id: JsonValue
+    pub progress_token: Option<JsonValue>
+    pub remaining: u64
+    pub started_ns: i64
+    pub next_progress_ns: i64
+}
+
+pub struct ReactorState {
+    pub proto_in: i32
+    pub proto_out: i32
+    pub proto_err: i32
+    pub stdin_eof: bool
+    pub io_dead: bool
+    pub is_worker_child: bool
+    pub default_slot: u64
+    pub opts: AgentCliOpts
+    pub arg0: osh.core.ByteStr
+    pub initial_cwd: osh.core.ByteStr
+    pub startup_env: Vec<osh.core.ByteStr>
+    pub cancel_sig: i32
+    pub slots: Vec<WorkerSlot>
+    pub jobs: JobRegistry
+    pub pending_reset_all: Option<PendingResetAll>
+    pub out: JsonWriter
+    pub work: JsonWriter
+}
+
+pub fn make_queued_req(
+    move req_id: JsonValue,
+    op: u8,
+    move frame: osh.core.ByteStr,
+    move progress_token: Option<JsonValue>,
+) -> QueuedSlotReq {
+    QueuedSlotReq {
+        req_id, op, frame, progress_token,
+        is_reset_all_part: false, is_bg_spawn: false, bg_job_id: 0u64,
+        bg_cmd: osh.core.ByteStr.empty(), bg_out: osh.core.ByteStr.empty(),
+        bg_err: osh.core.ByteStr.empty(), bg_status: osh.core.ByteStr.empty(),
+    }
+}

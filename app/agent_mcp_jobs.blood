@@ -1,0 +1,304 @@
+namespace osh_cli
+
+pub struct BgJobRecord {
+    pub job_id: u64
+    pub shell: str
+    pub pid: i32
+    pub pgid: i32
+    pub command: osh.core.ByteStr
+    pub out_path: osh.core.ByteStr
+    pub err_path: osh.core.ByteStr
+    pub status_path: osh.core.ByteStr
+    pub killed: bool
+    pub done: bool
+    pub exit_code: u8
+    pub timed_out: bool
+    pub policy_denied: Option<osh.core.ByteStr>
+    pub duration_ms: u64
+}
+
+pub struct JobWaiter {
+    pub req_id: JsonValue
+    pub job_id: u64
+    pub is_output: bool
+    pub stdout_offset: u64
+    pub stderr_offset: u64
+    pub max_bytes: u64
+    pub deadline_ns: i64
+    pub progress_token: Option<JsonValue>
+    pub started_ns: i64
+    pub next_progress_ns: i64
+}
+
+pub struct JobRegistry {
+    pub next_id: u64
+    pub dir: Option<osh.core.ByteStr>
+    pub server_pid: i32
+    pub jobs: Vec<BgJobRecord>
+    pub waiters: Vec<JobWaiter>
+}
+
+pub fn JobRegistry.new(server_pid: i32) -> JobRegistry {
+    JobRegistry { next_id: 1u64, dir: .None, server_pid, jobs: [], waiters: [] }
+}
+
+priv fn find_tmpdir_base(startup_env: Vec<osh.core.ByteStr>) -> osh.core.ByteStr {
+    for entry in startup_env {
+        if entry.len() > 7u64 && entry.starts_with_bytes("TMPDIR=") {
+            let v = entry.slice(7u64, entry.len())
+            if !v.is_empty() { return move v }
+        }
+    }
+    osh.core.ByteStr.from_str("/tmp")
+}
+
+/// Lazily creates the private `0700` directory holding background job logs/status files.
+pub fn ensure_job_dir(
+    mut reg: JobRegistry,
+    startup_env: Vec<osh.core.ByteStr>,
+) -> Option<osh.core.ByteStr> needs { osh.sys.ShellExtOps } {
+    if reg.dir is .Some(d) { return .Some(d.clone()) }
+    let base = find_tmpdir_base(startup_env)
+    let dir = base.clone()
+    if dir.len() > 0u64 && dir.byte_at(dir.len() - 1u64) != '/' {
+        dir.push_byte('/')
+    }
+    dir.push_slice("osh-mcp-")
+    dir.push_u64(reg.server_pid.to_u64())
+    if (try { osh.sys.ShellExtOps.mkdir_p(dir.as_slice(), 0o700u32)? }).is_err() {
+        return .None
+    }
+    if (try { osh.sys.ShellExtOps.chmod(dir.as_slice(), 0o700u32)? }).is_err() {}
+    reg.dir = .Some(dir.clone())
+    .Some(move dir)
+}
+
+pub fn job_file_paths(dir: osh.core.ByteStr, job_id: u64) -> (osh.core.ByteStr, osh.core.ByteStr, osh.core.ByteStr) {
+    let prefix = dir.clone()
+    prefix.push_slice("/job-")
+    prefix.push_u64(job_id)
+    let out_p = prefix.clone(); out_p.push_slice(".out")
+    let err_p = prefix.clone(); err_p.push_slice(".err")
+    let st_p = prefix.clone(); st_p.push_slice(".status")
+    (move out_p, move err_p, move st_p)
+}
+
+pub fn job_find_idx(reg: JobRegistry, job_id: u64) -> Option<u64> {
+    for i in 0u64..reg.jobs.len() {
+        if reg.jobs[i].job_id == job_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn job_file_size(path: [u8]) -> u64 needs { osh.sys.FsOps } {
+    match try { osh.sys.FsOps.stat(path)? } {
+        .Ok(st) if st.size >= 0i64 => st.size.to_u64(),
+        _ => 0u64,
+    }
+}
+
+pub fn job_status_str(rec: BgJobRecord) -> str {
+    if rec.killed { "killed" }
+    else if rec.timed_out { "timed_out" }
+    else if rec.done { "exited" }
+    else { "running" }
+}
+
+/// Polls the atomic status file for a running background job.
+pub fn refresh_job_status(mut rec: BgJobRecord) needs { osh.sys.FdIo } {
+    if rec.done || rec.killed { return }
+    let fd = match try { osh.sys.FdIo.open(rec.status_path.as_slice(), osh.sys.O_RDONLY | osh.sys.O_CLOEXEC, 0u32)? } {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    let raw = (try { osh.sys.read_all(fd)? }).ok() ?? osh.core.ByteStr.empty()
+    close_quiet(fd)
+    if raw.is_empty() { return }
+    if (try { parse_json(raw.as_slice())? }).ok() is .Some(v) {
+        if json_get(v, "exit_code") is .Some(.Int(ec)) && ec >= 0i64 && ec <= 255i64 {
+            rec.exit_code = ec.to_u8()
+        }
+        if json_get(v, "timed_out") is .Some(.Bool(to)) {
+            rec.timed_out = to
+        }
+        if json_get(v, "duration_ms") is .Some(.Int(dm)) && dm >= 0i64 {
+            rec.duration_ms = dm.to_u64()
+        }
+        if json_get(v, "policy_denied") is .Some(.Str(pd)) {
+            rec.policy_denied = .Some(pd.clone())
+        }
+        rec.done = true
+    }
+}
+
+/// Reads up to `max_bytes` starting at `offset`, returning `(data, next_offset, total_size)`.
+pub fn read_job_file_slice(
+    path: [u8],
+    offset: u64,
+    max_bytes: u64,
+) -> (osh.core.ByteStr, u64, u64) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+    let total = job_file_size(path)
+    if offset >= total || max_bytes == 0u64 {
+        return (osh.core.ByteStr.empty(), if offset > total { total } else { offset }, total)
+    }
+    let fd = match try { osh.sys.FdIo.open(path, osh.sys.O_RDONLY | osh.sys.O_CLOEXEC, 0u32)? } {
+        .Ok(f) => f,
+        .Err(_) => return (osh.core.ByteStr.empty(), offset, total),
+    }
+    let avail = total - offset
+    let want = if avail < max_bytes { avail } else { max_bytes }
+    let out = osh.core.ByteStr.with_capacity(want)
+    if (try { osh.sys.ShellExtOps.lseek(fd, offset.to_i64(), osh.sys.SEEK_SET)? }).is_ok() {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(16384u64)
+        while out.len() < want {
+            let rem = want - out.len()
+            let rwant = if rem < 16384u64 { rem } else { 16384u64 }
+            let n = match try { osh.sys.FdIo.read(fd, mut chunk.slice_mut(0u64, rwant))? } {
+                .Ok(rn) => rn,
+                .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+                .Err(_) => break,
+            }
+            if n == 0u64 { break }
+            out.push_slice(chunk.view_of()[0u64..n])
+        }
+    }
+    close_quiet(fd)
+    let next_off = offset + out.len()
+    (move out, next_off, total)
+}
+
+pub fn write_job_error_json(mut w: JsonWriter, msg: str) {
+    w.clear()
+    w.raw("{\"ok\":false,\"error\":")
+    w.str_val(msg)
+    w.raw_byte('}')
+}
+
+pub fn write_bg_spawned_json(mut w: JsonWriter, job_id: u64, shell_name: str, pid: i32) {
+    w.clear()
+    w.raw("{\"ok\":true,\"job_id\":")
+    w.u64_val(job_id)
+    w.raw(",\"shell\":")
+    w.str_val(shell_name)
+    w.raw(",\"pid\":")
+    w.i64_val(pid.to_i64())
+    w.raw(",\"pgid\":")
+    w.i64_val(pid.to_i64())
+    w.raw(",\"status\":\"running\"}")
+}
+
+pub fn write_jobs_list_json(
+    mut w: JsonWriter,
+    mut reg: JobRegistry,
+) needs { osh.sys.FdIo, osh.sys.FsOps } {
+    w.clear()
+    w.raw("{\"ok\":true,\"jobs\":[")
+    for i in 0u64..reg.jobs.len() {
+        refresh_job_status(mut reg.jobs[i])
+        let rec = reg.jobs[i]
+        let out_sz = job_file_size(rec.out_path.as_slice())
+        let err_sz = job_file_size(rec.err_path.as_slice())
+        if i > 0u64 { w.raw_byte(',') }
+        w.raw("{\"job_id\":"); w.u64_val(rec.job_id)
+        w.raw(",\"shell\":"); w.str_val(rec.shell)
+        w.raw(",\"status\":"); w.str_val(job_status_str(rec))
+        w.raw(",\"pid\":"); w.i64_val(rec.pid.to_i64())
+        w.raw(",\"pgid\":"); w.i64_val(rec.pgid.to_i64())
+        w.raw(",\"command\":"); w.bytes_str_val(rec.command.as_slice())
+        w.raw(",\"stdout_bytes\":"); w.u64_val(out_sz)
+        w.raw(",\"stderr_bytes\":"); w.u64_val(err_sz)
+        w.raw(",\"exit_code\":")
+        if rec.done { w.u64_val(rec.exit_code.to_u64()) } else { w.null_val() }
+        w.raw_byte('}')
+    }
+    w.raw("]}")
+}
+
+pub fn write_job_status_json(
+    mut w: JsonWriter,
+    mut rec: BgJobRecord,
+) needs { osh.sys.FdIo, osh.sys.FsOps } {
+    refresh_job_status(mut rec)
+    let out_sz = job_file_size(rec.out_path.as_slice())
+    let err_sz = job_file_size(rec.err_path.as_slice())
+    w.clear()
+    w.raw("{\"ok\":true,\"job_id\":"); w.u64_val(rec.job_id)
+    w.raw(",\"shell\":"); w.str_val(rec.shell)
+    w.raw(",\"status\":"); w.str_val(job_status_str(rec))
+    w.raw(",\"pid\":"); w.i64_val(rec.pid.to_i64())
+    w.raw(",\"pgid\":"); w.i64_val(rec.pgid.to_i64())
+    w.raw(",\"stdout_bytes\":"); w.u64_val(out_sz)
+    w.raw(",\"stderr_bytes\":"); w.u64_val(err_sz)
+    w.raw(",\"exit_code\":")
+    if rec.done { w.u64_val(rec.exit_code.to_u64()) } else { w.null_val() }
+    w.raw(",\"timed_out\":"); w.bool_val(rec.timed_out)
+    w.raw(",\"policy_denied\":"); w.opt_bytes_str(rec.policy_denied)
+    w.raw(",\"duration_ms\":"); w.u64_val(rec.duration_ms)
+    w.raw_byte('}')
+}
+
+pub fn write_job_output_json(
+    mut w: JsonWriter,
+    mut rec: BgJobRecord,
+    stdout_offset: u64,
+    stderr_offset: u64,
+    max_bytes: u64,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
+    refresh_job_status(mut rec)
+    let (out_data, out_next, out_total) = read_job_file_slice(rec.out_path.as_slice(), stdout_offset, max_bytes)
+    let (err_data, err_next, err_total) = read_job_file_slice(rec.err_path.as_slice(), stderr_offset, max_bytes)
+    w.clear()
+    w.raw("{\"ok\":true,\"job_id\":"); w.u64_val(rec.job_id)
+    w.raw(",\"shell\":"); w.str_val(rec.shell)
+    w.raw(",\"status\":"); w.str_val(job_status_str(rec))
+    w.raw(",\"stdout\":"); w.bytes_str_val(out_data.as_slice())
+    w.raw(",\"stderr\":"); w.bytes_str_val(err_data.as_slice())
+    w.raw(",\"stdout_offset\":"); w.u64_val(out_next)
+    w.raw(",\"stderr_offset\":"); w.u64_val(err_next)
+    w.raw(",\"stdout_bytes\":"); w.u64_val(out_total)
+    w.raw(",\"stderr_bytes\":"); w.u64_val(err_total)
+    w.raw(",\"exit_code\":")
+    if rec.done { w.u64_val(rec.exit_code.to_u64()) } else { w.null_val() }
+    w.raw(",\"timed_out\":"); w.bool_val(rec.timed_out)
+    w.raw(",\"policy_denied\":"); w.opt_bytes_str(rec.policy_denied)
+    w.raw(",\"duration_ms\":"); w.u64_val(rec.duration_ms)
+    w.raw_byte('}')
+}
+
+pub fn kill_job_record(mut rec: BgJobRecord) needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    refresh_job_status(mut rec)
+    if !rec.done && !rec.killed && rec.pgid > 0 {
+        let _ = try { osh.sys.ProcessOps.kill(-rec.pgid, 15)?; true } catch { osh.sys.SysError { .. } => false }
+        let _ = try { osh.sys.ProcessOps.kill(-rec.pgid, 9)?; true } catch { osh.sys.SysError { .. } => false }
+        let _ = try { osh.sys.ProcessOps.kill(rec.pid, 9)?; true } catch { osh.sys.SysError { .. } => false }
+        rec.killed = true
+    } else if !rec.done {
+        rec.killed = true
+    }
+}
+
+pub fn write_job_kill_json(mut w: JsonWriter, rec: BgJobRecord) {
+    w.clear()
+    w.raw("{\"ok\":true,\"job_id\":"); w.u64_val(rec.job_id)
+    w.raw(",\"shell\":"); w.str_val(rec.shell)
+    w.raw(",\"status\":\"killed\",\"pid\":"); w.i64_val(rec.pid.to_i64())
+    w.raw(",\"pgid\":"); w.i64_val(rec.pgid.to_i64())
+    w.raw_byte('}')
+}
+
+/// Kills all running background job PGIDs and removes the private job directory.
+pub fn cleanup_all_jobs(mut reg: JobRegistry) needs { osh.sys.FdIo, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    for i in 0u64..reg.jobs.len() {
+        kill_job_record(mut reg.jobs[i])
+        let _ = try { osh.sys.ShellExtOps.unlink(reg.jobs[i].out_path.as_slice())?; true } catch { osh.sys.SysError { .. } => false }
+        let _ = try { osh.sys.ShellExtOps.unlink(reg.jobs[i].err_path.as_slice())?; true } catch { osh.sys.SysError { .. } => false }
+        let _ = try { osh.sys.ShellExtOps.unlink(reg.jobs[i].status_path.as_slice())?; true } catch { osh.sys.SysError { .. } => false }
+        let tmp_p = reg.jobs[i].status_path.clone()
+        tmp_p.push_slice(".tmp")
+        let _ = try { osh.sys.ShellExtOps.unlink(tmp_p.as_slice())?; true } catch { osh.sys.SysError { .. } => false }
+    }
+    if reg.dir is .Some(d) {
+        let _ = try { osh.sys.ShellExtOps.rmdir(d.as_slice())?; true } catch { osh.sys.SysError { .. } => false }
+        reg.dir = .None
+    }
+}
