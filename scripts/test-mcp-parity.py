@@ -260,6 +260,138 @@ def compare_mcp_session(rust_bin: str, blood_bin: str, cwd: str, allow_dir: str,
     print(f"PASS mcp multi-shell stdio JSON-RPC 2.0 parity ({len(r_lines)} responses)")
 
 
+def check_reactor_features(blood_bin: str) -> None:
+    import select
+
+    def start_mcp(*cli_args: str) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            [blood_bin, "mcp", *cli_args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+
+    read_buf = bytearray()
+
+    def send_msg(proc: subprocess.Popen[bytes], obj: dict[str, Any]) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+    def read_until_id(proc: subprocess.Popen[bytes], target_id: Any, notes: list[dict[str, Any]] | None = None, timeout: float = 8.0) -> dict[str, Any]:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            while b"\n" in read_buf:
+                nl = read_buf.index(b"\n")
+                raw = bytes(read_buf[:nl])
+                del read_buf[: nl + 1]
+                if not raw.strip():
+                    continue
+                msg = json.loads(raw.decode("utf-8"))
+                if msg.get("id") == target_id:
+                    return msg
+                if notes is not None:
+                    notes.append(msg)
+            rlist, _, _ = select.select([proc.stdout.fileno()], [], [], max(0.05, deadline - time.monotonic()))
+            if not rlist:
+                continue
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise AssertionError(f"EOF waiting for id={target_id}")
+            read_buf.extend(chunk)
+        raise AssertionError(f"timeout waiting for id={target_id}")
+
+    proc = start_mcp("bash")
+    try:
+        # 1. Control-plane non-blocking + 2. Multi-shell true concurrency
+        notes: list[dict[str, Any]] = []
+        send_msg(proc, tool(100, "exec", {"command": "sleep 1.2; echo bash_done", "shell": "bash"}))
+        t0 = time.monotonic()
+        send_msg(proc, {"jsonrpc": "2.0", "id": 101, "method": "ping"})
+        assert read_until_id(proc, 101, notes)["result"] == {}
+        send_msg(proc, tool(102, "inspect", {"command": "echo hi", "shell": "bash"}))
+        assert read_until_id(proc, 102, notes)["result"]["isError"] is False
+        send_msg(proc, tool(103, "exec", {"command": "echo zsh_fast", "shell": "zsh"}))
+        assert read_until_id(proc, 103, notes)["result"]["structuredContent"]["stdout"] == "zsh_fast\n"
+        assert (time.monotonic() - t0) < 0.9, "control-plane or zsh blocked on bash sleep"
+        assert read_until_id(proc, 100, notes)["result"]["structuredContent"]["stdout"] == "bash_done\n"
+
+        # 3. notifications/cancelled preserves state + zero orphan
+        tag = f"osh_mcp_cancel_parity_{os.getpid()}_{int(time.time() * 1000)}"
+        send_msg(proc, tool(110, "exec", {"command": "export KEEP=alive", "shell": "bash"}))
+        assert read_until_id(proc, 110)["result"]["isError"] is False
+        send_msg(proc, tool(111, "exec", {"command": f"sh -c 'exec -a {tag} /bin/sleep 10'", "shell": "bash"}))
+        time.sleep(0.15)
+        send_msg(proc, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 111}})
+        send_msg(proc, tool(112, "exec", {"command": "echo $KEEP", "shell": "bash"}))
+        post_notes: list[dict[str, Any]] = []
+        r112 = read_until_id(proc, 112, post_notes, timeout=5.0)
+        assert all(m.get("id") != 111 for m in post_notes)
+        assert r112["result"]["structuredContent"]["stdout"] == "alive\n"
+        time.sleep(0.1)
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                cmdline = Path(f"/proc/{entry}/cmdline").read_text(errors="replace")
+            except OSError:
+                continue
+            if tag in cmdline:
+                raise AssertionError(f"orphan cancelled child PID {entry}: {cmdline!r}")
+
+        # 4. notifications/progress
+        prog_notes: list[dict[str, Any]] = []
+        send_msg(proc, {
+            "jsonrpc": "2.0", "id": 120, "method": "tools/call",
+            "params": {"name": "exec", "arguments": {"command": "sleep 0.65; echo pdone", "shell": "bash"}, "_meta": {"progressToken": "pt-1"}},
+        })
+        assert read_until_id(proc, 120, prog_notes, timeout=5.0)["result"]["structuredContent"]["stdout"] == "pdone\n"
+        assert sum(1 for m in prog_notes if m.get("method") == "notifications/progress" and m["params"]["progressToken"] == "pt-1") >= 2
+
+        # 5. Worker crash fault isolation & respawn
+        send_msg(proc, tool(130, "exec", {"command": "export ZKEEP=ok", "shell": "zsh"}))
+        assert read_until_id(proc, 130)["result"]["isError"] is False
+        send_msg(proc, tool(131, "exec", {"command": "kill -9 $$", "shell": "bash"}))
+        cr = read_until_id(proc, 131)["result"]
+        assert cr["isError"] is True and "terminated unexpectedly" in cr["structuredContent"]["error"]
+        send_msg(proc, tool(132, "exec", {"command": "echo $ZKEEP", "shell": "zsh"}))
+        assert read_until_id(proc, 132)["result"]["structuredContent"]["stdout"] == "ok\n"
+        send_msg(proc, tool(133, "exec", {"command": "echo respawned", "shell": "bash"}))
+        assert read_until_id(proc, 133)["result"]["structuredContent"]["stdout"] == "respawned\n"
+
+        # 6. Background jobs inheriting live slot vars + job list/status/output/wait_ms/kill
+        send_msg(proc, tool(140, "exec", {"command": "export BGV=from_bash", "shell": "bash"}))
+        assert read_until_id(proc, 140)["result"]["isError"] is False
+        send_msg(proc, tool(141, "exec", {"command": "echo $BGV; sleep 0.2; echo end_bg", "shell": "bash", "background": True}))
+        bg_sc = read_until_id(proc, 141)["result"]["structuredContent"]
+        jid = bg_sc["job_id"]
+        assert bg_sc["status"] == "running" and bg_sc["pid"] == bg_sc["pgid"]
+        send_msg(proc, tool(142, "job", {"action": "list"}))
+        assert any(j["job_id"] == jid for j in read_until_id(proc, 142)["result"]["structuredContent"]["jobs"])
+        send_msg(proc, tool(143, "job", {"action": "output", "job_id": jid, "wait_ms": 2000}))
+        o1 = read_until_id(proc, 143)["result"]["structuredContent"]
+        send_msg(proc, tool(144, "job", {"action": "status", "job_id": jid, "wait_ms": 2000}))
+        assert read_until_id(proc, 144)["result"]["structuredContent"]["status"] == "exited"
+        send_msg(proc, tool(145, "job", {"action": "output", "job_id": jid, "stdout_offset": o1["stdout_offset"], "wait_ms": 1000}))
+        o2 = read_until_id(proc, 145)["result"]["structuredContent"]
+        assert (o1["stdout"] + o2["stdout"]) == "from_bash\nend_bg\n"
+        send_msg(proc, tool(146, "exec", {"command": "sleep 30", "shell": "bash", "background": True}))
+        kj_id = read_until_id(proc, 146)["result"]["structuredContent"]["job_id"]
+        send_msg(proc, tool(147, "job", {"action": "kill", "job_id": kj_id}))
+        assert read_until_id(proc, 147)["result"]["structuredContent"]["status"] == "killed"
+
+        assert proc.stdin is not None
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    print("PASS reactor features (non-blocking, concurrency, cancel, progress, crash respawn, bg jobs)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rust", required=True)
@@ -277,6 +409,7 @@ def main() -> int:
         compare_mcp_session(args.rust, args.blood, str(td_path), str(ws), str(outside), str(symlink_out))
     check_orphan_sleep_killed("rust", args.rust)
     check_orphan_sleep_killed("blood", args.blood)
+    check_reactor_features(args.blood)
     print("\nALL MCP CROSS-EDITION PARITY CHECKS PASSED")
     return 0
 

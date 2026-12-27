@@ -121,11 +121,20 @@ pub fn check_redir_exec_policy_vm(
     true
 }
 
-/// Returns `true` when the active execution deadline has expired, marking `timed_out` and status `124`.
+/// Returns `true` when the active execution deadline expired (`timed_out`, `124`)
+/// or the host cancel signal fired (`cancelled`, `130`).
 pub fn check_deadline_expired_vm(
     mut st: osh.state.ShellState,
-) -> bool needs { osh.sys.ShellExtOps } {
-    if st.core.timed_out { return true }
+) -> bool needs { osh.sys.ShellExtOps, osh.sys.SignalOps } {
+    if st.core.cancelled || st.core.timed_out { return true }
+    if st.core.cancel_sig > 0 && st.core.cancel_sig <= 63 {
+        let bit = 1u64 << (st.core.cancel_sig - 1).to_u64()
+        if (osh.sys.SignalOps.peek_pending() & bit) != 0u64 {
+            st.core.cancelled = true
+            st.core.last_status = 130u8
+            return true
+        }
+    }
     if st.core.deadline_ns is .Some(dl) {
         if osh.sys.ShellExtOps.monotonic_ns() >= dl {
             st.core.timed_out = true
@@ -136,7 +145,7 @@ pub fn check_deadline_expired_vm(
     false
 }
 
-/// Force-kills a timed-out child (and its process group when `own_pgrp` is true) and reaps it.
+/// Force-kills a timed-out or cancelled child (and its process group when `own_pgrp` is true) and reaps it.
 pub fn kill_and_reap_timed_out_child(
     pid: i32,
     own_pgrp: bool,
@@ -155,25 +164,29 @@ pub fn kill_and_reap_timed_out_child(
             }
         }
     }
-    st.core.timed_out = true
-    st.core.last_status = 124u8
+    if st.core.cancelled {
+        st.core.last_status = 130u8
+    } else {
+        st.core.timed_out = true
+        st.core.last_status = 124u8
+    }
 }
 
-/// Waits for `pid`, interrupting and force-killing on `st.core.deadline_ns` expiry.
-/// When no deadline is set, delegates straight to `osh.sys.waitpid_fg_blocking`.
+/// Waits for `pid`, interrupting and force-killing on `st.core.deadline_ns` expiry or `cancel_sig`.
+/// When no host abort hook is armed, delegates straight to `osh.sys.waitpid_fg_blocking`.
 pub fn wait_child_with_deadline(
     pid: i32,
     own_pgrp: bool,
     untraced: bool,
     mut st: osh.state.ShellState,
-) -> osh.sys.WaitResult needs { osh.sys.ProcessOps, osh.sys.ShellExtOps } {
-    if st.core.deadline_ns.is_none() {
+) -> osh.sys.WaitResult needs { osh.sys.ProcessOps, osh.sys.ShellExtOps, osh.sys.SignalOps } {
+    if !st.core.has_host_abort() {
         return (try { osh.sys.waitpid_fg_blocking(pid, untraced)? }).ok()
             ?? osh.sys.WaitResult { pid: 0, status: .Exited(1u8) }
     }
     if check_deadline_expired_vm(mut st) {
         kill_and_reap_timed_out_child(pid, own_pgrp, mut st)
-        return osh.sys.WaitResult { pid, status: .Exited(124u8) }
+        return osh.sys.WaitResult { pid, status: .Exited(if st.core.cancelled { 130u8 } else { 124u8 }) }
     }
     loop {
         let res = if untraced {
@@ -186,7 +199,7 @@ pub fn wait_child_with_deadline(
             .Err(osh.sys.SysError { kind: .Interrupted, .. }) => {
                 if check_deadline_expired_vm(mut st) {
                     kill_and_reap_timed_out_child(pid, own_pgrp, mut st)
-                    return osh.sys.WaitResult { pid, status: .Exited(124u8) }
+                    return osh.sys.WaitResult { pid, status: .Exited(if st.core.cancelled { 130u8 } else { 124u8 }) }
                 }
                 continue
             },

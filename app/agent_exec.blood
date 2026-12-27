@@ -21,6 +21,7 @@ pub struct ExecResponse {
     pub exit_code: u8
     pub exit_requested: bool
     pub timed_out: bool
+    pub cancelled: bool
     pub stdout: osh.core.ByteStr
     pub stderr: osh.core.ByteStr
     pub stdout_bytes: u64
@@ -311,6 +312,7 @@ priv fn make_denied_response(
         exit_code: 126u8,
         exit_requested: false,
         timed_out: false,
+        cancelled: false,
         stdout: osh.core.ByteStr.empty(),
         stderr: osh.core.ByteStr.empty(),
         stdout_bytes: 0u64,
@@ -334,7 +336,7 @@ priv fn make_capture_err_response(
     msg: str,
 ) -> ExecResponse {
     ExecResponse {
-        shell_name: shell_name.clone(), ok: false, exit_code: 1u8, exit_requested: false, timed_out: false,
+        shell_name: shell_name.clone(), ok: false, exit_code: 1u8, exit_requested: false, timed_out: false, cancelled: false,
         stdout: osh.core.ByteStr.empty(), stderr: osh.core.ByteStr.empty(),
         stdout_bytes: 0u64, stderr_bytes: 0u64, stdout_truncated: false, stderr_truncated: false,
         cwd_before: cwd.clone(), cwd: cwd.clone(), env_changed: [], env_unset: [], spawned: [], duration_ms: 0u64,
@@ -401,11 +403,17 @@ pub fn exec_in_state_opts(
     st.core.last_policy_denied = .None
     st.core.exit_requested = .None
     st.core.timed_out = false
+    st.core.cancelled = false
     st.core.audit_spawned = .Some([])
+    let cancel_sig = st.core.cancel_sig
     let t0 = osh.sys.ShellExtOps.monotonic_ns()
     if timeout_ms > 0u64 {
         st.core.deadline_ns = .Some(t0 + (timeout_ms.to_i64() * 1000000i64))
-        osh.sys.SignalOps.clear_pending()
+        if cancel_sig > 0 {
+            osh.sys.SignalOps.clear_sig(14)
+        } else {
+            osh.sys.SignalOps.clear_pending()
+        }
         if (try { osh.sys.SignalOps.set_action(14, osh.sys.SIG_ACTION_CATCH)? }).is_err() {}
         osh.sys.SignalOps.set_alarm_ms(timeout_ms)
     } else {
@@ -419,18 +427,33 @@ pub fn exec_in_state_opts(
     let t1 = osh.sys.ShellExtOps.monotonic_ns()
     if timeout_ms > 0u64 {
         osh.sys.SignalOps.set_alarm_ms(0u64)
-        osh.sys.SignalOps.clear_pending()
+        if cancel_sig > 0 {
+            osh.sys.SignalOps.clear_sig(14)
+        } else {
+            osh.sys.SignalOps.clear_pending()
+        }
         if (try { osh.sys.SignalOps.set_action(14, osh.sys.SIG_ACTION_DEFAULT)? }).is_err() {}
     }
-    let timed_out = st.core.timed_out
+    let cancelled = st.core.cancelled
+    if !cancelled && cancel_sig > 0 && cancel_sig <= 63 {
+        let bit = 1u64 << (cancel_sig - 1).to_u64()
+        if (osh.sys.SignalOps.peek_pending() & bit) != 0u64 {
+            cancelled = true
+        }
+    }
+    if cancel_sig > 0 {
+        osh.sys.SignalOps.clear_sig(cancel_sig)
+    }
+    let timed_out = !cancelled && st.core.timed_out
     st.core.deadline_ns = .None
     st.core.timed_out = false
+    st.core.cancelled = false
     let spawned_list: Vec<osh.core.ByteStr> = match std.mem.replace(mut st.core.audit_spawned, .None) {
         .Some(v) => move v,
         .None => [],
     }
-    let exit_requested = !timed_out && st.core.exit_requested.is_some()
-    let exit_code = if timed_out { 124u8 } else { st.core.exit_requested ?? eval_rc }
+    let exit_requested = !cancelled && !timed_out && st.core.exit_requested.is_some()
+    let exit_code = if cancelled { 130u8 } else if timed_out { 124u8 } else { st.core.exit_requested ?? eval_rc }
     st.core.exit_requested = .None
     st.core.last_status = exit_code
 
@@ -484,7 +507,9 @@ pub fn exec_in_state_opts(
     }
     let denied = st.core.last_policy_denied
     st.core.last_policy_denied = .None
-    let err_opt: Option<osh.core.ByteStr> = if timed_out {
+    let err_opt: Option<osh.core.ByteStr> = if cancelled {
+        .Some(osh.core.ByteStr.from_str("execution cancelled"))
+    } else if timed_out {
         .Some(osh.core.ByteStr.from_str("execution timed out after ${timeout_ms} ms"))
     } else {
         match denied {
@@ -496,13 +521,14 @@ pub fn exec_in_state_opts(
             .None => .None,
         }
     }
-    let ok = !timed_out && denied.is_none() && err_opt.is_none()
+    let ok = !cancelled && !timed_out && denied.is_none() && err_opt.is_none()
     ExecResponse {
         shell_name: shell_name.clone(),
         ok,
         exit_code,
         exit_requested,
         timed_out,
+        cancelled,
         stdout: move stdout_bs,
         stderr: move stderr_bs,
         stdout_bytes: stdout_total,

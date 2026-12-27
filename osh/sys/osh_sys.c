@@ -1120,6 +1120,15 @@ void osh_sys_signal_clear_pending(void) {
     atomic_store_explicit(&g_sigchld_count, 0, memory_order_release);
 }
 
+uint64_t osh_sys_signal_peek_pending(void) {
+    return atomic_load_explicit(&g_pending_signals, memory_order_acquire);
+}
+
+void osh_sys_signal_clear_sig(int32_t sig) {
+    if (sig < 1 || sig > 63) return;
+    atomic_fetch_and_explicit(&g_pending_signals, ~((uint64_t)1 << (sig - 1)), memory_order_acq_rel);
+}
+
 uint64_t osh_sys_take_sigchld_count(void) {
     return atomic_exchange_explicit(&g_sigchld_count, 0, memory_order_acq_rel);
 }

@@ -58,10 +58,53 @@ def run_raw(*args, stdin=None):
     return subprocess.run([bin_path, *args], input=stdin, text=True, capture_output=True, timeout=15)
 
 def mcp_call(cli_args, requests):
+    # Send one-by-one when sequential ordering matters; return responses ordered by request order (matched by id).
     payload = "\n".join(r if isinstance(r, str) else json.dumps(r) for r in requests) + "\n"
     p = run_raw("mcp", *cli_args, stdin=payload)
     assert p.returncode == 0, f"mcp rc={p.returncode} stderr={p.stderr!r}"
     return [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+
+def mcp_session(cli_args, requests):
+    import select
+    proc = subprocess.Popen(
+        [bin_path, "mcp", *cli_args],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    buf = b""
+    out = []
+    try:
+        for req in requests:
+            raw = (req if isinstance(req, str) else json.dumps(req)) + "\n"
+            proc.stdin.write(raw.encode("utf-8"))
+            proc.stdin.flush()
+            dl = time.monotonic() + 10.0
+            got = None
+            while time.monotonic() < dl:
+                if b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if line.strip():
+                        got = json.loads(line.decode("utf-8"))
+                        break
+                    continue
+                r, _, _ = select.select([proc.stdout.fileno()], [], [], max(0.05, dl - time.monotonic()))
+                if not r:
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise AssertionError(f"EOF waiting for response to {req!r}")
+                buf += chunk
+            assert got is not None, f"timeout waiting for {req!r}"
+            out.append(got)
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0, proc.stderr.read().decode("utf-8", "replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    return out
 
 def tool(req_id, name, arguments=None):
     params = {"name": name}
@@ -178,13 +221,15 @@ with tempfile.TemporaryDirectory() as td:
         # Removed dialect arg rejected with -32602
         tool(46, "exec", {"command": "echo hi", "dialect": "bash"}),
     ]
-    resps = mcp_call([f"--cwd={td}", f"--allow-write-dir={allowed}"], reqs)
+    resps = mcp_session([f"--cwd={td}", f"--allow-write-dir={allowed}"], reqs)
     assert len(resps) == len(reqs), (len(resps), len(reqs))
     assert resps[0]["result"]["protocolVersion"] == "2024-11-05"
     tools = resps[1]["result"]["tools"]
-    assert [t["name"] for t in tools] == ["inspect", "exec", "snapshot", "restore", "state", "snapshots", "reset"]
-    for t in tools:
+    assert [t["name"] for t in tools] == ["inspect", "exec", "snapshot", "restore", "state", "snapshots", "reset", "job"]
+    for t in tools[:7]:
         assert "shell" in t["inputSchema"]["properties"]
+    assert "background" in tools[1]["inputSchema"]["properties"]
+    assert "action" in tools[7]["inputSchema"]["properties"]
 
     assert sc_of(resps[2]) == ({"ok": True, "shell": "zsh", "snapshots": []}, False)
     assert sc_of(resps[3]) == ({"ok": True, "shell": "dash", "snapshots": []}, False)
@@ -238,7 +283,7 @@ with tempfile.TemporaryDirectory() as td:
     assert not os.listdir(outside)
 
 # 2. Policy flags (--no-external, --no-write-redir, --no-network, --clear-env)
-p_pol = mcp_call(
+p_pol = mcp_session(
     ["--no-external", "--no-write-redir", "--no-network", "--clear-env", "--env=ONLY=yes"],
     [
         tool(1, "exec", {"command": "printf '%s|%s' \"$ONLY\" \"${PATH-unset}\""}),
@@ -249,6 +294,152 @@ p_pol = mcp_call(
 assert sc_of(p_pol[0])[0]["stdout"] == "yes|unset"
 assert sc_of(p_pol[1])[1] is True and sc_of(p_pol[1])[0]["exit_code"] == 126
 assert sc_of(p_pol[2])[1] is True and sc_of(p_pol[2])[0]["policy_denied"] == "write redirection denied: /tmp/should_not_exist"
+
+# 3. Non-blocking reactor: control-plane ping/inspect, multi-shell concurrency,
+#    notifications/cancelled (state preserved + zero orphan), notifications/progress,
+#    worker crash isolation & respawn, and detached background jobs inheriting live state.
+class McpClient:
+    def __init__(self, *cli_args):
+        self.proc = subprocess.Popen(
+            [bin_path, "mcp", *cli_args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        self.buf = b""
+
+    def send(self, obj):
+        self.proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
+
+    def read_until_id(self, target_id, notes=None, timeout=8.0):
+        import select
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            while b"\n" in self.buf:
+                line, self.buf = self.buf.split(b"\n", 1)
+                if not line.strip():
+                    continue
+                msg = json.loads(line.decode("utf-8"))
+                if msg.get("id") == target_id:
+                    return msg
+                if notes is not None:
+                    notes.append(msg)
+            rem = max(0.05, deadline - time.monotonic())
+            rlist, _, _ = select.select([self.proc.stdout.fileno()], [], [], rem)
+            if not rlist:
+                continue
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise AssertionError(f"EOF waiting for id={target_id}")
+            self.buf += chunk
+        raise AssertionError(f"timeout waiting for id={target_id}")
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+
+cli = McpClient("bash")
+try:
+    notes = []
+    # (1) Control-plane non-blocking + (2) multi-shell concurrency (zsh replies before bash sleep finishes)
+    cli.send(tool(100, "exec", {"command": "sleep 1.2; echo bash_done", "shell": "bash"}))
+    t0 = time.monotonic()
+    cli.send({"jsonrpc": "2.0", "id": 101, "method": "ping"})
+    assert cli.read_until_id(101, notes)["result"] == {}
+    cli.send(tool(102, "inspect", {"command": "echo hi", "shell": "bash"}))
+    assert sc_of(cli.read_until_id(102, notes))[1] is False
+    cli.send(tool(103, "exec", {"command": "echo zsh_fast", "shell": "zsh"}))
+    z_resp = cli.read_until_id(103, notes)
+    assert sc_of(z_resp)[0]["stdout"] == "zsh_fast\n"
+    dt_fast = time.monotonic() - t0
+    assert dt_fast < 0.9, f"control-plane/zsh blocked on bash sleep: {dt_fast:.2f}s"
+    assert sc_of(cli.read_until_id(100, notes))[0]["stdout"] == "bash_done\n"
+
+    # (3) notifications/cancelled preserves state + zero orphan child
+    tag = f"osh_mcp_cancel_probe_{os.getpid()}_{int(time.time() * 1000)}"
+    cli.send(tool(110, "exec", {"command": "export KEEP=alive", "shell": "bash"}))
+    assert sc_of(cli.read_until_id(110))[1] is False
+    cli.send(tool(111, "exec", {"command": f"sh -c 'exec -a {tag} /bin/sleep 10'", "shell": "bash"}))
+    time.sleep(0.15)
+    cli.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 111}})
+    cli.send(tool(112, "exec", {"command": "echo $KEEP", "shell": "bash"}))
+    post_notes = []
+    r112 = cli.read_until_id(112, post_notes, timeout=5.0)
+    assert all(m.get("id") != 111 for m in post_notes), f"cancelled req 111 emitted reply: {post_notes}"
+    assert sc_of(r112)[0]["stdout"] == "alive\n"
+    time.sleep(0.1)
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            cmdline = open(f"/proc/{entry}/cmdline", "rb").read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        assert tag not in cmdline, f"orphan cancelled child PID {entry}: {cmdline!r}"
+
+    # (4) notifications/progress
+    prog_notes = []
+    cli.send({
+        "jsonrpc": "2.0", "id": 120, "method": "tools/call",
+        "params": {
+            "name": "exec",
+            "arguments": {"command": "sleep 0.65; echo prog_done", "shell": "bash"},
+            "_meta": {"progressToken": "p-tok-1"},
+        },
+    })
+    r120 = cli.read_until_id(120, prog_notes, timeout=5.0)
+    assert sc_of(r120)[0]["stdout"] == "prog_done\n"
+    p_msgs = [m for m in prog_notes if m.get("method") == "notifications/progress" and m["params"]["progressToken"] == "p-tok-1"]
+    assert len(p_msgs) >= 2, f"expected progress ticks, got {prog_notes}"
+
+    # (5) Worker crash fault isolation & respawn
+    cli.send(tool(130, "exec", {"command": "export ZKEEP=ok", "shell": "zsh"}))
+    assert sc_of(cli.read_until_id(130))[1] is False
+    cli.send(tool(131, "exec", {"command": "kill -9 $$", "shell": "bash"}))
+    crash_sc, crash_err = sc_of(cli.read_until_id(131))
+    assert crash_err is True and "terminated unexpectedly" in crash_sc["error"], crash_sc
+    cli.send(tool(132, "exec", {"command": "echo $ZKEEP", "shell": "zsh"}))
+    assert sc_of(cli.read_until_id(132))[0]["stdout"] == "ok\n"
+    cli.send(tool(133, "exec", {"command": "echo respawned", "shell": "bash"}))
+    assert sc_of(cli.read_until_id(133))[0]["stdout"] == "respawned\n"
+
+    # (6) Background jobs inherit live slot vars + incremental output + wait_ms + list + kill
+    cli.send(tool(140, "exec", {"command": "export BGV=from_bash", "shell": "bash"}))
+    assert sc_of(cli.read_until_id(140))[1] is False
+    cli.send(tool(141, "exec", {"command": "echo $BGV; sleep 0.2; echo end_bg", "shell": "bash", "background": True}))
+    bg_sc, bg_err = sc_of(cli.read_until_id(141))
+    assert not bg_err and bg_sc["status"] == "running" and bg_sc["pid"] == bg_sc["pgid"]
+    jid = bg_sc["job_id"]
+    cli.send(tool(142, "job", {"action": "list"}))
+    lst_sc, lst_err = sc_of(cli.read_until_id(142))
+    assert not lst_err and any(j["job_id"] == jid for j in lst_sc["jobs"])
+    cli.send(tool(143, "job", {"action": "output", "job_id": jid, "wait_ms": 2000}))
+    out1, _ = sc_of(cli.read_until_id(143))
+    cli.send(tool(144, "job", {"action": "status", "job_id": jid, "wait_ms": 2000}))
+    st_done, _ = sc_of(cli.read_until_id(144))
+    assert st_done["status"] == "exited" and st_done["exit_code"] == 0, st_done
+    cli.send(tool(145, "job", {"action": "output", "job_id": jid, "stdout_offset": out1["stdout_offset"], "wait_ms": 1000}))
+    out2, _ = sc_of(cli.read_until_id(145))
+    combined = out1["stdout"] + out2["stdout"]
+    assert combined == "from_bash\nend_bg\n", repr(combined)
+
+    # Kill running background job
+    cli.send(tool(146, "exec", {"command": "sleep 30", "shell": "bash", "background": True}))
+    kj_id = sc_of(cli.read_until_id(146))[0]["job_id"]
+    cli.send(tool(147, "job", {"action": "kill", "job_id": kj_id}))
+    k_sc, k_err = sc_of(cli.read_until_id(147))
+    assert not k_err and k_sc["status"] == "killed"
+    cli.send(tool(148, "job", {"action": "status", "job_id": 99999}))
+    uk_sc, uk_err = sc_of(cli.read_until_id(148))
+    assert uk_err is True and "unknown job_id" in uk_sc["error"]
+
+    cli.proc.stdin.close()
+    assert cli.proc.wait(timeout=5) == 0
+finally:
+    cli.close()
 PY
 
 ./scripts/diff-posix.sh "$BIN"
