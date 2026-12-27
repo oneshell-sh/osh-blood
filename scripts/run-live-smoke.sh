@@ -143,6 +143,7 @@ for bad_args in (
     ("mcp", "-c", "echo"),
     ("mcp", "--file", "/dev/null"),
     ("mcp", "--max-output=-1"),
+    ("mcp", "--max-job-output=-1"),
     ("mcp", "--timeout-ms=-1"),
     ("mcp", "--truncate=bogus"),
     ("mcp", "--env=NOEQ"),
@@ -208,6 +209,7 @@ with tempfile.TemporaryDirectory() as td:
         tool(35, "exec", {"command": "printf '0123456789'", "max_output": 5, "truncate": "head"}),
         tool(36, "exec", {"command": "printf '0123456789'", "max_output": 5, "truncate": "tail"}),
         tool(37, "exec", {"command": "printf '" + ("A" * 60) + ("Z" * 60) + "'", "max_output": 60, "truncate": "middle"}),
+        tool(47, "exec", {"command": "printf '" + ("A" * 60) + ("Z" * 60) + "'", "max_output": 60}),
         tool(38, "exec", {"command": "while :; do :; done", "timeout_ms": 150}),
         # Runtime error cases
         tool(39, "restore", {"name": "missing", "shell": "bash"}),
@@ -269,17 +271,19 @@ with tempfile.TemporaryDirectory() as td:
     assert sc_of(resps[35])[0]["stdout"] == "56789"
     mid = sc_of(resps[36])[0]
     assert mid["stdout_truncated"] is True and len(mid["stdout"]) <= 60 and "truncated" in mid["stdout"]
-    to_sc, to_err = sc_of(resps[37])
+    def_mid = sc_of(resps[37])[0]
+    assert def_mid["stdout_truncated"] is True and len(def_mid["stdout"]) <= 60 and "truncated" in def_mid["stdout"] and def_mid["stdout"].startswith("AAA") and def_mid["stdout"].endswith("ZZZ")
+    to_sc, to_err = sc_of(resps[38])
     assert to_err is True and to_sc["timed_out"] is True and to_sc["exit_code"] == 124
-    assert sc_of(resps[38])[1] is True and "unknown snapshot" in sc_of(resps[38])[0]["error"]
-    assert sc_of(resps[39])[1] is True
-    assert sc_of(resps[40])[1] is False
-    for idx in (41, 42, 43):
+    assert sc_of(resps[39])[1] is True and "unknown snapshot" in sc_of(resps[39])[0]["error"]
+    assert sc_of(resps[40])[1] is True
+    assert sc_of(resps[41])[1] is False
+    for idx in (42, 43, 44):
         sc_p, err_p = sc_of(resps[idx])
         assert err_p is True and sc_p["policy_denied"].startswith("write outside allowed dirs:")
-    ins_deny, ins_err = sc_of(resps[44])
+    ins_deny, ins_err = sc_of(resps[45])
     assert ins_err is True and ins_deny["policy"]["allowed"] is False
-    assert resps[45]["error"]["code"] == -32602
+    assert resps[46]["error"]["code"] == -32602
     assert not os.listdir(outside)
 
 # 2. Policy flags (--no-external, --no-write-redir, --no-network, --clear-env)
@@ -440,6 +444,43 @@ try:
     assert cli.proc.wait(timeout=5) == 0
 finally:
     cli.close()
+
+# 4. Background job disk quota (--max-job-output) caps output and reports stdout_truncated
+cli_q = McpClient("bash", "--max-job-output", "1024")
+try:
+    big_cmd = "i=0; chunk=$(printf 'X%.0s' {1..256}); while [ $i -lt 40 ]; do printf '%s' \"$chunk\"; i=$((i+1)); done"
+    cli_q.send(tool(200, "exec", {"command": big_cmd, "shell": "bash", "background": True}))
+    q_bg, q_err = sc_of(cli_q.read_until_id(200))
+    assert not q_err, q_bg
+    q_jid = q_bg["job_id"]
+    cli_q.send(tool(201, "job", {"action": "status", "job_id": q_jid, "wait_ms": 5000}))
+    q_st, q_st_err = sc_of(cli_q.read_until_id(201))
+    assert not q_st_err and q_st["status"] == "exited" and q_st["exit_code"] == 0, q_st
+    assert q_st["stdout_bytes"] == 1024 and q_st["stdout_truncated"] is True and q_st["stderr_truncated"] is False, q_st
+    cli_q.send(tool(202, "job", {"action": "output", "job_id": q_jid, "max_bytes": 4096}))
+    q_out, q_out_err = sc_of(cli_q.read_until_id(202))
+    assert not q_out_err and len(q_out["stdout"]) == 1024 and q_out["stdout_truncated"] is True and q_out["stderr_truncated"] is False, q_out
+    cli_q.proc.stdin.close()
+    assert cli_q.proc.wait(timeout=5) == 0
+finally:
+    cli_q.close()
+
+# 5. Unlimited background job output (--max-job-output=0) skips truncation
+cli_u = McpClient("bash", "--max-job-output=0")
+try:
+    big_cmd = "i=0; chunk=$(printf 'Y%.0s' {1..256}); while [ $i -lt 40 ]; do printf '%s' \"$chunk\"; i=$((i+1)); done"
+    cli_u.send(tool(210, "exec", {"command": big_cmd, "shell": "bash", "background": True}))
+    u_bg, u_err = sc_of(cli_u.read_until_id(210))
+    assert not u_err, u_bg
+    u_jid = u_bg["job_id"]
+    cli_u.send(tool(211, "job", {"action": "status", "job_id": u_jid, "wait_ms": 5000}))
+    u_st, u_st_err = sc_of(cli_u.read_until_id(211))
+    assert not u_st_err and u_st["status"] == "exited" and u_st["exit_code"] == 0, u_st
+    assert u_st["stdout_bytes"] == 10240 and u_st["stdout_truncated"] is False and u_st["stderr_truncated"] is False, u_st
+    cli_u.proc.stdin.close()
+    assert cli_u.proc.wait(timeout=5) == 0
+finally:
+    cli_u.close()
 PY
 
 ./scripts/diff-posix.sh "$BIN"

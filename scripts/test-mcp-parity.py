@@ -77,6 +77,7 @@ def check_cli_surface(rust_bin: str, blood_bin: str) -> None:
         ["mcp", "-c", "echo"],
         ["mcp", "--file", "/dev/null"],
         ["mcp", "--max-output=-1"],
+        ["mcp", "--max-job-output=-1"],
         ["mcp", "--timeout-ms=-1"],
         ["mcp", "--truncate=bogus"],
         ["mcp", "--env=NOEQ"],
@@ -412,6 +413,11 @@ def check_reactor_features(blood_bin: str) -> None:
         send_msg(proc, tool(147, "job", {"action": "kill", "job_id": kj_id}))
         assert read_until_id(proc, 147)["result"]["structuredContent"]["status"] == "killed"
 
+        # 7. Default truncate mode is middle
+        send_msg(proc, tool(150, "exec", {"command": "printf '" + ("A" * 60) + ("Z" * 60) + "'", "max_output": 60}))
+        dm = read_until_id(proc, 150)["result"]["structuredContent"]
+        assert dm["stdout_truncated"] is True and len(dm["stdout"]) <= 60 and "truncated" in dm["stdout"] and dm["stdout"].startswith("AAA") and dm["stdout"].endswith("ZZZ")
+
         assert proc.stdin is not None
         proc.stdin.close()
         assert proc.wait(timeout=5) == 0
@@ -419,7 +425,26 @@ def check_reactor_features(blood_bin: str) -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
-    print("PASS reactor features (non-blocking, concurrency, cancel, progress, crash respawn, bg jobs)")
+
+    # 8. Background job disk quota (--max-job-output)
+    read_buf.clear()
+    qproc = start_mcp("bash", "--max-job-output", "1024")
+    try:
+        big_cmd = "i=0; chunk=$(printf 'X%.0s' {1..256}); while [ $i -lt 40 ]; do printf '%s' \"$chunk\"; i=$((i+1)); done"
+        send_msg(qproc, tool(200, "exec", {"command": big_cmd, "shell": "bash", "background": True}))
+        q_jid = read_until_id(qproc, 200)["result"]["structuredContent"]["job_id"]
+        send_msg(qproc, tool(201, "job", {"action": "status", "job_id": q_jid, "wait_ms": 5000}))
+        q_st = read_until_id(qproc, 201)["result"]["structuredContent"]
+        assert q_st["status"] == "exited" and q_st["exit_code"] == 0, q_st
+        assert q_st["stdout_bytes"] == 1024 and q_st["stdout_truncated"] is True and q_st["stderr_truncated"] is False, q_st
+        assert qproc.stdin is not None
+        qproc.stdin.close()
+        assert qproc.wait(timeout=5) == 0
+    finally:
+        if qproc.poll() is None:
+            qproc.kill()
+            qproc.wait()
+    print("PASS reactor features (non-blocking, concurrency, cancel, progress, crash respawn, bg jobs, quota, default middle truncate)")
 
 
 def main() -> int:
