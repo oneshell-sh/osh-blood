@@ -61,6 +61,27 @@ brew tap oneshell-sh/tap && brew trust oneshell-sh/tap && brew install osh-blood
 
 See [docs/install.md](docs/install.md) for `--replace`, source builds, installer flags, and uninstallation.
 
+## Native MCP Server (`osh mcp`)
+
+`osh mcp` runs a persistent, non-blocking stdio JSON-RPC 2.0 MCP server backed by a `poll`-based control-plane reactor and four lazily forked isolated shell worker slots (`bash`, `zsh`, `sh`, `dash`, selected per call via `"shell"`).
+
+- **Tools (8):** `inspect` (static parse + policy check), `exec` (persistent state, optional `background: true`), `snapshot`, `restore`, `state`, `snapshots`, `reset` (single shell or all active shells), and `job` (`list`, `status`, `output`, `kill` with non-blocking `wait_ms`).
+- **Safety & limits:** `--max-output <bytes>` (default `1048576`), `--max-job-output <bytes>` (default `16777216`, `0` = unlimited) enforced by a draining pipe supervisor that reports `stdout_truncated`/`stderr_truncated`, `--truncate <head|tail|middle>` (default `middle`), `--timeout-ms <ms>` (default `0`, off), plus `--no-external`, `--no-write-redir`, `--no-network`, `--allow-cmd`, `--deny-cmd`, and `--allow-write-dir`.
+- **Protocol features:** `initialize` instructions, `notifications/cancelled` (kills in-flight command without losing slot state), `notifications/progress` via `_meta.progressToken`, and crash isolation with automatic slot respawn.
+
+```json
+{
+  "mcpServers": {
+    "osh": {
+      "command": "osh",
+      "args": ["mcp", "bash", "--max-job-output=16777216"]
+    }
+  }
+}
+```
+
+See the full protocol and flag reference in [oneshell-sh/osh `docs/agent.md`](https://github.com/oneshell-sh/osh/blob/main/docs/agent.md).
+
 ## Compatibility
 
 `osh-blood` is a BusyBox-style multicall binary written in [Blood](https://github.com/anomalyco/blood) (`0.0.23`), with a pure-Blood Tier-2 x86-64 OSR JIT (`osh.jit`, Tier-1 VM fallback on ARM64) and a pure-Blood interactive line editor (`osh.zle`). Verification results below reflect `./osh-blood-release` (`7.85 MiB`, LTO full, zero LLVM runtime dependency).

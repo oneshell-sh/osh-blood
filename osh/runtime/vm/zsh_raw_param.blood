@@ -305,17 +305,20 @@ pub fn eval_zsh_raw_param_preparsed(
         }
         return .Some(apply_zsh_param_flags_to_list(move out, flags, st))
     }
-    // `${(%U)Y-%(v}` / `${(flags)name-default}` (`D01prompt #12`).
+    // `${(%U)Y-%(v}` / `${(flags)name-default}` / `${(flags)name+alt}` (`D01prompt #12`).
     let dash_i: Option<u64> = .None
     let d_bdepth: u64 = 0u64
     let d_pdepth: u64 = 0u64
+    let d_cdepth: u64 = 0u64
     for k in 0..rest.len {
         let ch = rest[k]
         if ch == '[' { d_bdepth += 1u64 }
         else if ch == ']' && d_bdepth > 0u64 { d_bdepth -= 1u64 }
         else if ch == '(' { d_pdepth += 1u64 }
         else if ch == ')' && d_pdepth > 0u64 { d_pdepth -= 1u64 }
-        else if d_bdepth == 0u64 && d_pdepth == 0u64 && ch == '-' && k > 0u64 { dash_i = .Some(k); break }
+        else if ch == '{' { d_cdepth += 1u64 }
+        else if ch == '}' && d_cdepth > 0u64 { d_cdepth -= 1u64 }
+        else if d_bdepth == 0u64 && d_pdepth == 0u64 && d_cdepth == 0u64 && (ch == '-' || ch == '+') && k > 0u64 { dash_i = .Some(k); break }
     }
     if dash_i is .Some(di) {
         if eval_zsh_named_default_cold(flags, rest, di, mut st) is .Some(ndv) {
@@ -436,6 +439,20 @@ pub fn eval_zsh_raw_param_preparsed(
         return .Some(apply_zsh_param_flags_to_list(move vals, flags, st))
     }
     if flags.indirect {
+        if !flags.type_info {
+            let tname_opt: Option<osh.core.ByteStr> = match st.core.scopes.lookup_cell(name) {
+                .Some(c) if c.attrs.lazy_case => .Some(c.value.clone()),
+                _ => st.core.scopes.get_value(name),
+            }
+            if tname_opt is .Some(tname) && !tname.is_empty() && !tname.contains_byte('[')
+                && st.core.scopes.lookup_cell(tname).is_none() && dyn_array_values(st, tname).is_none()
+            {
+                if lookup_dyn_var(mut st, tname) is .Some(dv) {
+                    let f2 = flags; f2.indirect = false
+                    return .Some(apply_zsh_param_flags_to_list([move dv], f2, st))
+                }
+            }
+        }
         return .Some(eval_zsh_param_flags(flags, name, st))
     }
     if flags.type_info {
@@ -523,58 +540,142 @@ priv fn eval_zsh_raw_default_cold(
 }
 
 @cold
+priv fn eval_zsh_named_rhs(
+    drhs: [u8],
+    mut st: osh.state.ShellState,
+) -> osh.core.ByteStr needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    if drhs.len >= 4u64 && drhs[0] == '$' && drhs[1] == '{' && drhs[drhs.len - 1u64] == '}' {
+        match eval_zsh_raw_param(drhs[2..drhs.len - 1u64], mut st) {
+            .Some(vs) if vs.len() > 0u64 => vs[0].clone(),
+            _ => osh.core.ByteStr.empty(),
+        }
+    } else if osh.parse.bytes_contains(drhs, "$") {
+        zsh_expand_dyn_sub_vars(drhs, mut st)
+    } else {
+        osh.core.ByteStr.from_bytes(drhs)
+    }
+}
+
+@cold
+priv fn resolve_zsh_named_target(
+    flags: ZshParamFlags,
+    name: osh.core.ByteStr,
+    mut st: osh.state.ShellState,
+) -> (bool, Vec<osh.core.ByteStr>) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    let tname = if flags.indirect {
+        let ind_opt: Option<osh.core.ByteStr> = match st.core.scopes.lookup_cell(name) {
+            .Some(c) if c.attrs.lazy_case => .Some(c.value.clone()),
+            _ => st.core.scopes.get_value(name),
+        }
+        let tn = match ind_opt {
+            .Some(v) if !v.is_empty() => move v,
+            _ => return (false, []),
+        }
+        if tn.contains_byte('[') {
+            if split_zsh_name_sub(tn.as_slice()) is .Some((bn, .Some(ts))) {
+                let hit: Option<osh.core.ByteStr> = if st.core.scopes.lookup_cell(bn) is .Some(c) && c.attrs.assoc {
+                    st.core.scopes.get_assoc_elem(bn, ts)
+                } else {
+                    match zsh_parse_sub_idx(ts.as_slice(), st) {
+                        .Some(ix) => zsh_or_bash_indexed_elem(st, bn, ix),
+                        .None => .None,
+                    }
+                }
+                return match hit { .Some(h) => (true, [move h]), .None => (false, []) }
+            }
+            return (false, [])
+        }
+        move tn
+    } else {
+        name.clone()
+    }
+    if st.core.scopes.lookup_cell(tname) is .Some(c) {
+        if c.attrs.assoc {
+            let avs: Vec<osh.core.ByteStr> = if flags.keys && flags.vals {
+                let ks = st.core.scopes.array_keys(tname)
+                let vs = st.core.scopes.array_values(tname)
+                let out: Vec<osh.core.ByteStr> = []
+                let n = if ks.len() < vs.len() { ks.len() } else { vs.len() }
+                for i in 0..n { out.push(ks[i].clone()); out.push(vs[i].clone()) }
+                move out
+            } else if flags.keys {
+                st.core.scopes.array_keys(tname)
+            } else {
+                st.core.scopes.array_values(tname)
+            }
+            return (true, move avs)
+        }
+        if c.attrs.indexed {
+            return (true, st.core.scopes.array_values(tname))
+        }
+        if !c.attrs.is_set { return (false, []) }
+        return match st.core.scopes.get_value(tname) {
+            .Some(v) => (true, [move v]),
+            .None => (false, []),
+        }
+    }
+    if dyn_array_values(st, tname) is .Some(dv) { return (true, move dv) }
+    if lookup_dyn_var(mut st, tname) is .Some(dv) { return (true, [move dv]) }
+    if zsh_dyn_assoc_active(st, tname) {
+        if zsh_dyn_assoc_map_fs(st, tname) is .Some(m) {
+            return (true, zsh_dyn_assoc_entries(m, flags))
+        }
+    }
+    (false, [])
+}
+
+@cold
 priv fn eval_zsh_named_default_cold(
     flags: ZshParamFlags,
     rest: [u8],
     di: u64,
     mut st: osh.state.ShellState,
 ) -> Option<Vec<osh.core.ByteStr>> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps } {
+    let op_ch = rest[di]
     let lhs_end = if rest[di - 1u64] == ':' { di - 1u64 } else { di }
     let lhs_b = rest[0..lhs_end]
     let is_col = lhs_end < di
     let drhs = rest[di + 1u64..rest.len]
-    let res: osh.core.ByteStr = if osh.core.is_valid_name(lhs_b) {
-        let lnm = osh.core.ByteStr.from_bytes(lhs_b)
-        let lval = st.core.scopes.get_value(lnm)
-        match lval {
-            .Some(v) if !is_col || !v.is_empty() => move v,
-            _ => {
-                if drhs.len >= 4u64 && drhs[0] == '$' && drhs[1] == '{' && drhs[drhs.len - 1u64] == '}' {
-                    match eval_zsh_raw_param(drhs[2..drhs.len - 1u64], mut st) {
-                        .Some(vs) if vs.len() > 0u64 => vs[0].clone(),
-                        _ => osh.core.ByteStr.empty(),
-                    }
-                } else if osh.parse.bytes_contains(drhs, "$") {
-                    zsh_expand_dyn_sub_vars(drhs, mut st)
-                } else {
-                    osh.core.ByteStr.from_bytes(drhs)
+    let f_out = flags; f_out.indirect = false
+    if osh.core.is_valid_name(lhs_b) {
+        let (is_set, vals) = resolve_zsh_named_target(flags, osh.core.ByteStr.from_bytes(lhs_b), mut st)
+        let non_empty = vals.len() > 1u64 || (vals.len() == 1u64 && !vals[0].is_empty())
+        let cond_ok = if is_col { non_empty } else { is_set }
+        if op_ch == '-' {
+            if cond_ok {
+                if flags.prompt_expand {
+                    for vi in 0..vals.len() { vals[vi] = zsh_expand_prompt_str(vals[vi].as_slice(), st) }
                 }
-            },
+                return .Some(apply_zsh_param_flags_to_list(move vals, f_out, st))
+            }
+            let res = eval_zsh_named_rhs(drhs, mut st)
+            if flags.prompt_expand { res = zsh_expand_prompt_str(res.as_slice(), st) }
+            return .Some(apply_zsh_param_flags_to_list([move res], f_out, st))
         }
-    } else if split_zsh_name_sub(lhs_b) is .Some((_, .Some(_))) {
+        if !cond_ok { return .Some([]) }
+        let res = eval_zsh_named_rhs(drhs, mut st)
+        if flags.prompt_expand { res = zsh_expand_prompt_str(res.as_slice(), st) }
+        return .Some(apply_zsh_param_flags_to_list([move res], f_out, st))
+    }
+    if split_zsh_name_sub(lhs_b) is .Some((_, .Some(_))) {
         let sub_body = osh.core.ByteStr.from_str("()")
         sub_body.push_slice(lhs_b)
-        if eval_zsh_raw_param_preparsed(sub_body.as_slice(), .Some((flags.clone(), 2u64)), mut st) is .Some(vs) {
-            if vs.len() > 1u64 || (vs.len() == 1u64 && (!is_col || !vs[0].is_empty())) {
-                return .Some(move vs)
-            }
+        let vs_opt = eval_zsh_raw_param_preparsed(sub_body.as_slice(), .Some((flags.clone(), 2u64)), mut st)
+        let cond_ok = match vs_opt {
+            .Some(vs) => vs.len() > 1u64 || (vs.len() == 1u64 && (!is_col || !vs[0].is_empty())),
+            .None => false,
         }
-        if drhs.len == 0u64 {
-            return .Some([osh.core.ByteStr.empty()])
-        }
-        if drhs.len >= 4u64 && drhs[0] == '$' && drhs[1] == '{' && drhs[drhs.len - 1u64] == '}' {
-            match eval_zsh_raw_param(drhs[2..drhs.len - 1u64], mut st) {
-                .Some(vs) if vs.len() > 0u64 => vs[0].clone(),
-                _ => osh.core.ByteStr.empty(),
+        if op_ch == '-' {
+            if cond_ok {
+                if vs_opt is .Some(vs) { return .Some(move vs) }
             }
-        } else if osh.parse.bytes_contains(drhs, "$") {
-            zsh_expand_dyn_sub_vars(drhs, mut st)
+            if drhs.len == 0u64 { return .Some([osh.core.ByteStr.empty()]) }
         } else {
-            osh.core.ByteStr.from_bytes(drhs)
+            if !cond_ok { return .Some([]) }
         }
-    } else {
-        return .None
+        let res = eval_zsh_named_rhs(drhs, mut st)
+        if flags.prompt_expand { res = zsh_expand_prompt_str(res.as_slice(), st) }
+        return .Some(apply_zsh_param_flags_to_list([move res], f_out, st))
     }
-    if flags.prompt_expand { res = zsh_expand_prompt_str(res.as_slice(), st) }
-    .Some(apply_zsh_param_flags_to_list([move res], flags, st))
+    .None
 }

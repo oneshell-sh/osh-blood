@@ -75,7 +75,7 @@ OSH_BIN="$HOME/.local/opt/osh-blood/bin/osh"
 "$OSH_BIN" --version
 "$OSH_BIN" zsh -fc 'print -l $ZSH_VERSION'
 "$OSH_BIN" bash -c 'echo $BASH_VERSION'
-"$OSH_BIN" sh -c 'echo posix-via-zsh-emulation'
+"$OSH_BIN" sh -c 'echo posix-sh'
 "$OSH_BIN" dash -c 'echo strict-posix'
 ```
 
