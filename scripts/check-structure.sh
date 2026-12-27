@@ -124,7 +124,15 @@ if [ -n "$neg_dialect_hits" ]; then
   status=1
 fi
 
+# 9. Explicit visibility guard (Blood treats bare top-level items as implicitly pub)
+bare_vis_hits="$(rg -n '^(fn|struct|enum|const)\s+[A-Za-z_]' app osh --glob '*.blood' --glob '!*_tests.blood' || true)"
+if [ -n "$bare_vis_hits" ]; then
+  echo "FAIL: bare top-level declaration(s) found without pub/priv (write explicit pub or priv):" >&2
+  echo "$bare_vis_hits" >&2
+  status=1
+fi
+
 if (( status == 0 )); then
-  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps)"
+  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv)"
 fi
 exit "$status"
