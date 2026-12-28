@@ -84,7 +84,12 @@ def run_pty_zle_check(shell_path: str, mode: str, expect_ghost: bool = False) ->
         env["HOME"] = tmpdir
         env["OSH_NO_RCS"] = "1"
         env["KEYTIMEOUT"] = "1"
-        args = [os.path.abspath(shell_path), mode, "-f", "-i"] if mode == "zsh" else [os.path.abspath(shell_path), mode, "-i"]
+        if mode == "zsh":
+            args = [os.path.abspath(shell_path), "zsh", "-f", "-i"]
+        elif mode == "bash":
+            args = [os.path.abspath(shell_path), "bash", "--norc", "-i"]
+        else:
+            args = [os.path.abspath(shell_path), mode, "-i"]
         proc = subprocess.Popen(
             args,
             stdin=slave,
@@ -632,40 +637,43 @@ def run_posix_prompt_parity_check(shell_path: str) -> tuple[bool, str]:
             "RPROMPT": "ZSH_RPROMPT_LEAK",
             "PROMPT2": "ZSH_PROMPT2_LEAK",
         }
-        pid, fd = pty.fork()
-        if pid == 0:
-            os.chdir(home)
-            set_winsize(0, 24, 80)
-            os.execve(shell, [shell, "sh", "-i"], env)
-        try:
-            init = read_until_quiet(fd, 2)
-            if b"ZSH_PROMPT_LEAK" in init or b"ZSH_RPROMPT_LEAK" in init:
-                return False, f"sh leaked zsh PROMPT/RPROMPT: {init!r}"
-            precmd_probe = os.path.join(home, "precmd_ran")
-            os.write(fd, b"precmd() { touch precmd_ran; }; PS1='$TAG %n> '\r")
-            if b"POSIXTAG %n> " not in wait_for_bytes(fd, b"POSIXTAG %n> ", timeout=3.0):
-                return False, "sh missing expanded $TAG and literal %n prompt"
-            if os.path.exists(precmd_probe):
-                return False, "sh leaked zsh precmd hook"
-            os.write(fd, b"PS1='$(sh ./prompt)$(sh ./later)> '\r")
-            if b"READY>" not in wait_for_bytes(fd, b"READY>", timeout=3.0):
-                return False, "sh missing READY> prompt"
-            open(os.path.join(home, "calls"), "w").close()
-            os.write(fd, b"touch armed; false\r")
-            if b"INTERRUPT_HERE" not in wait_for_bytes(fd, b"INTERRUPT_HERE", timeout=3.0):
-                return False, "sh prompt subst did not start"
-            os.write(fd, b"\x03")
-            after = read_until_quiet(fd, 1.5)
-            if fallback not in after:
-                return False, f"sh missing fallback prompt after SIGINT: {after!r}"
-            with open(os.path.join(home, "calls")) as f:
-                if f.read():
-                    return False, "sh trailing $(sh ./later) ran after SIGINT"
-        finally:
-            os.write(fd, b"exit\r")
-            os.close(fd)
-            os.waitpid(pid, 0)
-    return True, "ok (sh $VAR expansion, literal %n, Zsh isolation, SIGINT cancellation)"
+        for applet in ("sh", "dash"):
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.chdir(home)
+                set_winsize(0, 24, 80)
+                os.execve(shell, [shell, applet, "-i"], env)
+            try:
+                init = read_until_quiet(fd, 2)
+                if b"ZSH_PROMPT_LEAK" in init or b"ZSH_RPROMPT_LEAK" in init:
+                    return False, f"{applet} leaked zsh PROMPT/RPROMPT: {init!r}"
+                precmd_probe = os.path.join(home, "precmd_ran")
+                if os.path.exists(precmd_probe):
+                    os.remove(precmd_probe)
+                os.write(fd, b"precmd() { touch precmd_ran; }; PS1='$TAG %n> '\r")
+                if b"POSIXTAG %n> " not in wait_for_bytes(fd, b"POSIXTAG %n> ", timeout=3.0):
+                    return False, f"{applet} missing expanded $TAG and literal %n prompt"
+                if os.path.exists(precmd_probe):
+                    return False, f"{applet} leaked zsh precmd hook"
+                os.write(fd, b"PS1='$(sh ./prompt)$(sh ./later)> '\r")
+                if b"READY>" not in wait_for_bytes(fd, b"READY>", timeout=3.0):
+                    return False, f"{applet} missing READY> prompt"
+                open(os.path.join(home, "calls"), "w").close()
+                os.write(fd, b"touch armed; false\r")
+                if b"INTERRUPT_HERE" not in wait_for_bytes(fd, b"INTERRUPT_HERE", timeout=3.0):
+                    return False, f"{applet} prompt subst did not start"
+                os.write(fd, b"\x03")
+                after = read_until_quiet(fd, 1.5)
+                if fallback not in after:
+                    return False, f"{applet} missing fallback prompt after SIGINT: {after!r}"
+                with open(os.path.join(home, "calls")) as f:
+                    if f.read():
+                        return False, f"{applet} trailing $(sh ./later) ran after SIGINT"
+            finally:
+                os.write(fd, b"exit\r")
+                os.close(fd)
+                os.waitpid(pid, 0)
+    return True, "ok (sh+dash $VAR expansion, literal %n, Zsh isolation, SIGINT cancellation)"
 
 
 def main() -> int:
@@ -677,11 +685,6 @@ def main() -> int:
     if not os.path.exists(args.shell):
         print(f"SKIP: shell binary not found: {args.shell}")
         return 1
-    if args.mode == "sh":
-        ok2, msg2 = run_posix_prompt_parity_check(args.shell)
-        tag2 = "PASS" if ok2 else "FAIL"
-        print(f"{tag2} [pty-zle sh-prompt-parity]: {msg2}")
-        return 0 if ok2 else 1
     ok, msg = run_pty_zle_check(args.shell, args.mode, expect_ghost=args.expect_ghost)
     tag = "PASS" if ok else "FAIL"
     print(f"{tag} [pty-zle {args.mode}]: {msg}")
@@ -708,6 +711,12 @@ def main() -> int:
             print(f"{tag2} [pty-zle {label}]: {msg2}")
             if not ok2:
                 return 1
+    elif args.mode == "sh":
+        ok2, msg2 = run_posix_prompt_parity_check(args.shell)
+        tag2 = "PASS" if ok2 else "FAIL"
+        print(f"{tag2} [pty-zle sh-prompt-parity]: {msg2}")
+        if not ok2:
+            return 1
     return 0
 
 
