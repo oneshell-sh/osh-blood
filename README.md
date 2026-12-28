@@ -82,7 +82,7 @@ See the full protocol and flag reference in [oneshell-sh/osh `docs/agent.md`](ht
 
 ## Compatibility
 
-`osh-blood` is a BusyBox-style multicall binary written in [Blood](https://github.com/anomalyco/blood) (`0.0.25`), with a pure-Blood Tier-2 x86-64 OSR JIT (`osh.jit`, Tier-1 VM fallback on ARM64) and a pure-Blood interactive line editor (`osh.zle`).
+`osh-blood` is a BusyBox-style multicall binary written in [Blood](https://github.com/anomalyco/blood) (`0.0.25`), with a pure-Blood Tier-2 OSR JIT (`osh.jit`, native on x86-64 and ARM64) and a pure-Blood interactive line editor (`osh.zle`).
 
 | Suite | Result | Notes |
 | --- | --- | --- |
@@ -158,7 +158,7 @@ Linux x86-64 · Lower is faster. Regenerate with `scripts/bench-vs-rust.py`.
 
 ## Building from source
 
-Requires Blood `0.0.25` (pinned in `workspace.blood`) and Clang 16 or newer on Linux x86-64/arm64 or macOS arm64. Tier-2 JIT execution currently targets x86-64; other architectures fall back to the Tier-1 VM via `JitRuntime.arch_supported()`.
+Requires Blood `0.0.25` (pinned in `workspace.blood`) and Clang 16 or newer on Linux x86-64/arm64 or macOS arm64. Tier-2 JIT execution runs natively on both x86-64 and ARM64 (Linux and Apple Silicon); other targets fall back to the Tier-1 VM via `JitRuntime.host_target()`.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

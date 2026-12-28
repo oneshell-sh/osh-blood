@@ -31,10 +31,10 @@ The largest `.blood` file is `osh/runtime/vm/assign_exec.blood` at `720` lines. 
 - **GNU Bash 5.3.** Official upstream suite passes `86 / 86` tests with `0` differing lines (`--timeout 90`), covering indexed and associative arrays, namerefs, `[[ =~ ]]`, `(( ... ))`, `for (( ... ))`, extglob, `shopt`, `mapfile`, `coproc`, `complete`/`compgen`/`compopt`, `histexpand`, traps, and `enable -f`.
 - **Zsh 5.9.3.** Differential `.ztst` suite executes `1,454 / 1,454` cases (`100.0%`, `0` failures, `384` env skips, `0` timeouts). Upstream `Test/ztst.zsh` passes `60` files with `1` allowed skip, `4` tracked baseline files, and `0` timeouts. Built-in Zsh modules and the OBC1 v5 bytecode cache are implemented.
 - **Interactive `osh.zle` and job control.** Emacs and Vi editing, bracketed paste, syntax highlighting, `zsh-autosuggestions`, `zsh-syntax-highlighting`, Atuin inline protocol (`zle -I`, multiline `zle reset-prompt`, `up-line`, `down-line`), multi-column completion overlay, Bash interactive `complete`/`compopt` and Readline `bind -x` macros, foreground and stopped job control (`fg`, `bg`, `jobs`, `wait`), Zsh `&|`/`&!` disown, and EINTR-safe I/O.
-- **Tier-2 OSR JIT.** Pure-Blood MIR, four optimization passes, live x86-64 codegen (`osh/jit/codegen_x64.blood`) covering `While`, `ForArith`, function inlining, and string-slice `case` loops, W^X `CodeArena`, plus an AArch64 encoder and codegen (`osh/jit/arm64.blood`, `osh/jit/codegen_arm64.blood`).
+- **Tier-2 OSR JIT.** Pure-Blood MIR, four optimization passes, live x86-64 and ARM64 codegen (`osh/jit/codegen_x64.blood`, `osh/jit/arm64.blood`, `osh/jit/codegen_arm64.blood`) covering `While`, `ForArith`, function inlining, and string-slice `case` loops, W^X `CodeArena` with AArch64 `brk #0` trap padding and I-cache invalidation, dispatched via `JitRuntime.host_target()` / `compile_for_host`.
 - **Native multi-shell MCP reactor.** `osh mcp` exposes `inspect`, `exec`, `snapshot`, `restore`, `state`, `snapshots`, `reset`, and `job` over stdio JSON-RPC 2.0 with four isolated shell worker slots (`bash`, `zsh`, `sh`, `dash`), `middle` default output truncation, non-blocking cancellation and progress notifications, worker crash respawn, and detached background jobs with `--max-job-output` disk quota enforcement (`16 MiB` default, `0` = unlimited).
 - **Formal verification.** Five TLA+ specs (`docs/tla/`) and `11` negative-control mutants pass `everystate`, alongside `pkg/verify` state-machine models, `8` real-implementation `Spec.conform` suites, `23` `verify.breaks` mutants, `11` property tests, and 3-way JIT differential checks.
-- **CI, coverage, and release packaging.** `.github/workflows/ci.yml` runs static guardrails, `blood lint`, `blood check`, `blood test`, and Blood PGO coverage gating (`scripts/check-coverage.sh`). `.github/workflows/release.yml` builds and publishes Linux x86-64/ARM64 and macOS ARM64 release tarballs with `SHA256SUMS`.
+- **CI, coverage, and release packaging.** `.github/workflows/ci.yml` runs static guardrails, `blood lint`, `blood check`, `blood test` on both `ubuntu-24.04` (x86-64) and `ubuntu-24.04-arm` (native ARM64 JIT + OSR parity), and Blood PGO coverage gating (`scripts/check-coverage.sh`). `.github/workflows/release.yml` builds and publishes Linux x86-64/ARM64 and macOS ARM64 release tarballs with `SHA256SUMS`.
 
 ## Upstream Zsh 5.9.3 baseline policy
 
@@ -44,9 +44,8 @@ The largest `.blood` file is `osh/runtime/vm/assign_exec.blood` at `720` lines. 
 
 ## Next milestones
 
-1. **Native ARM64 JIT execution.** Run `osh/jit/arm64.blood` and `osh/jit/codegen_arm64.blood` on ARM64 hardware and wire ARM64 tests into CI.
-2. **Broader OSR coverage.** Lower more string, glob, and array hot loops into Tier-2 MIR.
-3. **Interactive startup and plugin latency.** Keep tightening cold and warm startup for large Zsh plugin stacks.
+1. **Broader OSR coverage.** Lower more string, glob, and array hot loops into Tier-2 MIR.
+2. **Interactive startup and plugin latency.** Keep tightening cold and warm startup for large Zsh plugin stacks.
 
 ## Non-goals
 
