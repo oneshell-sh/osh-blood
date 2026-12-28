@@ -28,8 +28,34 @@ typedef int32_t (*osh_jit_fn_t)(
 int32_t osh_jit_arch_supported(void) {
 #if defined(__x86_64__) && (defined(__linux__) || defined(__APPLE__))
     return 1;
+#elif defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))
+    return 2;
 #else
     return 0;
+#endif
+}
+
+static void osh_jit_fill_trap_padding(uint8_t *dst, uint64_t code_len, uint64_t page_span) {
+    if (code_len >= page_span) return;
+#if defined(__aarch64__)
+    uint64_t pos = (code_len + 3u) & ~3u;
+    if (pos > page_span) {
+        memset(dst + code_len, 0, (size_t)(page_span - code_len));
+        return;
+    }
+    if (pos > code_len) {
+        memset(dst + code_len, 0, (size_t)(pos - code_len));
+    }
+    static const uint8_t brk0[4] = { 0x00u, 0x00u, 0x20u, 0xD4u }; /* brk #0 */
+    while (pos + 4u <= page_span) {
+        memcpy(dst + pos, brk0, 4u);
+        pos += 4u;
+    }
+    if (pos < page_span) {
+        memset(dst + pos, 0, (size_t)(page_span - pos));
+    }
+#else
+    memset(dst + code_len, 0xCC, (size_t)(page_span - code_len));
 #endif
 }
 
@@ -79,7 +105,7 @@ int32_t osh_jit_publish_page(
         memcpy(dst, code, (size_t)code_len);
     }
     if (code_len < page_span) {
-        memset(dst + code_len, 0xCC, (size_t)(page_span - code_len));
+        osh_jit_fill_trap_padding(dst, code_len, page_span);
     }
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(dst, (size_t)page_span);
@@ -92,13 +118,16 @@ int32_t osh_jit_publish_page(
         memcpy(dst, code, (size_t)code_len);
     }
     if (code_len < page_span) {
-        memset(dst + code_len, 0xCC, (size_t)(page_span - code_len));
+        osh_jit_fill_trap_padding(dst, code_len, page_span);
     }
     if (mprotect(dst, (size_t)page_span, PROT_READ | PROT_EXEC) != 0) {
         int err = errno;
         (void)mprotect(dst, (size_t)page_span, PROT_NONE);
         return err;
     }
+#if defined(__aarch64__)
+    __builtin___clear_cache((char *)dst, (char *)(dst + page_span));
+#endif
     return 0;
 #else
     (void)dst;
