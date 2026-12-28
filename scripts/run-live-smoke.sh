@@ -498,6 +498,10 @@ run_pty() {
 
 run_pty "$PTY_TMP/zle.log" ./scripts/test-pty-zle.py --shell "$BIN" --mode zsh --expect-ghost &
 PID_ZLE=$!
+run_pty "$PTY_TMP/zle-bash.log" ./scripts/test-pty-zle.py --shell "$BIN" --mode bash &
+PID_ZLE_BASH=$!
+run_pty "$PTY_TMP/zle-sh.log" ./scripts/test-pty-zle.py --shell "$BIN" --mode sh &
+PID_ZLE_SH=$!
 run_pty "$PTY_TMP/jobctl.log" ./scripts/test-pty-jobctl.py --shell "$BIN" &
 PID_JOBCTL=$!
 run_pty "$PTY_TMP/autosuggest.log" ./scripts/test-pty-autosuggest.py --shell "$BIN" &
@@ -508,6 +512,10 @@ PID_ATUIN=$!
 PTY_FAIL=0
 if wait "$PID_ZLE"; then RC_ZLE=0; else RC_ZLE=$?; fi
 cat "$PTY_TMP/zle.log"; [[ "$RC_ZLE" -eq 0 ]] || PTY_FAIL=1
+if wait "$PID_ZLE_BASH"; then RC_ZLE_BASH=0; else RC_ZLE_BASH=$?; fi
+cat "$PTY_TMP/zle-bash.log"; [[ "$RC_ZLE_BASH" -eq 0 ]] || PTY_FAIL=1
+if wait "$PID_ZLE_SH"; then RC_ZLE_SH=0; else RC_ZLE_SH=$?; fi
+cat "$PTY_TMP/zle-sh.log"; [[ "$RC_ZLE_SH" -eq 0 ]] || PTY_FAIL=1
 if wait "$PID_JOBCTL"; then RC_JOBCTL=0; else RC_JOBCTL=$?; fi
 cat "$PTY_TMP/jobctl.log"; [[ "$RC_JOBCTL" -eq 0 ]] || PTY_FAIL=1
 if wait "$PID_AUTOSUGGEST"; then RC_AUTOSUGGEST=0; else RC_AUTOSUGGEST=$?; fi
@@ -515,6 +523,6 @@ cat "$PTY_TMP/autosuggest.log"; [[ "$RC_AUTOSUGGEST" -eq 0 ]] || PTY_FAIL=1
 if wait "$PID_ATUIN"; then RC_ATUIN=0; else RC_ATUIN=$?; fi
 cat "$PTY_TMP/atuin.log"; [[ "$RC_ATUIN" -eq 0 ]] || PTY_FAIL=1
 if [[ "$PTY_FAIL" -ne 0 ]]; then
-  echo "error: one or more PTY smoke suites failed (zle=$RC_ZLE jobctl=$RC_JOBCTL autosuggest=$RC_AUTOSUGGEST atuin=$RC_ATUIN)" >&2
+  echo "error: one or more PTY smoke suites failed (zle=$RC_ZLE zle_bash=$RC_ZLE_BASH zle_sh=$RC_ZLE_SH jobctl=$RC_JOBCTL autosuggest=$RC_AUTOSUGGEST atuin=$RC_ATUIN)" >&2
   exit 1
 fi
