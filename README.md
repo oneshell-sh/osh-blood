@@ -48,7 +48,7 @@ Installs to `~/.local/bin/osh` with multicall shims in `~/.local/libexec/osh` (s
 
 ```sh
 curl -fsSL https://oneshell.sh/install.sh | bash -s -- --blood
-osh zsh
+osh setup
 ```
 
 **Homebrew** (Homebrew 6.0+ requires `brew trust`; omit on older Homebrew):

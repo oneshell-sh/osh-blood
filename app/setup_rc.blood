@@ -1,0 +1,500 @@
+namespace osh_cli
+
+/// Start delimiter for `osh setup` managed shell RC blocks.
+pub const SETUP_BLOCK_START: str = "# >>> osh >>>"
+/// End delimiter for `osh setup` managed shell RC blocks.
+pub const SETUP_BLOCK_END: str = "# <<< osh <<<"
+
+/// Outcome of an idempotent config or managed-block operation.
+@derive(Copy, Eq, Show)
+pub enum RcEditOutcome {
+    Added
+    Updated
+    Unchanged
+    Removed
+    NotPresent
+}
+
+/// Concise human-readable status label.
+pub fn RcEditOutcome.label(o: RcEditOutcome) -> str {
+    match o {
+        .Added => "added",
+        .Updated => "updated",
+        .Unchanged => "unchanged",
+        .Removed => "removed",
+        .NotPresent => "not present",
+    }
+}
+
+/// Single-quotes a byte slice safely for POSIX shells (`'` becomes `'\''`).
+pub fn shell_single_quote(raw: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(raw.len + 2u64)
+    out.push_byte('\'')
+    for i in 0u64..raw.len {
+        if raw[i] == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(raw[i])
+        }
+    }
+    out.push_byte('\'')
+    move out
+}
+
+/// Returns `raw` unquoted when all bytes are safe ASCII path characters,
+/// otherwise delegates to `shell_single_quote`.
+pub fn shell_quote_if_needed(raw: [u8]) -> osh.core.ByteStr {
+    let safe = raw.len > 0u64
+    for i in 0u64..raw.len {
+        let b = raw[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '/' || b == '.' || b == '_' || b == '-' || b == '@' || b == ':' || b == '+'
+        if !ok {
+            safe = false
+            break
+        }
+    }
+    if safe {
+        osh.core.ByteStr.from_bytes(raw)
+    } else {
+        shell_single_quote(raw)
+    }
+}
+
+/// Prefixes each line of a managed block preview with a dimmed vertical gutter.
+pub fn format_preview_block(block: [u8], style: UiStyle) -> osh.core.ByteStr {
+    let gutter = style.dim(if style.unicode { "  │ " } else { "  | " })
+    let out = osh.core.ByteStr.with_capacity(block.len + 64u64)
+    let i: u64 = 0u64
+    while i < block.len {
+        let nl = i
+        while nl < block.len && block[nl] != '\n' { nl += 1u64 }
+        out.push_str(gutter)
+        out.push_slice(block[i..nl])
+        out.push_byte('\n')
+        i = if nl < block.len { nl + 1u64 } else { nl }
+    }
+    move out
+}
+
+/// Returns `true` when `dir` is a standard system binary directory on default `PATH`.
+pub fn is_standard_system_bin_dir(dir: [u8]) -> bool {
+    let end = dir.len
+    while end > 1u64 && dir[end - 1u64] == '/' { end -= 1u64 }
+    let trimmed = dir[0u64..end]
+    let std_dirs = ["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"]
+    for sd in std_dirs {
+        if osh.core.bytes_eq(trimmed, sd) { return true }
+    }
+    false
+}
+
+/// Renders the idempotent POSIX managed RC block for `bin_dir` and/or `shims_dir`.
+pub fn render_managed_block(
+    bin_dir: Option<osh.core.ByteStr>,
+    shims_dir: Option<osh.core.ByteStr>,
+) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(256u64)
+    out.push_str(SETUP_BLOCK_START)
+    out.push_str("\n# Managed by `osh setup` — remove with `osh setup undo`\n")
+    if bin_dir is .Some(bd) && !is_standard_system_bin_dir(bd.as_slice()) {
+        let q = shell_single_quote(bd.as_slice())
+        out.push_str("case \":$$PATH:\" in *:")
+        out.push_other(q)
+        out.push_str(":*) ;; *) export PATH=")
+        out.push_other(q)
+        out.push_str(":\"$$PATH\" ;; esac\n")
+    }
+    if shims_dir is .Some(sd) {
+        let q = shell_single_quote(sd.as_slice())
+        out.push_str("case \"$$PATH\" in ")
+        out.push_other(q)
+        out.push_byte('|')
+        out.push_other(q)
+        out.push_str(":*) ;; *) export PATH=")
+        out.push_other(q)
+        out.push_str(":\"$$PATH\" ;; esac\n")
+    }
+    out.push_str(SETUP_BLOCK_END)
+    out.push_byte('\n')
+    move out
+}
+
+/// Finds a well-formed `(start, end)` byte range for `start_m` .. `end_m`.
+/// Fails closed on unclosed, unmatched, duplicate, or out-of-order markers.
+pub fn find_marker_byte_range(
+    content: [u8],
+    start_m: str,
+    end_m: str,
+) -> Result<Option<(u64, u64)>, osh.core.ByteStr> {
+    let found_start = false
+    let found_end = false
+    let start_off: u64 = 0u64
+    let end_off: u64 = 0u64
+    let i: u64 = 0u64
+    while i < content.len {
+        let nl = i
+        while nl < content.len && content[nl] != '\n' { nl += 1u64 }
+        let line_end = nl
+        if line_end > i && content[line_end - 1u64] == '\r' { line_end -= 1u64 }
+        let line = content[i..line_end]
+        let next_i = if nl < content.len { nl + 1u64 } else { nl }
+        if osh.core.bytes_eq(line, start_m) {
+            if found_start {
+                return .Err(osh.core.ByteStr.from_str("duplicate '${start_m}' marker found"))
+            }
+            if found_end {
+                return .Err(osh.core.ByteStr.from_str("'${end_m}' appears before '${start_m}'"))
+            }
+            found_start = true
+            start_off = i
+        } else if osh.core.bytes_eq(line, end_m) {
+            if !found_start {
+                return .Err(osh.core.ByteStr.from_str("unmatched '${end_m}' marker found"))
+            }
+            if found_end {
+                return .Err(osh.core.ByteStr.from_str("duplicate '${end_m}' marker found"))
+            }
+            found_end = true
+            end_off = next_i
+        }
+        i = next_i
+    }
+    if found_start && !found_end {
+        return .Err(osh.core.ByteStr.from_str("unclosed '${start_m}' marker found"))
+    }
+    if !found_start && found_end {
+        return .Err(osh.core.ByteStr.from_str("unmatched '${end_m}' marker found"))
+    }
+    if found_start && found_end {
+        return .Ok(.Some((start_off, end_off)))
+    }
+    .Ok(.None)
+}
+
+/// Checks whether `content` contains a well-formed managed `osh` block.
+pub fn has_managed_block(content: [u8]) -> Result<bool, osh.core.ByteStr> {
+    match find_marker_byte_range(content, SETUP_BLOCK_START, SETUP_BLOCK_END) {
+        .Ok(.Some(_)) => .Ok(true),
+        .Ok(.None) => .Ok(false),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+priv fn trim_trailing_crlf(raw: [u8]) -> [u8] {
+    let hi = raw.len
+    while hi > 0u64 && (raw[hi - 1u64] == '\r' || raw[hi - 1u64] == '\n') { hi -= 1u64 }
+    raw[0u64..hi]
+}
+
+/// Inserts or updates a managed block delimited by `start_m` .. `end_m`.
+pub fn upsert_marker_block(
+    existing: [u8],
+    block: [u8],
+    start_m: str,
+    end_m: str,
+) -> Result<(osh.core.ByteStr, RcEditOutcome), osh.core.ByteStr> {
+    let norm = osh.core.ByteStr.from_bytes(block)
+    if norm.len() == 0u64 || norm.byte_at(norm.len() - 1u64) != '\n' {
+        norm.push_byte('\n')
+    }
+    match find_marker_byte_range(existing, start_m, end_m) {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(.Some((start, end))) => {
+            let cur = existing[start..end]
+            if osh.core.bytes_eq(cur, norm.as_slice())
+                || osh.core.bytes_eq(trim_trailing_crlf(cur), trim_trailing_crlf(norm.as_slice()))
+            {
+                return .Ok((osh.core.ByteStr.from_bytes(existing), .Unchanged))
+            }
+            let out = osh.core.ByteStr.with_capacity(existing.len + norm.len())
+            out.push_slice(existing[0u64..start])
+            out.push_other(norm)
+            out.push_slice(existing[end..existing.len])
+            return .Ok((move out, .Updated))
+        },
+        .Ok(.None) => (),
+    }
+    let out = osh.core.ByteStr.with_capacity(existing.len + norm.len() + 2u64)
+    out.push_slice(existing)
+    if existing.len > 0u64 {
+        if existing[existing.len - 1u64] != '\n' {
+            out.push_byte('\n')
+        }
+        let has_blank = existing.len >= 2u64
+            && existing[existing.len - 1u64] == '\n'
+            && existing[existing.len - 2u64] == '\n'
+        if !has_blank {
+            out.push_byte('\n')
+        }
+    }
+    out.push_other(norm)
+    .Ok((move out, .Added))
+}
+
+/// Removes a managed block (and at most one adjacent separator blank line).
+pub fn remove_marker_block(
+    existing: [u8],
+    start_m: str,
+    end_m: str,
+) -> Result<(osh.core.ByteStr, RcEditOutcome), osh.core.ByteStr> {
+    let (start, end) = match find_marker_byte_range(existing, start_m, end_m) {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(.None) => return .Ok((osh.core.ByteStr.from_bytes(existing), .NotPresent)),
+        .Ok(.Some(pair)) => pair,
+    }
+    if start >= 2u64 && existing[start - 1u64] == '\n' && existing[start - 2u64] == '\n' {
+        start -= 1u64
+    } else if start == 1u64 && existing[0u64] == '\n' {
+        start = 0u64
+    } else if end < existing.len && existing[end] == '\n' {
+        end += 1u64
+    }
+    let out = osh.core.ByteStr.with_capacity(existing.len)
+    out.push_slice(existing[0u64..start])
+    out.push_slice(existing[end..existing.len])
+    .Ok((move out, .Removed))
+}
+
+/// Inserts or updates the managed `osh` PATH block in `existing`.
+pub fn upsert_managed_block(
+    existing: [u8],
+    block: [u8],
+) -> Result<(osh.core.ByteStr, RcEditOutcome), osh.core.ByteStr> {
+    upsert_marker_block(existing, block, SETUP_BLOCK_START, SETUP_BLOCK_END)
+}
+
+/// Removes the managed `osh` PATH block from `existing`.
+pub fn remove_managed_block(
+    existing: [u8],
+) -> Result<(osh.core.ByteStr, RcEditOutcome), osh.core.ByteStr> {
+    remove_marker_block(existing, SETUP_BLOCK_START, SETUP_BLOCK_END)
+}
+
+/// Reads `path` returning `.Ok(.None)` only when the file does not exist.
+pub fn setup_read_file_opt(
+    path: [u8],
+) -> Result<Option<osh.core.ByteStr>, osh.core.ByteStr> needs { osh.sys.FdIo } {
+    match try { osh.sys.FdIo.open(path, osh.sys.O_RDONLY, 0u32)? } {
+        .Err(osh.sys.SysError { kind: .NotFound, .. }) => .Ok(.None),
+        .Err(e) => {
+            let ps = osh.core.ByteStr.from_bytes(path).to_str_lossy()
+            .Err(osh.core.ByteStr.from_str("cannot read ${ps}: ${e.kind.message()}"))
+        },
+        .Ok(fd) => {
+            let res = try { osh.sys.read_all(fd)? }
+            if (try { osh.sys.FdIo.close(fd)? }).is_err() {}
+            match res {
+                .Ok(body) => .Ok(.Some(move body)),
+                .Err(e) => {
+                    let ps = osh.core.ByteStr.from_bytes(path).to_str_lossy()
+                    .Err(osh.core.ByteStr.from_str("cannot read ${ps}: ${e.kind.message()}"))
+                },
+            }
+        },
+    }
+}
+
+priv fn rc_parent_dir(p: [u8]) -> [u8] {
+    if p.len == 0u64 { return "." }
+    let end = p.len
+    while end > 1u64 && p[end - 1u64] == '/' { end -= 1u64 }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if p[i] == '/' {
+            return if i == 0u64 { p[0u64..1u64] } else { p[0u64..i] }
+        }
+    }
+    "."
+}
+
+priv fn rc_file_name(p: [u8]) -> [u8] {
+    let s: u64 = 0u64
+    for i in 0u64..p.len {
+        if p[i] == '/' { s = i + 1u64 }
+    }
+    p[s..p.len]
+}
+
+/// Writes `content` to `path` atomically via a sibling temp file and rename.
+pub fn write_file_atomic(
+    path: [u8],
+    content: [u8],
+) -> Result<(), osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    let parent = rc_parent_dir(path)
+    if try { osh.sys.ShellExtOps.mkdir_p(parent, 0o755u32)? } is .Err(e) {
+        let ps = osh.core.ByteStr.from_bytes(parent).to_str_lossy()
+        return .Err(osh.core.ByteStr.from_str("cannot create directory ${ps}: ${e.kind.message()}"))
+    }
+    let mode: u32 = match try { osh.sys.FsOps.stat(path)? } {
+        .Ok(info) => info.mode & 0o777u32,
+        .Err(_) => 0o644u32,
+    }
+    let name_s = osh.core.ByteStr.from_bytes(rc_file_name(path)).to_str_lossy()
+    let pid = osh.sys.ProcessOps.getpid()
+    let tmp = join_path_bytes(parent, ".${name_s}.osh-tmp.${pid}")
+    let fd = match try { osh.sys.FdIo.open(tmp.as_slice(), osh.sys.O_WRONLY | osh.sys.O_CREAT | osh.sys.O_TRUNC, mode)? } {
+        .Ok(f) => f,
+        .Err(e) => return .Err(osh.core.ByteStr.from_str("cannot create temp file ${tmp.to_str_lossy()}: ${e.kind.message()}")),
+    }
+    let wres = try { osh.sys.write_all(fd, content)? }
+    if (try { osh.sys.FdIo.close(fd)? }).is_err() {}
+    if wres is .Err(e) {
+        if (try { osh.sys.ShellExtOps.unlink(tmp.as_slice())? }).is_err() {}
+        return .Err(osh.core.ByteStr.from_str("cannot write temp file ${tmp.to_str_lossy()}: ${e.kind.message()}"))
+    }
+    if (try { osh.sys.ShellExtOps.chmod(tmp.as_slice(), mode)? }).is_err() {}
+    if try { osh.sys.ShellExtOps.rename(tmp.as_slice(), path)? } is .Err(e) {
+        if (try { osh.sys.ShellExtOps.unlink(tmp.as_slice())? }).is_err() {}
+        let ps = osh.core.ByteStr.from_bytes(path).to_str_lossy()
+        return .Err(osh.core.ByteStr.from_str("cannot rename ${ps} into place: ${e.kind.message()}"))
+    }
+    .Ok(())
+}
+
+/// Resolves the preferred shell RC file for managed `PATH` activation.
+pub fn target_rc_path(
+    home: [u8],
+    zdotdir: Option<osh.core.ByteStr>,
+    dialect: LoginDialect,
+) -> osh.core.ByteStr needs { osh.sys.FsOps } {
+    match dialect {
+        .Zsh => match zdotdir {
+            .Some(z) if !z.is_empty() => join_path_bytes(z.as_slice(), ".zshrc"),
+            _ => join_path_bytes(home, ".zshrc"),
+        },
+        .Bash => {
+            let prof = join_path_bytes(home, ".bash_profile")
+            let bashrc = join_path_bytes(home, ".bashrc")
+            let prof_exists = try { osh.sys.FsOps.stat(prof.as_slice())? } is .Ok(_)
+            let rc_exists = try { osh.sys.FsOps.stat(bashrc.as_slice())? } is .Ok(_)
+            if prof_exists && !rc_exists { move prof } else { move bashrc }
+        },
+    }
+}
+
+priv fn push_unique_path(mut list: Vec<osh.core.ByteStr>, move item: osh.core.ByteStr) {
+    for cur in list {
+        if cur == item { return }
+    }
+    list.push(move item)
+}
+
+/// Returns a deduplicated list of candidate shell RC files to inspect or clean up.
+pub fn candidate_rc_paths(home: [u8], zdotdir: Option<osh.core.ByteStr>) -> Vec<osh.core.ByteStr> {
+    let paths: Vec<osh.core.ByteStr> = Vec.with_capacity(5u64)
+    if zdotdir is .Some(z) && !z.is_empty() {
+        push_unique_path(mut paths, move join_path_bytes(z.as_slice(), ".zshrc"))
+    }
+    push_unique_path(mut paths, move join_path_bytes(home, ".zshrc"))
+    push_unique_path(mut paths, move join_path_bytes(home, ".bashrc"))
+    push_unique_path(mut paths, move join_path_bytes(home, ".bash_profile"))
+    push_unique_path(mut paths, move join_path_bytes(home, ".profile"))
+    move paths
+}
+
+/// Applies `block` to `rc_path` idempotently (previews only when `dry_run` is true).
+pub fn apply_rc_path_block(
+    rc_path: [u8],
+    block: [u8],
+    dry_run: bool,
+) -> Result<RcEditOutcome, osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    let existing = match setup_read_file_opt(rc_path) {
+        .Ok(.Some(b)) => move b,
+        .Ok(.None) => osh.core.ByteStr.empty(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let (updated, outcome) = match upsert_managed_block(existing.as_slice(), block) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !dry_run && (outcome is .Added || outcome is .Updated) {
+        if write_file_atomic(rc_path, updated.as_slice()) is .Err(e) {
+            return .Err(move e)
+        }
+    }
+    .Ok(outcome)
+}
+
+/// Removes managed `osh` blocks from all existing candidate RC files.
+pub fn remove_rc_path_blocks(
+    home: [u8],
+    zdotdir: Option<osh.core.ByteStr>,
+    dry_run: bool,
+) -> Result<Vec<osh.core.ByteStr>, osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    let removed: Vec<osh.core.ByteStr> = []
+    for path in candidate_rc_paths(home, zdotdir) {
+        let existing = match setup_read_file_opt(path.as_slice()) {
+            .Ok(.Some(b)) => move b,
+            .Ok(.None) => continue,
+            .Err(e) => return .Err(e.clone()),
+        }
+        let (updated, outcome) = match remove_managed_block(existing.as_slice()) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(e.clone()),
+        }
+        if outcome is .Removed {
+            if !dry_run {
+                if write_file_atomic(path.as_slice(), updated.as_slice()) is .Err(e) {
+                    return .Err(move e)
+                }
+            }
+            removed.push(path.clone())
+        }
+    }
+    .Ok(move removed)
+}
+
+/// Returns candidate RC files that currently contain a valid managed `osh` block.
+pub fn find_managed_rc_files(
+    home: [u8],
+    zdotdir: Option<osh.core.ByteStr>,
+) -> Vec<osh.core.ByteStr> needs { osh.sys.FdIo } {
+    let found: Vec<osh.core.ByteStr> = []
+    for path in candidate_rc_paths(home, zdotdir) {
+        if setup_read_file_opt(path.as_slice()) is .Ok(.Some(body)) {
+            if has_managed_block(body.as_slice()) is .Ok(true) {
+                found.push(path.clone())
+            }
+        }
+    }
+    move found
+}
+
+/// Returns a tailored terminal emulator configuration snippet for `shim_path`.
+pub fn terminal_snippet(
+    term_program: Option<osh.core.ByteStr>,
+    in_tmux: bool,
+    shim_path: [u8],
+) -> (str, osh.core.ByteStr) {
+    let s = osh.core.ByteStr.from_bytes(shim_path).to_str_lossy()
+    if in_tmux {
+        return ("tmux (~/.tmux.conf)", osh.core.ByteStr.from_str("set -g default-shell \"${s}\""))
+    }
+    let tp = match term_program {
+        .Some(t) => t.to_str_lossy(),
+        .None => "",
+    }
+    if lower_eq(tp, "ghostty") {
+        return ("Ghostty (~/.config/ghostty/config)", osh.core.ByteStr.from_str("command = ${s}"))
+    }
+    if lower_eq(tp, "wezterm") {
+        return ("WezTerm (~/.wezterm.lua)", osh.core.ByteStr.from_str("config.default_prog = { \"${s}\" }"))
+    }
+    if lower_eq(tp, "iterm.app") {
+        return ("iTerm2", osh.core.ByteStr.from_str("Profiles -> General -> Command -> Custom Shell: ${s}"))
+    }
+    if lower_eq(tp, "kitty") {
+        return ("Kitty (~/.config/kitty/kitty.conf)", osh.core.ByteStr.from_str("shell ${s}"))
+    }
+    if lower_eq(tp, "alacritty") {
+        return ("Alacritty (~/.config/alacritty/alacritty.toml)", osh.core.ByteStr.from_str("[terminal.shell]\nprogram = \"${s}\""))
+    }
+    if lower_eq(tp, "vscode") {
+        return ("VS Code (settings.json)", osh.core.ByteStr.from_str("\"terminal.integrated.profiles.osx\": {\n  \"osh\": { \"path\": \"${s}\" }\n}"))
+    }
+    ("Generic terminal emulator", osh.core.ByteStr.from_str("Set custom shell command to: ${s}"))
+}

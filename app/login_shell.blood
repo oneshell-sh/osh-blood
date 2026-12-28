@@ -213,7 +213,7 @@ priv fn read_file_bytes_opt(path: [u8]) -> Option<osh.core.ByteStr> needs { osh.
     body
 }
 
-priv fn detect_account_login_shell(st: osh.state.ShellState) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+pub fn detect_account_login_shell(st: osh.state.ShellState) -> Option<osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.ProcessOps } {
     let uid_val = osh.sys.ProcessOps.getuid()
     let uid_bs = osh.core.ByteStr.empty()
     uid_bs.push_u64(uid_val.to_u64())
@@ -243,6 +243,36 @@ priv fn detect_account_login_shell(st: osh.state.ShellState) -> Option<osh.core.
         i = if nl < bs.len { nl + 1u64 } else { nl }
     }
     .None
+}
+
+/// Formats the active login shell using account record, falling back to `$$SHELL`.
+pub fn login_shell_display(
+    st: osh.state.ShellState,
+) -> (str, Option<osh.core.ByteStr>) needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    if detect_account_login_shell(st) is .Some(acc) {
+        return (acc.to_str_lossy(), .Some(move acc))
+    }
+    if st.core.scopes.get_str("SHELL") is .Some(env_sh) && !env_sh.is_empty() {
+        return ("${env_sh.to_str_lossy()} (from $$SHELL)", .Some(move env_sh))
+    }
+    ("unknown", .None)
+}
+
+/// Detects the user's preferred dialect (`bash` or `zsh`) from `$$SHELL` or account shell.
+pub fn detect_default_dialect(
+    st: osh.state.ShellState,
+) -> LoginDialect needs { osh.sys.FdIo, osh.sys.ProcessOps } {
+    let raw: Option<osh.core.ByteStr> = match st.core.scopes.get_str("SHELL") {
+        .Some(s) if !s.is_empty() => .Some(move s),
+        _ => detect_account_login_shell(st),
+    }
+    if raw is .Some(sh_path) {
+        let base = path_basename_bytes(sh_path.as_slice())
+        if osh.core.bytes_eq(base, "bash") || osh.core.bytes_eq(base, "rbash") {
+            return .Bash
+        }
+    }
+    .Zsh
 }
 
 priv fn previous_shell_record_path(st: osh.state.ShellState) -> Option<osh.core.ByteStr> {
@@ -343,6 +373,14 @@ pub fn run_login_shell_cmd(
             }
             let dname = dialect.as_str()
             let shim = join_path_bytes(shims_dir.as_slice(), dname)
+            if account is .Some(cur) && (osh.core.bytes_eq(cur.as_slice(), shim.as_slice()) || same_dev_ino(cur.as_slice(), shim.as_slice())) {
+                if dry_run {
+                    osh.sys.write_stdout("mode: dry-run\nstatus: already set to ${shim.to_str_lossy()}\n")
+                } else {
+                    osh.sys.write_stdout("Login shell is already set to ${shim.to_str_lossy()}.\n")
+                }
+                return 0u8
+            }
             if !same_dev_ino(shim.as_slice(), exe.as_slice()) {
                 osh.sys.write_stderr("osh: shim ${shim.to_str_lossy()} is missing or does not match ${exe.to_str_lossy()}; run `osh install-shims` first\n")
                 return 1u8
@@ -397,8 +435,22 @@ pub fn run_login_shell_cmd(
                 }
             }
             if !already {
-                osh.sys.write_stderr("osh: add '${shim.to_str_lossy()}' to /etc/shells before running chsh\n")
-                return 1u8
+                let appended = false
+                if try { osh.sys.FdIo.open("/etc/shells", osh.sys.O_WRONLY | osh.sys.O_APPEND, 0u32)? } is .Ok(afd) {
+                    let line = shim.clone()
+                    line.push_byte('\n')
+                    if try { osh.sys.write_all(afd, line.as_slice())? } is .Ok(_) {
+                        appended = true
+                    }
+                    if (try { osh.sys.FdIo.close(afd)? }).is_err() {}
+                }
+                if !appended {
+                    osh.sys.write_stderr("osh: add '${shim.to_str_lossy()}' to /etc/shells before running chsh\n")
+                    return 1u8
+                }
+            }
+            if osh.sys.FdIo.isatty(1) {
+                osh.sys.write_stdout("Running chsh -s '${shim.to_str_lossy()}' (you may be prompted for your password)...\n")
             }
             match run_external_cmd("chsh", [osh.core.ByteStr.from_str("chsh"), osh.core.ByteStr.from_str("-s"), shim.clone()], st) {
                 .Some(0) => (),
