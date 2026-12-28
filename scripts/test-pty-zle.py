@@ -676,6 +676,46 @@ def run_posix_prompt_parity_check(shell_path: str) -> tuple[bool, str]:
     return True, "ok (sh+dash $VAR expansion, literal %n, Zsh isolation, SIGINT cancellation)"
 
 
+def run_preexec_title_check(shell_path: str) -> tuple[bool, str]:
+    """Verify interactive Zsh preexec passes 3 args and print -Pn strips :q escapes."""
+    shell = os.path.abspath(shell_path)
+    with tempfile.TemporaryDirectory(prefix="osh-preexec-") as home:
+        env = {
+            "HOME": home,
+            "ZDOTDIR": home,
+            "TERM": "xterm-256color",
+            "PATH": "/usr/bin:/bin",
+        }
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(home)
+            set_winsize(0, 24, 80)
+            os.execve(shell, [shell, "zsh", "-f", "-i"], env)
+        try:
+            read_until_quiet(fd, 1.5)
+            os.write(fd, b'preexec() { printf "P:%s|%s|%s\\n" "$1" "$2" "$3" > pre; }\r')
+            read_until_quiet(fd, 1.0)
+            os.write(fd, b'echo ok_title\r')
+            if b"ok_title" not in wait_for_bytes(fd, b"ok_title", timeout=3.0):
+                return False, "preexec command did not run"
+            time.sleep(0.15)
+            with open(os.path.join(home, "pre")) as f:
+                got = f.read().strip()
+            if got != "P:echo ok_title|echo ok_title|echo ok_title":
+                return False, f"expected 3-arg preexec, got {got!r}"
+            os.write(fd, b't() { print -Pn "\\e]2;${2:q}\\a"; }; t agy "%100>...>agy --foo%<<" > osc\r')
+            read_until_quiet(fd, 1.0)
+            with open(os.path.join(home, "osc"), "rb") as f:
+                osc = f.read()
+            if osc != b"\x1b]2;agy --foo\x07":
+                return False, f"expected clean OSC 2 title, got {osc!r}"
+        finally:
+            os.write(fd, b"exit\r")
+            os.close(fd)
+            os.waitpid(pid, 0)
+    return True, "ok (3-arg preexec and clean OSC 2 :q prompt title)"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shell", default="./osh-blood-release")
@@ -695,6 +735,7 @@ def main() -> int:
             ("prompt-interrupt", run_prompt_interrupt_check),
             ("starship-width", run_starship_width_check),
             ("default-bindkey", run_default_bindkey_check),
+            ("preexec-title", run_preexec_title_check),
         ):
             ok2, msg2 = fn(args.shell)
             tag2 = "PASS" if ok2 else "FAIL"
