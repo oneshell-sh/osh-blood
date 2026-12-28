@@ -540,6 +540,134 @@ printf READY
     return True, "cancelled partial prompts, skipped later substitutions and recovered"
 
 
+def run_bash_prompt_parity_check(shell_path: str) -> tuple[bool, str]:
+    """Verify Bash PS1 promptvars SIGINT cancellation, shopt -u promptvars, and Zsh var isolation."""
+    shell = os.path.abspath(shell_path)
+    fallback = b"# " if os.geteuid() == 0 else b"$ "
+    with tempfile.TemporaryDirectory(prefix="osh-bash-prompt-") as home:
+        with open(os.path.join(home, "prompt"), "w") as f:
+            f.write(
+                "if test -f armed; then\n"
+                "  rm armed\n"
+                "  touch check_later\n"
+                "  echo INTERRUPT_HERE >&2\n"
+                "  exec sleep 4\n"
+                "fi\n"
+                "rm -f check_later\n"
+                "printf READY\n"
+            )
+        with open(os.path.join(home, "later"), "w") as f:
+            f.write("test -f check_later && echo called >> calls\n")
+        env = {
+            "HOME": home,
+            "TERM": "xterm-256color",
+            "PATH": "/usr/bin:/bin",
+            "PROMPT": "ZSH_PROMPT_LEAK",
+            "RPROMPT": "ZSH_RPROMPT_LEAK",
+        }
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(home)
+            set_winsize(0, 24, 80)
+            os.execve(shell, [shell, "bash", "--norc", "-i"], env)
+        try:
+            init = read_until_quiet(fd, 2)
+            if b"ZSH_PROMPT_LEAK" in init or b"ZSH_RPROMPT_LEAK" in init:
+                return False, f"bash leaked zsh PROMPT/RPROMPT: {init!r}"
+            os.write(fd, b"PS1='$(sh ./prompt)$(sh ./later)> '\r")
+            if b"READY>" not in wait_for_bytes(fd, b"READY>", timeout=3.0):
+                return False, "bash missing READY> prompt"
+            open(os.path.join(home, "calls"), "w").close()
+            os.write(fd, b"touch armed; false\r")
+            if b"INTERRUPT_HERE" not in wait_for_bytes(fd, b"INTERRUPT_HERE", timeout=3.0):
+                return False, "bash prompt subst did not start"
+            os.write(fd, b"\x03")
+            after = read_until_quiet(fd, 1.5)
+            if fallback not in after:
+                return False, f"bash missing fallback prompt after SIGINT: {after!r}"
+            with open(os.path.join(home, "calls")) as f:
+                if f.read():
+                    return False, "bash trailing $(sh ./later) ran after SIGINT"
+            # Explicit shopt -u promptvars must keep $(...) literal.
+            with open(os.path.join(home, "later"), "w") as f:
+                f.write("echo called >> calls\n")
+            open(os.path.join(home, "calls"), "w").close()
+            os.write(fd, b"shopt -u promptvars; PS1='$(sh ./later)LIT> '\r")
+            if b"LIT>" not in wait_for_bytes(fd, b"LIT>", timeout=3.0):
+                return False, "bash missing LIT> prompt with promptvars off"
+            with open(os.path.join(home, "calls")) as f:
+                if f.read():
+                    return False, "bash executed $(sh ./later) with promptvars off"
+        finally:
+            os.write(fd, b"exit\r")
+            os.close(fd)
+            os.waitpid(pid, 0)
+    return True, "ok (bash promptvars SIGINT, shopt -u promptvars, Zsh var isolation)"
+
+
+def run_posix_prompt_parity_check(shell_path: str) -> tuple[bool, str]:
+    """Verify POSIX sh PS1 $VAR expansion, literal %n, Zsh isolation, and SIGINT cancellation."""
+    shell = os.path.abspath(shell_path)
+    fallback = b"# " if os.geteuid() == 0 else b"$ "
+    with tempfile.TemporaryDirectory(prefix="osh-sh-prompt-") as home:
+        with open(os.path.join(home, "prompt"), "w") as f:
+            f.write(
+                "if test -f armed; then\n"
+                "  rm armed\n"
+                "  touch check_later\n"
+                "  echo INTERRUPT_HERE >&2\n"
+                "  exec sleep 4\n"
+                "fi\n"
+                "rm -f check_later\n"
+                "printf READY\n"
+            )
+        with open(os.path.join(home, "later"), "w") as f:
+            f.write("test -f check_later && echo called >> calls\n")
+        env = {
+            "HOME": home,
+            "TERM": "xterm-256color",
+            "PATH": "/usr/bin:/bin",
+            "TAG": "POSIXTAG",
+            "PROMPT": "ZSH_PROMPT_LEAK",
+            "RPROMPT": "ZSH_RPROMPT_LEAK",
+            "PROMPT2": "ZSH_PROMPT2_LEAK",
+        }
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(home)
+            set_winsize(0, 24, 80)
+            os.execve(shell, [shell, "sh", "-i"], env)
+        try:
+            init = read_until_quiet(fd, 2)
+            if b"ZSH_PROMPT_LEAK" in init or b"ZSH_RPROMPT_LEAK" in init:
+                return False, f"sh leaked zsh PROMPT/RPROMPT: {init!r}"
+            precmd_probe = os.path.join(home, "precmd_ran")
+            os.write(fd, b"precmd() { touch precmd_ran; }; PS1='$TAG %n> '\r")
+            if b"POSIXTAG %n> " not in wait_for_bytes(fd, b"POSIXTAG %n> ", timeout=3.0):
+                return False, "sh missing expanded $TAG and literal %n prompt"
+            if os.path.exists(precmd_probe):
+                return False, "sh leaked zsh precmd hook"
+            os.write(fd, b"PS1='$(sh ./prompt)$(sh ./later)> '\r")
+            if b"READY>" not in wait_for_bytes(fd, b"READY>", timeout=3.0):
+                return False, "sh missing READY> prompt"
+            open(os.path.join(home, "calls"), "w").close()
+            os.write(fd, b"touch armed; false\r")
+            if b"INTERRUPT_HERE" not in wait_for_bytes(fd, b"INTERRUPT_HERE", timeout=3.0):
+                return False, "sh prompt subst did not start"
+            os.write(fd, b"\x03")
+            after = read_until_quiet(fd, 1.5)
+            if fallback not in after:
+                return False, f"sh missing fallback prompt after SIGINT: {after!r}"
+            with open(os.path.join(home, "calls")) as f:
+                if f.read():
+                    return False, "sh trailing $(sh ./later) ran after SIGINT"
+        finally:
+            os.write(fd, b"exit\r")
+            os.close(fd)
+            os.waitpid(pid, 0)
+    return True, "ok (sh $VAR expansion, literal %n, Zsh isolation, SIGINT cancellation)"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shell", default="./osh-blood-release")
@@ -549,6 +677,11 @@ def main() -> int:
     if not os.path.exists(args.shell):
         print(f"SKIP: shell binary not found: {args.shell}")
         return 1
+    if args.mode == "sh":
+        ok2, msg2 = run_posix_prompt_parity_check(args.shell)
+        tag2 = "PASS" if ok2 else "FAIL"
+        print(f"{tag2} [pty-zle sh-prompt-parity]: {msg2}")
+        return 0 if ok2 else 1
     ok, msg = run_pty_zle_check(args.shell, args.mode, expect_ghost=args.expect_ghost)
     tag = "PASS" if ok else "FAIL"
     print(f"{tag} [pty-zle {args.mode}]: {msg}")
@@ -566,11 +699,15 @@ def main() -> int:
             if not ok2:
                 return 1
     elif args.mode == "bash":
-        ok2, msg2 = run_bash_read_e_tty_edit_check(args.shell)
-        tag2 = "PASS" if ok2 else "FAIL"
-        print(f"{tag2} [pty-zle bash-read-e]: {msg2}")
-        if not ok2:
-            return 1
+        for label, fn in (
+            ("bash-read-e", run_bash_read_e_tty_edit_check),
+            ("bash-prompt-parity", run_bash_prompt_parity_check),
+        ):
+            ok2, msg2 = fn(args.shell)
+            tag2 = "PASS" if ok2 else "FAIL"
+            print(f"{tag2} [pty-zle {label}]: {msg2}")
+            if not ok2:
+                return 1
     return 0
 
 
