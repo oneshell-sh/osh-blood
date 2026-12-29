@@ -592,6 +592,37 @@ def test_async_autosuggest_pipeline(shell: str) -> list[str]:
                 failures.append(f"async[{key_label}]: accept did not update buffer to 'git status -s': {acc_raw!r}")
             if b"\x1b[90m" in acc_raw:
                 failures.append(f"async[{key_label}]: stale gray POSTDISPLAY remained after accept: {acc_raw!r}")
+            # Verify async `<(...)` / `zle -F` children do not leak as zombies after prompt redraw.
+            pre_chk = len(buf)
+            os.write(master, b"\x03")
+            _wait_for(master, buf, b"AS> ", 3.0, start=pre_chk)
+            time.sleep(0.1)
+            zombies: list[int] = []
+            task_dir = f"/proc/{proc.pid}/task"
+            if os.path.isdir(task_dir):
+                seen_kids: set[int] = set()
+                for tid in os.listdir(task_dir):
+                    cpath = os.path.join(task_dir, tid, "children")
+                    if not os.path.exists(cpath):
+                        continue
+                    try:
+                        raw_kids = open(cpath, encoding="ascii").read().split()
+                    except OSError:
+                        continue
+                    for ks in raw_kids:
+                        kpid = int(ks)
+                        if kpid in seen_kids:
+                            continue
+                        seen_kids.add(kpid)
+                        try:
+                            stat_s = open(f"/proc/{kpid}/stat", encoding="ascii").read()
+                            rp = stat_s.rfind(")")
+                            if rp != -1 and stat_s[rp + 2:rp + 3] == "Z":
+                                zombies.append(kpid)
+                        except OSError:
+                            pass
+            if zombies:
+                failures.append(f"async[{key_label}]: leaked zombie children: {zombies}")
             os.write(master, b"\x03exit\r")
             _drain(master, buf, 0.25)
         finally:
