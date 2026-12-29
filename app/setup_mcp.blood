@@ -1,0 +1,546 @@
+namespace osh_cli
+
+/// Self-contained Agent Skill bundled directly inside the binary.
+pub const BUNDLED_SKILL_MD: str = "---\nname: osh\ndescription: Install, verify, activate, diagnose, safely switch login shell, roll back OneShell (osh), or use its native multi-shell MCP server (osh mcp) for stateful agent shell workflows.\n---\n\n# OneShell (`osh`) Setup & Operations Skill\n\nSafety invariants:\n- Prefer **Tier A** reversible activation (`osh setup --path` or terminal emulator config) by default.\n- Ask for explicit user confirmation before running `sudo`, editing `/etc/shells`, or running `osh login-shell set`.\n- Never register bare `osh` as a login shell; use only a dialect shim (`.../libexec/osh/zsh` or `.../libexec/osh/bash`).\n- Keep the current terminal session open until a **new** login session is verified.\n- Always revert the login shell before uninstalling if the account login shell points to `osh`.\n\n## Quick setup & status\n\n```sh\nosh setup --dry-run   # preview planned changes without writing files\nosh setup --yes       # non-interactive Tier A setup (shims + smoke test + managed PATH block)\nosh setup status      # read-only readiness checklist\nosh doctor            # full diagnostics (PATH shadow, shim targets, cache, terminal UX)\n```\n\n## AI Agent / MCP integration\n\n```sh\nosh setup mcp --print   # show config snippets without editing files\nosh setup mcp --all     # configure detected clients\nosh mcp --timeout-ms 60000 --max-output 32768 --truncate middle\n```\n\nTools (8): `inspect`, `exec` (supports `background: true`), `job` (`list`, `status`, `output`, `kill`), `snapshot`, `restore`, `snapshots`, `state`, `reset`.\n\n## Login shell & safe rollback\n\n```sh\nosh login-shell set zsh --dry-run   # or bash\nosh login-shell set zsh             # requires explicit user confirmation\nosh login-shell revert --dry-run\nosh login-shell revert\nosh setup undo --mcp                # remove managed RC blocks and osh MCP entries\n```\n"
+
+/// Default cross-agent skill file path (`~/.agents/skills/osh/SKILL.md`).
+pub fn default_skill_path(home: [u8]) -> osh.core.ByteStr {
+    join_path_bytes(home, ".agents/skills/osh/SKILL.md")
+}
+
+/// Installs or updates `SKILL.md` inside `dest_dir` idempotently.
+pub fn install_skill(
+    dest_dir: [u8],
+    dry_run: bool,
+) -> Result<(osh.core.ByteStr, RcEditOutcome), osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    let target = join_path_bytes(dest_dir, "SKILL.md")
+    let outcome = match setup_read_file_opt(target.as_slice()) {
+        .Ok(.Some(existing)) => if existing.eq_str(BUNDLED_SKILL_MD) { RcEditOutcome.Unchanged } else { RcEditOutcome.Updated },
+        .Ok(.None) => RcEditOutcome.Added,
+        .Err(e) => return .Err(move e),
+    }
+    if !dry_run && (outcome is .Added || outcome is .Updated) {
+        if write_file_atomic(target.as_slice(), BUNDLED_SKILL_MD) is .Err(e) {
+            return .Err(move e)
+        }
+    }
+    .Ok((move target, outcome))
+}
+
+priv const TOML_MCP_START: str = "# >>> osh-mcp >>>"
+priv const TOML_MCP_END: str = "# <<< osh-mcp <<<"
+
+/// Supported AI coding clients for `osh mcp` configuration.
+@derive(Copy, Eq, Show)
+pub enum McpClient {
+    AnthropicCli
+    OpenAiCli
+    CursorEditor
+    AntigravityClient
+    OpenCodeCli
+}
+
+/// Status of an `osh` MCP server entry in a client configuration file.
+@derive(Copy, Eq, Show)
+pub enum McpConfigStatus {
+    Configured
+    NotConfigured
+    ParseError
+}
+
+/// Returns all supported MCP clients in display order.
+pub fn all_mcp_clients() -> Vec<McpClient> {
+    [
+        .AnthropicCli,
+        .OpenAiCli,
+        .CursorEditor,
+        .AntigravityClient,
+        .OpenCodeCli,
+    ]
+}
+
+/// Parses a CLI client name (case-insensitive, with common aliases).
+pub fn parse_mcp_client(raw: [u8]) -> Option<McpClient> {
+    if lower_eq(raw, "claude") || lower_eq(raw, "claude-code") { return .Some(.AnthropicCli) }
+    if lower_eq(raw, "codex") { return .Some(.OpenAiCli) }
+    if lower_eq(raw, "cursor") { return .Some(.CursorEditor) }
+    if lower_eq(raw, "antigravity") || lower_eq(raw, "agy") { return .Some(.AntigravityClient) }
+    if lower_eq(raw, "opencode") { return .Some(.OpenCodeCli) }
+    .None
+}
+
+/// Canonical CLI identifier for this client.
+pub fn McpClient.slug(c: McpClient) -> str {
+    match c {
+        .AnthropicCli => "claude",
+        .OpenAiCli => "codex",
+        .CursorEditor => "cursor",
+        .AntigravityClient => "antigravity",
+        .OpenCodeCli => "opencode",
+    }
+}
+
+/// Human-friendly display name for this client.
+pub fn McpClient.display_name(c: McpClient) -> str {
+    match c {
+        .AnthropicCli => "Claude Code",
+        .OpenAiCli => "Codex CLI",
+        .CursorEditor => "Cursor",
+        .AntigravityClient => "Antigravity",
+        .OpenCodeCli => "OpenCode",
+    }
+}
+
+priv fn mcp_binary_name(c: McpClient) -> str {
+    match c {
+        .AnthropicCli => "claude",
+        .OpenAiCli => "codex",
+        .CursorEditor => "cursor",
+        .AntigravityClient => "agy",
+        .OpenCodeCli => "opencode",
+    }
+}
+
+/// Returns the global configuration file path for this client.
+pub fn McpClient.config_path(
+    c: McpClient,
+    home: [u8],
+    xdg: Option<osh.core.ByteStr>,
+) -> osh.core.ByteStr {
+    match c {
+        .AnthropicCli => join_path_bytes(home, ".claude.json"),
+        .OpenAiCli => join_path_bytes(home, ".codex/config.toml"),
+        .CursorEditor => join_path_bytes(home, ".cursor/mcp.json"),
+        .AntigravityClient => join_path_bytes(home, ".gemini/config/mcp_config.json"),
+        .OpenCodeCli => match xdg {
+            .Some(x) if !x.is_empty() => join_path_bytes(x.as_slice(), "opencode/opencode.json"),
+            _ => join_path_bytes(home, ".config/opencode/opencode.json"),
+        },
+    }
+}
+
+priv fn mcp_tool_dir(
+    c: McpClient,
+    home: [u8],
+    xdg: Option<osh.core.ByteStr>,
+) -> osh.core.ByteStr {
+    match c {
+        .AnthropicCli => join_path_bytes(home, ".claude"),
+        .OpenAiCli => join_path_bytes(home, ".codex"),
+        .CursorEditor => join_path_bytes(home, ".cursor"),
+        .AntigravityClient => join_path_bytes(home, ".gemini/config"),
+        .OpenCodeCli => match xdg {
+            .Some(x) if !x.is_empty() => join_path_bytes(x.as_slice(), "opencode"),
+            _ => join_path_bytes(home, ".config/opencode"),
+        },
+    }
+}
+
+priv fn path_exists_any(p: [u8]) -> bool needs { osh.sys.FsOps } {
+    try { osh.sys.FsOps.stat(p)? } is .Ok(_)
+}
+
+/// Returns `true` when the client config, tool directory, or binary on `PATH` exists.
+pub fn McpClient.is_detected(
+    c: McpClient,
+    home: [u8],
+    xdg: Option<osh.core.ByteStr>,
+    path_env: Option<osh.core.ByteStr>,
+) -> bool needs { osh.sys.FsOps } {
+    let cfg = c.config_path(home, xdg)
+    if path_exists_any(cfg.as_slice()) { return true }
+    let tdir = mcp_tool_dir(c, home, xdg)
+    if path_exists_any(tdir.as_slice()) { return true }
+    if path_env is .Some(pe) {
+        if osh.vm.find_in_search_path(mcp_binary_name(c), pe.as_slice()) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn json_container_key(c: McpClient) -> str {
+    if c is .OpenCodeCli { "mcp" } else { "mcpServers" }
+}
+
+priv fn default_mcp_args_vec() -> Vec<osh.core.ByteStr> {
+    [
+        osh.core.ByteStr.from_str("mcp"),
+        osh.core.ByteStr.from_str("--timeout-ms"),
+        osh.core.ByteStr.from_str("60000"),
+        osh.core.ByteStr.from_str("--max-output"),
+        osh.core.ByteStr.from_str("32768"),
+        osh.core.ByteStr.from_str("--truncate"),
+        osh.core.ByteStr.from_str("middle"),
+    ]
+}
+
+priv fn build_json_entry(c: McpClient, cmd: [u8]) -> JsonValue {
+    let entries: Vec<JsonMember> = []
+    if c is .OpenCodeCli {
+        let arr: Vec<JsonValue> = [.Str(osh.core.ByteStr.from_bytes(cmd))]
+        for a in default_mcp_args_vec() {
+            arr.push(.Str(a.clone()))
+        }
+        entries.push(JsonMember { key: osh.core.ByteStr.from_str("type"), val: .Str(osh.core.ByteStr.from_str("local")) })
+        entries.push(JsonMember { key: osh.core.ByteStr.from_str("command"), val: .Array(move arr) })
+        entries.push(JsonMember { key: osh.core.ByteStr.from_str("enabled"), val: .Bool(true) })
+    } else {
+        let arr: Vec<JsonValue> = []
+        for a in default_mcp_args_vec() {
+            arr.push(.Str(a.clone()))
+        }
+        entries.push(JsonMember { key: osh.core.ByteStr.from_str("command"), val: .Str(osh.core.ByteStr.from_bytes(cmd)) })
+        entries.push(JsonMember { key: osh.core.ByteStr.from_str("args"), val: .Array(move arr) })
+    }
+    .Object(move entries)
+}
+
+priv fn json_val_eq(a: JsonValue, b: JsonValue) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Array(xs), .Array(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0u64..xs.len() {
+                if !json_val_eq(json_clone(xs[i]), json_clone(ys[i])) { return false }
+            }
+            true
+        },
+        (.Object(xs), .Object(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0u64..xs.len() {
+                if xs[i].key != ys[i].key || !json_val_eq(json_clone(xs[i].val), json_clone(ys[i].val)) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn is_scalar_json(v: JsonValue) -> bool {
+    match v {
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) => true,
+        _ => false,
+    }
+}
+
+priv fn push_indent(mut out: osh.core.ByteStr, spaces: u64) {
+    for _ in 0u64..spaces { out.push_byte(' ') }
+}
+
+priv fn push_json_escaped(mut out: osh.core.ByteStr, bs: [u8]) {
+    let w = JsonWriter.new()
+    w.bytes_str_val(bs)
+    out.push_other(w.buf)
+}
+
+priv fn try_inline_array(items: Vec<JsonValue>) -> Option<osh.core.ByteStr> {
+    for it in items {
+        if !is_scalar_json(it) { return .None }
+    }
+    let buf = osh.core.ByteStr.with_capacity(64u64)
+    buf.push_byte('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 { buf.push_str(", ") }
+        write_json_pretty(mut buf, json_clone(items[i]), 0u64)
+        if buf.len() > 88u64 { return .None }
+    }
+    buf.push_byte(']')
+    if buf.len() <= 88u64 { .Some(move buf) } else { .None }
+}
+
+priv fn is_priority_key(k: osh.core.ByteStr) -> bool {
+    k.eq_str("type") || k.eq_str("command") || k.eq_str("args") || k.eq_str("enabled")
+}
+
+priv fn write_json_pretty(mut out: osh.core.ByteStr, v: JsonValue, indent: u64) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Int(n) => out.push_i64(n),
+        .Float(raw) => out.push_other(raw),
+        .Str(s) => push_json_escaped(mut out, s.as_slice()),
+        .Array(items) => {
+            if items.len() == 0u64 {
+                out.push_str("[]")
+                return
+            }
+            if try_inline_array(items) is .Some(inline) {
+                out.push_other(inline)
+                return
+            }
+            out.push_str("[\n")
+            for i in 0u64..items.len() {
+                push_indent(mut out, indent + 2u64)
+                write_json_pretty(mut out, json_clone(items[i]), indent + 2u64)
+                if i + 1u64 < items.len() { out.push_byte(',') }
+                out.push_byte('\n')
+            }
+            push_indent(mut out, indent)
+            out.push_byte(']')
+        },
+        .Object(entries) => {
+            if entries.len() == 0u64 {
+                out.push_str("{}")
+                return
+            }
+            let ordered: Vec<JsonMember> = Vec.with_capacity(entries.len())
+            let prio = ["type", "command", "args", "enabled"]
+            for pk in prio {
+                for ent in entries {
+                    if ent.key.eq_str(pk) {
+                        ordered.push(JsonMember { key: ent.key.clone(), val: json_clone(ent.val) })
+                    }
+                }
+            }
+            for ent in entries {
+                if !is_priority_key(ent.key) {
+                    ordered.push(JsonMember { key: ent.key.clone(), val: json_clone(ent.val) })
+                }
+            }
+            out.push_str("{\n")
+            for i in 0u64..ordered.len() {
+                push_indent(mut out, indent + 2u64)
+                push_json_escaped(mut out, ordered[i].key.as_slice())
+                out.push_str(": ")
+                write_json_pretty(mut out, json_clone(ordered[i].val), indent + 2u64)
+                if i + 1u64 < ordered.len() { out.push_byte(',') }
+                out.push_byte('\n')
+            }
+            push_indent(mut out, indent)
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Formats a `JsonValue` with 2-space indentation, priority keys, and inline scalar arrays.
+pub fn format_json_pretty(v: JsonValue) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(256u64)
+    write_json_pretty(mut out, v, 0u64)
+    out.push_byte('\n')
+    move out
+}
+
+priv fn toml_mcp_block(cmd: [u8]) -> osh.core.ByteStr {
+    let out = osh.core.ByteStr.with_capacity(160u64)
+    out.push_str(TOML_MCP_START)
+    out.push_str("\n[mcp_servers.osh]\ncommand = ")
+    push_json_escaped(mut out, cmd)
+    out.push_str("\nargs = [")
+    let args = default_mcp_args_vec()
+    for i in 0u64..args.len() {
+        if i > 0u64 { out.push_str(", ") }
+        push_json_escaped(mut out, args[i].as_slice())
+    }
+    out.push_str("]\n")
+    out.push_str(TOML_MCP_END)
+    out.push_byte('\n')
+    move out
+}
+
+priv fn toml_has_manual_osh_section(content: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < content.len {
+        let nl = i
+        while nl < content.len && content[nl] != '\n' { nl += 1u64 }
+        let t = trim_ascii_ws(content[i..nl])
+        if osh.core.bytes_eq(t, "[mcp_servers.osh]") || osh.core.bytes_eq(t, "[mcp_servers.oneshell]") {
+            return true
+        }
+        i = if nl < content.len { nl + 1u64 } else { nl }
+    }
+    false
+}
+
+/// Inspects whether `client` already has an `osh` or `oneshell` MCP entry.
+pub fn inspect_mcp_client(
+    client: McpClient,
+    home: [u8],
+    xdg: Option<osh.core.ByteStr>,
+) -> McpConfigStatus needs { osh.sys.FdIo } {
+    let path = client.config_path(home, xdg)
+    let body = match setup_read_file_opt(path.as_slice()) {
+        .Ok(.Some(b)) if trim_ascii_ws(b.as_slice()).len > 0u64 => move b,
+        _ => return .NotConfigured,
+    }
+    if client is .OpenAiCli {
+        return if toml_has_manual_osh_section(body.as_slice()) { .Configured } else { .NotConfigured }
+    }
+    let val = match try { parse_json(body.as_slice())? } {
+        .Ok(v) => v,
+        .Err(_) => return .ParseError,
+    }
+    let key = json_container_key(client)
+    if json_get(val, key) is .Some(.Object(entries)) {
+        for ent in entries {
+            if ent.key.eq_str("osh") || ent.key.eq_str("oneshell") {
+                return .Configured
+            }
+        }
+    }
+    .NotConfigured
+}
+
+/// Idempotently adds or updates the `osh` MCP server entry in `client`'s config file.
+pub fn configure_mcp_client(
+    client: McpClient,
+    home: [u8],
+    xdg: Option<osh.core.ByteStr>,
+    cmd: [u8],
+    dry_run: bool,
+) -> Result<(osh.core.ByteStr, RcEditOutcome), osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    let path = client.config_path(home, xdg)
+    let existing = match setup_read_file_opt(path.as_slice()) {
+        .Ok(.Some(b)) => move b,
+        .Ok(.None) => osh.core.ByteStr.empty(),
+        .Err(e) => return .Err(move e),
+    }
+    if client is .OpenAiCli {
+        let block = toml_mcp_block(cmd)
+        let has_markers = match find_marker_byte_range(existing.as_slice(), TOML_MCP_START, TOML_MCP_END) {
+            .Ok(.Some(_)) => true,
+            .Ok(.None) => false,
+            .Err(e) => return .Err(osh.core.ByteStr.from_str("${path.to_str_lossy()}: ${e.to_str_lossy()}")),
+        }
+        if !has_markers && toml_has_manual_osh_section(existing.as_slice()) {
+            return .Ok((move path, .Unchanged))
+        }
+        let (next, outcome) = match upsert_marker_block(existing.as_slice(), block.as_slice(), TOML_MCP_START, TOML_MCP_END) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(move e),
+        }
+        if !dry_run && (outcome is .Added || outcome is .Updated) {
+            if write_file_atomic(path.as_slice(), next.as_slice()) is .Err(e) {
+                return .Err(move e)
+            }
+        }
+        return .Ok((move path, outcome))
+    }
+    let root_entries: Vec<JsonMember> = if trim_ascii_ws(existing.as_slice()).len == 0u64 {
+        []
+    } else {
+        match try { parse_json(existing.as_slice())? } {
+            .Ok(.Object(ents)) => move ents,
+            .Ok(_) => return .Err(osh.core.ByteStr.from_str("${path.to_str_lossy()}: expected top-level JSON object")),
+            .Err(je) => return .Err(osh.core.ByteStr.from_str("cannot parse ${path.to_str_lossy()} (${je.msg}); refusing to overwrite")),
+        }
+    }
+    let ckey = json_container_key(client)
+    let c_idx: Option<u64> = .None
+    for i in 0u64..root_entries.len() {
+        if root_entries[i].key.eq_str(ckey) { c_idx = .Some(i) }
+    }
+    let servers: Vec<JsonMember> = match c_idx {
+        .Some(idx) => match json_clone(root_entries[idx].val) {
+            .Object(sv) => move sv,
+            _ => return .Err(osh.core.ByteStr.from_str("${path.to_str_lossy()}: expected '${ckey}' to be a JSON object")),
+        },
+        .None => [],
+    }
+    let has_oneshell = false
+    let osh_idx: Option<u64> = .None
+    for i in 0u64..servers.len() {
+        if servers[i].key.eq_str("oneshell") { has_oneshell = true }
+        if servers[i].key.eq_str("osh") { osh_idx = .Some(i) }
+    }
+    if has_oneshell && osh_idx.is_none() {
+        return .Ok((move path, .Unchanged))
+    }
+    let entry = build_json_entry(client, cmd)
+    let outcome: RcEditOutcome = match osh_idx {
+        .Some(idx) => {
+            if json_val_eq(json_clone(servers[idx].val), json_clone(entry)) {
+                return .Ok((move path, .Unchanged))
+            }
+            servers[idx] = JsonMember { key: osh.core.ByteStr.from_str("osh"), val: move entry }
+            .Updated
+        },
+        .None => {
+            servers.push(JsonMember { key: osh.core.ByteStr.from_str("osh"), val: move entry })
+            .Added
+        },
+    }
+    match c_idx {
+        .Some(idx) => root_entries[idx] = JsonMember { key: osh.core.ByteStr.from_str(ckey), val: .Object(move servers) },
+        .None => root_entries.push(JsonMember { key: osh.core.ByteStr.from_str(ckey), val: .Object(move servers) }),
+    }
+    let formatted = format_json_pretty(.Object(move root_entries))
+    if !dry_run {
+        if write_file_atomic(path.as_slice(), formatted.as_slice()) is .Err(e) {
+            return .Err(move e)
+        }
+    }
+    .Ok((move path, outcome))
+}
+
+/// Removes the managed `osh` MCP server entry from `client`'s config file.
+pub fn remove_mcp_client(
+    client: McpClient,
+    home: [u8],
+    xdg: Option<osh.core.ByteStr>,
+    dry_run: bool,
+) -> Result<(osh.core.ByteStr, RcEditOutcome), osh.core.ByteStr> needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    let path = client.config_path(home, xdg)
+    let existing = match setup_read_file_opt(path.as_slice()) {
+        .Ok(.Some(b)) => move b,
+        .Ok(.None) => return .Ok((move path, .NotPresent)),
+        .Err(e) => return .Err(move e),
+    }
+    if client is .OpenAiCli {
+        let (next, outcome) = match remove_marker_block(existing.as_slice(), TOML_MCP_START, TOML_MCP_END) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(osh.core.ByteStr.from_str("${path.to_str_lossy()}: ${e.to_str_lossy()}")),
+        }
+        if !dry_run && (outcome is .Removed) {
+            if write_file_atomic(path.as_slice(), next.as_slice()) is .Err(e) {
+                return .Err(move e)
+            }
+        }
+        return .Ok((move path, outcome))
+    }
+    let root_entries = match try { parse_json(existing.as_slice())? } {
+        .Ok(.Object(ents)) => move ents,
+        _ => return .Ok((move path, .NotPresent)),
+    }
+    let ckey = json_container_key(client)
+    let removed = false
+    for i in 0u64..root_entries.len() {
+        if root_entries[i].key.eq_str(ckey) && json_clone(root_entries[i].val) is .Object(sv) {
+            let kept: Vec<JsonMember> = []
+            for ent in sv {
+                if ent.key.eq_str("osh") {
+                    removed = true
+                } else {
+                    kept.push(JsonMember { key: ent.key.clone(), val: json_clone(ent.val) })
+                }
+            }
+            if removed {
+                root_entries[i] = JsonMember { key: osh.core.ByteStr.from_str(ckey), val: .Object(move kept) }
+            }
+        }
+    }
+    if !removed { return .Ok((move path, .NotPresent)) }
+    if !dry_run {
+        let formatted = format_json_pretty(.Object(move root_entries))
+        if write_file_atomic(path.as_slice(), formatted.as_slice()) is .Err(e) {
+            return .Err(move e)
+        }
+    }
+    .Ok((move path, .Removed))
+}
+
+/// Renders a copy-paste MCP configuration snippet for `client`.
+pub fn render_mcp_snippet(client: McpClient, cmd: [u8]) -> osh.core.ByteStr {
+    if client is .OpenAiCli {
+        return toml_mcp_block(cmd)
+    }
+    let servers: Vec<JsonMember> = [JsonMember { key: osh.core.ByteStr.from_str("osh"), val: build_json_entry(client, cmd) }]
+    let root: Vec<JsonMember> = [JsonMember { key: osh.core.ByteStr.from_str(json_container_key(client)), val: .Object(move servers) }]
+    format_json_pretty(.Object(move root))
+}

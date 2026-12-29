@@ -1,0 +1,282 @@
+namespace osh_cli
+
+/// Terminal rendering and interactivity capabilities detected from stdio and env.
+@derive(Copy, Eq, Show)
+pub struct UiStyle {
+    pub color: bool
+    pub unicode: bool
+    pub interactive: bool
+}
+
+/// Computes a `UiStyle` from explicit flags.
+priv fn ui_style_from_flags(
+    stdout_tty: bool,
+    stdin_tty: bool,
+    dumb: bool,
+    no_color: bool,
+    force_color: bool,
+) -> UiStyle {
+    UiStyle {
+        color: !no_color && !dumb && (force_color || stdout_tty),
+        unicode: stdout_tty && !dumb,
+        interactive: stdin_tty && stdout_tty && !dumb,
+    }
+}
+
+/// Plain ASCII, non-interactive style suitable for piped output and tests.
+pub fn ui_style_plain() -> UiStyle {
+    UiStyle { color: false, unicode: false, interactive: false }
+}
+
+/// Detects terminal style from stdio TTY state, `TERM`, `NO_COLOR`, and `FORCE_COLOR`.
+pub fn ui_style_detect(st: osh.state.ShellState) -> UiStyle needs { osh.sys.FdIo } {
+    let stdout_tty = osh.sys.FdIo.isatty(1)
+    let stdin_tty = osh.sys.FdIo.isatty(0)
+    let dumb = match st.core.scopes.get_str("TERM") {
+        .Some(t) => t.eq_str("dumb"),
+        .None => false,
+    }
+    let no_color = match st.core.scopes.get_str("NO_COLOR") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    let force_color = match st.core.scopes.get_str("FORCE_COLOR") {
+        .Some(v) => !v.is_empty() && !v.eq_str("0"),
+        .None => false,
+    }
+    ui_style_from_flags(stdout_tty, stdin_tty, dumb, no_color, force_color)
+}
+
+priv fn ui_paint(style: UiStyle, code: str, text: str) -> str {
+    if style.color {
+        "\x1b[${code}m${text}\x1b[0m"
+    } else {
+        text.clone()
+    }
+}
+
+/// Green success badge (`✓` or `[ok]`).
+pub fn UiStyle.ok_badge(style: UiStyle) -> str {
+    ui_paint(style, "32", if style.unicode { "✓" } else { "[ok]" })
+}
+
+/// Yellow warning badge (`!` or `[warn]`).
+pub fn UiStyle.warn_badge(style: UiStyle) -> str {
+    ui_paint(style, "33", if style.unicode { "!" } else { "[warn]" })
+}
+
+/// Red failure badge (`✗` or `[fail]`).
+pub fn UiStyle.fail_badge(style: UiStyle) -> str {
+    ui_paint(style, "31", if style.unicode { "✗" } else { "[fail]" })
+}
+
+/// Cyan info badge (`→` or `->`).
+pub fn UiStyle.info_badge(style: UiStyle) -> str {
+    ui_paint(style, "36", if style.unicode { "→" } else { "->" })
+}
+
+/// Bold heading or emphasis.
+pub fn UiStyle.bold(style: UiStyle, text: str) -> str {
+    ui_paint(style, "1", text)
+}
+
+/// Dimmed secondary text.
+pub fn UiStyle.dim(style: UiStyle, text: str) -> str {
+    ui_paint(style, "2", text)
+}
+
+/// Highlighted shell command text.
+pub fn UiStyle.cmd(style: UiStyle, text: str) -> str {
+    ui_paint(style, "36", text)
+}
+
+priv fn read_stdin_line() -> Option<osh.core.ByteStr> needs { osh.sys.FdIo } {
+    let out = osh.core.ByteStr.with_capacity(32u64)
+    let buf: [u8; 1] = [0u8]
+    let got_any = false
+    loop {
+        match try { osh.sys.FdIo.read(0, mut buf)? } {
+            .Ok(0u64) => {
+                if !got_any { return .None }
+                return .Some(move out)
+            },
+            .Ok(_) => {
+                got_any = true
+                let b = buf[0]
+                if b == '\n' {
+                    return .Some(move out)
+                }
+                if b != '\r' {
+                    out.push_byte(b)
+                }
+            },
+            .Err(osh.sys.SysError { kind: .Interrupted, .. }) => continue,
+            .Err(_) => {
+                if !got_any { return .None }
+                return .Some(move out)
+            },
+        }
+    }
+}
+
+priv fn trim_ascii_ws(raw: [u8]) -> [u8] {
+    let lo: u64 = 0u64
+    let hi = raw.len
+    while lo < hi && (raw[lo] == ' ' || raw[lo] == '\t' || raw[lo] == '\r' || raw[lo] == '\n') {
+        lo += 1u64
+    }
+    while hi > lo && (raw[hi - 1u64] == ' ' || raw[hi - 1u64] == '\t' || raw[hi - 1u64] == '\r' || raw[hi - 1u64] == '\n') {
+        hi -= 1u64
+    }
+    raw[lo..hi]
+}
+
+priv fn lower_eq(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len != bb.len { return false }
+    for i in 0u64..a.len {
+        let ch = a[i]
+        if ch >= 'A' && ch <= 'Z' { ch = ch + 32u8 }
+        if ch != bb[i] { return false }
+    }
+    true
+}
+
+/// Evaluates a single confirmation response line. Returns `.Some(bool)` on valid answer.
+pub fn parse_confirm_answer(line: [u8], default_yes: bool) -> Option<bool> {
+    let t = trim_ascii_ws(line)
+    if t.len == 0u64 { return .Some(default_yes) }
+    if lower_eq(t, "y") || lower_eq(t, "yes") { return .Some(true) }
+    if lower_eq(t, "n") || lower_eq(t, "no") { return .Some(false) }
+    .None
+}
+
+/// Prompts for a yes/no confirmation on stderr with a clear default.
+pub fn prompt_confirm(
+    style: UiStyle,
+    question: str,
+    default_yes: bool,
+) -> Result<bool, str> needs { osh.sys.FdIo } {
+    let hint = if default_yes { "[Y/n]" } else { "[y/N]" }
+    let attempt: u32 = 0u32
+    while attempt < 3u32 {
+        osh.sys.write_stderr("${style.bold(question)} ${style.dim(hint)} ")
+        match read_stdin_line() {
+            .None => {
+                osh.sys.write_stderr("\n")
+                return .Ok(default_yes)
+            },
+            .Some(line) => match parse_confirm_answer(line.as_slice(), default_yes) {
+                .Some(ans) => return .Ok(ans),
+                .None => {
+                    if attempt < 2u32 {
+                        osh.sys.write_stderr("Please answer y or n.\n")
+                    } else {
+                        return .Err("too many invalid confirmation responses")
+                    }
+                },
+            },
+        }
+        attempt += 1u32
+    }
+    .Ok(default_yes)
+}
+
+/// Evaluates a 1-based menu selection string. Returns `.Some(0-based idx)` on valid input.
+pub fn parse_choice_answer(line: [u8], count: u64, default_idx: u64) -> Option<u64> {
+    let t = trim_ascii_ws(line)
+    if t.len == 0u64 { return .Some(default_idx) }
+    let acc: u64 = 0u64
+    for i in 0u64..t.len {
+        let ch = t[i]
+        if ch < '0' || ch > '9' { return .None }
+        acc = acc * 10u64 + (ch - '0').to_u64()
+        if acc > count { return .None }
+    }
+    if acc >= 1u64 && acc <= count {
+        return .Some(acc - 1u64)
+    }
+    .None
+}
+
+/// Prompts the user to pick one option from a 1-based numbered menu on stderr.
+pub fn prompt_choice(
+    style: UiStyle,
+    header: str,
+    labels: [str],
+    details: [str],
+    default_idx: u64,
+) -> Result<u64, str> needs { osh.sys.FdIo } {
+    let count = labels.len
+    if count == 0u64 || default_idx >= count {
+        return .Err("invalid choice menu configuration")
+    }
+    osh.sys.write_stderr("${style.bold(header)}\n")
+    for idx in 0u64..count {
+        let marker = if idx == default_idx { style.dim(" (default)") } else { "" }
+        let det = if idx < details.len { details[idx] } else { "" }
+        if det == "" {
+            osh.sys.write_stderr("  ${idx + 1u64}) ${labels[idx]}${marker}\n")
+        } else {
+            osh.sys.write_stderr("  ${idx + 1u64}) ${labels[idx]}${marker}\n     ${style.dim(det)}\n")
+        }
+    }
+    let attempt: u32 = 0u32
+    while attempt < 3u32 {
+        let p_main = style.bold("Choose [1-${count}]")
+        let p_def = style.dim("(default ${default_idx + 1u64}):")
+        osh.sys.write_stderr("${p_main} ${p_def} ")
+        match read_stdin_line() {
+            .None => {
+                osh.sys.write_stderr("\n")
+                return .Ok(default_idx)
+            },
+            .Some(line) => match parse_choice_answer(line.as_slice(), count, default_idx) {
+                .Some(idx) => return .Ok(idx),
+                .None => {
+                    if attempt < 2u32 {
+                        osh.sys.write_stderr("Enter a number between 1 and ${count}.\n")
+                    } else {
+                        return .Err("too many invalid menu selections")
+                    }
+                },
+            },
+        }
+        attempt += 1u32
+    }
+    .Ok(default_idx)
+}
+
+/// Reports where `dir` appears in colon-separated `path_env` relative to `/usr/bin` and `/bin`.
+pub fn shims_path_position(dir: [u8], dir_s: str, path_env: [u8]) -> str {
+    if path_env.len == 0u64 {
+        return "PATH unset"
+    }
+    let shims_idx: Option<u64> = .None
+    let usr_bin_idx: Option<u64> = .None
+    let idx: u64 = 0u64
+    let start: u64 = 0u64
+    let n = path_env.len
+    while start <= n {
+        let end = start
+        while end < n && path_env[end] != ':' {
+            end += 1u64
+        }
+        let seg: view [u8] = path_env[start..end]
+        if shims_idx.is_none() && osh.core.bytes_eq(seg, dir) {
+            shims_idx = .Some(idx)
+        }
+        if usr_bin_idx.is_none() && (osh.core.bytes_eq(seg, "/usr/bin") || osh.core.bytes_eq(seg, "/bin")) {
+            usr_bin_idx = .Some(idx)
+        }
+        if end == n { break }
+        start = end + 1u64
+        idx += 1u64
+    }
+    match (shims_idx, usr_bin_idx) {
+        (.Some(s), .Some(u)) if s < u => "on PATH ahead of /usr/bin",
+        (.Some(_), .Some(_)) => "on PATH after /usr/bin",
+        (.Some(_), .None) => "on PATH",
+        (.None, _) => "not on PATH (add export PATH=\"${dir_s}:$$PATH\")",
+    }
+}

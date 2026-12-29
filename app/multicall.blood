@@ -19,7 +19,7 @@ pub fn same_dev_ino(a: [u8], b: [u8]) -> bool needs { osh.sys.FsOps } {
     }
 }
 
-/// Resolves the running executable path via `/proc/self/exe` or `argv[0]`/`$PATH` lookup.
+/// Resolves the running executable path via `/proc/self/exe` or `argv[0]`/`$$PATH` lookup.
 pub fn resolve_current_exe_path(
     raw_argv0: [u8],
     st: osh.state.ShellState,
@@ -47,8 +47,11 @@ pub fn resolve_current_exe_path(
     } else if !cb.is_empty() {
         if st.core.scopes.get_str("PATH") is .Some(pv) {
             if osh.vm.find_in_search_path(cand, pv.as_slice()) is .Some(found) {
-                if self_exe is .Some(se) && same_dev_ino(found.as_slice(), se.as_slice()) {
-                    return .Some(found)
+                match self_exe {
+                    .Some(se) => if same_dev_ino(found.as_slice(), se.as_slice()) {
+                        return .Some(found)
+                    },
+                    .None => return .Some(found),
                 }
             }
         }
@@ -137,7 +140,20 @@ pub fn version_banner() -> str {
 
 /// Returns the BusyBox-style multicall `osh help` summary.
 pub fn help_text() -> str {
-    "Usage: osh [--no-jit] <applet> [args...]\n       osh <command> [args...]\n\nApplets:\n  zsh, bash, rbash, sh, dash, ksh\n  --no-jit <applet>      Disable Tier-2 JIT (or set OSH_NO_JIT=1)\n\nCommands:\n  mcp [opts]             Run persistent stdio JSON-RPC 2.0 MCP server\n  shims-dir              Print compatibility shims directory (OSH_SHIMS_DIR override)\n  install-shims [dir]    Install shell symlinks into [dir]\n  doctor                 Check install, shims, cache, and terminal setup\n  login-shell [cmd]      Safely inspect, set, or revert login shell\n  cache [status|clear]   Inspect or clear bytecode cache\n  version                Show version\n  help                   Show this help\n"
+    "Usage: osh [--no-jit] <applet> [args...]\n       osh <command> [args...]\n\nApplets:\n  zsh, bash, rbash, sh, dash, ksh\n  --no-jit <applet>      Disable Tier-2 JIT (or set OSH_NO_JIT=1)\n\nCommands:\n  setup [cmd]            Guided setup (shims, PATH block, MCP, undo)\n  mcp [opts]             Run persistent stdio JSON-RPC 2.0 MCP server\n  shims-dir              Print compatibility shims directory (OSH_SHIMS_DIR override)\n  install-shims [dir]    Install shell symlinks into [dir]\n  doctor                 Check install, shims, cache, and terminal setup\n  login-shell [cmd]      Safely inspect, set, or revert login shell\n  cache [status|clear]   Inspect or clear bytecode cache\n  version                Show version\n  help                   Show this help\n"
+}
+
+priv fn quick_start_hint(st: osh.state.ShellState) -> str {
+    if st.core.scopes.get_str("SHELL") is .Some(sh_p) {
+        let bn = base_name_of(sh_p.as_slice())
+        if osh.core.bytes_eq(bn, "bash") || osh.core.bytes_eq(bn, "rbash") {
+            return "\nQuick start: osh bash   (type 'exit' to return)\nGuided setup: osh setup\n"
+        }
+        if osh.core.bytes_eq(bn, "dash") {
+            return "\nQuick start: osh dash   (type 'exit' to return)\nGuided setup: osh setup\n"
+        }
+    }
+    "\nQuick start: osh zsh    (type 'exit' to return)\nGuided setup: osh setup\n"
 }
 
 priv fn is_protected_shim_dir(
@@ -373,80 +389,167 @@ pub fn run_cache_cmd(
     0u8
 }
 
-priv fn path_entry_eq(entry: [u8], target: [u8]) -> bool {
-    osh.core.bytes_eq(entry, target)
-}
-
-priv fn shims_path_position(dir: [u8], dir_s: str, path_env: [u8]) -> str {
-    if path_env.len == 0u64 {
-        return "PATH unset"
-    }
-    let shims_idx: Option<u64> = .None
-    let usr_bin_idx: Option<u64> = .None
-    let idx: u64 = 0u64
-    let start: u64 = 0u64
-    let n = path_env.len
-    while start <= n {
-        let end = start
-        while end < n && path_env[end] != ':' {
-            end += 1u64
-        }
-        let seg: view [u8] = path_env[start..end]
-        if shims_idx.is_none() && path_entry_eq(seg, dir) {
-            shims_idx = .Some(idx)
-        }
-        if usr_bin_idx.is_none() && (path_entry_eq(seg, "/usr/bin") || path_entry_eq(seg, "/bin")) {
-            usr_bin_idx = .Some(idx)
-        }
-        if end == n { break }
-        start = end + 1u64
-        idx += 1u64
-    }
-    match (shims_idx, usr_bin_idx) {
-        (.Some(s), .Some(u)) if s < u => "on PATH ahead of /usr/bin",
-        (.Some(_), .Some(_)) => "on PATH after /usr/bin",
-        (.Some(_), .None) => "on PATH",
-        (.None, _) => "not on PATH (add export PATH=\"${dir_s}:$$PATH\")",
-    }
-}
-
 /// Executes `osh doctor` and returns `0`.
 pub fn run_doctor(
     raw_argv0: [u8],
     st: osh.state.ShellState,
-) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ShellExtOps } {
-    osh.sys.write_stdout("version: ${version_banner()}")
-    let exe_s = match resolve_current_exe_path(raw_argv0, st) {
+) -> u8 needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    let style = ui_style_detect(st)
+    let use_badges = style.color || style.unicode
+    let fixes: Vec<osh.core.ByteStr> = []
+    osh.sys.write_stdout("${style.bold("version:")} ${version_banner()}")
+    let exe_opt = resolve_current_exe_path(raw_argv0, st)
+    let exe_s = match exe_opt {
         .Some(e) => e.to_str_lossy(),
         .None => "unknown",
     }
-    osh.sys.write_stdout("executable: ${exe_s}\nshims:\n")
-    match resolve_shims_dir(raw_argv0, st) {
+    osh.sys.write_stdout("${style.bold("executable:")} ${exe_s}\n")
+    let path_env = st.core.scopes.get_str("PATH")
+    let first_osh: Option<osh.core.ByteStr> = match path_env {
+        .Some(pv) => osh.vm.find_in_search_path("osh", pv.as_slice()),
+        .None => .None,
+    }
+    let path_line = match (first_osh, exe_opt) {
+        (.Some(f), .Some(c)) => {
+            if same_dev_ino(f.as_slice(), c.as_slice()) {
+                let b = if use_badges { "${style.ok_badge()} " } else { "" }
+                "  ${b}PATH: ok (${f.to_str_lossy()})"
+            } else {
+                let b = if use_badges { "${style.warn_badge()} " } else { "" }
+                let cur_d = match parent_dir_of(c.as_slice()) {
+                    .Some(d) => osh.core.ByteStr.from_bytes(d).to_str_lossy(),
+                    .None => c.to_str_lossy(),
+                }
+                let fnd_d = match parent_dir_of(f.as_slice()) {
+                    .Some(d) => osh.core.ByteStr.from_bytes(d).to_str_lossy(),
+                    .None => f.to_str_lossy(),
+                }
+                fixes.push(osh.core.ByteStr.from_str("Add ${cur_d} earlier on PATH than ${fnd_d}"))
+                "  ${b}PATH: shadowed by ${f.to_str_lossy()}"
+            }
+        },
+        (.Some(f), .None) => {
+            let b = if use_badges { "${style.ok_badge()} " } else { "" }
+            "  ${b}PATH: found (${f.to_str_lossy()})"
+        },
+        (.None, .Some(c)) => {
+            let b = if use_badges { "${style.warn_badge()} " } else { "" }
+            let cur_d = match parent_dir_of(c.as_slice()) {
+                .Some(d) => osh.core.ByteStr.from_bytes(d).to_str_lossy(),
+                .None => c.to_str_lossy(),
+            }
+            fixes.push(osh.core.ByteStr.from_str("export PATH=\"${cur_d}:$$PATH\""))
+            "  ${b}PATH: not on PATH"
+        },
+        (.None, .None) => {
+            let b = if use_badges { "${style.warn_badge()} " } else { "" }
+            "  ${b}PATH: not on PATH"
+        },
+    }
+    osh.sys.write_stdout("${path_line}\n")
+    let home = st.core.scopes.get_str("HOME")
+    let zdotdir = st.core.scopes.get_str("ZDOTDIR")
+    let managed_rcs: Vec<osh.core.ByteStr> = match home {
+        .Some(h) if !h.is_empty() => find_managed_rc_files(h.as_slice(), zdotdir),
+        _ => [],
+    }
+    osh.sys.write_stdout("${style.bold("shims:")}\n")
+    let shims_opt = resolve_shims_dir(raw_argv0, st)
+    match shims_opt {
         .Some(dir) => {
             let dir_s = dir.to_str_lossy()
             osh.sys.write_stdout("  dir: ${dir_s}\n")
-            let path_v = st.core.scopes.get_str("PATH") ?? osh.core.ByteStr.empty()
-            osh.sys.write_stdout("  PATH: ${shims_path_position(dir.as_slice(), dir_s, path_v.as_slice())}\n")
+            let path_v = path_env ?? osh.core.ByteStr.empty()
+            let pos = shims_path_position(dir.as_slice(), dir_s, path_v.as_slice())
+            osh.sys.write_stdout("  PATH: ${pos}\n")
+            if pos.starts_with("not on PATH") && managed_rcs.len() > 0u64 {
+                let q = shell_quote_if_needed(managed_rcs[0u64].as_slice())
+                fixes.push(osh.core.ByteStr.from_str("Reload shell: source ${q.to_str_lossy()}"))
+            }
             let names = ["zsh", "bash", "rbash", "sh", "dash"]
+            let shims_bad = false
             for nm in names {
                 let p = join_path_bytes(dir.as_slice(), nm)
+                let b_ok = if use_badges { "${style.ok_badge()} " } else { "" }
+                let b_warn = if use_badges { "${style.warn_badge()} " } else { "" }
+                let b_fail = if use_badges { "${style.fail_badge()} " } else { "" }
                 let line = match try { osh.sys.FsOps.lstat(p.as_slice())? } {
                     .Ok(info) if info.is_symlink() => {
                         let tgt = match (try { osh.sys.ShellExtOps.readlink(p.as_slice())? }).ok() {
                             .Some(t) => t.to_str_lossy(),
                             .None => "?",
                         }
-                        "  ${nm}: symlink -> ${tgt}"
+                        if !(try { osh.sys.FsOps.stat(p.as_slice())? } is .Ok(_)) {
+                            shims_bad = true
+                            "  ${b_fail}${nm}: broken -> ${tgt} (dangling)"
+                        } else if exe_opt is .Some(ep) && !same_dev_ino(p.as_slice(), ep.as_slice()) {
+                            shims_bad = true
+                            "  ${b_warn}${nm}: stale -> ${tgt} (different binary)"
+                        } else {
+                            "  ${b_ok}${nm}: ok -> ${tgt}"
+                        }
                     },
-                    .Ok(_) => "  ${nm}: present (non-symlink)",
-                    .Err(_) => "  ${nm}: missing",
+                    .Ok(_) => {
+                        shims_bad = true
+                        "  ${b_fail}${nm}: present (non-symlink)"
+                    },
+                    .Err(_) => {
+                        shims_bad = true
+                        "  ${b_fail}${nm}: missing"
+                    },
                 }
                 osh.sys.write_stdout("${line}\n")
+            }
+            if shims_bad {
+                fixes.push(osh.core.ByteStr.from_str("Repair shims: osh install-shims"))
             }
         },
         .None => osh.sys.write_stdout("  dir: unresolved\n"),
     }
-    osh.sys.write_stdout("cache:\n")
+    let (sh_disp, sh_cand) = login_shell_display(st)
+    let uses_osh = match sh_cand {
+        .Some(c) => is_osh_shell_path(c.as_slice(), exe_opt, shims_opt),
+        .None => false,
+    }
+    osh.sys.write_stdout("${style.bold("setup:")}\n  login shell: ${sh_disp} (uses osh: ${if uses_osh { "yes" } else { "no" }})\n")
+    if home is .Some(h) && !h.is_empty() {
+        if managed_rcs.len() == 0u64 {
+            osh.sys.write_stdout("  shell rc: none\n")
+        } else {
+            let joined = osh.core.ByteStr.empty()
+            for i in 0u64..managed_rcs.len() {
+                if i > 0u64 { joined.push_str(", ") }
+                joined.push_other(managed_rcs[i].clone())
+            }
+            osh.sys.write_stdout("  shell rc: ${joined.to_str_lossy()}\n")
+        }
+        let xdg = st.core.scopes.get_str("XDG_CONFIG_HOME")
+        let mcp_buf = osh.core.ByteStr.empty()
+        for c in all_mcp_clients() {
+            match inspect_mcp_client(c, h.as_slice(), xdg) {
+                .Configured => {
+                    if !mcp_buf.is_empty() { mcp_buf.push_str(", ") }
+                    mcp_buf.push_str("${c.slug()}(configured)")
+                },
+                .ParseError => {
+                    if !mcp_buf.is_empty() { mcp_buf.push_str(", ") }
+                    mcp_buf.push_str("${c.slug()}(parse-error)")
+                },
+                .NotConfigured => {
+                    if c.is_detected(h.as_slice(), xdg, path_env) {
+                        if !mcp_buf.is_empty() { mcp_buf.push_str(", ") }
+                        mcp_buf.push_str("${c.slug()}(detected)")
+                    }
+                },
+            }
+        }
+        if mcp_buf.is_empty() {
+            osh.sys.write_stdout("  mcp clients: none detected\n")
+        } else {
+            osh.sys.write_stdout("  mcp clients: ${mcp_buf.to_str_lossy()}\n")
+        }
+    }
+    osh.sys.write_stdout("${style.bold("cache:")}\n")
     match osh.vm.resolve_bc_cache_dir(st) {
         .Some(cdir) => {
             let (exists, cnt, tot, tag) = inspect_cache_stats(cdir.as_slice())
@@ -477,8 +580,12 @@ pub fn run_doctor(
     } else {
         "  live: unavailable (/proc not accessible)"
     }
-    osh.sys.write_stdout("mcp:\n${mcp_line}\n  audit_log: ${audit_disp}\n")
-    osh.sys.write_stdout("terminal:\n  TERM: ${term_disp}\n  modern UX (DEC 2026 + OSC 133): ${mod_disp}\n  OSH_TERM_INTEGRATION: ${ti_disp}\n  JIT: ${jit_disp}\nnext:\n  Try safely: osh zsh   (type 'exit' to return)\n  Login shell: osh login-shell status\n  Clear cache: osh cache clear\n")
+    osh.sys.write_stdout("${style.bold("mcp:")}\n${mcp_line}\n  audit_log: ${audit_disp}\n")
+    osh.sys.write_stdout("${style.bold("terminal:")}\n  TERM: ${term_disp}\n  modern UX (DEC 2026 + OSC 133): ${mod_disp}\n  OSH_TERM_INTEGRATION: ${ti_disp}\n  JIT: ${jit_disp}\n${style.bold("next:")}\n")
+    for fx in fixes {
+        osh.sys.write_stdout("  Fix: ${style.cmd(fx.to_str_lossy())}\n")
+    }
+    osh.sys.write_stdout("  Guided setup: ${style.cmd("osh setup")}\n  Try safely: ${style.cmd("osh zsh")}   (type 'exit' to return)\n  Login shell: ${style.cmd("osh login-shell status")}\n  Clear cache: ${style.cmd("osh cache clear")}\n")
     0u8
 }
 
@@ -499,6 +606,7 @@ pub fn is_multicall_command_invocation(
     if s0 == "version" || s0 == "-V" || (is_host && s0 == "--version") { return true }
     if s0 == "shims-dir" || s0 == "--shims-dir" { return true }
     if s0 == "doctor" || s0 == "--doctor" { return true }
+    if s0 == "setup" { return true }
     if s0 == "cache" || s0 == "login-shell" { return true }
     if s0 == "install-shims" || s0 == "--install-shims" { return true }
     a0.starts_with_bytes("--install-shims=")
@@ -514,6 +622,7 @@ pub fn try_dispatch_multicall_cmd(
     if args.len() == 0u64 {
         if inv.entry is .MulticallHost {
             osh.sys.write_stdout(help_text())
+            osh.sys.write_stdout(quick_start_hint(st))
             return .Some(0u8)
         }
         return .None
@@ -527,6 +636,7 @@ pub fn try_dispatch_multicall_cmd(
             return .Some(2u8)
         }
         osh.sys.write_stdout(help_text())
+        if is_host { osh.sys.write_stdout(quick_start_hint(st)) }
         return .Some(0u8)
     }
     if s0 == "version" || s0 == "-V" || (is_host && s0 == "--version") {
@@ -559,6 +669,9 @@ pub fn try_dispatch_multicall_cmd(
             return .Some(2u8)
         }
         return .Some(run_doctor(raw_argv0, st))
+    }
+    if s0 == "setup" {
+        return .Some(run_setup_cmd(raw_argv0, args, st))
     }
     if s0 == "cache" {
         return .Some(run_cache_cmd(args, st))
@@ -595,12 +708,4 @@ pub fn try_dispatch_multicall_cmd(
         return .Some(run_install_shims(raw_argv0, .Some(rest), st))
     }
     .None
-}
-
-test "shims_path_position reports all PATH variants" {
-    assert shims_path_position("/x/shims", "/x/shims", "") == "PATH unset"
-    assert shims_path_position("/x/shims", "/x/shims", "/x/shims:/usr/bin:/bin") == "on PATH ahead of /usr/bin"
-    assert shims_path_position("/x/shims", "/x/shims", "/usr/bin:/x/shims:/bin") == "on PATH after /usr/bin"
-    assert shims_path_position("/x/shims", "/x/shims", "/usr/local/bin:/x/shims") == "on PATH"
-    assert shims_path_position("/x/shims", "/x/shims", "/usr/bin:/bin") == "not on PATH (add export PATH=\"/x/shims:$$PATH\")"
 }
