@@ -4,6 +4,23 @@ All notable changes to `osh-blood` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.4] - 2026-12-29
+
+### Added
+- Guided `osh setup` wizard (shims, managed shell RC `PATH` block, MCP client config, `status`, `undo`, `snippet`) and styled `osh doctor` output with `shims: PATH:` status parity (`#34`, `#41`).
+- Native ARM64 OSR JIT support with `ubuntu-24.04-arm` CI and Apple Silicon release smoke tests (`#28`, `#32`).
+- Full PTY ZLE editing coverage for interactive POSIX `sh` and `dash` (`#30`).
+
+### Performance
+- Eliminated 24 silent-clone sites, deferred `FuncDefData`/`FuncEntry` raw body formatting, added SIMD/O(log n) parse paths, removed maps in HIR compaction, and replaced all 43 production `std.bytes.of_str` copies with `[u8]` views — reducing parse/function-definition instructions by 42%–57% with structural ratchets (`#35`, `#36`, `#37`, `#39`).
+
+### Fixed
+- Reaped exited untracked procsub/`bg_pids` (preserving exit codes for `wait $!`) to eliminate live zombie leaks (`#38`).
+- Reaped zombie children inherited across `exec zsh` / `exec osh` on interactive startup (`#40`).
+- Stripped backslash-newline (`\\\n`) line continuations in Zsh `${(z)...}` / `${(Z)...}` word splitting matching `/usr/bin/zsh`, fixing multiline syntax highlighting with `zsh-syntax-highlighting` (`#42`).
+- Fixed Zsh `preexec` 3-arg alias expansion, `%>...>` truncation closing with `%<<`, and untrapped interactive `promptsubst` `SIGINT` cancellation (`#27`, `#31`, `#33`).
+- Brought interactive Bash/POSIX `sh` prompt, `SIGINT`, and CI gates to Zsh parity (`#29`).
+
 ## [0.1.0-alpha.3] - 2026-12-27
 
 ### Added
