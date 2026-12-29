@@ -4,6 +4,11 @@ All notable changes to `osh-blood` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.5] - 2026-12-29
+
+### Fixed
+- Reused unchanged multiline prompts on redraw without climbing above the prompt header or repeating `OSC 133;A/B`, added terminal tab-stop display-width handling, and normalized `\r`/`\r\n` bracketed paste line endings to `\n` (`#44`).
+
 ## [0.1.0-alpha.4] - 2026-12-29
 
 ### Added

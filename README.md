@@ -152,7 +152,7 @@ Linux x86-64 · Lower is faster. Regenerate with `scripts/bench-vs-rust.py`.
 | [docs/architecture.md](docs/architecture.md) | Package DAG, Tier-2 JIT pipeline, formal verification, and FR-to-DP matrix |
 | [docs/parity-roadmap.md](docs/parity-roadmap.md) | Codebase footprint, completed milestones, Zsh baseline policy, and next steps |
 | [docs/tla/](docs/tla/) | Five TLA+ specs and eleven negative-control mutants verified by `everystate` |
-| [CHANGELOG.md](CHANGELOG.md) | Release notes for `0.1.0-alpha.4` and earlier |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes for `0.1.0-alpha.5` and earlier |
 | [SECURITY.md](SECURITY.md) | Pre-release support policy and private vulnerability reporting |
 | [Blog post](https://oneshell.sh/blog/rewriting-oneshell-in-blood) | Design mapping vs Rust `osh`, benchmarks, and alpha limits |
 
