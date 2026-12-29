@@ -4,6 +4,12 @@ All notable changes to `osh-blood` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.6] - 2026-12-29
+
+### Fixed
+- Preserved raw `body_src` and `body_src_raw` in the `OBC1` bytecode cache (bumped `OBC1_VERSION` `5 -> 6`) so indirectly recursive functions (including `zsh-syntax-highlighting`) re-parse cleanly on cache hits instead of printing errors to the TTY and corrupting multiline redraw (`#46`).
+- Scoped Zsh `builtin_readonly` existing-variable checks to the current local frame so recursive/nested `readonly` declarations shadow outer variables locally without emitting `readonly variable` errors (`#46`).
+
 ## [0.1.0-alpha.5] - 2026-12-29
 
 ### Fixed
