@@ -766,6 +766,15 @@ def run_multiline_redraw_and_paste_check(shell: str) -> tuple[bool, str]:
             run_out = read_until_quiet(fd, 0.8)
             if b"two" not in run_out or b"three" not in run_out or b"^M" in run_out:
                 return False, f"Expected clean multiline CR-paste execution, got {run_out!r}"
+            # Paste command with "$(echo ok)", move cursor into the middle, type chars -> no OSC 133;A / stderr.
+            os.write(fd, b'\x1b[200~echo "$(echo ok)" tail-text\x1b[201~')
+            read_until_quiet(fd, 0.4)
+            os.write(fd, b"\x1b[D" * 12 + b"xyz")
+            mid_out = read_until_quiet(fd, 0.5)
+            if b"\x1b]133;A\x07" in mid_out or b"header-line" in mid_out:
+                return False, f"Mid-line edit re-emitted prompt header: {mid_out!r}"
+            if b"float value" in mid_out or b"readonly variable" in mid_out:
+                return False, f"Mid-line edit emitted stderr error: {mid_out!r}"
         finally:
             try:
                 os.write(fd, b"exit\r")
@@ -774,6 +783,62 @@ def run_multiline_redraw_and_paste_check(shell: str) -> tuple[bool, str]:
             os.close(fd)
             os.waitpid(pid, 0)
     return True, "ok (multiline prompt reused without OSC 133;A; CR paste normalized)"
+
+
+def run_obc1_cold_warm_parity_check(shell: str) -> tuple[bool, str]:
+    """Verify OBC1 cold vs warm runs match byte-for-byte on indirect recursion, anon fns, which, and $functions[k]."""
+    with tempfile.TemporaryDirectory(prefix="osh-obc1-parity-") as tmp:
+        cache_dir = os.path.join(tmp, "cache")
+        os.makedirs(cache_dir)
+        lib_path = os.path.join(tmp, "lib.zsh")
+        with open(lib_path, "w") as f:
+            f.write(
+                "outer() {\n"
+                "  readonly pat='([a-z]+)'\n"
+                "  if (( $1 > 0 )); then\n"
+                "    () { :; }\n"
+                "    helper $(( $1 - 1 ))\n"
+                "  fi\n"
+                "  REPLY=$1\n"
+                "}\n"
+                "helper() { outer $1; }\n"
+            )
+        driver = (
+            f"source '{lib_path}'\n"
+            "wlines=$(which outer | wc -l | tr -d ' ')\n"
+            "flen=${#functions[outer]}\n"
+            "outer 2\n"
+            "in_alias=(2); (( in_alias[1]-- )); in_alias=(${in_alias[${in_alias[(i)<1->]},-1]})\n"
+            "echo \"REPLY=$REPLY wlines=$wlines flen=$flen al=${#in_alias}\"\n"
+        )
+        env = os.environ.copy()
+        env["XDG_CACHE_HOME"] = cache_dir
+        runs = []
+        for idx in (1, 2):
+            r = subprocess.run(
+                [shell, "zsh", "-c", driver],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if r.returncode != 0:
+                return False, f"run {idx} rc={r.returncode} stderr={r.stderr!r} stdout={r.stdout!r}"
+            if r.stderr:
+                return False, f"run {idx} unexpected stderr: {r.stderr!r}"
+            runs.append(r.stdout)
+        if runs[0] != runs[1]:
+            return False, f"cold vs warm stdout mismatch: cold={runs[0]!r} warm={runs[1]!r}"
+        parts = dict(kv.split("=", 1) for kv in runs[1].strip().split() if "=" in kv)
+        if parts.get("REPLY") != "2":
+            return False, f"unexpected REPLY: {runs[1]!r}"
+        if int(parts.get("wlines", "0")) < 5:
+            return False, f"warm which outer too short: {runs[1]!r}"
+        if int(parts.get("flen", "0")) < 30:
+            return False, f"warm $functions[outer] too short: {runs[1]!r}"
+        if parts.get("al") != "1":
+            return False, f"indexed (i)<1-> subscript mismatch: {runs[1]!r}"
+    return True, "ok (cold==warm stdout, empty stderr, indirect recursion+anon fn, which & $functions[k] hydrated)"
 
 
 def main() -> int:
@@ -797,6 +862,7 @@ def main() -> int:
             ("default-bindkey", run_default_bindkey_check),
             ("preexec-title", run_preexec_title_check),
             ("multiline-redraw", run_multiline_redraw_and_paste_check),
+            ("obc1-cold-warm-parity", run_obc1_cold_warm_parity_check),
         ):
             ok2, msg2 = fn(args.shell)
             tag2 = "PASS" if ok2 else "FAIL"
