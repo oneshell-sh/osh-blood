@@ -48,4 +48,6 @@ if [ "${1:-}" != "--tla-only" ]; then
     blood test 'osh.jit.conform OsrArithForBridge continue runs step and break skips step'
     blood test 'osh.jit.conform OsrArithForBridge DeoptDivZero discards dirty slot writes'
     blood test 'osh.jit.prop analyze_arith_for_loop randomized 40 loops MIR == x64'
+    echo "==> Running VM seeded fuzz sweep"
+    blood test --engine vm --seeds 0:50 'osh.jit.OsrDeoptBridge seeded fuzzing drives lowering and codegen'
 fi
