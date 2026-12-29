@@ -6,7 +6,7 @@
 
 ```text
 osh-blood/
-├── workspace.blood                  # Pins toolchain "0.0.25" and workspace members
+├── workspace.blood                  # Pins toolchain "0.0.26" and workspace members
 ├── app/                             # Package `osh-cli`: thin multicall CLI wiring Live layers
 │   ├── package.blood
 │   ├── main.blood                   # Entrypoint, Live capability layers, dialect dispatch
