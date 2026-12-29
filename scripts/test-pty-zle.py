@@ -734,6 +734,48 @@ def run_preexec_title_check(shell_path: str) -> tuple[bool, str]:
     return True, "ok (3-arg preexec and clean OSC 2 :q prompt title)"
 
 
+def run_multiline_redraw_and_paste_check(shell: str) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory() as home:
+        env = os.environ.copy()
+        env["HOME"] = home
+        env["ZDOTDIR"] = home
+        env["TERM"] = "xterm-256color"
+        env["PS1"] = "\nheader-line\n> "
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execve(shell, [shell, "zsh", "-f", "-i"], env)
+        try:
+            set_winsize(fd, 24, 80)
+            init = read_until_quiet(fd, 1.0)
+            if init.count(b"\x1b]133;A\x07") != 1:
+                return False, f"expected 1 initial OSC 133;A, got {init.count(b'\x1b]133;A\x07')}: {init!r}"
+            # Paste 3-line command using \r (macOS style), move to line 1, Backspace x2, Enter.
+            os.write(fd, b"\x1b[200~echo one\recho two\recho three\x1b[201~")
+            p_out = read_until_quiet(fd, 0.5)
+            os.write(fd, b"\x1b[D" * 24)
+            read_until_quiet(fd, 0.4)
+            os.write(fd, b"\x7f\x7f")
+            bs_out = read_until_quiet(fd, 0.5)
+            if b"\x1b]133;A\x07" in bs_out:
+                return False, f"Backspace re-emitted OSC 133;A on multiline prompt: {bs_out!r}"
+            if b"header-line" in bs_out:
+                return False, f"Backspace re-printed multiline prompt header: {bs_out!r}"
+            if b"\x1b]133;A\x07" in p_out or b"header-line" in p_out:
+                return False, f"Paste re-emitted multiline prompt: {p_out!r}"
+            os.write(fd, b"\r")
+            run_out = read_until_quiet(fd, 0.8)
+            if b"two" not in run_out or b"three" not in run_out or b"^M" in run_out:
+                return False, f"Expected clean multiline CR-paste execution, got {run_out!r}"
+        finally:
+            try:
+                os.write(fd, b"exit\r")
+            except OSError:
+                pass
+            os.close(fd)
+            os.waitpid(pid, 0)
+    return True, "ok (multiline prompt reused without OSC 133;A; CR paste normalized)"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shell", default="./osh-blood-release")
@@ -754,6 +796,7 @@ def main() -> int:
             ("starship-width", run_starship_width_check),
             ("default-bindkey", run_default_bindkey_check),
             ("preexec-title", run_preexec_title_check),
+            ("multiline-redraw", run_multiline_redraw_and_paste_check),
         ):
             ok2, msg2 = fn(args.shell)
             tag2 = "PASS" if ok2 else "FAIL"
