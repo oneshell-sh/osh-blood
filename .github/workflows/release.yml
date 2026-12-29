@@ -6,18 +6,23 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      dry_run:
+        description: Build and test the selected ref without publishing
+        type: boolean
+        default: false
       tag:
         description: Release tag to publish
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -30,14 +35,15 @@ jobs:
             target: aarch64-unknown-linux-gnu
             blood_asset: blood-0.0.25-linux-arm64.tar.gz
             platform: linux
-          - os: macos-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-apple-darwin
             blood_asset: blood-0.0.25-macos-arm64.tar.gz
             platform: macos
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.dry_run && github.sha || inputs.tag || github.ref }}
+          persist-credentials: false
 
       - name: Install Clang (Linux)
         if: matrix.platform == 'linux'
@@ -56,10 +62,12 @@ jobs:
           BASE_URL="https://github.com/anomalyco/blood/releases/download/v0.0.25"
           curl -fsSL "${BASE_URL}/${BLOOD_ASSET}" -o "${TMP_BLOOD}/${BLOOD_ASSET}"
           curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_BLOOD}/SHA256SUMS.txt"
-          if [[ "${PLATFORM}" == "linux" ]]; then
-            (cd "${TMP_BLOOD}" && grep "  ${BLOOD_ASSET}$" SHA256SUMS.txt | sha256sum -c -)
-          else
-            (cd "${TMP_BLOOD}" && grep "  ${BLOOD_ASSET}$" SHA256SUMS.txt | shasum -a 256 -c -)
+          (cd "${TMP_BLOOD}" && grep "  ${BLOOD_ASSET}$" SHA256SUMS.txt | sha256sum -c -)
+          if [[ "$PLATFORM" == macos ]]; then
+            echo "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  $TMP_BLOOD/$BLOOD_ASSET" | sha256sum -c -
+            mkdir toolchain
+            tar -xzf "$TMP_BLOOD/$BLOOD_ASSET" -C toolchain
+            exit 0
           fi
           DEST="${HOME}/.blood/toolchains/v0.0.25"
           mkdir -p "${DEST}"
@@ -69,10 +77,10 @@ jobs:
           "${DEST}/blood" --version
 
       - name: Fetch deps, check, and build release binary
+        if: matrix.platform == 'linux'
         env:
           BLOOD_CPU: generic
           BLOOD_CACHE_MAX_GB: "8"
-          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -80,29 +88,37 @@ jobs:
           blood check
           blood build --release --lto full osh_cli.main -o dist/osh
           chmod 0755 dist/osh
-          if [[ "${PLATFORM}" == "linux" ]]; then
-            echo "=== Linux ABI diagnostics ==="
-            readelf -V dist/osh | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 5 || true
-            ldd dist/osh || true
-          else
-            INFO="$(file dist/osh)"
-            echo "${INFO}"
-            case "${INFO}" in
-              *arm64*) ;;
-              *)
-                echo "FAIL: expected arm64 Mach-O binary, got: ${INFO}" >&2
-                exit 1
-                ;;
-            esac
-          fi
-
-      - name: Smoke test binary
-        run: |
-          set -euo pipefail
+          readelf -V dist/osh | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 5 || true
+          ldd dist/osh || true
           ./dist/osh --version
           test "$(./dist/osh zsh -fc 'print -r -- ok')" = "ok"
           test "$(./dist/osh bash -c 'echo ok')" = "ok"
           test "$(./dist/osh sh -c 'echo ok')" = "ok"
+
+      - name: Build and test inside Darwin
+        if: matrix.platform == 'macos'
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
+        with:
+          toolchain-sha256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
+          toolchain-extras-asset: ""
+          timeout: "1200"
+          command: |
+            set -eu
+            cd /work/workspace
+            export PATH="/work/workspace/toolchain:$PATH" BLOOD_CPU=generic BLOOD_CACHE_MAX_GB=8
+            blood --version
+            blood pkg fetch
+            blood check
+            mkdir -p dist
+            blood build --release --lto full osh_cli.main -o dist/osh
+            chmod 0755 dist/osh
+            ./dist/osh --version
+            test "$(./dist/osh zsh -fc 'print -r -- ok')" = ok
+            test "$(./dist/osh bash -c 'echo ok')" = ok
+            test "$(./dist/osh sh -c 'echo ok')" = ok
+      - name: Verify Apple silicon binary
+        if: matrix.platform == 'macos'
+        run: file dist/osh | grep 'Mach-O.*arm64'
 
       - name: Package tarball
         env:
@@ -123,6 +139,9 @@ jobs:
           path: dist/osh-*.tar.gz
 
   publish:
+    if: github.event_name == 'push' || (!inputs.dry_run && github.ref_name == github.event.repository.default_branch)
+    permissions:
+      contents: write
     name: Publish GitHub Release
     needs: [build]
     runs-on: ubuntu-latest

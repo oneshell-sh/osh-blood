@@ -132,7 +132,15 @@ if [ -n "$bare_vis_hits" ]; then
   status=1
 fi
 
+# 10. Blood v0.0.25 silent-clone collection & string-copy ratchets (zero regression across production code)
+for dir in app osh/core osh/hir osh/pattern osh/parse osh/state osh/sys osh/runtime osh/jit osh/zle; do
+  check_forbidden "$dir" '\b(Map|OrderedMap|Vec)\.(get|get_str|lookup|lookup_str|lookup_bytes|keys|values|entries|slice|append_cloned|filter|find|at_index|key_at|value_at)\s*\(|\bValue\.(get|at)\s*\(' "use *_view() / into_entries() / for_each instead of silent-clone stdlib helpers"
+  check_forbidden "$dir" '\.(keys|values|entries|items|append_cloned|filter|find|at_index|key_at|value_at)\s*\(' "use *_view() / into_entries() / for_each instead of cloning collections"
+  check_forbidden "$dir" '\.(contains|contains_str|contains_bytes|remove|shift_remove)\([^)]*\.clone\(' "pass borrowed key directly instead of cloning it"
+  check_forbidden "$dir" '\bstd\.bytes\.of_str\(' "coerce str directly to [u8] instead of allocating with std.bytes.of_str()"
+done
+
 if (( status == 0 )); then
-  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv)"
+  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets)"
 fi
 exit "$status"

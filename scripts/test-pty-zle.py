@@ -703,6 +703,24 @@ def run_preexec_title_check(shell_path: str) -> tuple[bool, str]:
                 got = f.read().strip()
             if got != "P:echo ok_title|echo ok_title|echo ok_title":
                 return False, f"expected 3-arg preexec, got {got!r}"
+            os.write(fd, b'alias ll="echo ALIAS_OK"; alias -g G="GLOB_OK"\r')
+            read_until_quiet(fd, 0.8)
+            os.write(fd, b"ll G\r")
+            if b"ALIAS_OK GLOB_OK" not in wait_for_bytes(fd, b"ALIAS_OK GLOB_OK", timeout=3.0):
+                return False, "alias ll G did not run"
+            time.sleep(0.15)
+            with open(os.path.join(home, "pre")) as f:
+                got_alias = f.read().strip()
+            if got_alias != "P:ll G|echo ALIAS_OK GLOB_OK|echo ALIAS_OK GLOB_OK":
+                return False, f"expected alias-expanded preexec args, got {got_alias!r}"
+            os.write(fd, b"if true; then\rll\rfi\r")
+            if b"ALIAS_OK" not in wait_for_bytes(fd, b"ALIAS_OK", timeout=3.0):
+                return False, "multiline alias command did not run"
+            time.sleep(0.15)
+            with open(os.path.join(home, "pre")) as f:
+                got_ml = f.read().strip()
+            if not got_ml.startswith("P:if true; then\nll\nfi") or "|if true; then echo ALIAS_OK; fi|if true; then\necho ALIAS_OK\nfi" not in got_ml:
+                return False, f"expected raw $1 and expanded $2/$3 for multiline preexec, got {got_ml!r}"
             os.write(fd, b't() { print -Pn "\\e]2;${2:q}\\a"; }; t agy "%100>...>agy --foo%<<" > osc\r')
             read_until_quiet(fd, 1.0)
             with open(os.path.join(home, "osc"), "rb") as f:
