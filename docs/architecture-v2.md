@@ -73,3 +73,4 @@ vm.exec    (bytecode compiler, Tier-1 dispatch loop, OBC1 cache, Tier-2 OSR brid
 | Date | Unit | Deviation from sketch | Accepted by |
 | --- | --- | --- | --- |
 | 2026-12-30 | Phase 1A | `reap_all_nonblocking` placed in `osh/runtime/builtins/job_reap.blood` (reusing existing `reap_disowned_pids`, `reap_untracked_bg_pids`, `poll_jobs`) rather than moving job state into `osh/state` | Planned in Phase 1A |
+| 2026-12-31 | Phase 1B-1 | Completed `EvalPolicy` migration across `53` `osh/runtime/` files (`146` `st.eval_policy()` sites; `st.session.zsh` non-test `1,293 -> 1,175`, `dialect is .Zsh` `474 -> 462`). Added static ratchet `#12` allowing only `zsh_setopt.blood` and `zsh_compat.blood`. | Verified locally |
