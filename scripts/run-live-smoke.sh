@@ -35,6 +35,65 @@ assert_eq "pipestatus" "$("$BIN" bash -c 'false | true; echo "${PIPESTATUS[0]}|$
 assert_eq "zsh_param_flags" "$("$BIN" zsh -fc 'foo=hello; print -r -- "${(U)foo}|${(L)foo}|${(C)foo}"')" "HELLO|hello|Hello"
 assert_eq "zsh_options" "$("$BIN" zsh -fc 'setopt extendedglob; [[ foo123 = (#b)([a-z]##)([0-9]##) ]] && print -r -- "${match[1]}:${match[2]}"')" "foo:123"
 
+# Fast builtins, Zsh modules, and vi-mode ZLE coverage smoke
+MOD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/osh-mod-smoke.XXXXXX")"
+assert_eq "zsh_mod_datetime" "$("$BIN" zsh -fc 'zmodload zsh/datetime; strftime -r "%Y-%m-%d" "2026-01-02" >/dev/null; strftime "%Y" 0')" "1970"
+assert_eq "zsh_mod_mathfunc" "$("$BIN" zsh -fc 'zmodload zsh/mathfunc; print -r -- $(( int(sqrt(9.0)) + abs(-2) ))')" "5"
+assert_eq "zsh_mod_parameter" "$("$BIN" zsh -fc 'zmodload zsh/parameter; print -r -- "${+options}|${+commands}|${+functions}|${+aliases}"')" "1|1|1|1"
+assert_eq "zsh_mod_zutil" "$("$BIN" zsh -fc 'zmodload zsh/zutil; zformat -f out "k=%s" "s:ok"; zstyle ":smoke:*" key val; zstyle -s ":smoke:*" key got; print -r -- "$out|$got"')" "k=ok|val"
+assert_eq "zsh_mod_regex" "$("$BIN" zsh -fc 'zmodload zsh/regex; [[ abc123 =~ "^[a-z]+([0-9]+)$" ]] && print -r -- "${match[1]}"')" "123"
+assert_eq "zsh_mod_files_sys_stat" "$("$BIN" zsh -fc "zmodload zsh/files zsh/system zsh/stat zsh/mapfile; d='$MOD_TMP'; zf_mkdir -p \"\$d/sub\"; sysopen -w -c -t -u fd \"\$d/f.txt\"; print -u \$fd hi; exec {fd}<&-; zf_mv \"\$d/f.txt\" \"\$d/sub/g.txt\"; zstat -H s \"\$d/sub/g.txt\"; print -r -- \"\${s[size]}|\${mapfile[\$d/sub/g.txt]:0:2}\"; zf_rm -r \"\$d/sub\"")" "3|hi"
+assert_eq "zsh_builtins_core" "$("$BIN" zsh -fc 'd=/tmp; pushd -n "$d" >/dev/null; dirs -p >/dev/null; popd -n >/dev/null; umask >/dev/null; ulimit -n >/dev/null; times >/dev/null; hash -r; whence -w print >/dev/null; which print >/dev/null; typeset -i n=3; typeset -l lo=AB; typeset -u up=cd; typeset -r ro=7; repeat 2 n+=1; print -r -- "$n|$lo|$up|$ro"')" "5|ab|CD|7"
+assert_eq "zsh_emulate_bindkey" "$("$BIN" zsh -fc 'emulate -L sh; x=1; emulate zsh; bindkey -l >/dev/null; print -r -- "$x"')" "1"
+assert_eq "zsh_getopts_printf" "$("$BIN" zsh -fc 'set -- -a ok; getopts "a:" opt; printf "%s|%q|%x" "$OPTARG" "a b" 15')" "ok|a\\ b|f"
+assert_eq "bash_builtins_comp" "$("$BIN" bash -c 'declare -i n=2; declare -l lo=XY; declare -u up=zw; declare -n ref=up; complete -W "alpha beta" mycmd; compgen -W "alpha beta" al >/dev/null; hash -r; type echo >/dev/null; command -v echo >/dev/null; builtin echo ok >/dev/null; getopts "x:" opt -x 9; echo "$n|$lo|$ref|$OPTARG"')" "2|xy|ZW|9"
+assert_eq "bash_coproc" "$("$BIN" bash -c 'coproc cat; echo hi >&"${COPROC[1]}"; exec {COPROC[1]}>&-; read -r line <&"${COPROC[0]}"; echo "$line"')" "hi"
+rm -rf "$MOD_TMP"
+
+python3 - "$BIN" <<'PY_VI'
+import fcntl, os, pty, select, shutil, subprocess, sys, tempfile, termios, time
+bin_path = sys.argv[1]
+d = tempfile.mkdtemp(prefix="osh_vi_smoke_")
+sym = os.path.join(d, "osh")
+os.symlink(bin_path, sym)
+m, s = pty.openpty()
+p = None
+try:
+    p = subprocess.Popen(
+        [sym, "zsh", "-fi"],
+        stdin=s, stdout=s, stderr=s,
+        env=dict(os.environ, HOME=d, ZDOTDIR=d, TERM="xterm-256color"),
+        close_fds=True,
+        preexec_fn=lambda: (os.setsid(), fcntl.ioctl(s, termios.TIOCSCTTY, 0)),
+    )
+    os.close(s)
+    s = -1
+    time.sleep(0.2)
+    os.write(m, b"bindkey -v\r")
+    time.sleep(0.1)
+    # Enter line, switch to vi normal, exercise 0/w/b/$/dw/u/yy/p motions & registers, then run.
+    os.write(m, b"echo one two\x1b0wdwuyy$p\x1b\r")
+    time.sleep(0.15)
+    os.write(m, b'echo VI"_"DONE\r')
+    buf = bytearray()
+    dl = time.monotonic() + 4.0
+    while b"VI_DONE" not in buf and time.monotonic() < dl:
+        r, _, _ = select.select([m], [], [], 0.1)
+        if r:
+            buf.extend(os.read(m, 4096))
+    assert b"VI_DONE" in buf, f"vi smoke missing marker: {bytes(buf)!r}"
+    os.write(m, b"exit 0\r")
+    p.wait(timeout=3.0)
+finally:
+    if s >= 0:
+        os.close(s)
+    os.close(m)
+    if p is not None and p.poll() is None:
+        p.kill()
+        p.wait(timeout=2.0)
+    shutil.rmtree(d, ignore_errors=True)
+PY_VI
+
 case "$("$BIN" --version)" in *osh-blood*) ;; *) echo "SMOKE FAIL [cli_version]" >&2; exit 1 ;; esac
 case "$("$BIN" version)" in *osh-blood*) ;; *) echo "SMOKE FAIL [multicall_version]" >&2; exit 1 ;; esac
 case "$("$BIN" sh --version)" in *osh-blood*) ;; *) echo "SMOKE FAIL [sh_version]" >&2; exit 1 ;; esac

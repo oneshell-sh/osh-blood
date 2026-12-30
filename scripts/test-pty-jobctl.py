@@ -296,6 +296,13 @@ def test_zsh_disown_and_pre_prompt_reap(shell_path: str) -> None:
         out_130 = drain_until(m_p, b"AFTER_130", timeout=5.0)
         assert b"AFTER_130" in out_130
 
+        # 7. Zero zombies while a foreground command is running after disowned &! exits.
+        os.write(m_p, b'(sleep 0.05) &! sleep 1.4; echo FG_REAP"_"OK\r')
+        time.sleep(0.25)
+        _wait_zombies_zero(p_p.pid)
+        out_z = drain_until(m_p, b"FG_REAP_OK", timeout=5.0)
+        assert b"FG_REAP_OK" in out_z
+
         os.write(m_p, b"exit 0\r")
         p_p.wait(timeout=4.0)
     finally:

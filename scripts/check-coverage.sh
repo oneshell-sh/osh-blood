@@ -615,6 +615,11 @@ export LLVM_PROFILE_FILE="$TMP_DIR/prof/cov-%4m.profraw"
 
 echo "==> Running Layer A coverage workload ($SUITE)"
 bash "$ROOT/scripts/run-live-smoke.sh" "$INST_BIN" "osh-blood-cov"
+SYM_E2E_DIR="$TMP_DIR/sym-e2e"
+mkdir -p "$SYM_E2E_DIR"
+ln -sf "$INST_BIN" "$SYM_E2E_DIR/osh"
+python3 "$ROOT/scripts/test-dialect-isolation.py" --osh "$SYM_E2E_DIR/osh" --edition blood
+python3 "$ROOT/scripts/test-mcp-contract.py" --osh "$SYM_E2E_DIR/osh"
 
 if [[ "$SUITE" == "full" ]]; then
     if [[ -f "$OSH_REF/scripts/run-bash-tests.py" ]]; then
