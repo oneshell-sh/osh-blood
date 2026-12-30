@@ -149,7 +149,16 @@ if [ -n "$waitpid_bad" ]; then
   status=1
 fi
 
+# 12. EvalPolicy gate (forbid raw EvalPolicy-covered ZOPT_*/shopt.* reads outside option builtins)
+eval_policy_allowed="^(osh/runtime/builtins/zsh_setopt\.blood|osh/runtime/builtins/zsh_compat\.blood)$"
+eval_policy_bad="$(rg -n 'ZOPT_(KSHARRAYS|KSHZEROSUBSCRIPT|SHWORDSPLIT|GLOBSUBST|EXTENDEDGLOB|NULLGLOB|PROMPTSUBST|POSIXSTRINGS|CBASES|OCTALZEROES|REMATCHPCRE)|st\.core\.shopt\.(nullglob|nocaseglob|nocasematch)' osh/runtime --glob '*.blood' --glob '!*_tests.blood' | rg -v ':[0-9]+:[[:space:]]*//' | cut -d: -f1 | sort -u | grep -vE "$eval_policy_allowed" || true)"
+if [ -n "$eval_policy_bad" ]; then
+  echo "FAIL: raw EvalPolicy-covered option read(s) found in osh/runtime (use st.eval_policy()):" >&2
+  echo "$eval_policy_bad" >&2
+  status=1
+fi
+
 if (( status == 0 )); then
-  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets + waitpid owner gate)"
+  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets + waitpid owner gate + EvalPolicy gate)"
 fi
 exit "$status"
