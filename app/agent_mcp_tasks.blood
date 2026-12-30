@@ -1,0 +1,248 @@
+/// Bridges `osh mcp` background jobs to Blood `pkg/mcp/tasks` (`2026-07-28` SEP-2663)
+/// and handles `subscriptions/listen` `taskIds` notifications.
+namespace osh_cli
+
+pub const MCP_TASK_TTL_MS: u64 = 3600000u64
+pub const MCP_TASK_POLL_INTERVAL_MS: u64 = 250u64
+
+priv fn find_task_in_list(ids: Vec<str>, target: str) -> bool {
+    for id in ids {
+        if id == target { return true }
+    }
+    false
+}
+
+/// Emits `notifications/tasks` to all active `subscriptions/listen` subscribers matching `task`.
+pub fn notify_task_subscribers(mut rs: ReactorState, task: mcp.tasks.DetailedTask) needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    if rs.task_subs.is_empty() { return }
+    let tid = task.task_id
+    for si in 0u64..rs.task_subs.len() {
+        let sub_ids = rs.task_subs[si].task_ids
+        if sub_ids.is_empty() || find_task_in_list(sub_ids, tid) {
+            if (try { mcp.tasks.notify_status(mut rs.session, rs.task_subs[si].call_id, task)? }).is_err() {}
+        }
+    }
+    if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) {
+        rs.io_dead = true
+    }
+}
+
+/// Creates a `Working` MCP task linked to background job `jid` and replies `CreateTaskResult`.
+pub fn create_and_reply_bg_task(
+    mut rs: ReactorState,
+    call_id: mcp.CallId,
+    jid: u64,
+    shell_name: str,
+) needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps, std.sys.Clock, std.sys.Random } {
+    let tid = gen_mcp_task_id()
+    let now_iso = current_utc_iso8601()
+    let now_ns = std.sys.Clock.now()
+    let dt = mcp.tasks.DetailedTask {
+        task_id: tid.clone(),
+        state: .Working,
+        status_message: .Some("running (${shell_name})"),
+        created_at: now_iso.clone(),
+        last_updated_at: now_iso,
+        ttl_ms: .Some(MCP_TASK_TTL_MS),
+        poll_interval_ms: .Some(MCP_TASK_POLL_INTERVAL_MS),
+    }
+    if (try { rs.tasks.insert(dt.clone(), now_ns)? }) is .Err(e) {
+        let _ = rs.session.reply_error(call_id, jsonrpc.RpcError.internal_error("task store error: ${e.message}"))
+        if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
+        return
+    }
+    rs.job_to_task.insert(jid, tid.clone())
+    rs.task_to_job.insert(tid, jid)
+    match try { mcp.tasks.encode_task_created(dt.to_task())? } {
+        .Ok((body, rtype)) => {
+            let _ = rs.session.reply_raw(call_id, move body, rtype)
+        },
+        .Err(e) => {
+            let _ = rs.session.reply_error(call_id, jsonrpc.RpcError.internal_error("task encode error: ${e.message}"))
+        },
+    }
+    if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
+}
+
+/// Synchronizes a finished/killed `BgJobRecord` into `rs.tasks` and notifies subscribers.
+pub fn sync_job_to_task(
+    mut rs: ReactorState,
+    jidx: u64,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.SignalOps, osh.sys.ShellExtOps, std.sys.Clock } {
+    let jid = rs.jobs.jobs[jidx].job_id
+    let tid = match rs.job_to_task.get_view(jid) {
+        .Some(tv) => tv.to_owned(),
+        .None => return,
+    }
+    let now_ns = std.sys.Clock.now()
+    let cur = match rs.tasks.get(tid, now_ns) {
+        .Some(c) => c,
+        .None => return,
+    }
+    if cur.status().is_terminal() { return }
+    let is_killed = rs.jobs.jobs[jidx].killed
+    let is_done = rs.jobs.jobs[jidx].done
+    if !is_killed && !is_done { return }
+    let next_state: mcp.tasks.Task.State = if is_killed {
+        .Cancelled
+    } else {
+        write_job_status_json(mut rs.work, mut rs.jobs.jobs[jidx])
+        let tres = build_mcp_tool_result(rs.work.buf.as_slice(), false)
+        match try { tool_result_to_task_obj(tres)? } {
+            .Ok(obj) => .Completed { result: move obj },
+            .Err(e) => .Failed { error: jsonrpc.RpcError.internal_error(e.message) },
+        }
+    }
+    let next = mcp.tasks.DetailedTask {
+        task_id: cur.task_id,
+        state: move next_state,
+        status_message: .None,
+        created_at: cur.created_at,
+        last_updated_at: current_utc_iso8601(),
+        ttl_ms: cur.ttl_ms,
+        poll_interval_ms: cur.poll_interval_ms,
+    }
+    if (try { rs.tasks.transition(next.clone(), now_ns)? }) is .Ok(_) {
+        notify_task_subscribers(mut rs, next)
+    }
+}
+
+/// Refreshes all background jobs currently linked to non-terminal MCP tasks.
+pub fn tick_linked_tasks(mut rs: ReactorState) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.SignalOps, osh.sys.ShellExtOps, std.sys.Clock } {
+    if rs.job_to_task.is_empty() { return }
+    for jidx in 0u64..rs.jobs.jobs.len() {
+        let jid = rs.jobs.jobs[jidx].job_id
+        if rs.job_to_task.get_view(jid).is_some() && !rs.jobs.jobs[jidx].done && !rs.jobs.jobs[jidx].killed {
+            refresh_job_status(mut rs.jobs.jobs[jidx])
+            if rs.jobs.jobs[jidx].done || rs.jobs.jobs[jidx].killed {
+                sync_job_to_task(mut rs, jidx)
+            }
+        }
+    }
+}
+
+/// Returns `true` when at least one background job linked to an MCP task is still running.
+pub fn has_active_linked_tasks(rs: ReactorState) -> bool {
+    if rs.job_to_task.is_empty() { return false }
+    for jidx in 0u64..rs.jobs.jobs.len() {
+        let jid = rs.jobs.jobs[jidx].job_id
+        if rs.job_to_task.get_view(jid).is_some() && !rs.jobs.jobs[jidx].done && !rs.jobs.jobs[jidx].killed {
+            return true
+        }
+    }
+    false
+}
+
+/// Handles forwarded `tasks/*` and `subscriptions/listen` requests from `mcp.Session`.
+pub fn handle_mcp_raw_request(
+    mut rs: ReactorState,
+    request: mcp.RawRequest,
+) needs { osh.sys.FdIo, osh.sys.FsOps, osh.sys.ProcessOps, osh.sys.SignalOps, osh.sys.ShellExtOps, std.sys.Clock } {
+    let req_id = request.id
+    let method = request.method
+    match try { mcp.tasks.parse_request(request)? } {
+        .Ok(.Some(treq)) => {
+            let now_ns = std.sys.Clock.now()
+            match treq {
+                .Get { id, task_id } => {
+                    if rs.task_to_job.get_view(task_id) is .Some(jid) {
+                        if job_find_idx(rs.jobs, jid) is .Some(jidx) {
+                            refresh_job_status(mut rs.jobs.jobs[jidx])
+                            sync_job_to_task(mut rs, jidx)
+                        }
+                    }
+                    match rs.tasks.get(task_id, now_ns) {
+                        .Some(dt) => {
+                            if (try { mcp.tasks.reply_task(mut rs.session, id, dt)? }).is_err() {}
+                        },
+                        .None => {
+                            let _ = rs.session.reply_error(id, mcp.tasks.task_not_found_error())
+                        },
+                    }
+                },
+                .Cancel { id, task_id } => {
+                    if rs.task_to_job.get_view(task_id) is .Some(jid) {
+                        if job_find_idx(rs.jobs, jid) is .Some(jidx) {
+                            kill_job_record(mut rs.jobs.jobs[jidx])
+                            sync_job_to_task(mut rs, jidx)
+                        }
+                    }
+                    match rs.tasks.get(task_id, now_ns) {
+                        .Some(dt) => {
+                            if !dt.status().is_terminal() {
+                                let next = mcp.tasks.DetailedTask {
+                                    task_id: dt.task_id,
+                                    state: .Cancelled,
+                                    status_message: .None,
+                                    created_at: dt.created_at,
+                                    last_updated_at: current_utc_iso8601(),
+                                    ttl_ms: dt.ttl_ms,
+                                    poll_interval_ms: dt.poll_interval_ms,
+                                }
+                                if (try { rs.tasks.transition(next.clone(), now_ns)? }).is_err() {}
+                                notify_task_subscribers(mut rs, next)
+                                if (try { mcp.tasks.reply_task(mut rs.session, id, next)? }).is_err() {}
+                            } else {
+                                if (try { mcp.tasks.reply_task(mut rs.session, id, dt)? }).is_err() {}
+                            }
+                        },
+                        .None => {
+                            let _ = rs.session.reply_error(id, mcp.tasks.task_not_found_error())
+                        },
+                    }
+                },
+                .Update { id, .. } => {
+                    let _ = rs.session.reply_error(id, jsonrpc.RpcError.invalid_params("task is not awaiting input"))
+                },
+            }
+        },
+        .Ok(.None) => {
+            if method == "subscriptions/listen" {
+                match try { mcp.parse_listen_request(request)? } {
+                    .Ok(.Some(lreq)) => {
+                        match try { mcp.tasks.parse_listen_task_ids(lreq)? } {
+                            .Ok(tids_opt) => {
+                                let tids = tids_opt ?? []
+                                let ack_flt = if !tids.is_empty() {
+                                    (try { mcp.tasks.with_task_ids(mcp.SubscriptionFilter {}, tids.clone())? }).ok() ?? mcp.SubscriptionFilter {}
+                                } else {
+                                    mcp.SubscriptionFilter {}
+                                }
+                                if (try { rs.session.ack_subscription(req_id, ack_flt)? }).is_err() {}
+                                rs.task_subs.push(TaskSubscription { call_id: req_id, task_ids: move tids })
+                            },
+                            .Err(e) => {
+                                let _ = rs.session.reply_error(req_id, move e)
+                            },
+                        }
+                    },
+                    .Ok(.None) => {
+                        let _ = rs.session.reply_error(req_id, jsonrpc.RpcError.method_not_found())
+                    },
+                    .Err(e) => {
+                        let _ = rs.session.reply_error(req_id, move e)
+                    },
+                }
+            } else {
+                let _ = rs.session.reply_error(req_id, jsonrpc.RpcError.method_not_found())
+            }
+        },
+        .Err(rpc_err) => {
+            let _ = rs.session.reply_error(req_id, move rpc_err)
+        },
+    }
+    if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
+}
+
+/// Drops any `subscriptions/listen` entry matching cancelled `call_id`.
+pub fn cancel_task_sub(mut rs: ReactorState, call_id: mcp.CallId) -> bool {
+    let i: u64 = 0u64
+    while i < rs.task_subs.len() {
+        if rs.task_subs[i].call_id == call_id {
+            if (try { rs.task_subs.remove(i)? }).is_err() {}
+            return true
+        }
+        i += 1u64
+    }
+    false
+}

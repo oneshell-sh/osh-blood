@@ -1,0 +1,311 @@
+/// Official `pkg/mcp` and `pkg/mcp/tasks` catalog, session builder, outbound flusher, and helpers.
+namespace osh_cli
+
+priv fn make_osh_tool(name: str, desc: str, schema_json: str) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(schema_json)?
+    mcp.Tool.new(name.clone(), desc.clone(), move schema)
+}
+
+/// Builds the `mcp.Catalog` containing all eight native `osh mcp` tools.
+pub fn build_osh_mcp_catalog() -> Result<mcp.Catalog, str> {
+    let tools: Vec<mcp.Tool> = match try {
+        let ts: Vec<mcp.Tool> = [
+            make_osh_tool(
+                "inspect",
+                "Statically parse a shell command and evaluate ExecPolicy without executing it.",
+                r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to inspect."},"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Shell parser to use (defaults to server default)."}},"required":["command"],"additionalProperties":false}"#,
+            )?,
+            make_osh_tool(
+                "exec",
+                "Execute a shell command in a persistent stateful osh shell session (or detached background job).",
+                r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to execute."},"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Target shell session (defaults to server default)."},"stdin":{"type":"string","description":"Optional standard input payload."},"max_output":{"type":"integer","minimum":0,"description":"Maximum captured bytes per stream."},"timeout_ms":{"type":"integer","minimum":0,"description":"Per-turn timeout in milliseconds (0 disables)."},"truncate":{"type":"string","enum":["head","tail","middle"],"description":"Truncation strategy when output exceeds max_output."},"cwd":{"type":"string","description":"Temporary working directory for this turn."},"env":{"type":"object","additionalProperties":{"type":"string"},"description":"Temporary environment variables for this turn."},"background":{"type":"boolean","description":"Run detached in the background inheriting shell state and return a job_id immediately."}},"required":["command"],"additionalProperties":false}"#,
+            )?,
+            make_osh_tool(
+                "snapshot",
+                "Save a named in-memory checkpoint of shell state, variables, and cwd.",
+                r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"Snapshot name."},"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Target shell session (defaults to server default)."}},"required":["name"],"additionalProperties":false}"#,
+            )?,
+            make_osh_tool(
+                "restore",
+                "Restore shell state, variables, and cwd from a named snapshot.",
+                r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"Snapshot name."},"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Target shell session (defaults to server default)."}},"required":["name"],"additionalProperties":false}"#,
+            )?,
+            make_osh_tool(
+                "state",
+                "Return current shell, cwd, last exit code, functions, aliases, and optional env.",
+                r#"{"type":"object","properties":{"include_env":{"type":"boolean","description":"Whether to include exported environment variables."},"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Target shell session (defaults to server default)."}},"required":[],"additionalProperties":false}"#,
+            )?,
+            make_osh_tool(
+                "snapshots",
+                "List saved snapshot names in sorted order.",
+                r#"{"type":"object","properties":{"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Target shell session (defaults to server default)."}},"required":[],"additionalProperties":false}"#,
+            )?,
+            make_osh_tool(
+                "reset",
+                "Reset a shell session (or all active shell sessions when shell is omitted) back to startup defaults.",
+                r#"{"type":"object","properties":{"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Target shell session to reset (omitting resets all active shells)."}},"required":[],"additionalProperties":false}"#,
+            )?,
+            make_osh_tool(
+                "job",
+                "List, inspect, read incremental output from, or kill background jobs started with exec(background=true).",
+                r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","status","output","kill"],"description":"Job management action."},"job_id":{"type":"integer","minimum":1,"description":"Target job id (required for status, output, kill)."},"stdout_offset":{"type":"integer","minimum":0,"description":"Byte offset into stdout for incremental output reads."},"stderr_offset":{"type":"integer","minimum":0,"description":"Byte offset into stderr for incremental output reads."},"max_bytes":{"type":"integer","minimum":0,"description":"Maximum bytes to read per stream for output action (default 65536)."},"wait_ms":{"type":"integer","minimum":0,"description":"Wait non-blockingly up to this many ms for job completion or new output."}},"required":["action"],"additionalProperties":false}"#,
+            )?,
+        ]
+        ts
+    } {
+        .Ok(ts) => ts,
+        .Err(e) => return .Err("failed to register MCP tool schemas: ${e.message}"),
+    }
+    match try { mcp.Catalog.new(mcp.Catalog.Spec { tools })? } {
+        .Ok(c) => .Ok(move c),
+        .Err(e) => .Err("failed to build MCP catalog: ${e.message}"),
+    }
+}
+
+/// Builds a sans-I/O `mcp.Session` configured for dual-era (`2025-11-25` + `2026-07-28`),
+/// `io.modelcontextprotocol/tasks`, and forwarded `subscriptions/listen`.
+pub fn build_osh_mcp_session() -> Result<mcp.Session, str> {
+    let catalog = build_osh_mcp_catalog()?
+    let cfg = mcp.Session.Config.new(MCP_SERVER_NAME.clone(), version_str())
+    cfg.instructions = .Some(MCP_SERVER_INSTRUCTIONS)
+    cfg.unhandled_requests = .Forward
+    cfg.modern_subscriptions = true
+    cfg.extensions = match try { mcp.tasks.server_capability()? } {
+        .Ok(ext) => .Some(move ext),
+        .Err(_) => .None,
+    }
+    match try { mcp.Session.new(move cfg, move catalog)? } {
+        .Ok(s) => .Ok(move s),
+        .Err(e) => .Err("failed to build MCP session: ${e.message}"),
+    }
+}
+
+/// Wraps a JSON payload into an `mcp.Tool.Result` with matching `text` and `structuredContent`.
+pub fn build_mcp_tool_result(json_payload: [u8], is_error: bool) -> mcp.Tool.Result {
+    let text = osh.core.ByteStr.from_bytes(json_payload).to_str_lossy()
+    let structured: Option<mcp.JsonValue> = match try { mcp.JsonValue.parse(text)? } {
+        .Ok(v) => .Some(move v),
+        .Err(_) => .None,
+    }
+    mcp.Tool.Result {
+        content: [.Text(text)],
+        structured,
+        status: if is_error { .Error } else { .Ok },
+    }
+}
+
+/// Serializes an `mcp.Tool.Result` into a compact `mcp.JsonObject` for `mcp.tasks.DetailedTask`.
+pub fn tool_result_to_task_obj(res: mcp.Tool.Result) -> mcp.JsonObject fails { mcp.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"content\":[")
+    for i in 0u64..res.content.len() {
+        if i > 0u64 { out.push_byte(',') }
+        match res.content[i] {
+            .Text { text } => {
+                out.push_str("{\"type\":\"text\",\"text\":")
+                std.json.push_str(mut out, text)
+                out.push_byte('}')
+            },
+            _ => out.push_str("{\"type\":\"text\",\"text\":\"\"}"),
+        }
+    }
+    out.push_byte(']')
+    if res.structured is .Some(sv) {
+        out.push_str(",\"structuredContent\":")
+        out.push_str(sv.as_str())
+    }
+    if res.is_error() { out.push_str(",\"isError\":true") }
+    out.push_byte('}')
+    mcp.JsonObject.parse(out.into_str_lossy())?
+}
+
+/// Returns `true` when `meta` comes from a `2026-07-28` client advertising `io.modelcontextprotocol/tasks`.
+pub fn is_modern_tasks_client(meta: mcp.RequestMetadata) -> bool {
+    let is_modern = match meta.protocol_version {
+        .Some(v) => v.era() is .Modern,
+        .None => false,
+    }
+    is_modern && mcp.tasks.client_supports(meta.client_capabilities)
+}
+
+/// Flushes all queued outbound JSON-RPC frames from `session` onto `proto_out`.
+pub fn flush_mcp_outbound(
+    proto_out: i32,
+    mut session: mcp.Session,
+    mut scratch: JsonWriter,
+) -> bool needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    if !session.has_outbound() { return true }
+    let frames = session.take_outbound()
+    for i in 0u64..frames.len() {
+        scratch.clear()
+        scratch.raw_slice(frames[i].bytes.view_of())
+        if !write_agent_line_checked(proto_out, mut scratch) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte(hex[(b >> 4u8).to_u64()])
+    out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+}
+
+/// Generates a bearer-safe 128-bit random MCP task identifier.
+pub fn gen_mcp_task_id() -> str needs { std.sys.Random } {
+    let out = std.bytes.Bytes.with_capacity(42u64)
+    out.push_str("osh-task-")
+    let raw = match try { std.sys.Random.bytes(16u64)? } {
+        .Ok(bs) => bs,
+        .Err(_) => return "osh-task-fallback",
+    }
+    for i in 0u64..raw.len() {
+        push_hex_byte(mut out, raw[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn push_2digit(mut out: std.bytes.Bytes, n: i64) {
+    let v = if n < 0i64 { 0i64 } else { n % 100i64 }
+    out.push_byte((48i64 + v / 10i64).to_u8())
+    out.push_byte((48i64 + v % 10i64).to_u8())
+}
+
+priv fn push_4digit(mut out: std.bytes.Bytes, n: i64) {
+    let v = if n < 0i64 { 0i64 } else { n % 10000i64 }
+    out.push_byte((48i64 + (v / 1000i64) % 10i64).to_u8())
+    out.push_byte((48i64 + (v / 100i64) % 10i64).to_u8())
+    out.push_byte((48i64 + (v / 10i64) % 10i64).to_u8())
+    out.push_byte((48i64 + v % 10i64).to_u8())
+}
+
+/// Formats epoch milliseconds as UTC RFC-3339 / ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_iso8601_ms(ms: i64) -> str {
+    let total_secs = if ms > 0i64 { ms / 1000i64 } else { 0i64 }
+    let days = total_secs / 86400i64
+    let sod = total_secs % 86400i64
+    let hour = sod / 3600i64
+    let min = (sod % 3600i64) / 60i64
+    let sec = sod % 60i64
+    let z = days + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if month <= 2i64 { y0 + 1i64 } else { y0 }
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    push_4digit(mut out, year)
+    out.push_byte('-')
+    push_2digit(mut out, month)
+    out.push_byte('-')
+    push_2digit(mut out, day)
+    out.push_byte('T')
+    push_2digit(mut out, hour)
+    out.push_byte(':')
+    push_2digit(mut out, min)
+    out.push_byte(':')
+    push_2digit(mut out, sec)
+    out.push_byte('Z')
+    out.into_str_lossy()
+}
+
+/// Returns current wall-clock UTC ISO-8601 timestamp string.
+pub fn current_utc_iso8601() -> str needs { std.sys.Clock } {
+    format_utc_iso8601_ms(std.sys.Clock.wall().ns / 1000000i64)
+}
+
+/// Sends a monotonically increasing progress notification if the client supplied a token.
+pub fn emit_mcp_progress(
+    mut rs: ReactorState,
+    call_id: mcp.CallId,
+    started_ns: i64,
+    prev_ms: u64,
+    shell_name: str,
+) -> u64 needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    let now = osh.sys.ShellExtOps.monotonic_ns()
+    let raw_ms = if now > started_ns { (now - started_ns).to_u64() / 1000000u64 } else { 0u64 }
+    let next_ms = if raw_ms > prev_ms { raw_ms } else { prev_ms + 1u64 }
+    let _ = rs.session.notify_progress(
+        call_id,
+        mcp.Progress {
+            progress: next_ms.to_f64(),
+            total: .None,
+            message: .Some("running (${shell_name})"),
+        },
+    )
+    if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) {
+        rs.io_dead = true
+    }
+    next_ms
+}
+
+/// Sends an MCP tool result while enforcing `max_response_bytes` on the serialized line.
+pub fn reply_mcp_tool_capped(
+    mut rs: ReactorState,
+    call_id: mcp.CallId,
+    payload: [u8],
+    is_error: bool,
+) needs { osh.sys.FdIo, osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    let max_resp = rs.opts.max_response_bytes
+    let res = build_mcp_tool_result(payload, is_error)
+    let _ = rs.session.reply_tool(call_id, move res)
+    if max_resp == 0u64 {
+        if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
+        return
+    }
+    let frames = rs.session.take_outbound()
+    for i in 0u64..frames.len() {
+        let fb = frames[i].bytes.view_of()
+        if fb.len + 1u64 <= max_resp {
+            rs.out.clear()
+            rs.out.raw_slice(fb)
+            if !write_agent_line_checked(rs.proto_out, mut rs.out) { rs.io_dead = true; return }
+        } else {
+            let ok_s: str = if is_error { "false" } else { "true" }
+            let err_s: str = if is_error { "true" } else { "false" }
+            let fallback = "{\"ok\":${ok_s},\"stdout\":\"\",\"stderr\":\"\",\"truncated\":true}"
+            // Build compact JSON-RPC reply matching the original envelope id.
+            let id_bytes = extract_jsonrpc_id_raw(fb)
+            rs.out.clear()
+            rs.out.raw("{\"jsonrpc\":\"2.0\",\"id\":")
+            rs.out.raw_slice(id_bytes.as_slice())
+            rs.out.raw(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+            rs.out.str_val(fallback)
+            rs.out.raw("}],\"structuredContent\":")
+            rs.out.raw(fallback)
+            rs.out.raw(",\"isError\":${err_s}}}")
+            if !write_agent_line_checked(rs.proto_out, mut rs.out) { rs.io_dead = true; return }
+        }
+    }
+}
+
+priv fn extract_jsonrpc_id_raw(frame: [u8]) -> osh.core.ByteStr {
+    let key: [u8] = "\"id\":"
+    if frame.len < key.len { return osh.core.ByteStr.from_str("null") }
+    let i: u64 = 0u64
+    while i + key.len <= frame.len {
+        if osh.core.bytes_eq(frame[i..i + key.len], key) {
+            let s = i + key.len
+            let j = s
+            if j < frame.len && frame[j] == '"' {
+                j += 1u64
+                while j < frame.len {
+                    if frame[j] == '\\' && j + 1u64 < frame.len { j += 2u64; continue }
+                    if frame[j] == '"' { j += 1u64; break }
+                    j += 1u64
+                }
+            } else {
+                while j < frame.len && frame[j] != ',' && frame[j] != '}' { j += 1u64 }
+            }
+            if j > s { return osh.core.ByteStr.from_bytes(frame[s..j]) }
+            break
+        }
+        i += 1u64
+    }
+    osh.core.ByteStr.from_str("null")
+}

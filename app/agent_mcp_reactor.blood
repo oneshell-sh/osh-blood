@@ -1,3 +1,5 @@
+/// Non-blocking `poll`-based multi-shell MCP reactor driven by sans-I/O `mcp.Session`
+/// and `mcp.tasks.Store`.
 namespace osh_cli
 
 priv const PROGRESS_INTERVAL_NS: i64 = 250000000i64
@@ -71,7 +73,8 @@ priv fn dispatch_slot_queue(
             if rs.is_worker_child { return }
             if !q.is_reset_all_part {
                 write_tool_error_json(mut rs.work, rs.slots[slot_idx].name, "failed to spawn shell worker")
-                if !write_mcp_tool_result(rs.proto_out, mut rs.out, q.req_id, rs.work.buf.as_slice(), true) { rs.io_dead = true }
+                let _ = rs.session.reply_tool(q.call_id, build_mcp_tool_result(rs.work.buf.as_slice(), true))
+                if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
             } else {
                 complete_reset_all_part(mut rs, q.reset_all_seq)
             }
@@ -81,7 +84,8 @@ priv fn dispatch_slot_queue(
             close_slot_worker(mut rs.slots[slot_idx], false)
             if !q.is_reset_all_part {
                 write_tool_error_json(mut rs.work, rs.slots[slot_idx].name, "shell worker terminated unexpectedly")
-                if !write_mcp_tool_result(rs.proto_out, mut rs.out, q.req_id, rs.work.buf.as_slice(), true) { rs.io_dead = true }
+                let _ = rs.session.reply_tool(q.call_id, build_mcp_tool_result(rs.work.buf.as_slice(), true))
+                if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
             } else {
                 complete_reset_all_part(mut rs, q.reset_all_seq)
             }
@@ -92,40 +96,29 @@ priv fn dispatch_slot_queue(
             req: move q,
             started_ns: now,
             next_progress_ns: now + PROGRESS_INTERVAL_NS,
+            last_progress_ms: 0u64,
             cancel_requested: false,
             cancel_kill_ns: 0i64,
         })
     }
 }
 
-priv fn send_progress_if_due(
-    mut rs: ReactorState,
-    tok: Option<JsonValue>,
-    started_ns: i64,
-    shell_name: str,
-) needs { osh.sys.ShellVmSys } {
-    if tok is .Some(t) {
-        let now = osh.sys.ShellExtOps.monotonic_ns()
-        let ms = if now > started_ns { (now - started_ns).to_u64() / 1000000u64 } else { 0u64 }
-        if !write_mcp_progress(rs.proto_out, mut rs.out, t, ms, shell_name) { rs.io_dead = true }
-    }
-}
-
 priv fn handle_cancel_notification(
     mut rs: ReactorState,
-    target_id: JsonValue,
+    target_id: mcp.CallId,
 ) needs { osh.sys.ProcessOps, osh.sys.ShellExtOps } {
+    if cancel_task_sub(mut rs, target_id) { return }
     for si in 0u64..rs.slots.len() {
         let qi: u64 = rs.slots[si].queue_head
         while qi < rs.slots[si].queue.len() {
-            if !rs.slots[si].queue[qi].is_reset_all_part && json_id_eq(rs.slots[si].queue[qi].req_id, target_id) {
+            if !rs.slots[si].queue[qi].is_reset_all_part && rs.slots[si].queue[qi].call_id == target_id {
                 if (try { rs.slots[si].queue.remove(qi)? }).is_err() {}
                 return
             }
             qi += 1u64
         }
         let want_cancel = match rs.slots[si].inflight {
-            .Some(inf) => !inf.req.is_reset_all_part && json_id_eq(inf.req.req_id, target_id),
+            .Some(inf) => !inf.req.is_reset_all_part && inf.req.call_id == target_id,
             .None => false,
         }
         if want_cancel {
@@ -145,7 +138,7 @@ priv fn handle_cancel_notification(
     }
     let wi: u64 = 0u64
     while wi < rs.jobs.waiters.len() {
-        if json_id_eq(rs.jobs.waiters[wi].req_id, target_id) {
+        if rs.jobs.waiters[wi].call_id == target_id {
             if (try { rs.jobs.waiters.remove(wi)? }).is_err() {}
             return
         }
@@ -155,18 +148,18 @@ priv fn handle_cancel_notification(
 
 priv fn handle_job_call(
     mut rs: ReactorState,
-    move id_val: JsonValue,
-    move progress_token: Option<JsonValue>,
+    call_id: mcp.CallId,
     action: McpJobAction,
     job_id_opt: Option<u64>,
     stdout_offset: u64,
     stderr_offset: u64,
     max_bytes: u64,
     wait_ms: u64,
-) needs { osh.sys.ShellVmSys } {
+) needs { osh.sys.ShellVmSys, std.sys.Clock } {
     if action is .List {
         write_jobs_list_json(mut rs.work, mut rs.jobs)
-        if !write_mcp_tool_result(rs.proto_out, mut rs.out, id_val, rs.work.buf.as_slice(), false) { rs.io_dead = true }
+        let _ = rs.session.reply_tool(call_id, build_mcp_tool_result(rs.work.buf.as_slice(), false))
+        if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
         return
     }
     let jid = job_id_opt ?? 0u64
@@ -174,17 +167,23 @@ priv fn handle_job_call(
         .Some(i) => i,
         .None => {
             write_job_error_json(mut rs.work, "unknown job_id: ${jid}")
-            if !write_mcp_tool_result(rs.proto_out, mut rs.out, id_val, rs.work.buf.as_slice(), true) { rs.io_dead = true }
+            let _ = rs.session.reply_tool(call_id, build_mcp_tool_result(rs.work.buf.as_slice(), true))
+            if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
             return
         },
     }
     if action is .Kill {
         kill_job_record(mut rs.jobs.jobs[idx])
+        sync_job_to_task(mut rs, idx)
         write_job_kill_json(mut rs.work, rs.jobs.jobs[idx])
-        if !write_mcp_tool_result(rs.proto_out, mut rs.out, id_val, rs.work.buf.as_slice(), false) { rs.io_dead = true }
+        let _ = rs.session.reply_tool(call_id, build_mcp_tool_result(rs.work.buf.as_slice(), false))
+        if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
         return
     }
     refresh_job_status(mut rs.jobs.jobs[idx])
+    if rs.jobs.jobs[idx].done || rs.jobs.jobs[idx].killed {
+        sync_job_to_task(mut rs, idx)
+    }
     let ready = rs.jobs.jobs[idx].done || rs.jobs.jobs[idx].killed
     if (action is .Output) && !ready {
         let out_sz = job_file_size(rs.jobs.jobs[idx].out_path.as_slice())
@@ -194,10 +193,10 @@ priv fn handle_job_call(
     if !ready && wait_ms > 0u64 {
         let now = osh.sys.ShellExtOps.monotonic_ns()
         rs.jobs.waiters.push(JobWaiter {
-            req_id: id_val, job_id: jid, is_output: action is .Output,
+            call_id, job_id: jid, is_output: action is .Output,
             stdout_offset, stderr_offset, max_bytes,
             deadline_ns: now + (wait_ms.to_i64() * 1000000i64),
-            progress_token, started_ns: now, next_progress_ns: now + PROGRESS_INTERVAL_NS,
+            started_ns: now, next_progress_ns: now + PROGRESS_INTERVAL_NS, last_progress_ms: 0u64,
         })
         return
     }
@@ -206,7 +205,8 @@ priv fn handle_job_call(
     } else {
         write_job_status_json(mut rs.work, mut rs.jobs.jobs[idx])
     }
-    if !write_mcp_tool_result(rs.proto_out, mut rs.out, id_val, rs.work.buf.as_slice(), false) { rs.io_dead = true }
+    let _ = rs.session.reply_tool(call_id, build_mcp_tool_result(rs.work.buf.as_slice(), false))
+    if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
 }
 
 priv fn slot_for_shell_opt(shell: Option<(osh.core.DialectId, str)>, default_slot: u64) -> (u64, osh.core.DialectId, str) {
@@ -219,208 +219,170 @@ priv fn slot_for_shell_opt(shell: Option<(osh.core.DialectId, str)>, default_slo
     }
 }
 
+priv fn handle_mcp_tool_call(
+    mut rs: ReactorState,
+    call: mcp.Tool.Call,
+) needs { osh.sys.ShellVmSys, osh.sys.FdNonblockOps, osh.jit.JitRuntime, osh.sys.WcharLocaleOps, std.sys.Clock } {
+    let call_id = call.id
+    let task_mode = is_modern_tasks_client(call.meta)
+    let parsed_args = match try { parse_mcp_tool_args_bytes(call.arguments_raw)? } {
+        .Ok(a) => move a,
+        .Err(JsonError { msg }) => {
+            let _ = rs.session.reply_error(call_id, jsonrpc.RpcError.invalid_params("Invalid params: ${msg}"))
+            if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
+            return
+        },
+    }
+    let validated = match try { validate_mcp_tool_call(osh.core.ByteStr.from_str(call.name), mut parsed_args)? } {
+        .Ok(c) => move c,
+        .Err(McpParamError { msg }) => {
+            let _ = rs.session.reply_error(call_id, jsonrpc.RpcError.invalid_params("Invalid params: ${msg}"))
+            if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
+            return
+        },
+    }
+    match validated {
+        .Inspect { command, shell } => {
+            let (_, d_id, d_name) = slot_for_shell_opt(shell, rs.default_slot)
+            let rep = inspect_source(command.as_slice(), d_id, d_name, rs.opts.policy.clone_policy())
+            let ok = rep.ok && rep.policy.allowed
+            rs.work.clear()
+            write_inspect_json(mut rs.work, rep)
+            let _ = rs.session.reply_tool(call_id, build_mcp_tool_result(rs.work.buf.as_slice(), !ok))
+            if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
+        },
+        .Job { action, job_id, stdout_offset, stderr_offset, max_bytes, wait_ms } => {
+            handle_job_call(mut rs, call_id, action, job_id, stdout_offset, stderr_offset, max_bytes, wait_ms)
+        },
+        .Snapshots { shell } => {
+            let (slot, _, sh_name) = slot_for_shell_opt(shell, rs.default_slot)
+            if rs.slots[slot].pid <= 0 && rs.slots[slot].inflight.is_none() && rs.slots[slot].queue.len() == 0u64 {
+                rs.work.clear()
+                rs.work.raw("{\"ok\":true,\"shell\":"); rs.work.str_val(sh_name); rs.work.raw(",\"snapshots\":[]}")
+                let _ = rs.session.reply_tool(call_id, build_mcp_tool_result(rs.work.buf.as_slice(), false))
+                if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
+            } else {
+                rs.slots[slot].queue.push(make_queued_req(call_id, IPC_OP_SNAPSHOTS, move ipc_encode_simple_req(IPC_OP_SNAPSHOTS)))
+                dispatch_slot_queue(mut rs, slot)
+            }
+        },
+        .Reset { shell } => {
+            if shell is .Some((_, sh_name)) {
+                let slot = shell_slot_index(sh_name)
+                rs.slots[slot].queue.push(make_queued_req(call_id, IPC_OP_RESET, move ipc_encode_simple_req(IPC_OP_RESET)))
+                dispatch_slot_queue(mut rs, slot)
+            } else {
+                let active_count: u64 = 0u64
+                for si in 0u64..rs.slots.len() {
+                    if rs.slots[si].pid > 0 || rs.slots[si].inflight.is_some() || slot_queue_len(rs.slots[si]) > 0u64 {
+                        active_count += 1u64
+                    }
+                }
+                if active_count == 0u64 {
+                    let (_, def_name) = shell_slot_info(rs.default_slot)
+                    rs.work.clear()
+                    rs.work.raw("{\"ok\":true,\"shell\":"); rs.work.str_val(def_name)
+                    rs.work.raw(",\"cwd\":"); rs.work.bytes_str_val(rs.initial_cwd.as_slice()); rs.work.raw_byte('}')
+                    let _ = rs.session.reply_tool(call_id, build_mcp_tool_result(rs.work.buf.as_slice(), false))
+                    if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
+                } else {
+                    let now = osh.sys.ShellExtOps.monotonic_ns()
+                    let seq = rs.next_reset_seq
+                    rs.next_reset_seq += 1u64
+                    rs.pending_reset_alls.push(PendingResetAll {
+                        seq, call_id, remaining: active_count,
+                        started_ns: now, next_progress_ns: now + PROGRESS_INTERVAL_NS, last_progress_ms: 0u64,
+                    })
+                    for si in 0u64..rs.slots.len() {
+                        if rs.slots[si].pid > 0 || rs.slots[si].inflight.is_some() || slot_queue_len(rs.slots[si]) > 0u64 {
+                            let qr = make_queued_req(call_id, IPC_OP_RESET, move ipc_encode_simple_req(IPC_OP_RESET))
+                            qr.is_reset_all_part = true
+                            qr.reset_all_seq = seq
+                            rs.slots[si].queue.push(move qr)
+                            dispatch_slot_queue(mut rs, si)
+                            if rs.is_worker_child { return }
+                        }
+                    }
+                }
+            }
+        },
+        .Exec { command, shell, stdin, max_output, timeout_ms, truncate, cwd, env, background } => {
+            let (slot, _, sh_name) = slot_for_shell_opt(shell, rs.default_slot)
+            if background {
+                let dir = match ensure_job_dir(mut rs.jobs, rs.startup_env) {
+                    .Some(d) => d,
+                    .None => {
+                        write_tool_error_json(mut rs.work, sh_name, "failed to create background job directory")
+                        let _ = rs.session.reply_tool(call_id, build_mcp_tool_result(rs.work.buf.as_slice(), true))
+                        if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
+                        return
+                    },
+                }
+                let jid = rs.jobs.next_id
+                rs.jobs.next_id += 1u64
+                let (out_p, err_p, st_p) = job_file_paths(dir, jid)
+                let frame = ipc_encode_spawn_bg_req(command.clone(), stdin, timeout_ms, cwd, env, out_p, err_p, st_p)
+                let qr = make_queued_req(call_id, IPC_OP_SPAWN_BG, move frame)
+                qr.task_mode = task_mode
+                qr.is_bg_spawn = true
+                qr.bg_job_id = jid
+                qr.bg_cmd = command.clone()
+                qr.bg_out = move out_p
+                qr.bg_err = move err_p
+                qr.bg_status = move st_p
+                if try_enqueue_slot_req(mut rs, slot, move qr) {
+                    dispatch_slot_queue(mut rs, slot)
+                }
+            } else {
+                let frame = ipc_encode_exec_req(command, stdin, max_output, timeout_ms, truncate, cwd, env)
+                if try_enqueue_slot_req(mut rs, slot, move make_queued_req(call_id, IPC_OP_EXEC, move frame)) {
+                    dispatch_slot_queue(mut rs, slot)
+                }
+            }
+        },
+        .Snapshot { name, shell } => {
+            let (slot, _, _) = slot_for_shell_opt(shell, rs.default_slot)
+            if try_enqueue_slot_req(mut rs, slot, move make_queued_req(call_id, IPC_OP_SNAPSHOT, move ipc_encode_name_req(IPC_OP_SNAPSHOT, name))) {
+                dispatch_slot_queue(mut rs, slot)
+            }
+        },
+        .Restore { name, shell } => {
+            let (slot, _, _) = slot_for_shell_opt(shell, rs.default_slot)
+            if try_enqueue_slot_req(mut rs, slot, move make_queued_req(call_id, IPC_OP_RESTORE, move ipc_encode_name_req(IPC_OP_RESTORE, name))) {
+                dispatch_slot_queue(mut rs, slot)
+            }
+        },
+        .State { include_env, shell } => {
+            let (slot, _, _) = slot_for_shell_opt(shell, rs.default_slot)
+            if try_enqueue_slot_req(mut rs, slot, move make_queued_req(call_id, IPC_OP_STATE, move ipc_encode_state_req(include_env))) {
+                dispatch_slot_queue(mut rs, slot)
+            }
+        },
+    }
+}
+
 priv fn handle_mcp_line(
     mut rs: ReactorState,
     line: [u8],
-) needs { osh.sys.ShellVmSys, osh.sys.FdNonblockOps, osh.jit.JitRuntime, osh.sys.WcharLocaleOps } {
-    if !is_valid_utf8(line) {
-        if !write_mcp_error(rs.proto_out, mut rs.out, .Null, MCP_ERR_PARSE, "Parse error: invalid UTF-8") { rs.io_dead = true }
-        return
-    }
+) needs { osh.sys.ShellVmSys, osh.sys.FdNonblockOps, osh.jit.JitRuntime, osh.sys.WcharLocaleOps, std.sys.Clock } {
     if is_blank_json_line(line) { return }
-    let req = match try { parse_mcp_request(line)? } {
-        .Ok(v) => v,
-        .Err(JsonError { msg }) => {
-            if !write_mcp_error(rs.proto_out, mut rs.out, .Null, MCP_ERR_PARSE, "Parse error: ${msg}") { rs.io_dead = true }
-            return
-        },
-    }
-    if !req.is_object {
-        if !write_mcp_error(rs.proto_out, mut rs.out, .Null, MCP_ERR_INVALID_REQUEST, "Invalid Request: expected JSON object") { rs.io_dead = true }
+    let ev = rs.session.feed(line)
+    if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) {
+        rs.io_dead = true
         return
     }
-    let err_id: JsonValue = if req.has_id { std.mem.replace(mut req.id, .Null) } else { .Null }
-    if req.has_jsonrpc && !req.jsonrpc_ok {
-        if !write_mcp_error(rs.proto_out, mut rs.out, err_id, MCP_ERR_INVALID_REQUEST, "Invalid Request: jsonrpc must be '2.0'") { rs.io_dead = true }
-        return
-    }
-    let method_bs = match std.mem.replace(mut req.method, .None) {
-        .Some(s) if !s.is_empty() => s,
-        _ => {
-            if !write_mcp_error(rs.proto_out, mut rs.out, err_id, MCP_ERR_INVALID_REQUEST, "Invalid Request: missing string method") { rs.io_dead = true }
-            return
-        },
-    }
-    if req.has_params && !req.params_is_obj {
-        if req.has_id {
-            if !write_mcp_error(rs.proto_out, mut rs.out, err_id, MCP_ERR_INVALID_PARAMS, "Invalid params: params must be an object") { rs.io_dead = true }
-        }
-        return
-    }
-    if !req.has_id {
-        if method_bs.eq_str("notifications/cancelled") {
-            if req.cancel_req_id is .Some(tid) { handle_cancel_notification(mut rs, tid) }
-        }
-        return
-    }
-    let id_val = move err_id
-    if method_bs.eq_str("initialize") {
-        if req.has_protocol_version && (req.protocol_version_bad_type || req.protocol_version.is_none()) {
-            if !write_mcp_error(rs.proto_out, mut rs.out, id_val, MCP_ERR_INVALID_PARAMS, "Invalid params: protocolVersion must be a string") { rs.io_dead = true }
-            return
-        }
-        let ver = negotiate_mcp_protocol(std.mem.replace(mut req.protocol_version, .None))
-        if !write_mcp_initialize(rs.proto_out, mut rs.out, id_val, ver) { rs.io_dead = true }
-    } else if method_bs.eq_str("ping") {
-        if !write_mcp_result_raw(rs.proto_out, mut rs.out, id_val, "{}") { rs.io_dead = true }
-    } else if method_bs.eq_str("tools/list") {
-        if !write_mcp_result_raw(rs.proto_out, mut rs.out, id_val, MCP_TOOLS_LIST_RESULT_JSON) { rs.io_dead = true }
-    } else if method_bs.eq_str("tools/call") {
-        if !req.params_is_obj {
-            if !write_mcp_error(rs.proto_out, mut rs.out, id_val, MCP_ERR_INVALID_PARAMS, "Invalid params: tools/call requires params object") { rs.io_dead = true }
-            return
-        }
-        let tool_name = match std.mem.replace(mut req.tool_name, .None) {
-            .Some(s) if !req.tool_name_bad_type && !s.is_empty() => s,
-            _ => {
-                if !write_mcp_error(rs.proto_out, mut rs.out, id_val, MCP_ERR_INVALID_PARAMS, "Invalid params: tools/call requires string name") { rs.io_dead = true }
-                return
-            },
-        }
-        if req.args_bad_type {
-            if !write_mcp_error(rs.proto_out, mut rs.out, id_val, MCP_ERR_INVALID_PARAMS, "Invalid params: tool arguments must be an object") { rs.io_dead = true }
-            return
-        }
-        let call = match try { validate_mcp_tool_call(tool_name, mut req.args)? } {
-            .Ok(c) => c,
-            .Err(McpParamError { msg }) => {
-                if !write_mcp_error(rs.proto_out, mut rs.out, id_val, MCP_ERR_INVALID_PARAMS, "Invalid params: ${msg}") { rs.io_dead = true }
-                return
-            },
-        }
-        let ptok = std.mem.replace(mut req.progress_token, .None)
-        match call {
-            .Inspect { command, shell } => {
-                let (_, d_id, d_name) = slot_for_shell_opt(shell, rs.default_slot)
-                let rep = inspect_source(command.as_slice(), d_id, d_name, rs.opts.policy.clone_policy())
-                let ok = rep.ok && rep.policy.allowed
-                rs.work.clear()
-                write_inspect_json(mut rs.work, rep)
-                if !write_mcp_tool_result(rs.proto_out, mut rs.out, id_val, rs.work.buf.as_slice(), !ok) { rs.io_dead = true }
-            },
-            .Job { action, job_id, stdout_offset, stderr_offset, max_bytes, wait_ms } => {
-                handle_job_call(mut rs, move id_val, move ptok, action, job_id, stdout_offset, stderr_offset, max_bytes, wait_ms)
-            },
-            .Snapshots { shell } => {
-                let (slot, _, sh_name) = slot_for_shell_opt(shell, rs.default_slot)
-                if rs.slots[slot].pid <= 0 && rs.slots[slot].inflight.is_none() && rs.slots[slot].queue.len() == 0u64 {
-                    rs.work.clear()
-                    rs.work.raw("{\"ok\":true,\"shell\":"); rs.work.str_val(sh_name); rs.work.raw(",\"snapshots\":[]}")
-                    if !write_mcp_tool_result(rs.proto_out, mut rs.out, id_val, rs.work.buf.as_slice(), false) { rs.io_dead = true }
-                } else {
-                    rs.slots[slot].queue.push(make_queued_req(move id_val, IPC_OP_SNAPSHOTS, move ipc_encode_simple_req(IPC_OP_SNAPSHOTS), move ptok))
-                    dispatch_slot_queue(mut rs, slot)
-                }
-            },
-            .Reset { shell } => {
-                if shell is .Some((_, sh_name)) {
-                    let slot = shell_slot_index(sh_name)
-                    rs.slots[slot].queue.push(make_queued_req(move id_val, IPC_OP_RESET, move ipc_encode_simple_req(IPC_OP_RESET), move ptok))
-                    dispatch_slot_queue(mut rs, slot)
-                } else {
-                    let active_count: u64 = 0u64
-                    for si in 0u64..rs.slots.len() {
-                        if rs.slots[si].pid > 0 || rs.slots[si].inflight.is_some() || slot_queue_len(rs.slots[si]) > 0u64 {
-                            active_count += 1u64
-                        }
-                    }
-                    if active_count == 0u64 {
-                        let (_, def_name) = shell_slot_info(rs.default_slot)
-                        rs.work.clear()
-                        rs.work.raw("{\"ok\":true,\"shell\":"); rs.work.str_val(def_name)
-                        rs.work.raw(",\"cwd\":"); rs.work.bytes_str_val(rs.initial_cwd.as_slice()); rs.work.raw_byte('}')
-                        if !write_mcp_tool_result(rs.proto_out, mut rs.out, id_val, rs.work.buf.as_slice(), false) { rs.io_dead = true }
-                    } else {
-                        let now = osh.sys.ShellExtOps.monotonic_ns()
-                        let seq = rs.next_reset_seq
-                        rs.next_reset_seq += 1u64
-                        rs.pending_reset_alls.push(PendingResetAll {
-                            seq, req_id: move id_val, progress_token: move ptok, remaining: active_count,
-                            started_ns: now, next_progress_ns: now + PROGRESS_INTERVAL_NS,
-                        })
-                        for si in 0u64..rs.slots.len() {
-                            if rs.slots[si].pid > 0 || rs.slots[si].inflight.is_some() || slot_queue_len(rs.slots[si]) > 0u64 {
-                                let qr = make_queued_req(.Null, IPC_OP_RESET, move ipc_encode_simple_req(IPC_OP_RESET), .None)
-                                qr.is_reset_all_part = true
-                                qr.reset_all_seq = seq
-                                rs.slots[si].queue.push(move qr)
-                                dispatch_slot_queue(mut rs, si)
-                                if rs.is_worker_child { return }
-                            }
-                        }
-                    }
-                }
-            },
-            .Exec { command, shell, stdin, max_output, timeout_ms, truncate, cwd, env, background } => {
-                let (slot, _, sh_name) = slot_for_shell_opt(shell, rs.default_slot)
-                if background {
-                    let dir = match ensure_job_dir(mut rs.jobs, rs.startup_env) {
-                        .Some(d) => d,
-                        .None => {
-                            write_tool_error_json(mut rs.work, sh_name, "failed to create background job directory")
-                            if !write_mcp_tool_result(rs.proto_out, mut rs.out, id_val, rs.work.buf.as_slice(), true) { rs.io_dead = true }
-                            return
-                        },
-                    }
-                    let jid = rs.jobs.next_id
-                    rs.jobs.next_id += 1u64
-                    let (out_p, err_p, st_p) = job_file_paths(dir, jid)
-                    let frame = ipc_encode_spawn_bg_req(command.clone(), stdin, timeout_ms, cwd, env, out_p, err_p, st_p)
-                    let qr = make_queued_req(move id_val, IPC_OP_SPAWN_BG, move frame, move ptok)
-                    qr.is_bg_spawn = true
-                    qr.bg_job_id = jid
-                    qr.bg_cmd = command.clone()
-                    qr.bg_out = move out_p
-                    qr.bg_err = move err_p
-                    qr.bg_status = move st_p
-                    if try_enqueue_slot_req(mut rs, slot, move qr) {
-                        dispatch_slot_queue(mut rs, slot)
-                    }
-                } else {
-                    let frame = ipc_encode_exec_req(command, stdin, max_output, timeout_ms, truncate, cwd, env)
-                    if try_enqueue_slot_req(mut rs, slot, move make_queued_req(move id_val, IPC_OP_EXEC, move frame, move ptok)) {
-                        dispatch_slot_queue(mut rs, slot)
-                    }
-                }
-            },
-            .Snapshot { name, shell } => {
-                let (slot, _, _) = slot_for_shell_opt(shell, rs.default_slot)
-                if try_enqueue_slot_req(mut rs, slot, move make_queued_req(move id_val, IPC_OP_SNAPSHOT, move ipc_encode_name_req(IPC_OP_SNAPSHOT, name), move ptok)) {
-                    dispatch_slot_queue(mut rs, slot)
-                }
-            },
-            .Restore { name, shell } => {
-                let (slot, _, _) = slot_for_shell_opt(shell, rs.default_slot)
-                if try_enqueue_slot_req(mut rs, slot, move make_queued_req(move id_val, IPC_OP_RESTORE, move ipc_encode_name_req(IPC_OP_RESTORE, name), move ptok)) {
-                    dispatch_slot_queue(mut rs, slot)
-                }
-            },
-            .State { include_env, shell } => {
-                let (slot, _, _) = slot_for_shell_opt(shell, rs.default_slot)
-                if try_enqueue_slot_req(mut rs, slot, move make_queued_req(move id_val, IPC_OP_STATE, move ipc_encode_state_req(include_env), move ptok)) {
-                    dispatch_slot_queue(mut rs, slot)
-                }
-            },
-        }
-    } else {
-        if !write_mcp_error(rs.proto_out, mut rs.out, id_val, MCP_ERR_METHOD_NOT_FOUND, "Method not found: ${method_bs.to_str_lossy()}") { rs.io_dead = true }
+    match ev {
+        .Some(.CallTool { call }) => handle_mcp_tool_call(mut rs, call),
+        .Some(.Cancelled { call: .Some(cid), .. }) => handle_cancel_notification(mut rs, cid),
+        .Some(.Request { request }) => handle_mcp_raw_request(mut rs, request),
+        _ => (),
     }
 }
 
 priv fn drain_slot_responses(
     mut rs: ReactorState,
     slot_idx: u64,
-) needs { osh.sys.ShellVmSys, osh.sys.FdNonblockOps, osh.jit.JitRuntime, osh.sys.WcharLocaleOps } {
+) needs { osh.sys.ShellVmSys, osh.sys.FdNonblockOps, osh.jit.JitRuntime, osh.sys.WcharLocaleOps, std.sys.Clock, std.sys.Random } {
     if rs.slots[slot_idx].resp_r < 0 { return }
     let sh_name = rs.slots[slot_idx].name.clone()
     rs.slots[slot_idx].nb_resp.fill(rs.slots[slot_idx].resp_r)
@@ -447,15 +409,20 @@ priv fn drain_slot_responses(
                                 policy_denied: .None, duration_ms: 0u64,
                                 stdout_truncated: false, stderr_truncated: false,
                             })
-                            send_progress_if_due(mut rs, inf.req.progress_token, inf.started_ns, sh_name)
-                            write_bg_spawned_json(mut rs.work, inf.req.bg_job_id, sh_name, gpid)
-                            if !write_mcp_tool_result(rs.proto_out, mut rs.out, inf.req.req_id, rs.work.buf.as_slice(), false) { rs.io_dead = true }
+                            let _ = emit_mcp_progress(mut rs, inf.req.call_id, inf.started_ns, inf.last_progress_ms, sh_name)
+                            if inf.req.task_mode {
+                                create_and_reply_bg_task(mut rs, inf.req.call_id, inf.req.bg_job_id, sh_name)
+                            } else {
+                                write_bg_spawned_json(mut rs.work, inf.req.bg_job_id, sh_name, gpid)
+                                let _ = rs.session.reply_tool(inf.req.call_id, build_mcp_tool_result(rs.work.buf.as_slice(), false))
+                                if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
+                            }
                         }
                     } else if kind == IPC_RESP_CANCELLED || inf.cancel_requested {
                         // Suppress response for cancelled requests per MCP specification.
                     } else {
-                        send_progress_if_due(mut rs, inf.req.progress_token, inf.started_ns, sh_name)
-                        if !write_mcp_tool_result_capped(rs.proto_out, mut rs.out, inf.req.req_id, payload.as_slice(), is_error, rs.opts.max_response_bytes) { rs.io_dead = true }
+                        let _ = emit_mcp_progress(mut rs, inf.req.call_id, inf.started_ns, inf.last_progress_ms, sh_name)
+                        reply_mcp_tool_capped(mut rs, inf.req.call_id, payload.as_slice(), is_error)
                     }
                 }
                 dispatch_slot_queue(mut rs, slot_idx)
@@ -470,7 +437,8 @@ priv fn drain_slot_responses(
                         complete_reset_all_part(mut rs, inf.req.reset_all_seq)
                     } else if !inf.cancel_requested {
                         write_tool_error_json(mut rs.work, rs.slots[slot_idx].name, "shell worker terminated unexpectedly")
-                        if !write_mcp_tool_result(rs.proto_out, mut rs.out, inf.req.req_id, rs.work.buf.as_slice(), true) { rs.io_dead = true }
+                        let _ = rs.session.reply_tool(inf.req.call_id, build_mcp_tool_result(rs.work.buf.as_slice(), true))
+                        if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
                     }
                 }
                 dispatch_slot_queue(mut rs, slot_idx)
@@ -480,12 +448,12 @@ priv fn drain_slot_responses(
     }
 }
 
-priv fn tick_timers_and_waiters(mut rs: ReactorState) needs { osh.sys.ShellVmSys } {
+priv fn tick_timers_and_waiters(mut rs: ReactorState) needs { osh.sys.ShellVmSys, std.sys.Clock } {
     let now = osh.sys.ShellExtOps.monotonic_ns()
     for si in 0u64..rs.slots.len() {
         let needs_tick = match rs.slots[si].inflight {
             .Some(inf) => (inf.cancel_requested && now >= inf.cancel_kill_ns && rs.slots[si].pid > 0)
-                || (!inf.cancel_requested && inf.req.progress_token.is_some() && now >= inf.next_progress_ns),
+                || (!inf.cancel_requested && now >= inf.next_progress_ns),
             .None => false,
         }
         if needs_tick {
@@ -495,9 +463,9 @@ priv fn tick_timers_and_waiters(mut rs: ReactorState) needs { osh.sys.ShellVmSys
                     let _ = try { osh.sys.ProcessOps.kill(-rs.slots[si].pid, 9)?; true } catch { osh.sys.SysError { .. } => false }
                     let _ = try { osh.sys.ProcessOps.kill(rs.slots[si].pid, 9)?; true } catch { osh.sys.SysError { .. } => false }
                     mut_inf.cancel_kill_ns = now + 5000000000i64
-                } else if !mut_inf.cancel_requested && mut_inf.req.progress_token is .Some(tok) && now >= mut_inf.next_progress_ns {
-                    let ms = if now > mut_inf.started_ns { (now - mut_inf.started_ns).to_u64() / 1000000u64 } else { 0u64 }
-                    if !write_mcp_progress(rs.proto_out, mut rs.out, json_val_clone_id(tok), ms, rs.slots[si].name) { rs.io_dead = true }
+                } else if !mut_inf.cancel_requested && now >= mut_inf.next_progress_ns {
+                    let nxt = emit_mcp_progress(mut rs, mut_inf.req.call_id, mut_inf.started_ns, mut_inf.last_progress_ms, rs.slots[si].name)
+                    mut_inf.last_progress_ms = nxt
                     mut_inf.next_progress_ns = now + PROGRESS_INTERVAL_NS
                 }
                 rs.slots[si].inflight = .Some(move mut_inf)
@@ -505,6 +473,7 @@ priv fn tick_timers_and_waiters(mut rs: ReactorState) needs { osh.sys.ShellVmSys
         }
     }
     tick_pending_reset_alls(mut rs, now)
+    tick_linked_tasks(mut rs)
     let wi: u64 = 0u64
     while wi < rs.jobs.waiters.len() {
         let jid = rs.jobs.waiters[wi].job_id
@@ -512,12 +481,15 @@ priv fn tick_timers_and_waiters(mut rs: ReactorState) needs { osh.sys.ShellVmSys
         let sh_name = "job"
         if job_find_idx(rs.jobs, jid) is .Some(jidx) {
             refresh_job_status(mut rs.jobs.jobs[jidx])
-            sh_name = rs.jobs.jobs[jidx].shell
+            sh_name = rs.jobs.jobs[jidx].shell.clone()
             done_now = rs.jobs.jobs[jidx].done || rs.jobs.jobs[jidx].killed
             if rs.jobs.waiters[wi].is_output && !done_now {
                 let osz = job_file_size(rs.jobs.jobs[jidx].out_path.as_slice())
                 let esz = job_file_size(rs.jobs.jobs[jidx].err_path.as_slice())
                 if osz > rs.jobs.waiters[wi].stdout_offset || esz > rs.jobs.waiters[wi].stderr_offset { done_now = true }
+            }
+            if rs.jobs.jobs[jidx].done || rs.jobs.jobs[jidx].killed {
+                sync_job_to_task(mut rs, jidx)
             }
         } else {
             done_now = true
@@ -527,25 +499,23 @@ priv fn tick_timers_and_waiters(mut rs: ReactorState) needs { osh.sys.ShellVmSys
                 .Ok(item) => item,
                 .Err(_) => break,
             }
-            if w.progress_token is .Some(tok) {
-                let ms = if now > w.started_ns { (now - w.started_ns).to_u64() / 1000000u64 } else { 0u64 }
-                if !write_mcp_progress(rs.proto_out, mut rs.out, tok, ms, sh_name) { rs.io_dead = true }
-            }
+            let _ = emit_mcp_progress(mut rs, w.call_id, w.started_ns, w.last_progress_ms, sh_name)
             if job_find_idx(rs.jobs, w.job_id) is .Some(jidx) {
                 if w.is_output {
                     write_job_output_json(mut rs.work, mut rs.jobs.jobs[jidx], w.stdout_offset, w.stderr_offset, w.max_bytes)
                 } else {
                     write_job_status_json(mut rs.work, mut rs.jobs.jobs[jidx])
                 }
-                if !write_mcp_tool_result(rs.proto_out, mut rs.out, w.req_id, rs.work.buf.as_slice(), false) { rs.io_dead = true }
+                let _ = rs.session.reply_tool(w.call_id, build_mcp_tool_result(rs.work.buf.as_slice(), false))
             } else {
                 write_job_error_json(mut rs.work, "unknown job_id: ${w.job_id}")
-                if !write_mcp_tool_result(rs.proto_out, mut rs.out, w.req_id, rs.work.buf.as_slice(), true) { rs.io_dead = true }
+                let _ = rs.session.reply_tool(w.call_id, build_mcp_tool_result(rs.work.buf.as_slice(), true))
             }
+            if !flush_mcp_outbound(rs.proto_out, mut rs.session, mut rs.out) { rs.io_dead = true }
         } else {
-            if rs.jobs.waiters[wi].progress_token is .Some(tok) && now >= rs.jobs.waiters[wi].next_progress_ns {
-                let ms = if now > rs.jobs.waiters[wi].started_ns { (now - rs.jobs.waiters[wi].started_ns).to_u64() / 1000000u64 } else { 0u64 }
-                if !write_mcp_progress(rs.proto_out, mut rs.out, json_val_clone_id(tok), ms, sh_name) { rs.io_dead = true }
+            if now >= rs.jobs.waiters[wi].next_progress_ns {
+                let nxt = emit_mcp_progress(mut rs, rs.jobs.waiters[wi].call_id, rs.jobs.waiters[wi].started_ns, rs.jobs.waiters[wi].last_progress_ms, sh_name)
+                rs.jobs.waiters[wi].last_progress_ms = nxt
                 rs.jobs.waiters[wi].next_progress_ns = now + PROGRESS_INTERVAL_NS
             }
             wi += 1u64
@@ -562,29 +532,25 @@ priv fn compute_poll_timeout_ms(rs: ReactorState) -> i32 needs { osh.sys.ShellEx
             if inf.cancel_requested {
                 let diff = if inf.cancel_kill_ns > now { inf.cancel_kill_ns - now } else { 0i64 }
                 if !has_deadline || diff < min_ns { min_ns = diff; has_deadline = true }
-            } else if inf.req.progress_token.is_some() {
+            } else {
                 let diff = if inf.next_progress_ns > now { inf.next_progress_ns - now } else { 0i64 }
                 if !has_deadline || diff < min_ns { min_ns = diff; has_deadline = true }
             }
         }
     }
     for pa in rs.pending_reset_alls {
-        if pa.progress_token.is_some() {
-            let diff = if pa.next_progress_ns > now { pa.next_progress_ns - now } else { 0i64 }
-            if !has_deadline || diff < min_ns { min_ns = diff; has_deadline = true }
-        }
+        let diff = if pa.next_progress_ns > now { pa.next_progress_ns - now } else { 0i64 }
+        if !has_deadline || diff < min_ns { min_ns = diff; has_deadline = true }
     }
-    if rs.jobs.waiters.len() > 0u64 {
+    if rs.jobs.waiters.len() > 0u64 || has_active_linked_tasks(rs) {
         let cap_ms = JOB_WAIT_POLL_MS.to_i64() * 1000000i64
         if !has_deadline || cap_ms < min_ns { min_ns = cap_ms; has_deadline = true }
         for w in rs.jobs.waiters {
             if w.deadline_ns < now { return 0 }
             let diff = w.deadline_ns - now
             if diff < min_ns { min_ns = diff; has_deadline = true }
-            if w.progress_token.is_some() {
-                let pd = if w.next_progress_ns > now { w.next_progress_ns - now } else { 0i64 }
-                if pd < min_ns { min_ns = pd; has_deadline = true }
-            }
+            let pd = if w.next_progress_ns > now { w.next_progress_ns - now } else { 0i64 }
+            if pd < min_ns { min_ns = pd; has_deadline = true }
         }
     }
     if !has_deadline { return -1 }
@@ -610,7 +576,15 @@ pub fn run_mcp_reactor(
     proto_in: i32,
     proto_out: i32,
     proto_err: i32,
-) -> u8 needs { osh.sys.ShellVmSys, osh.sys.FdNonblockOps, osh.jit.JitRuntime, osh.sys.WcharLocaleOps } {
+) -> u8 needs { osh.sys.ShellVmSys, osh.sys.FdNonblockOps, osh.jit.JitRuntime, osh.sys.WcharLocaleOps, std.sys.Clock, std.sys.Random } {
+    let session = match build_osh_mcp_session() {
+        .Ok(s) => move s,
+        .Err(msg) => { osh.sys.write_stderr("osh mcp: ${msg}\n"); return 1u8 },
+    }
+    let tasks = match try { mcp.tasks.Store.new(mcp.tasks.Store.Config { max_tasks: 1024u64, max_task_id_bytes: 1024u64 })? } {
+        .Ok(st) => move st,
+        .Err(e) => { osh.sys.write_stderr("osh mcp: task store init failed: ${e.message}\n"); return 1u8 },
+    }
     let default_slot = shell_slot_index(opts.shell_name)
     let slots: Vec<WorkerSlot> = Vec.with_capacity(SHELL_SLOT_COUNT)
     for si in 0u64..SHELL_SLOT_COUNT {
@@ -626,7 +600,10 @@ pub fn run_mcp_reactor(
         proto_in, proto_out, proto_err, stdin_eof: false, io_dead: false, is_worker_child: false, default_slot,
         opts: move opts, arg0: move arg0, initial_cwd: initial_cwd.clone(), startup_env: move startup_env,
         cancel_sig: mcp_cancel_sig(), slots: move slots, jobs: JobRegistry.new(server_pid),
-        pending_reset_alls: [], next_reset_seq: 1u64, out: JsonWriter.new(), work: JsonWriter.new(),
+        pending_reset_alls: [], next_reset_seq: 1u64,
+        session: move session, tasks: move tasks,
+        job_to_task: Map.new(), task_to_job: Map.new(), task_subs: [],
+        out: JsonWriter.new(), work: JsonWriter.new(),
     }
     let reader = NbLineReader.new(proto_in)
 
@@ -683,13 +660,11 @@ pub fn run_mcp_reactor(
             close_quiet(rs.slots[si].resp_r)
             rs.slots[si].req_w = -1
             rs.slots[si].resp_r = -1
+            if rs.slots[si].pid > 0 { reap_worker_pid(rs.slots[si].pid, true); rs.slots[si].pid = -1 }
         }
-        for si in 0u64..rs.slots.len() {
-            close_slot_worker(mut rs.slots[si], rs.slots[si].inflight.is_none())
-        }
-        close_quiet(proto_in)
-        close_quiet(proto_out)
-        close_quiet(proto_err)
     }
+    close_quiet(rs.proto_in)
+    close_quiet(rs.proto_out)
+    close_quiet(rs.proto_err)
     0u8
 }

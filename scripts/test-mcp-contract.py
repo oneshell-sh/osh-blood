@@ -17,16 +17,34 @@ def call_tool(req_id: int, name: str, arguments: dict | None = None) -> str:
     return json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": params}) + "\n"
 
 
+def init_handshake(req_id: int = 0) -> str:
+    return (
+        json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "test-mcp-contract", "version": "0.1"},
+            },
+        })
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        + "\n"
+    )
+
+
 def run_mcp(osh_bin: str, args: list[str], payload: str, timeout: int = 20) -> tuple[list[dict], str, int]:
     proc = subprocess.run(
         [osh_bin, "mcp", *args],
-        input=payload,
+        input=init_handshake(0) + payload,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=timeout,
     )
-    msgs = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    msgs = [json.loads(line) for line in proc.stdout.splitlines() if line.strip() and json.loads(line).get("id") != 0]
     return msgs, proc.stderr, proc.returncode
 
 
@@ -80,14 +98,14 @@ def check_max_response_bytes(osh_bin: str) -> None:
     payload = call_tool(1, "exec", {"shell": "bash", "command": cmd})
     proc = subprocess.run(
         [osh_bin, "mcp", "bash", "--max-response-bytes=2000"],
-        input=payload,
+        input=init_handshake(0) + payload,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=20,
     )
     assert proc.returncode == 0, f"cap rc={proc.returncode} err={proc.stderr}"
-    lines = [l for l in proc.stdout.splitlines() if l.strip()]
+    lines = [l for l in proc.stdout.splitlines() if l.strip() and json.loads(l).get("id") == 1]
     assert len(lines) == 1, f"expected 1 response line, got {len(lines)}"
     raw_len = len(lines[0].encode("utf-8")) + 1
     assert raw_len <= 2000, f"response line exceeded cap: {raw_len} > 2000"
@@ -155,6 +173,94 @@ def check_semantic_regressions(osh_bin: str) -> None:
     print("  [PASS] semantic_regressions (dash substr, zsh sysopen -u 9, bash source empty params)")
 
 
+def check_modern_mcp_and_tasks(osh_bin: str) -> None:
+    import select
+    import time
+
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {
+            "extensions": {"io.modelcontextprotocol/tasks": {}},
+        },
+        "io.modelcontextprotocol/clientInfo": {"name": "contract", "version": "0.1"},
+    }
+    proc = subprocess.Popen(
+        [osh_bin, "mcp", "bash"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    buf = bytearray()
+
+    def send(obj: dict) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+    def recv_id(target_id: int, timeout: float = 5.0) -> dict:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            while b"\n" in buf:
+                nl = buf.index(b"\n")
+                raw = bytes(buf[:nl])
+                del buf[: nl + 1]
+                if not raw.strip():
+                    continue
+                msg = json.loads(raw.decode("utf-8"))
+                if msg.get("id") == target_id:
+                    return msg
+            rlist, _, _ = select.select([proc.stdout.fileno()], [], [], max(0.05, deadline - time.monotonic()))
+            if not rlist:
+                continue
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise AssertionError(f"EOF waiting for id={target_id}")
+            buf.extend(chunk)
+        raise AssertionError(f"timeout waiting for id={target_id}")
+
+    try:
+        send({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": meta}})
+        disc = recv_id(1)
+        assert "io.modelcontextprotocol/tasks" in disc["result"]["capabilities"].get("extensions", {}), disc
+
+        send({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "exec", "arguments": {"command": "echo task_ok", "background": True}, "_meta": meta},
+        })
+        created = recv_id(2)["result"]
+        assert created.get("resultType") == "task", created
+        tid = created["taskId"]
+        status = created["status"]
+        for poll_i in range(30):
+            if status == "completed":
+                break
+            time.sleep(0.05)
+            send({"jsonrpc": "2.0", "id": 100 + poll_i, "method": "tasks/get", "params": {"taskId": tid, "_meta": meta}})
+            res = recv_id(100 + poll_i)["result"]
+            status = res["status"]
+        assert status == "completed", f"task did not complete: {status}"
+
+        send({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "exec", "arguments": {"command": "sleep 30", "background": True}, "_meta": meta},
+        })
+        tid2 = recv_id(3)["result"]["taskId"]
+        send({"jsonrpc": "2.0", "id": 4, "method": "tasks/cancel", "params": {"taskId": tid2, "_meta": meta}})
+        cancelled = recv_id(4)["result"]
+        assert cancelled["status"] == "cancelled", cancelled
+
+        assert proc.stdin is not None
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    print("  [PASS] modern_mcp_and_tasks (2026-07-28 server/discover, task create/get/complete/cancel)")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--osh", required=True, help="Path to osh binary")
@@ -165,7 +271,8 @@ def main() -> int:
     check_overlapping_resets(args.osh)
     check_audit_log(args.osh)
     check_semantic_regressions(args.osh)
-    print("Total: 5/5 contract checks passed")
+    check_modern_mcp_and_tasks(args.osh)
+    print("Total: 6/6 contract checks passed")
     return 0
 
 
