@@ -100,18 +100,18 @@ See the full protocol and flag reference in [oneshell-sh/osh `docs/agent.md`](ht
 
 Linux x86-64 · Lower is faster. Regenerate with `scripts/bench-vs-rust.py`.
 
-| Dialect | Workload | `osh-blood` | `osh` (Rust 0.1.2) | vs Rust | Native | vs Native |
+| Dialect | Workload | `osh-blood` | `osh` (Rust 0.1.7) | vs Rust | Native | vs Native |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Zsh | 50k function calls | `1.59 ms` | `2.17 ms` | `1.36x` | `204.2 ms` (`zsh 5.9.3`) | `129x` |
-| Zsh | Syntax highlighting load | `3.03 ms` | `3.71 ms` | `1.22x` | `5.36 ms` (`zsh 5.9.3`) | `1.77x` |
-| Zsh | Oh My Zsh startup | `18.5 ms` | `20.6 ms` | `1.11x` | `24.7 ms` (`zsh 5.9.3`) | `1.33x` |
-| Bash | 200k arithmetic loop | `1.65 ms` | `2.37 ms` | `1.44x` | `242.4 ms` (`bash 5.3`) | `147x` |
-| Bash | 50k function calls | `1.61 ms` | `2.44 ms` | `1.51x` | `142.9 ms` (`bash 5.3`) | `89x` |
-| Bash | `bash-completion` | `2.55 ms` | `3.66 ms` | `1.43x` | `5.45 ms` (`bash 5.3`) | `2.14x` |
-| Dash | 100k arithmetic loop | `1.24 ms` | `2.08 ms` | `1.68x` | `81.2 ms` (`dash`) | `66x` |
-| Dash | 50k function calls | `1.12 ms` | `2.01 ms` | `1.80x` | `56.2 ms` (`dash`) | `50x` |
-| Dash | Glob & trim (20k) | `1.13 ms` | `2.14 ms` | `1.90x` | `24.6 ms` (`dash`) | `22x` |
-| POSIX | Startup (`50x -c ':'`) | `32.7 ms` | `46.7 ms` | `1.43x` | n/a | n/a |
+| Zsh | 50k function calls | `1.50 ms` | `2.09 ms` | `1.39x` | `169.4 ms` (`zsh 5.9.3`) | `113x` |
+| Zsh | Syntax highlighting load | `6.31 ms` | `6.58 ms` | `1.04x` | `5.46 ms` (`zsh 5.9.3`) | `0.87x` |
+| Zsh | Oh My Zsh startup | `116.6 ms` | `112.0 ms` | `0.96x` | `33.6 ms` (`zsh 5.9.3`) | `0.29x` |
+| Bash | 200k arithmetic loop | `1.46 ms` | `2.06 ms` | `1.41x` | `198.5 ms` (`bash 5.3`) | `136x` |
+| Bash | 50k function calls | `1.35 ms` | `2.14 ms` | `1.58x` | `76.4 ms` (`bash 5.3`) | `56x` |
+| Bash | `bash-completion` | `7.12 ms` | `8.39 ms` | `1.18x` | `5.73 ms` (`bash 5.3`) | `0.80x` |
+| Dash | 100k arithmetic loop | `1.37 ms` | `2.00 ms` | `1.47x` | `76.4 ms` (`dash`) | `56x` |
+| Dash | 50k function calls | `1.19 ms` | `2.04 ms` | `1.71x` | `38.5 ms` (`dash`) | `32x` |
+| Dash | Glob & trim (20k) | `1.18 ms` | `2.26 ms` | `1.91x` | `25.6 ms` (`dash`) | `22x` |
+| POSIX | Startup (`50x -c ':'`) | `31.6 ms` | `45.7 ms` | `1.45x` | n/a | n/a |
 
 </details>
 
