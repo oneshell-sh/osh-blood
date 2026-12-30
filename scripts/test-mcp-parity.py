@@ -336,6 +336,9 @@ def check_reactor_features(blood_bin: str) -> None:
 
     proc = start_mcp("bash")
     try:
+        send_msg(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "parity", "version": "0.1"}}})
+        assert "capabilities" in read_until_id(proc, 1)["result"]
+        send_msg(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
         # 1. Control-plane non-blocking + 2. Multi-shell true concurrency
         notes: list[dict[str, Any]] = []
         send_msg(proc, tool(100, "exec", {"command": "sleep 1.2; echo bash_done", "shell": "bash"}))
@@ -343,7 +346,7 @@ def check_reactor_features(blood_bin: str) -> None:
         send_msg(proc, {"jsonrpc": "2.0", "id": 101, "method": "ping"})
         assert read_until_id(proc, 101, notes)["result"] == {}
         send_msg(proc, tool(102, "inspect", {"command": "echo hi", "shell": "bash"}))
-        assert read_until_id(proc, 102, notes)["result"]["isError"] is False
+        assert read_until_id(proc, 102, notes)["result"].get("isError", False) is False
         send_msg(proc, tool(103, "exec", {"command": "echo zsh_fast", "shell": "zsh"}))
         assert read_until_id(proc, 103, notes)["result"]["structuredContent"]["stdout"] == "zsh_fast\n"
         assert (time.monotonic() - t0) < 0.9, "control-plane or zsh blocked on bash sleep"
@@ -352,7 +355,7 @@ def check_reactor_features(blood_bin: str) -> None:
         # 3. notifications/cancelled preserves state + zero orphan
         tag = f"osh_mcp_cancel_parity_{os.getpid()}_{int(time.time() * 1000)}"
         send_msg(proc, tool(110, "exec", {"command": "export KEEP=alive", "shell": "bash"}))
-        assert read_until_id(proc, 110)["result"]["isError"] is False
+        assert read_until_id(proc, 110)["result"].get("isError", False) is False
         send_msg(proc, tool(111, "exec", {"command": f"bash -c 'exec -a {tag} /bin/sleep 10'", "shell": "bash"}))
         time.sleep(0.15)
         send_msg(proc, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 111}})
@@ -383,7 +386,7 @@ def check_reactor_features(blood_bin: str) -> None:
 
         # 5. Worker crash fault isolation & respawn
         send_msg(proc, tool(130, "exec", {"command": "export ZKEEP=ok", "shell": "zsh"}))
-        assert read_until_id(proc, 130)["result"]["isError"] is False
+        assert read_until_id(proc, 130)["result"].get("isError", False) is False
         send_msg(proc, tool(131, "exec", {"command": "kill -9 $$", "shell": "bash"}))
         cr = read_until_id(proc, 131)["result"]
         assert cr["isError"] is True and "terminated unexpectedly" in cr["structuredContent"]["error"]
@@ -394,7 +397,7 @@ def check_reactor_features(blood_bin: str) -> None:
 
         # 6. Background jobs inheriting live slot vars + job list/status/output/wait_ms/kill
         send_msg(proc, tool(140, "exec", {"command": "export BGV=from_bash", "shell": "bash"}))
-        assert read_until_id(proc, 140)["result"]["isError"] is False
+        assert read_until_id(proc, 140)["result"].get("isError", False) is False
         send_msg(proc, tool(141, "exec", {"command": "echo $BGV; sleep 0.2; echo end_bg", "shell": "bash", "background": True}))
         bg_sc = read_until_id(proc, 141)["result"]["structuredContent"]
         jid = bg_sc["job_id"]
@@ -430,6 +433,9 @@ def check_reactor_features(blood_bin: str) -> None:
     read_buf.clear()
     qproc = start_mcp("bash", "--max-job-output", "1024")
     try:
+        send_msg(qproc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "parity", "version": "0.1"}}})
+        assert "capabilities" in read_until_id(qproc, 1)["result"]
+        send_msg(qproc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
         big_cmd = "i=0; chunk=$(printf 'X%.0s' {1..256}); while [ $i -lt 40 ]; do printf '%s' \"$chunk\"; i=$((i+1)); done"
         send_msg(qproc, tool(200, "exec", {"command": big_cmd, "shell": "bash", "background": True}))
         q_jid = read_until_id(qproc, 200)["result"]["structuredContent"]["job_id"]

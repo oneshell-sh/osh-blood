@@ -139,6 +139,8 @@ def mcp_session(cli_args, requests):
             raw = (req if isinstance(req, str) else json.dumps(req)) + "\n"
             proc.stdin.write(raw.encode("utf-8"))
             proc.stdin.flush()
+            if isinstance(req, dict) and "id" not in req:
+                continue
             dl = time.monotonic() + 10.0
             got = None
             while time.monotonic() < dl:
@@ -177,7 +179,7 @@ def sc_of(resp):
     assert json.loads(res["content"][0]["text"]) == sc
     for banned in ("schema", "engine", "id", "op"):
         assert banned not in sc, (banned, sc)
-    return sc, res["isError"]
+    return sc, res.get("isError", False)
 
 # 0. CLI surface: help only lists mcp, removed host commands exit 2 (via `osh` multicall), --dialect rejected
 help_out = run_raw("help").stdout
@@ -222,7 +224,7 @@ with tempfile.TemporaryDirectory() as td:
     os.symlink(outside, escape_link)
 
     reqs = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0.1"}}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         # Uninitialized slot snapshots returns [] cleanly without initializing
         tool(3, "snapshots", {"shell": "zsh"}),
@@ -284,7 +286,7 @@ with tempfile.TemporaryDirectory() as td:
     ]
     resps = mcp_session([f"--cwd={td}", f"--allow-write-dir={allowed}"], reqs)
     assert len(resps) == len(reqs), (len(resps), len(reqs))
-    assert resps[0]["result"]["protocolVersion"] == "2024-11-05"
+    assert resps[0]["result"]["protocolVersion"] in ("2024-11-05", "2025-11-25")
     tools = resps[1]["result"]["tools"]
     assert [t["name"] for t in tools] == ["inspect", "exec", "snapshot", "restore", "state", "snapshots", "reset", "job"]
     for t in tools[:7]:
@@ -349,14 +351,16 @@ with tempfile.TemporaryDirectory() as td:
 p_pol = mcp_session(
     ["--no-external", "--no-write-redir", "--no-network", "--clear-env", "--env=ONLY=yes"],
     [
+        {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0.1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
         tool(1, "exec", {"command": "printf '%s|%s' \"$ONLY\" \"${PATH-unset}\""}),
         tool(2, "exec", {"command": "/bin/true"}),
         tool(3, "exec", {"command": "echo hi >/tmp/should_not_exist"}),
     ],
 )
-assert sc_of(p_pol[0])[0]["stdout"] == "yes|unset"
-assert sc_of(p_pol[1])[1] is True and sc_of(p_pol[1])[0]["exit_code"] == 126
-assert sc_of(p_pol[2])[1] is True and sc_of(p_pol[2])[0]["policy_denied"] == "write redirection denied: /tmp/should_not_exist"
+assert sc_of(p_pol[1])[0]["stdout"] == "yes|unset"
+assert sc_of(p_pol[2])[1] is True and sc_of(p_pol[2])[0]["exit_code"] == 126
+assert sc_of(p_pol[3])[1] is True and sc_of(p_pol[3])[0]["policy_denied"] == "write redirection denied: /tmp/should_not_exist"
 
 # 3. Non-blocking reactor: control-plane ping/inspect, multi-shell concurrency,
 #    notifications/cancelled (state preserved + zero orphan), notifications/progress,
@@ -371,6 +375,9 @@ class McpClient:
             bufsize=0,
         )
         self.buf = b""
+        self.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0.1"}}})
+        assert "capabilities" in self.read_until_id(1)["result"]
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def send(self, obj):
         self.proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))

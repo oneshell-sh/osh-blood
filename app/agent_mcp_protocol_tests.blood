@@ -1,0 +1,190 @@
+/// In-memory duplex protocol tests using `mcp.testing.Pair`, `mcp.client`, and `mcp.tasks`.
+namespace osh_cli
+
+priv fn make_osh_test_pair(modern: bool, with_tasks_cap: bool) -> mcp.testing.Pair fails { mcp.Error, mcp.client.Error } {
+    let caps: Option<mcp.JsonObject> = if with_tasks_cap {
+        match try { mcp.tasks.client_capability()? } { .Ok(c) => .Some(move c), .Err(_) => .None }
+    } else {
+        .None
+    }
+    let mode: mcp.client.ProtocolMode = if modern { .Modern } else { .Legacy }
+    let ccfg = mcp.client.Client.Config {
+        client: mcp.Implementation { name: "osh-mcp-test", version: "0.1.0" },
+        mode,
+        capabilities: caps,
+    }
+    let client = mcp.client.Client.new(move ccfg)?
+    let _ = client.start()?
+    let server = match build_osh_mcp_session() {
+        .Ok(s) => move s,
+        .Err(m) => fail mcp.Error { kind: .InvalidConfig, message: m },
+    }
+    mcp.testing.Pair.new(move client, move server)
+}
+
+test "mcp.testing legacy Pair handshake and tools/list exposes all 8 osh tools" {
+    let pair = make_osh_test_pair(false, false)?
+    let _ = pair.pump()
+    let cid = match try { pair.client.list_tools_page()? } { .Ok(id) => id, .Err(_) => { assert false; return } }
+    let res = pair.pump()
+    assert res.client_events.len() == 1u64
+    match res.client_events[0] {
+        .Response { call, response: .Tools { page } } => {
+            assert call == cid
+            assert page.tools.len() == 8u64
+            let names: Vec<str> = []
+            for t in page.tools { names.push(t.name.clone()) }
+            for expected in ["inspect", "exec", "snapshot", "restore", "state", "snapshots", "reset", "job"] {
+                assert names.contains(expected)
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "mcp.testing modern Pair advertises io.modelcontextprotocol/tasks and enforces -32021" {
+    let pair = make_osh_test_pair(true, true)?
+    let did = match try { pair.client.discover()? } { .Ok(id) => id, .Err(_) => { assert false; return } }
+    let res = pair.pump()
+    assert res.client_events.len() == 1u64
+    match res.client_events[0] {
+        .Response { call, response: .Discover { result } } => {
+            assert call == did && mcp.tasks.server_supports(result.capabilities)
+        },
+        _ => assert false,
+    }
+
+    let uncap = make_osh_test_pair(true, false)?
+    let _ = mcp.tasks.get(mut uncap.client, "t-uncap")?
+    let se = uncap.pump_client_to_server()
+    assert se.len() == 1u64
+    if se[0] is .Request { request } {
+        let .Err(err) = try { mcp.tasks.parse_request(request)? } else { assert false; return }
+        assert err.code == -32021i32
+    } else {
+        assert false
+    }
+}
+
+test "mcp.testing modern tasks lifecycle: create, get, complete, cancel, and no-overwrite" {
+    let pair = make_osh_test_pair(true, true)?
+    let store = match try { mcp.tasks.Store.new(mcp.tasks.Store.Config { max_tasks: 16u64, max_task_id_bytes: 1024u64 })? } {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    let iso = format_utc_iso8601_ms(1767225600000i64)
+    let t1 = mcp.tasks.DetailedTask {
+        task_id: "osh-task-1",
+        state: .Working,
+        status_message: .Some("running (bash)"),
+        created_at: iso.clone(),
+        last_updated_at: iso.clone(),
+        ttl_ms: .Some(60000u64),
+        poll_interval_ms: .Some(250u64),
+    }
+    assert (try { store.insert(t1.clone(), 1000u64)? }) is .Ok(_)
+
+    // 1. tools/call -> CreateTaskResult (Working)
+    let call_id = match try { pair.client.call_tool("exec", .None)? } { .Ok(id) => id, .Err(_) => { assert false; return } }
+    let se_call = pair.pump_client_to_server()
+    assert se_call.len() == 1u64
+    if se_call[0] is .CallTool { call } {
+        let (obj, rtype) = match try { mcp.tasks.encode_task_created(t1.to_task())? } { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert pair.server.reply_raw(call.id, move obj, rtype) == .Queued
+    } else {
+        assert false
+    }
+    let ce_call = pair.pump_server_to_client()
+    assert ce_call.len() == 1u64
+    if ce_call[0] is .Response { call, response: .CallTool { outcome } } {
+        assert call == call_id
+        let decoded = match try { mcp.tasks.decode_call_outcome(outcome)? } { .Ok(.Some(t)) => t, _ => { assert false; return } }
+        assert decoded.task_id == "osh-task-1" && decoded.status == .Working
+    } else {
+        assert false
+    }
+
+    // 2. Complete task and verify tasks/get returns Completed with structuredContent
+    let done_res = build_mcp_tool_result("{\"ok\":true,\"exit_code\":0,\"stdout\":\"hi\"}", false)
+    let done_obj = match try { tool_result_to_task_obj(done_res)? } { .Ok(o) => move o, .Err(_) => { assert false; return } }
+    let done_t = mcp.tasks.DetailedTask {
+        task_id: "osh-task-1",
+        state: .Completed { result: move done_obj },
+        status_message: .None,
+        created_at: iso.clone(),
+        last_updated_at: iso.clone(),
+        ttl_ms: .Some(60000u64),
+        poll_interval_ms: .Some(250u64),
+    }
+    assert (try { store.transition(move done_t, 2000u64)? }) is .Ok(_)
+    let _ = mcp.tasks.get(mut pair.client, "osh-task-1")?
+    let se_g = pair.pump_client_to_server()
+    if se_g[0] is .Request { request } {
+        let .Ok(.Some(.Get { id, task_id })) = try { mcp.tasks.parse_request(request)? } else { assert false; return }
+        let .Some(snap) = store.get(task_id, 2000u64) else { assert false; return }
+        assert (try { mcp.tasks.reply_task(mut pair.server, id, snap)? }) is .Ok(.Queued)
+    } else {
+        assert false
+    }
+    let ce_g = pair.pump_server_to_client()
+    if ce_g[0] is .Response { response: .Raw { value }, .. } {
+        let dt = match try { mcp.tasks.decode_get(value)? } { .Ok(d) => d, .Err(_) => { assert false; return } }
+        assert dt.status() == .Completed
+        match dt.state {
+            .Completed { result } => assert result.as_str().contains("structuredContent"),
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+
+    // 3. Cancel task-2 and verify terminal state rejects late transition
+    let t2 = mcp.tasks.DetailedTask {
+        task_id: "osh-task-2",
+        state: .Working,
+        status_message: .Some("running (zsh)"),
+        created_at: iso.clone(),
+        last_updated_at: iso.clone(),
+        ttl_ms: .Some(60000u64),
+        poll_interval_ms: .Some(250u64),
+    }
+    assert (try { store.insert(move t2, 3000u64)? }) is .Ok(_)
+    let c2 = mcp.tasks.DetailedTask {
+        task_id: "osh-task-2",
+        state: .Cancelled,
+        status_message: .None,
+        created_at: iso.clone(),
+        last_updated_at: iso.clone(),
+        ttl_ms: .Some(60000u64),
+        poll_interval_ms: .Some(250u64),
+    }
+    assert (try { store.transition(move c2, 3500u64)? }) is .Ok(_)
+    let late = mcp.tasks.DetailedTask {
+        task_id: "osh-task-2",
+        state: .Working,
+        status_message: .None,
+        created_at: iso.clone(),
+        last_updated_at: iso,
+        ttl_ms: .Some(60000u64),
+        poll_interval_ms: .Some(250u64),
+    }
+    assert (try { store.transition(move late, 4000u64)? }) is .Err(_)
+}
+
+test "mcp.testing ready_session handles cancelled and monotonic progress notifications" {
+    let .Ok(session) = build_osh_mcp_session() else { assert false; return }
+    assert mcp.testing.ready_session(mut session) is .Some(.Initialized { .. })
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"exec\",\"arguments\":{\"command\":\"sleep 1\"},\"_meta\":{\"progressToken\":\"p1\"}}}"
+    let (ev, _) = mcp.testing.feed_one(mut session, req)
+    if ev is .Some(.CallTool { call }) {
+        assert session.notify_progress(call.id, mcp.Progress { progress: 1.0, total: .None, message: .Some("running") })
+        assert session.notify_progress(call.id, mcp.Progress { progress: 2.0, total: .None, message: .Some("running") })
+        let frames = session.take_outbound()
+        assert frames.len() == 2u64
+        let cancel_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":42}}"
+        let (cev, _) = mcp.testing.feed_one(mut session, cancel_msg)
+        assert cev is .Some(.Cancelled { .. })
+    } else {
+        assert false
+    }
+}
