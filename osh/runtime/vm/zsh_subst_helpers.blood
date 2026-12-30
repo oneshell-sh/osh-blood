@@ -82,18 +82,16 @@ priv fn unescape_subst_seg(raw: [u8]) -> osh.core.ByteStr {
     move out
 }
 
-/// Evaluates Zsh `${(S)name/pat/repl}` and `${(S)name//pat/repl}` (plus plain `name/pat/repl`).
-pub fn eval_zsh_flag_subst(
-    flags: ZshParamFlags,
-    rest: [u8],
-    st: osh.state.ShellState,
-) -> Option<Vec<osh.core.ByteStr>> {
+/// Parses `name/pat[/repl]`, `name//pat[/repl]`, `name:/pat[/repl]`, or `name://pat[/repl]`.
+priv fn split_zsh_flag_subst(rest: [u8]) -> Option<(osh.core.ByteStr, bool, bool, osh.core.ByteStr, osh.core.ByteStr)> {
     let slash1: Option<u64> = .None
     for i in 0..rest.len {
         if rest[i] == '/' { slash1 = .Some(i); break }
     }
     let s1 = slash1?
-    let name = osh.core.ByteStr.from_bytes(rest[0..s1])
+    let whole = s1 > 0u64 && rest[s1 - 1u64] == ':'
+    let name_end = if whole { s1 - 1u64 } else { s1 }
+    let name = osh.core.ByteStr.from_bytes(rest[0..name_end])
     if !osh.core.is_valid_name(name.as_slice()) { return .None }
     let all = s1 + 1u64 < rest.len && rest[s1 + 1u64] == '/'
     let pstart = if all { s1 + 2u64 } else { s1 + 1u64 }
@@ -109,14 +107,76 @@ pub fn eval_zsh_flag_subst(
         .Some(s2) => (rest[pstart..s2], rest[s2 + 1u64..rest.len]),
         .None => (rest[pstart..rest.len], empty_b),
     }
-    let pat_u = unescape_subst_seg(pat_raw)
-    let repl_u = unescape_subst_seg(repl_raw)
+    .Some((move name, whole, all, unescape_subst_seg(pat_raw), unescape_subst_seg(repl_raw)))
+}
+
+priv fn eval_zsh_whole_subst_list(
+    vals: Vec<osh.core.ByteStr>,
+    pat_u: [u8],
+    repl_u: osh.core.ByteStr,
+    drop_empty_on_match: bool,
+    st: osh.state.ShellState,
+) -> Vec<osh.core.ByteStr> {
+    let pat = osh.pattern.compile_masked(pat_u, [])
+    let use_ext = st.session.zsh.opt_bit(osh.state.ZOPT_EXTENDEDGLOB) && has_zsh_extglob_syntax(pat_u, [])
+    let out: Vec<osh.core.ByteStr> = []
+    for v in vals {
+        let vs: view [u8] = v.as_slice()
+        let matched = if use_ext {
+            let (gm, _, _, _) = zsh_glob_match_ext_full(pat_u, [], vs, true)
+            gm
+        } else {
+            osh.pattern.glob_match(pat, vs)
+        }
+        if matched {
+            if !(drop_empty_on_match && repl_u.is_empty()) {
+                out.push(repl_u.clone())
+            }
+        } else {
+            out.push(v.clone())
+        }
+    }
+    move out
+}
+
+/// Handles double-quoted `"${arr:/pat[/repl]}"` without `(@)`: joins array with `IFS[0]`
+/// (default space) before testing whole-word match, matching Zsh semantics.
+pub fn eval_zsh_whole_subst_dquote(
+    body: [u8],
+    st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> {
+    let (name, whole, _, pat_u, repl_u) = split_zsh_flag_subst(body)?
+    if !whole { return .None }
+    let zvals = zsh_bare_array_values(st, name)?
+    let ifs = st.get_ifs()
+    let sep: u8 = if !ifs.is_empty() { ifs.byte_at(0u64) } else { ' ' }
+    let joined = osh.core.ByteStr.empty()
+    for i in 0u64..zvals.len() {
+        if i > 0u64 { joined.push_byte(sep) }
+        joined.push_other(zvals[i])
+    }
+    .Some(eval_zsh_whole_subst_list([move joined], pat_u.as_slice(), repl_u, false, st))
+}
+
+/// Evaluates Zsh `${(S)name/pat/repl}`, `${(S)name//pat/repl}`, and `${name:/pat[/repl]}`
+/// (whole-word substitution; deletes matching array elements when replacement is empty).
+pub fn eval_zsh_flag_subst(
+    flags: ZshParamFlags,
+    rest: [u8],
+    st: osh.state.ShellState,
+) -> Option<Vec<osh.core.ByteStr>> {
+    let (name, whole, all, pat_u, repl_u) = split_zsh_flag_subst(rest)?
+    let is_array = false
     let vals: Vec<osh.core.ByteStr> = match zsh_bare_array_values(st, name) {
-        .Some(vs) => vs,
+        .Some(vs) => { is_array = true; vs },
         .None => match st.core.scopes.get_value(name) {
             .Some(v) => [move v],
             .None => return .Some([]),
         },
+    }
+    if whole {
+        let out = eval_zsh_whole_subst_list(vals, pat_u.as_slice(), repl_u, is_array, st)
+        return .Some(apply_zsh_param_flags_to_list(move out, flags, st))
     }
     let out: Vec<osh.core.ByteStr> = []
     for v in vals {
