@@ -101,6 +101,15 @@ EXPECTED_PACKAGES = [
     "osh_cli",
 ]
 
+EXTERNAL_PACKAGES = (
+    "regex",
+    "jsonrpc",
+    "mcp",
+    "mcp.client",
+    "mcp.tasks",
+    "mcp.testing",
+)
+
 
 def pct(covered: int, count: int) -> float:
     return round((100.0 * covered / count), 2) if count > 0 else 0.0
@@ -112,8 +121,7 @@ def classify_symbol(name: str) -> str | None:
     body = name[6:].rsplit("$", 1)[0]
     if (
         body.startswith("std.")
-        or body.startswith("regex_regex.")
-        or body.startswith("regex.")
+        or any(body.startswith(f"{pkg}_{pkg}.") or body.startswith(f"{pkg}.") for pkg in EXTERNAL_PACKAGES)
         or body.startswith("verify_")
         or body.startswith("priv._own.")
     ):
@@ -435,6 +443,18 @@ Counters:
     Hash: 0x08
     Counters: 1
     Block counts: [88]
+  blood$jsonrpc_jsonrpc.encode_error_into$101:
+    Hash: 0x0b
+    Counters: 1
+    Block counts: [11]
+  blood$mcp_mcp.push_raw_field$102:
+    Hash: 0x0c
+    Counters: 1
+    Block counts: [22]
+  blood$mcp.tasks_mcp.tasks.client_supports$103:
+    Hash: 0x0d
+    Counters: 1
+    Block counts: [33]
   blood$priv._own.s0ff9716726e14dff71ef06015e9a898364680d0239e256e145244$d42b69ebd8c3a51cdd47be90755bd464:
     Hash: 0x0a
     Counters: 1
