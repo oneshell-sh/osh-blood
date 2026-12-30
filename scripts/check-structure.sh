@@ -140,7 +140,16 @@ for dir in app osh/core osh/hir osh/pattern osh/parse osh/state osh/sys osh/runt
   check_forbidden "$dir" '\bstd\.bytes\.of_str\(' "coerce str directly to [u8] instead of allocating with std.bytes.of_str()"
 done
 
+# 11. ProcessOps.waitpid() owner allowlist ratchet (confine waitpid calls to audited job/process owners)
+waitpid_allowed="^(app/agent_mcp_bg\.blood|app/agent_mcp_worker\.blood|app/interactive\.blood|app/login_shell\.blood|app/setup\.blood|osh/runtime/builtins/job_reap\.blood|osh/runtime/builtins/kill_cmd\.blood|osh/runtime/builtins/wait_cmd\.blood|osh/runtime/vm/cmd_subst_spawn\.blood|osh/runtime/vm/exec_policy_vm\.blood|osh/runtime/vm/jobctl_exec\.blood|osh/runtime/vm/spawn_fast\.blood|osh/sys/world\.blood)$"
+waitpid_bad="$(rg -l 'ProcessOps\.waitpid\(' app osh --glob '*.blood' --glob '!*_tests.blood' | sort | grep -vE "$waitpid_allowed" || true)"
+if [ -n "$waitpid_bad" ]; then
+  echo "FAIL: unallowed ProcessOps.waitpid() caller(s) found (route through reap_all_nonblocking / job_reap):" >&2
+  echo "$waitpid_bad" >&2
+  status=1
+fi
+
 if (( status == 0 )); then
-  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets)"
+  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets + waitpid owner gate)"
 fi
 exit "$status"
