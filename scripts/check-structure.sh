@@ -132,7 +132,7 @@ if [ -n "$bare_vis_hits" ]; then
   status=1
 fi
 
-# 10. Blood v0.0.27 silent-clone collection & string-copy ratchets (zero regression across production code)
+# 10. Blood v0.0.28 silent-clone collection & string-copy ratchets (zero regression across production code)
 for dir in app osh/core osh/hir osh/pattern osh/parse osh/state osh/sys osh/runtime osh/jit osh/zle; do
   check_forbidden "$dir" '\b(Map|OrderedMap|Vec)\.(get|get_str|lookup|lookup_str|lookup_bytes|keys|values|entries|slice|append_cloned|filter|find|at_index|key_at|value_at)\s*\(|\bValue\.(get|at)\s*\(' "use *_view() / into_entries() / for_each instead of silent-clone stdlib helpers"
   check_forbidden "$dir" '\.(keys|values|entries|items|append_cloned|filter|find|at_index|key_at|value_at)\s*\(' "use *_view() / into_entries() / for_each instead of cloning collections"
