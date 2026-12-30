@@ -1,6 +1,6 @@
 # Contributing to `osh-blood`
 
-Thank you for contributing to `osh-blood`. Building from source requires Blood `0.0.26` (pinned in `workspace.blood`), Clang 16 or newer, `ripgrep`, and Python 3.
+Thank you for contributing to `osh-blood`. Building from source requires Blood `0.0.27` (pinned in `workspace.blood`), Clang 16 or newer, `ripgrep`, and Python 3.
 
 Before opening a pull request, keep changes within the strict package boundaries below, avoid adding FFI or `std.Unsafe` outside `osh/sys` and `osh/jit`, keep production `.blood` files at or below `720` lines, and avoid production `.unwrap(` calls. See [docs/architecture.md](docs/architecture.md) for the full dependency DAG and design invariants.
 
