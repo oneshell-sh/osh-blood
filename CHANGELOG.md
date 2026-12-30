@@ -4,6 +4,18 @@ All notable changes to `osh-blood` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.7] - 2026-12-30
+
+### Fixed
+- Preserved indirect recursion, autoload, and `which` hydration parity on `OBC1` cache hits, and unified Zsh subscript glob handling (`#48`).
+- Reaped exited background and disowned children during foreground command waits (`record_reaped_child` + pre-`eval_script` reap + `wait_fg_child_reaping_others`) to prevent zombie accumulation during long-running foreground commands (`#50`).
+
+### Performance
+- Added SIMD `replace_byte_simd` (`u8x32`/`u8x16` + 256B stack chunk, speeding up `Z7b_zsh_param_sub_4kb` from `6.16 ms` to `2.70 ms`, `2.29×`), `u8x16` ASCII `visible_width` fast path, `std.bytes.find_byte` / `find_non_ascii` helpers, and 75 `: view [u8]` annotations reducing silent-clone review sites (`#49`, `#50`).
+
+### Changed
+- Upgraded Blood toolchain pin to `0.0.26` (`#49`) and then `0.0.27` (`#51`), added `@budget` suites and 50-seed VM formal sweeps, migrated `CI/verify-darwin` to an ARM64 Linux Darwin container (`#49`), and expanded PGO coverage smoke suites (`#50`).
+
 ## [0.1.0-alpha.6] - 2026-12-29
 
 ### Fixed
