@@ -4,6 +4,12 @@ All notable changes to `osh-blood` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.9] - 2027-01-01
+
+### Changed
+- Upgraded Blood toolchain pin and locked dependencies (`jsonrpc`, `mcp`, `mcp.client`, `mcp.tasks`, `mcp.testing`, `regex`, `verify`) from `0.0.28` to `0.0.29`, and migrated `osh/sys` and `osh/jit` package manifests to `Ffi.links` (`#75`).
+- Grouped `ShellExtOps.posix_spawn_simple` null-redirection flags into `SpawnNullOptions` for zero `blood lint` findings.
+
 ## [0.1.0-alpha.8] - 2026-12-31
 
 ### Added
