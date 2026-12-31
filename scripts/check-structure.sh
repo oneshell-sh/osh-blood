@@ -167,7 +167,21 @@ if [ -n "$vm_jobs_bad" ]; then
   status=1
 fi
 
+# 14. vm.arith purity and domain-naming gate (ban *_slow/*_cold overflow files and non-arith side effects)
+vm_overflow_files="$(find osh/runtime/vm -maxdepth 1 -type f \( -name '*_slow.blood' -o -name '*_cold.blood' \) | sort || true)"
+if [ -n "$vm_overflow_files" ]; then
+  echo "FAIL: overflow-named VM file(s) found (name by domain instead of *_slow/*_cold):" >&2
+  echo "$vm_overflow_files" >&2
+  status=1
+fi
+vm_arith_bad="$(rg -n 'osh\.sys\.(FsOps|TtyOps|SignalOps|JobCtlOps)\.|ProcessOps\.(fork|execve|exit_raw|kill|waitpid)\(|eval_cmd_subst|expand_proc_subst|exec_external' osh/runtime/vm --glob '*arith*.blood' --glob '!*_tests.blood' | rg -v ':[0-9]+:[[:space:]]*//' || true)"
+if [ -n "$vm_arith_bad" ]; then
+  echo "FAIL: non-arith side-effect call(s) found in vm.arith domain files:" >&2
+  echo "$vm_arith_bad" >&2
+  status=1
+fi
+
 if (( status == 0 )); then
-  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets + waitpid owner gate + EvalPolicy gate + vm.jobs boundary gate)"
+  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets + waitpid owner gate + EvalPolicy gate + vm.jobs boundary gate + vm.arith/domain-naming gate)"
 fi
 exit "$status"
