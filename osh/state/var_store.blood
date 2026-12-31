@@ -1,0 +1,170 @@
+namespace osh.state
+
+/// Write policy snapshot passed to `ShellState.var_write` / `var_write_scalar`.
+@derive(Copy, Eq, Show)
+pub struct WritePolicy {
+    pub eval: EvalPolicy
+    pub allexport: bool
+    pub is_append: bool
+    pub replace_zsh_array: bool = false
+}
+
+/// Outcome returned by `ShellState.var_write` / `var_write_scalar` / `var_write_arith_int`.
+@derive(Copy, Eq, Show)
+pub struct WriteOutcome {
+    pub exported: bool
+    pub replaced_array: bool
+    pub was_unset: bool
+}
+
+/// Target slot for single-owner variable writes through `ShellState.var_write`.
+pub enum WriteTarget {
+    Scalar { name: osh.core.ByteStr, sym: Option<osh.core.Symbol> }
+    AssocElem { name: osh.core.ByteStr, sym: Option<osh.core.Symbol>, key: osh.core.ByteStr }
+    IndexedElem { name: osh.core.ByteStr, index: i64 }
+}
+
+/// Returns `true` when assigning `name` must export it (`allexport` or Zsh `SHLVL`).
+@inline(always)
+pub fn ShellState.effective_allexport(st: ShellState, name: osh.core.ByteStr) -> bool {
+    st.core.options.allexport || ((st.core.options.dialect is .Zsh) && name.eq_str("SHLVL"))
+}
+
+/// Zero-copy variable lookup honoring pre-interned symbols when no nameref is active.
+@inline
+pub fn ShellState.var_read_view(
+    st: ShellState,
+    name: osh.core.ByteStr,
+    sym: Option<osh.core.Symbol>,
+) -> Option<view VarCell> {
+    if !st.core.scopes.has_nameref {
+        if sym is .Some(s) {
+            return st.core.scopes.lookup_cell_raw_sym(s)
+        }
+    }
+    st.core.scopes.lookup_cell(name)
+}
+
+/// Sets the `integer` attribute on an existing variable cell (`C01arith #21`).
+pub fn ShellState.set_cell_integer_attr(mut st: ShellState, name: osh.core.ByteStr) {
+    let target = st.core.scopes.resolve_nameref(name)
+    let fi = st.core.scopes.frames.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        if st.core.scopes.frame_slot_of(fi, target) is .Some(slot) {
+            st.core.scopes.frames[fi].slots[slot].cell.attrs.integer = true
+            return
+        }
+    }
+}
+
+/// Writes a scalar variable honoring `WritePolicy`, Zsh array replacement, and fast symbol path.
+pub fn ShellState.var_write_scalar(
+    mut st: ShellState,
+    name: osh.core.ByteStr,
+    sym: Option<osh.core.Symbol>,
+    move val: osh.core.ByteStr,
+    pol: WritePolicy,
+) -> WriteOutcome fails { VarError } {
+    let exp = pol.allexport || st.effective_allexport(name)
+    if pol.replace_zsh_array {
+        st.core.scopes.unset_var(name)?
+    }
+    let use_sym = !st.core.scopes.has_nameref && sym.is_some()
+    if pol.is_append {
+        if use_sym {
+            if sym is .Some(s) {
+                st.core.scopes.append_scalar_sym(s, move val, exp)?
+            }
+        } else {
+            st.core.scopes.append_scalar(name, move val, exp)?
+        }
+    } else if use_sym {
+        if sym is .Some(s) {
+            st.core.scopes.set_var_sym(s, move val, exp)?
+        }
+    } else {
+        st.core.scopes.set_var(name, move val, exp)?
+    }
+    WriteOutcome { exported: exp, replaced_array: pol.replace_zsh_array, was_unset: false }
+}
+
+/// Single-owner variable write facade for scalars, indexed elements, and associative elements.
+pub fn ShellState.var_write(
+    mut st: ShellState,
+    move target: WriteTarget,
+    move val: osh.core.ByteStr,
+    pol: WritePolicy,
+) -> WriteOutcome fails { VarError } {
+    match move target {
+        .Scalar { name, sym } => st.var_write_scalar(name, sym, move val, pol)?,
+        .IndexedElem { name, index } => {
+            st.core.scopes.set_indexed_elem(name, index, move val, pol.is_append)?
+            WriteOutcome { exported: false, replaced_array: false, was_unset: false }
+        },
+        .AssocElem { name, sym, key } => {
+            if !pol.is_append {
+                if sym is .Some(s) {
+                    let (done, rk, rv) = st.core.scopes.set_assoc_elem_sym(s, move key, move val)?
+                    if done {
+                        return WriteOutcome { exported: false, replaced_array: false, was_unset: false }
+                    }
+                    st.core.scopes.set_assoc_elem(name, rk, move rv, false)?
+                    return WriteOutcome { exported: false, replaced_array: false, was_unset: false }
+                }
+            }
+            st.core.scopes.set_assoc_elem(name, key, move val, pol.is_append)?
+            WriteOutcome { exported: false, replaced_array: false, was_unset: false }
+        },
+    }
+}
+
+/// Writes an arithmetic `i64` result to `name`, preserving Zsh auto-integer and array replacement.
+pub fn ShellState.var_write_arith_int(
+    mut st: ShellState,
+    name: osh.core.ByteStr,
+    sym: Option<osh.core.Symbol>,
+    v: i64,
+) -> WriteOutcome fails { VarError } {
+    let b = osh.core.ByteStr.empty()
+    b.push_i64(v)
+    let exp = st.effective_allexport(name)
+    let eff_sym: Option<osh.core.Symbol> = if !st.core.scopes.has_nameref {
+        match sym {
+            .Some(s) => .Some(s),
+            .None => .Some(st.core.scopes.interner.intern_bytestr(name)),
+        }
+    } else {
+        .None
+    }
+    let replaced_arr = false
+    let was_unset = false
+    let mark_int = false
+    if st.core.options.dialect is .Zsh {
+        match st.var_read_view(name, eff_sym) {
+            .Some(c) => {
+                if c.attrs.indexed || c.attrs.assoc {
+                    replaced_arr = true
+                    mark_int = true
+                }
+            },
+            .None => {
+                was_unset = true
+                if !st.session.zsh.opt_bit(ZOPT_POSIXIDENTIFIERS) {
+                    mark_int = true
+                }
+            },
+        }
+    }
+    let pol = WritePolicy {
+        eval: st.eval_policy(),
+        allexport: exp,
+        is_append: false,
+        replace_zsh_array: replaced_arr,
+    }
+    let out = st.var_write_scalar(name, eff_sym, move b, pol)?
+    if mark_int {
+        st.set_cell_integer_attr(name)
+    }
+    WriteOutcome { exported: out.exported, replaced_array: replaced_arr, was_unset }
+}
