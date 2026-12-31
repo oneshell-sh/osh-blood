@@ -1,0 +1,658 @@
+namespace osh.vm
+
+@derive(Copy)
+priv enum AssocCmpOp {
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+priv enum AssocAtom {
+    Counter
+    Fixed(osh.core.ByteStr)
+    PrefixCounter(osh.core.ByteStr)
+    CounterSuffix(osh.core.ByteStr)
+}
+
+priv enum AssocOp {
+    Set { map_name: osh.core.ByteStr, key: AssocAtom, val: AssocAtom }
+    GetToScalar { dst_name: osh.core.ByteStr, map_name: osh.core.ByteStr, key: AssocAtom }
+}
+
+priv struct AssocLoopPlan {
+    counter_name: osh.core.ByteStr
+    cmp: AssocCmpOp
+    limit_num: Option<i64>
+    limit_var: Option<osh.core.ByteStr>
+    delta: i64
+    step_is_last: bool
+    ops: Vec<AssocOp>
+}
+
+priv struct ResolvedAssocMap {
+    name: osh.core.ByteStr
+    fi: u64
+    slot: u64
+}
+
+priv fn trim_ascii_bounds(s: [u8]) -> (u64, u64) {
+    let a: u64 = 0u64
+    let b: u64 = s.len
+    while a < b && is_ascii_ws(s[a]) { a += 1u64 }
+    while b > a && is_ascii_ws(s[b - 1u64]) { b -= 1u64 }
+    (a, b)
+}
+
+priv fn is_simple_ident(s: [u8]) -> bool {
+    if s.len == 0u64 || !osh.core.is_name_start(s[0]) { return false }
+    let i: u64 = 1u64
+    while i < s.len {
+        if !osh.core.is_name_cont(s[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn match_raw_cmp(raw: [u8]) -> Option<(osh.core.ByteStr, AssocCmpOp, Option<i64>, Option<osh.core.ByteStr>)> {
+    let (sa, sb) = trim_ascii_bounds(raw)
+    let s: view [u8] = raw[sa..sb]
+    if s.len < 3u64 { return .None }
+    let op_pos: u64 = 0u64
+    let op_len: u64 = 0u64
+    let cmp_op: AssocCmpOp = .Lt
+    let found = false
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s[i]
+        if b == '<' || b == '>' {
+            if found { return .None }
+            op_pos = i
+            if i + 1u64 < s.len && s[i + 1u64] == '=' {
+                op_len = 2u64
+                cmp_op = if b == '<' { .Le } else { .Ge }
+                i += 2u64
+            } else {
+                op_len = 1u64
+                cmp_op = if b == '<' { .Lt } else { .Gt }
+                i += 1u64
+            }
+            found = true
+            continue
+        }
+        i += 1u64
+    }
+    if !found { return .None }
+    let (la, lb) = trim_ascii_bounds(s[0u64..op_pos])
+    let lhs: view [u8] = s[la..lb]
+    let (ra, rb) = trim_ascii_bounds(s[op_pos + op_len..s.len])
+    let rhs: view [u8] = s[op_pos + op_len + ra..op_pos + op_len + rb]
+    if !is_simple_ident(lhs) || rhs.len == 0u64 { return .None }
+    if osh.jit.parse_canonical_i64(rhs) is .Some(n) {
+        return .Some((osh.core.ByteStr.from_bytes(lhs), cmp_op, .Some(n), .None))
+    }
+    if is_simple_ident(rhs) {
+        return .Some((osh.core.ByteStr.from_bytes(lhs), cmp_op, .None, .Some(osh.core.ByteStr.from_bytes(rhs))))
+    }
+    .None
+}
+
+priv fn match_arith_cmp(
+    u: osh.hir.HirUnit,
+    aid: osh.hir.ArithId,
+) -> Option<(osh.core.ByteStr, AssocCmpOp, Option<i64>, Option<osh.core.ByteStr>)> {
+    match u.ariths[aid.idx()] {
+        .Raw(rb) => match_raw_cmp(rb.as_slice()),
+        .Binary { op, lhs, rhs } => {
+            let cmp_op: AssocCmpOp = match op {
+                .Lt => .Lt,
+                .Le => .Le,
+                .Gt => .Gt,
+                .Ge => .Ge,
+                _ => return .None,
+            }
+            let cname = match u.ariths[lhs.idx()] {
+                .Var(vn) => vn.clone(),
+                _ => return .None,
+            }
+            match u.ariths[rhs.idx()] {
+                .Num(n) => .Some((move cname, cmp_op, .Some(n), .None)),
+                .Var(vn) => .Some((move cname, cmp_op, .None, .Some(vn.clone()))),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn match_raw_step(raw: [u8]) -> Option<(osh.core.ByteStr, i64)> {
+    let (sa, sb) = trim_ascii_bounds(raw)
+    let s: view [u8] = raw[sa..sb]
+    if s.len < 3u64 { return .None }
+    if s[s.len - 1u64] == '+' && s[s.len - 2u64] == '+' {
+        let (na, nb) = trim_ascii_bounds(s[0u64..s.len - 2u64])
+        let name: view [u8] = s[na..nb]
+        if is_simple_ident(name) { return .Some((osh.core.ByteStr.from_bytes(name), 1i64)) }
+        return .None
+    }
+    if s[s.len - 1u64] == '-' && s[s.len - 2u64] == '-' {
+        let (na, nb) = trim_ascii_bounds(s[0u64..s.len - 2u64])
+        let name: view [u8] = s[na..nb]
+        if is_simple_ident(name) { return .Some((osh.core.ByteStr.from_bytes(name), -1i64)) }
+        return .None
+    }
+    if s[0] == '+' && s[1] == '+' {
+        let (na, nb) = trim_ascii_bounds(s[2u64..s.len])
+        let name: view [u8] = s[2u64 + na..2u64 + nb]
+        if is_simple_ident(name) { return .Some((osh.core.ByteStr.from_bytes(name), 1i64)) }
+        return .None
+    }
+    if s[0] == '-' && s[1] == '-' {
+        let (na, nb) = trim_ascii_bounds(s[2u64..s.len])
+        let name: view [u8] = s[2u64 + na..2u64 + nb]
+        if is_simple_ident(name) { return .Some((osh.core.ByteStr.from_bytes(name), -1i64)) }
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < s.len {
+        if (s[i] == '+' || s[i] == '-') && s[i + 1u64] == '=' {
+            let (la, lb) = trim_ascii_bounds(s[0u64..i])
+            let lhs: view [u8] = s[la..lb]
+            let (ra, rb) = trim_ascii_bounds(s[i + 2u64..s.len])
+            let rhs: view [u8] = s[i + 2u64 + ra..i + 2u64 + rb]
+            if !is_simple_ident(lhs) { return .None }
+            if osh.jit.parse_canonical_i64(rhs) is .Some(k) && k != 0i64 {
+                let d = if s[i] == '+' { k } else { -k }
+                return .Some((osh.core.ByteStr.from_bytes(lhs), d))
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn match_arith_step(u: osh.hir.HirUnit, aid: osh.hir.ArithId) -> Option<(osh.core.ByteStr, i64)> {
+    match u.ariths[aid.idx()] {
+        .Raw(rb) => match_raw_step(rb.as_slice()),
+        .PreInc { name, inc } | .PostInc { name, inc } => {
+            .Some((name.clone(), if inc { 1i64 } else { -1i64 }))
+        },
+        .Assign { name, op, rhs } => {
+            let is_add = match op { .Some(.Add) => true, .Some(.Sub) => false, _ => return .None }
+            match u.ariths[rhs.idx()] {
+                .Num(k) if k != 0i64 => .Some((name.clone(), if is_add { k } else { -k })),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_counter_param(u: osh.hir.HirUnit, pid: osh.hir.ParamId, counter_name: [u8]) -> bool {
+    let pe = u.params[pid.idx()]
+    pe.op is .Plain && pe.arg.is_none() && pe.subscript.is_none() && !pe.indirect
+        && osh.core.bytes_eq(pe.name.as_slice(), counter_name)
+}
+
+priv fn is_bad_zsh_assoc_key(bs: [u8]) -> bool {
+    if bs.len == 0u64 { return true }
+    if bs.len == 1u64 && (bs[0] == '*' || bs[0] == '@') { return true }
+    for b in bs {
+        if b == ',' { return true }
+    }
+    bs.len >= 3u64 && bs[0] == '(' && bs[1] == 'e' && bs[2] == ')'
+        || osh.parse.bytes_contains(bs, "(I)")
+        || osh.parse.bytes_contains(bs, "(i)")
+        || osh.parse.bytes_contains(bs, "(R)")
+}
+
+priv fn match_assoc_atom(
+    u: osh.hir.HirUnit,
+    wid: osh.hir.WordId,
+    counter_name: [u8],
+    check_key_flags: bool,
+) -> Option<AssocAtom> {
+    let parts = u.words[wid.idx()].parts
+    let eff_parts: view Vec<osh.hir.WordPart> = if parts.len() == 1u64 && parts[0] is .DoubleQuoted(inner) {
+        inner
+    } else {
+        parts
+    }
+    if eff_parts.len() == 1u64 {
+        match eff_parts[0] {
+            .Param(pid) => {
+                if is_counter_param(u, pid, counter_name) { return .Some(.Counter) }
+                return .None
+            },
+            .Literal(b) | .Quoted(b) => {
+                if check_key_flags && is_bad_zsh_assoc_key(b.as_slice()) { return .None }
+                return .Some(.Fixed(b.clone()))
+            },
+            _ => return .None,
+        }
+    }
+    if eff_parts.len() == 2u64 {
+        match (eff_parts[0], eff_parts[1]) {
+            (.Literal(pfx), .Param(pid)) | (.Quoted(pfx), .Param(pid)) => {
+                if is_counter_param(u, pid, counter_name) {
+                    if check_key_flags && is_bad_zsh_assoc_key(pfx.as_slice()) { return .None }
+                    return .Some(.PrefixCounter(pfx.clone()))
+                }
+            },
+            (.Param(pid), .Literal(sfx)) | (.Param(pid), .Quoted(sfx)) => {
+                if is_counter_param(u, pid, counter_name) {
+                    if check_key_flags && is_bad_zsh_assoc_key(sfx.as_slice()) { return .None }
+                    return .Some(.CounterSuffix(sfx.clone()))
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn flatten_list_stmts(u: osh.hir.HirUnit, sid: osh.hir.StmtId, mut out: Vec<osh.hir.StmtId>) -> bool {
+    match u.stmts[sid.idx()] {
+        .Empty => true,
+        .List(items) => {
+            for it in items {
+                if it.background { return false }
+                if !flatten_list_stmts(u, it.stmt, mut out) { return false }
+            }
+            true
+        },
+        _ => {
+            out.push(sid)
+            true
+        },
+    }
+}
+
+priv fn match_assoc_assign(
+    u: osh.hir.HirUnit,
+    a: osh.hir.Assign,
+    counter_name: [u8],
+) -> Option<AssocOp> {
+    if a.is_append || a.array_items.is_some() { return .None }
+    if a.subscript is .Some(sub_wid) {
+        let key = match_assoc_atom(u, sub_wid, counter_name, true)?
+        let val = match_assoc_atom(u, a.value, counter_name, false)?
+        return .Some(.Set { map_name: a.name.clone(), key, val })
+    }
+    // Match dst=${map[key]}
+    let wparts = u.words[a.value.idx()].parts
+    let eff: view Vec<osh.hir.WordPart> = if wparts.len() == 1u64 && wparts[0] is .DoubleQuoted(inner) {
+        inner
+    } else {
+        wparts
+    }
+    if eff.len() != 1u64 { return .None }
+    if eff[0] is .Param(pid) {
+        let pe = u.params[pid.idx()]
+        if pe.op is .Plain && pe.arg.is_none() && !pe.indirect {
+            if pe.subscript is .Some(sub_wid) {
+                let key = match_assoc_atom(u, sub_wid, counter_name, true)?
+                return .Some(.GetToScalar { dst_name: a.name.clone(), map_name: pe.name.clone(), key })
+            }
+        }
+    }
+    .None
+}
+
+priv fn analyze_assoc_loop(u: osh.hir.HirUnit, loop_sid: osh.hir.StmtId) -> Option<AssocLoopPlan> {
+    let body_sid: osh.hir.StmtId = loop_sid
+    let cmp_opt: Option<(osh.core.ByteStr, AssocCmpOp, Option<i64>, Option<osh.core.ByteStr>)> = .None
+    let step_from_hdr: Option<(osh.core.ByteStr, i64)> = .None
+    match u.stmts[loop_sid.idx()] {
+        .While { cond, body, is_until, redirs } => {
+            if is_until || redirs.len() > 0u64 { return .None }
+            body_sid = body
+            match u.stmts[cond.idx()] {
+                .ArithCmd { expr, redirs: cr, .. } if cr.len() == 0u64 => {
+                    cmp_opt = match_arith_cmp(u, expr)
+                },
+                _ => return .None,
+            }
+        },
+        .ArithFor(afb) => {
+            let af = afb.view()
+            if af.redirs.len() > 0u64 { return .None }
+            body_sid = af.body
+            let c_id = af.cond?
+            let s_id = af.step?
+            cmp_opt = match_arith_cmp(u, c_id)
+            step_from_hdr = match_arith_step(u, s_id)
+        },
+        _ => return .None,
+    }
+    let (cname, cmp, limit_num, limit_var) = cmp_opt?
+    let stmts: Vec<osh.hir.StmtId> = []
+    if !flatten_list_stmts(u, body_sid, mut stmts) { return .None }
+    let ops: Vec<AssocOp> = []
+    let delta: i64 = 0i64
+    let have_step = false
+    let step_is_last = false
+    if step_from_hdr is .Some((sname, d)) {
+        if !osh.core.bytes_eq(sname.as_slice(), cname.as_slice()) { return .None }
+        delta = d
+        have_step = true
+    }
+    let idx: u64 = 0u64
+    while idx < stmts.len() {
+        let sid = stmts[idx]
+        match u.stmts[sid.idx()] {
+            .Simple { assigns, words, redirs } => {
+                if words.len() > 0u64 || redirs.len() > 0u64 || assigns.len() != 1u64 { return .None }
+                let op = match_assoc_assign(u, assigns[0], cname.as_slice())?
+                ops.push(move op)
+            },
+            .ArithCmd { expr, redirs, .. } => {
+                if redirs.len() > 0u64 || have_step { return .None }
+                let (sname, d) = match_arith_step(u, expr)?
+                if !osh.core.bytes_eq(sname.as_slice(), cname.as_slice()) { return .None }
+                delta = d
+                have_step = true
+                if idx + 1u64 == stmts.len() { step_is_last = true }
+            },
+            _ => return .None,
+        }
+        idx += 1u64
+    }
+    if !have_step || ops.len() == 0u64 { return .None }
+    let dir_ok = match cmp {
+        .Lt | .Le => delta > 0i64,
+        .Gt | .Ge => delta < 0i64,
+    }
+    if !dir_ok { return .None }
+    .Some(AssocLoopPlan {
+        counter_name: move cname,
+        cmp,
+        limit_num,
+        limit_var,
+        delta,
+        step_is_last,
+        ops: move ops,
+    })
+}
+
+/// Fast syntactic check used before consulting `osr_cache` so assoc loops bypass Tier-2 refusal.
+pub fn is_assoc_loop_candidate(u: osh.hir.HirUnit, loop_sid: osh.hir.StmtId) -> bool {
+    match u.stmts[loop_sid.idx()] {
+        .While { is_until, redirs, cond, .. } => {
+            if is_until || redirs.len() > 0u64 { return false }
+            if u.stmts[cond.idx()] is .ArithCmd { .. } {
+                analyze_assoc_loop(u, loop_sid).is_some()
+            } else {
+                false
+            }
+        },
+        .ArithFor(afb) => {
+            let af = afb.view()
+            if af.redirs.len() > 0u64 { return false }
+            analyze_assoc_loop(u, loop_sid).is_some()
+        },
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn cmp_holds(i: i64, limit: i64, cmp: AssocCmpOp) -> bool {
+    match cmp {
+        .Lt => i < limit,
+        .Le => i <= limit,
+        .Gt => i > limit,
+        .Ge => i >= limit,
+    }
+}
+
+@inline(always)
+priv fn eval_assoc_atom(atom: AssocAtom, i: i64) -> osh.core.ByteStr {
+    match atom {
+        .Counter => {
+            let b = osh.core.ByteStr.empty()
+            b.push_i64(i)
+            move b
+        },
+        .Fixed(s) => s.clone(),
+        .PrefixCounter(pfx) => {
+            let b = osh.core.ByteStr.with_capacity(pfx.len() + 20u64)
+            b.push_other(pfx)
+            b.push_i64(i)
+            move b
+        },
+        .CounterSuffix(sfx) => {
+            let b = osh.core.ByteStr.with_capacity(sfx.len() + 20u64)
+            b.push_i64(i)
+            b.push_other(sfx)
+            move b
+        },
+    }
+}
+
+priv fn find_assoc_map_slot(st: osh.state.ShellState, name: osh.core.ByteStr, is_zsh: bool) -> Option<(u64, u64)> {
+    if osh.jit.is_osr_ineligible_var_name(name) { return .None }
+    if is_zsh && is_special_zsh_assoc_name(name) { return .None }
+    let sym = st.core.scopes.interner.lookup_bytestr(name)?
+    let fi = st.core.scopes.frames.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        if st.core.scopes.frames[fi].slot_index_of(sym) is .Some(slot) {
+            let a = st.core.scopes.frames[fi].slots[slot].cell.attrs
+            if !a.assoc || a.readonly || a.integer || a.lower || a.upper || a.capcase
+                || a.nameref || a.pad_mode != 0u8 || a.lazy_case
+            {
+                return .None
+            }
+            return .Some((fi, slot))
+        }
+    }
+    .None
+}
+
+priv fn dst_scalar_safe(st: osh.state.ShellState, name: osh.core.ByteStr) -> bool {
+    if osh.jit.is_osr_ineligible_var_name(name) { return false }
+    if st.core.scopes.lookup_cell_raw(name) is .Some(cell) {
+        let a = cell.attrs
+        if a.readonly || a.indexed || a.assoc || a.integer || a.nameref
+            || a.pad_mode != 0u8 || a.lazy_case || a.lower || a.upper || a.capcase
+            || a.float_fmt != 0u8
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Blood-native specialized executor for hot associative-array `while`/`for ((;;))` loops.
+/// Returns `.Some(last_status)` when executed completely, or `.None` with zero side effects.
+@overflow(wrap)
+pub fn try_osr_assoc_loop(
+    u: osh.hir.HirUnit,
+    loop_sid: osh.hir.StmtId,
+    mut st: osh.state.ShellState,
+) -> Option<u8> needs { osh.sys.SignalOps, osh.sys.ShellExtOps } {
+    if st.core.options.no_jit || jit_env_disabled(st) { return .None }
+    if st.core.options.xtrace || st.core.options.verbose || st.core.options.noexec || st.core.options.allexport {
+        return .None
+    }
+    if !st.core.traps.is_empty() || st.core.has_trap_chld_fn || st.core.has_trap_debug_fn || st.core.in_debug_trap {
+        return .None
+    }
+    let is_zsh = st.core.options.dialect is .Zsh
+    if st.core.options.errexit || (is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_ERRRETURN)) {
+        return .None
+    }
+    if is_zsh && st.session.zsh.opt_bit(osh.state.ZOPT_FORCEFLOAT) { return .None }
+    if st.core.scopes.has_nameref || st.core.scopes.has_float_vars { return .None }
+    if !st.session.zsh.zgdbm_bindings.is_empty() || !st.session.zsh.tied_vars.is_empty()
+        || !st.session.zsh.autoload.params.is_empty() || st.session.zsh.zle.widget_active
+    {
+        return .None
+    }
+    let plan = analyze_assoc_loop(u, loop_sid)?
+    if osh.jit.is_osr_ineligible_var_name(plan.counter_name) { return .None }
+
+    // Resolve counter start value.
+    let counter_sym = st.core.scopes.interner.intern_bytestr(plan.counter_name)
+    let i_val: i64 = match st.core.scopes.lookup_cell_raw_sym(counter_sym) {
+        .Some(c) => {
+            if c.attrs.readonly || c.attrs.exported || cell_ineligible_for_osr(c) { return .None }
+            osh.jit.parse_canonical_i64(c.value.as_slice())?
+        },
+        .None => if st.core.options.nounset { return .None } else { 0i64 },
+    }
+
+    // Resolve loop limit.
+    let limit: i64 = match plan.limit_num {
+        .Some(n) => n,
+        .None => match plan.limit_var {
+            .Some(lv) => {
+                if osh.jit.is_osr_ineligible_var_name(lv) || osh.core.bytes_eq(lv.as_slice(), plan.counter_name.as_slice()) {
+                    return .None
+                }
+                let lc = st.core.scopes.lookup_cell_raw(lv)?
+                if cell_ineligible_for_osr(lc) { return .None }
+                osh.jit.parse_canonical_i64(lc.value.as_slice())?
+            },
+            .None => return .None,
+        },
+    }
+    // Guard against i64 overflow on final increment.
+    let abs_d = if plan.delta > 0i64 { plan.delta } else { -plan.delta }
+    if plan.delta > 0i64 && limit > 9223372036854775807i64 - abs_d { return .None }
+    if plan.delta < 0i64 && limit < -9223372036854775807i64 + abs_d { return .None }
+
+    // Validate and resolve all map slots and scalar destinations before mutating anything.
+    let maps: Vec<ResolvedAssocMap> = []
+    let has_get = false
+    for op in plan.ops {
+        let mname = match op {
+            .Set { map_name, .. } => map_name,
+            .GetToScalar { dst_name, map_name, .. } => {
+                has_get = true
+                if st.core.options.nounset { return .None }
+                if osh.core.bytes_eq(dst_name.as_slice(), plan.counter_name.as_slice())
+                    || osh.core.bytes_eq(dst_name.as_slice(), map_name.as_slice())
+                    || !dst_scalar_safe(st, dst_name)
+                {
+                    return .None
+                }
+                if plan.limit_var is .Some(lv) && osh.core.bytes_eq(dst_name.as_slice(), lv.as_slice()) {
+                    return .None
+                }
+                map_name
+            },
+        }
+        if osh.core.bytes_eq(mname.as_slice(), plan.counter_name.as_slice()) { return .None }
+        let (fi, slot) = find_assoc_map_slot(st, mname, is_zsh)?
+        maps.push(ResolvedAssocMap { name: mname.clone(), fi, slot })
+    }
+
+    if !cmp_holds(i_val, limit, plan.cmp) {
+        return .Some(st.core.last_status)
+    }
+
+    // Ensure every target assoc cell has an initialized backing Map.
+    for rm in maps {
+        if st.core.scopes.frames[rm.fi].slots[rm.slot].cell.assoc_elems.len() == 0u64 {
+            st.core.scopes.frames[rm.fi].slots[rm.slot].cell.set_assoc(Map.new())
+        }
+        st.core.scopes.frames[rm.fi].slots[rm.slot].cell.attrs.is_set = true
+    }
+
+    let i = i_val
+    let last_step_val = 0i64
+    let iter_cnt: u64 = 0u64
+    let dst_vals: Vec<(osh.core.ByteStr, osh.core.ByteStr)> = []
+
+    // Fast path: single AssocSet loop (e.g. Z5 `m[$i]=$i`).
+    if plan.ops.len() == 1u64 && !has_get {
+        if plan.ops[0] is .Set { key, val, .. } {
+            let fi = maps[0].fi
+            let slot = maps[0].slot
+            let key_is_cnt = key is .Counter
+            let val_is_cnt = val is .Counter
+            while cmp_holds(i, limit, plan.cmp) {
+                if (iter_cnt & 4095u64) == 0u64 && iter_cnt > 0u64 {
+                    if st.core.sigint_abort || (st.core.has_host_abort() && check_deadline_expired_vm(mut st)) {
+                        break
+                    }
+                }
+                let kb = if key_is_cnt {
+                    let b = osh.core.ByteStr.empty()
+                    b.push_i64(i)
+                    move b
+                } else {
+                    eval_assoc_atom(key, i)
+                }
+                let vb = if val_is_cnt {
+                    if key_is_cnt {
+                        kb.clone()
+                    } else {
+                        let b = osh.core.ByteStr.empty()
+                        b.push_i64(i)
+                        move b
+                    }
+                } else {
+                    eval_assoc_atom(val, i)
+                }
+                if kb.len() == 1u64 && kb.byte_at(0u64) == '0' {
+                    st.core.scopes.frames[fi].slots[slot].cell.value = vb.clone()
+                }
+                st.core.scopes.frames[fi].slots[slot].cell.assoc_elems[0].insert(move kb, move vb)
+                last_step_val = i
+                i = i + plan.delta
+                iter_cnt += 1u64
+            }
+        }
+    } else {
+        while cmp_holds(i, limit, plan.cmp) {
+            if (iter_cnt & 4095u64) == 0u64 && iter_cnt > 0u64 {
+                if st.core.sigint_abort || (st.core.has_host_abort() && check_deadline_expired_vm(mut st)) {
+                    break
+                }
+            }
+            dst_vals.clear()
+            let oi: u64 = 0u64
+            while oi < plan.ops.len() {
+                let rm = maps[oi]
+                match plan.ops[oi] {
+                    .Set { key, val, .. } => {
+                        let kb = eval_assoc_atom(key, i)
+                        let vb = eval_assoc_atom(val, i)
+                        if kb.len() == 1u64 && kb.byte_at(0u64) == '0' {
+                            st.core.scopes.frames[rm.fi].slots[rm.slot].cell.value = vb.clone()
+                        }
+                        st.core.scopes.frames[rm.fi].slots[rm.slot].cell.assoc_elems[0].insert(move kb, move vb)
+                    },
+                    .GetToScalar { dst_name, key, .. } => {
+                        let kb = eval_assoc_atom(key, i)
+                        let fv = match st.core.scopes.frames[rm.fi].slots[rm.slot].cell.assoc_elems[0].get_view(kb) {
+                            .Some(v) => v.to_owned(),
+                            .None => osh.core.ByteStr.empty(),
+                        }
+                        dst_vals.push((dst_name.clone(), move fv))
+                    },
+                }
+                oi += 1u64
+            }
+            last_step_val = i
+            i = i + plan.delta
+            iter_cnt += 1u64
+        }
+    }
+
+    let _ = (try { st.var_write_arith_int(plan.counter_name, .Some(counter_sym), i)? }).ok()
+    let wpol = osh.state.WritePolicy { eval: st.eval_policy(), allexport: false, is_append: false }
+    for (dn, dv) in dst_vals {
+        let _ = (try { st.var_write_scalar(dn, .None, dv.clone(), wpol)? }).ok()
+    }
+    let last_status: u8 = if plan.step_is_last {
+        if last_step_val != 0i64 { 0u8 } else { 1u8 }
+    } else {
+        0u8
+    }
+    st.core.last_status = last_status
+    .Some(last_status)
+}
