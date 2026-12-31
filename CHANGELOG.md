@@ -4,6 +4,26 @@ All notable changes to `osh-blood` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.8] - 2026-12-31
+
+### Added
+- Migrated `osh mcp` reactor to Blood `pkg/mcp`, `mcp.tasks`, and `mcp.testing` with full 6/6 MCP contract parity (`#57`, `#67`).
+- Added project-local verification skill and feature map (`#69`, `#70`).
+
+### Fixed
+- Shadowed indexed/associative array prefix temp-env assignments (`in_alias= fn`) as exported scalars with full `VarCell` restoration, and supported Zsh comma-OR, executable `*`, and per-branch `-` glob qualifiers such as `*(N-*,N-/)` (`#73`).
+- Reset `region_active` and `mark_byte` across prompts and on accept, and centralized per-line reset in `ZleEditor.begin_line` (`#71`, `#72`).
+- Parsed and evaluated Zsh `//#`, `//%`, `/#%`, and `//#%` replace anchors (`#68`).
+- Aligned Zsh default `fpath`, `:/` whole-word replace, and negated alternation globs (`#56`).
+
+### Performance
+- Added Blood-native OSR JIT fast path for associative-array loops (`#64`), decimal/assoc/SIMD-replace hot-path optimizations, and view-slice sweep (`#53`).
+
+### Changed
+- Upgraded Blood toolchain pin to `0.0.28` (`#55`).
+- Completed architecture-v2 facades and structural ratchets (`EvalPolicy`, `ChildReaper`, `ZstyleHub`/`ZptyHub`/`ZleBridgeState`/`AutoloadIndex`, `OptionBank`, `VarStore`, `vm.jobs`, `vm.arith`, and shared conformance manifest `#54`, `#58`–`#63`, `#65`).
+- Aligned README benchmarks and SVGs with website benchmarks (`#66`).
+
 ## [0.1.0-alpha.7] - 2026-12-30
 
 ### Fixed
