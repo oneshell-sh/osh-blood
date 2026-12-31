@@ -34,7 +34,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-blood-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-blood-light.svg" />
-    <img src="docs/assets/bench-blood-light.svg" alt="osh-blood benchmark comparison against Rust osh 0.1.2: Dash glob and trim 1.90x faster, Dash calls 1.80x faster, startup 1.43x faster, Zsh calls 1.36x faster" width="720" />
+    <img src="docs/assets/bench-blood-light.svg" alt="osh-blood benchmark comparison against Rust osh v0.1.7: Dash glob and trim 1.56x faster, Dash calls 1.55x faster, startup 1.36x faster, Zsh calls 1.44x faster" width="720" />
   </picture>
   <br />
   <sub>osh-blood vs Rust osh on Linux x86-64 · Lower is faster.</sub>
@@ -87,7 +87,7 @@ See the full protocol and flag reference in [oneshell-sh/osh `docs/agent.md`](ht
 | Suite | Result | Notes |
 | --- | --- | --- |
 | `blood check` & `blood lint` | `0` errors, `0` warnings | Static architecture and safety checks pass |
-| `blood test` (full workspace) | `1,156 / 1,156` passed | Unit, property, and budget tests |
+| `blood test` (full workspace) | `1,200 / 1,200` passed | Unit, property, and budget tests |
 | POSIX differential suites | `98 / 98` passed | Verified with JIT on and off |
 | GNU Bash 5.3 upstream suite | `86 / 86` passed | `0` differing lines |
 | Zsh 5.9.3 differential (`.ztst`) | `1,454 / 1,454` executed (`100.0%`) | `0` failures |
@@ -98,20 +98,20 @@ See the full protocol and flag reference in [oneshell-sh/osh `docs/agent.md`](ht
 <details>
 <summary>Benchmark breakdown (osh-blood vs Rust osh and native shells)</summary>
 
-Linux x86-64 · Lower is faster. Regenerate with `scripts/bench-vs-rust.py`.
+Linux x86-64 (`performance` governor, median of 9 interleaved runs, isolated `ZDOTDIR` per shell) · Lower is faster. Matches [oneshell.sh/benchmarks#blood](https://oneshell.sh/benchmarks#blood).
 
-| Dialect | Workload | `osh-blood` | `osh` (Rust 0.1.7) | vs Rust | Native | vs Native |
+| Dialect | Workload | `osh-blood` | `osh` (Rust v0.1.7) | vs Rust | Native | vs Native |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Zsh | 50k function calls | `1.50 ms` | `2.09 ms` | `1.39x` | `169.4 ms` (`zsh 5.9.3`) | `113x` |
-| Zsh | Syntax highlighting load | `6.31 ms` | `6.58 ms` | `1.04x` | `5.46 ms` (`zsh 5.9.3`) | `0.87x` |
-| Zsh | Oh My Zsh startup | `116.6 ms` | `112.0 ms` | `0.96x` | `33.6 ms` (`zsh 5.9.3`) | `0.29x` |
-| Bash | 200k arithmetic loop | `1.46 ms` | `2.06 ms` | `1.41x` | `198.5 ms` (`bash 5.3`) | `136x` |
-| Bash | 50k function calls | `1.35 ms` | `2.14 ms` | `1.58x` | `76.4 ms` (`bash 5.3`) | `56x` |
-| Bash | `bash-completion` | `7.12 ms` | `8.39 ms` | `1.18x` | `5.73 ms` (`bash 5.3`) | `0.80x` |
-| Dash | 100k arithmetic loop | `1.37 ms` | `2.00 ms` | `1.47x` | `76.4 ms` (`dash`) | `56x` |
-| Dash | 50k function calls | `1.19 ms` | `2.04 ms` | `1.71x` | `38.5 ms` (`dash`) | `32x` |
-| Dash | Glob & trim (20k) | `1.18 ms` | `2.26 ms` | `1.91x` | `25.6 ms` (`dash`) | `22x` |
-| POSIX | Startup (`50x -c ':'`) | `31.6 ms` | `45.7 ms` | `1.45x` | n/a | n/a |
+| Zsh | 50k function calls | `1.89 ms` | `2.72 ms` | `1.44x` | `231.1 ms` (`zsh 5.9.3`) | `123x` |
+| Zsh | Syntax highlighting load | `3.89 ms` | `4.68 ms` | `1.21x` | `6.13 ms` (`zsh 5.9.3`) | `1.58x` |
+| Zsh | Oh My Zsh startup | `24.7 ms` | `28.4 ms` | `1.15x` | `33.3 ms` (`zsh 5.9.3`) | `1.35x` |
+| Bash | 200k arithmetic loop | `1.93 ms` | `2.55 ms` | `1.32x` | `258.5 ms` (`bash 5.3`) | `134x` |
+| Bash | 50k function calls | `1.82 ms` | `2.82 ms` | `1.55x` | `153.8 ms` (`bash 5.3`) | `84x` |
+| Bash | `bash-completion` | `3.33 ms` | `5.21 ms` | `1.56x` | `7.18 ms` (`bash 5.3`) | `2.16x` |
+| Dash | 100k arithmetic loop | `1.76 ms` | `2.49 ms` | `1.41x` | `92.2 ms` (`dash`) | `52x` |
+| Dash | 50k function calls | `1.76 ms` | `2.74 ms` | `1.55x` | `60.9 ms` (`dash`) | `34x` |
+| Dash | Glob & trim (20k) | `1.78 ms` | `2.77 ms` | `1.56x` | `27.3 ms` (`dash`) | `15x` |
+| POSIX | Startup (`50x -c ':'`) | `45.7 ms` | `62.1 ms` | `1.36x` | n/a | n/a |
 
 </details>
 
