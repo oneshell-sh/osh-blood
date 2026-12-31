@@ -8,12 +8,6 @@ pub struct ZshMathFuncDef {
     pub string_arg: bool
 }
 
-/// Undo-log entry for scoped `localoptions` rollback without cloning `zsh_opts`.
-pub enum OptUndoEntry {
-    Set { key: osh.core.ByteStr, prev: Option<bool> }
-    Bulk { prev: Vec<(osh.core.ByteStr, bool)> }
-}
-
 /// Active `zsh/db/gdbm` tied associative-array binding (`OSHDBM01` file-backed store).
 pub struct ZgdbmBinding {
     pub param_name: osh.core.ByteStr
@@ -25,17 +19,13 @@ pub struct ZgdbmBinding {
 /// Zsh 5.9.3 session state attached to `SessionState.zsh`.
 pub struct ZshState {
     // Hot flags, bitsets, blooms, active stacks, and fast guard sets.
-    pub opt_bits: u64 = 0x30000007u64
-    pub opt_bits_hi: u64 = ZOPT_HI_DEFAULT
+    pub opts: OptionBank
     pub seeded: bool = false
-    pub emulate_clean_mode: u8 = 0u8
     pub pcre_compiled: bool = false
     pub pcre_flags: u32 = 0u32
     pub prompt_parse_base: u64 = 0u64
     pub prompt_parse_stack: Vec<str> = []
     pub eval_context: Vec<str> = []
-    pub opt_undo_marks: Vec<u64> = []
-    pub opt_undo_log: Vec<OptUndoEntry> = []
     pub zpat_mru: Vec<Option<osh.pattern.ZPatMru>> = []
     pub disabled_patchars: Set<osh.core.ByteStr> = Set.new()
     pub disabled_reswords: Set<osh.core.ByteStr> = Set.new()
@@ -43,11 +33,7 @@ pub struct ZshState {
     pub zgdbm_bindings: Vec<ZgdbmBinding> = []
     pub trap_global_touch_sigs: Vec<(u32, i32)> = []
     pub trap_global_touch_fns: Vec<(u32, osh.core.ByteStr)> = []
-    pub pending_emulate_eval: Option<(osh.core.ByteStr, Map<osh.core.ByteStr, bool>)> = .None
-    pub active_sticky_opts: Option<Map<osh.core.ByteStr, bool>> = .None
-    pub sticky_func_opts: Map<osh.core.ByteStr, Map<osh.core.ByteStr, bool>> = Map.new()
     pub zpat_cache: Map<osh.core.ByteStr, osh.pattern.ZPatEntry> = Map.new()
-    pub zsh_opts: Map<osh.core.ByteStr, bool>
     // Extracted cold-hub facades.
     pub zle: ZleBridgeState
     pub autoload: AutoloadIndex
@@ -87,7 +73,7 @@ pub struct ZshState {
 /// Creates a zero-allocation `ZshState` for Bash/POSIX sessions (lazily seeded on Zsh emulate).
 pub fn ZshState.new_lazy() -> ZshState {
     ZshState {
-        zsh_opts: Map.new(),
+        opts: OptionBank.new(),
         zle: ZleBridgeState.new(),
         autoload: AutoloadIndex.new(),
         zstyle: ZstyleHub.new(),
@@ -106,14 +92,6 @@ pub fn ZshState.new_lazy() -> ZshState {
         tied_vars: Map.new(),
         enabled_features: Map.new(),
         private_vars: Set.new(),
-        pending_emulate_eval: .None,
-        last_math_val: .None,
-        buf_stack: [],
-        sticky_func_opts: Map.new(),
-        active_sticky_opts: .None,
-        last_signed_status: .None,
-        flock_paths: [],
-        flock_fds: [],
         module_deps: Map.new(),
         seeded: false,
     }
@@ -158,301 +136,53 @@ pub fn ZshState.clear_private_frame(mut zs: ZshState, frame_idx: u64) {
     let _ = zs.private_frame_vars.remove(frame_idx)
 }
 
-/// Normalizes a Zsh option name (lowercase, strip `_` and `-`, matching Zsh `setopt`).
-pub fn normalize_zsh_opt_name(raw: [u8]) -> osh.core.ByteStr {
-    let i: u64 = 0u64
-    while i < raw.len {
-        let b = raw[i]
-        if b == '_' || b == '-' || (b >= 'A' && b <= 'Z') {
-            let out = osh.core.ByteStr.with_capacity(raw.len)
-            if i > 0u64 { out.push_slice(raw[0u64..i]) }
-            while i < raw.len {
-                let c = raw[i]
-                if c == '_' || c == '-' {
-                    i += 1u64
-                    continue
-                }
-                if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) }
-                else { out.push_byte(c) }
-                i += 1u64
-            }
-            return out
-        }
-        i += 1u64
-    }
-    osh.core.ByteStr.from_bytes(raw)
-}
-
-priv fn zsh_hot_opt_bit(raw: [u8]) -> Option<(u64, bool)> {
-    let n = raw.len
-    if n < 6u64 || n > 18u64 { return .None }
-    match raw[0] {
-        'a' => if osh.core.bytes_eq(raw, "aliases") { .Some((1u64 << 23u64, false)) } else if osh.core.bytes_eq(raw, "aliasfuncdef") { .Some((1u64 << 52u64, false)) } else { .None },
-        'b' => if osh.core.bytes_eq(raw, "bareglobqual") { .Some((1u64 << 9u64, false)) } else if osh.core.bytes_eq(raw, "badpattern") { .Some((1u64 << 44u64, false)) } else if osh.core.bytes_eq(raw, "bashrematch") { .Some((1u64 << 45u64, false)) } else if osh.core.bytes_eq(raw, "braceccl") { .Some((1u64 << 47u64, false)) } else { .None },
-        'c' => if osh.core.bytes_eq(raw, "cshnullglob") { .Some((1u64 << 4u64, false)) } else if osh.core.bytes_eq(raw, "cprecedences") { .Some((1u64 << 24u64, false)) } else if osh.core.bytes_eq(raw, "cbases") { .Some((1u64 << 26u64, false)) } else if osh.core.bytes_eq(raw, "caseglob") { .Some((1u64 << 48u64, false)) } else if osh.core.bytes_eq(raw, "continueonerror") { .Some((1u64 << 53u64, false)) } else if osh.core.bytes_eq(raw, "cshjunkieloops") { .Some((1u64 << 57u64, false)) } else if osh.core.bytes_eq(raw, "cshjunkiequotes") { .Some((1u64 << 58u64, false)) } else { .None },
-        'd' => if osh.core.bytes_eq(raw, "debugbeforecmd") { .Some((1u64 << 20u64, false)) } else { .None },
-        'e' => if osh.core.bytes_eq(raw, "extendedglob") { .Some((1u64 << 8u64, false)) } else if osh.core.bytes_eq(raw, "errreturn") { .Some((1u64 << 37u64, false)) } else if osh.core.bytes_eq(raw, "equals") { .Some((1u64 << 60u64, false)) } else { .None },
-        'f' => if osh.core.bytes_eq(raw, "forcefloat") { .Some((1u64 << 61u64, false)) } else { .None },
-        'g' => if osh.core.bytes_eq(raw, "globassign") { .Some((1u64 << 3u64, false)) } else if osh.core.bytes_eq(raw, "globsubst") { .Some((1u64 << 17u64, false)) } else if osh.core.bytes_eq(raw, "globdots") { .Some((1u64 << 49u64, false)) } else if osh.core.bytes_eq(raw, "globstarshort") { .Some((1u64 << 59u64, false)) } else { .None },
-        'i' => if osh.core.bytes_eq(raw, "ignorebraces") { .Some((1u64 << 12u64, false)) } else if osh.core.bytes_eq(raw, "ignoreclosebraces") { .Some((1u64 << 50u64, false)) } else { .None },
-        'k' => if osh.core.bytes_eq(raw, "ksharrays") { .Some((1u64 << 5u64, false)) } else if osh.core.bytes_eq(raw, "kshglob") { .Some((1u64 << 6u64, false)) } else if osh.core.bytes_eq(raw, "kshtypeset") { .Some((1u64 << 21u64, false)) } else if osh.core.bytes_eq(raw, "kshzerosubscript") { .Some((1u64 << 27u64, false)) } else if osh.core.bytes_eq(raw, "kshautoload") { .Some((1u64 << 31u64, false)) } else { .None },
-        'l' => if osh.core.bytes_eq(raw, "localoptions") { .Some((1u64 << 32u64, false)) } else if osh.core.bytes_eq(raw, "localtraps") { .Some((1u64 << 33u64, false)) } else if osh.core.bytes_eq(raw, "localpatterns") { .Some((1u64 << 35u64, false)) } else if osh.core.bytes_eq(raw, "localloops") { .Some((1u64 << 36u64, false)) } else { .None },
-        'm' => if osh.core.bytes_eq(raw, "multibyte") { .Some((1u64 << 0u64, true)) } else if osh.core.bytes_eq(raw, "multifuncdef") { .Some((1u64 << 2u64, true)) } else if osh.core.bytes_eq(raw, "magicequalsubst") { .Some((1u64 << 10u64, false)) } else if osh.core.bytes_eq(raw, "markdirs") { .Some((1u64 << 55u64, false)) } else { .None },
-        'n' => if osh.core.bytes_eq(raw, "nullglob") { .Some((1u64 << 15u64, false)) } else if osh.core.bytes_eq(raw, "nomatch") { .Some((1u64 << 16u64, false)) } else if osh.core.bytes_eq(raw, "nofunctionargzero") { .Some((1u64 << 30u64, false)) } else if osh.core.bytes_eq(raw, "noexec") { .Some((1u64 << 40u64, false)) } else if osh.core.bytes_eq(raw, "numericglobsort") { .Some((1u64 << 54u64, false)) } else { .None },
-        'o' => if osh.core.bytes_eq(raw, "octalzeroes") { .Some((1u64 << 25u64, false)) } else { .None },
-        'p' => if osh.core.bytes_eq(raw, "promptpercent") { .Some((1u64 << 1u64, true)) } else if osh.core.bytes_eq(raw, "promptsubst") { .Some((1u64 << 62u64, false)) } else if osh.core.bytes_eq(raw, "posixbuiltins") { .Some((1u64 << 22u64, false)) } else if osh.core.bytes_eq(raw, "posixtraps") { .Some((1u64 << 34u64, false)) } else if osh.core.bytes_eq(raw, "posixidentifiers") { .Some((1u64 << 42u64, false)) } else if osh.core.bytes_eq(raw, "posixstrings") { .Some((1u64 << 46u64, false)) } else if osh.core.bytes_eq(raw, "posixaliases") { .Some((1u64 << 51u64, false)) } else { .None },
-        'r' => if osh.core.bytes_eq(raw, "rcexpandparam") { .Some((1u64 << 13u64, false)) } else if osh.core.bytes_eq(raw, "rcquotes") { .Some((1u64 << 14u64, false)) } else if osh.core.bytes_eq(raw, "rematchpcre") { .Some((1u64 << 56u64, false)) } else { .None },
-        's' => if osh.core.bytes_eq(raw, "shwordsplit") { .Some((1u64 << 7u64, false)) } else if osh.core.bytes_eq(raw, "shfileexpansion") { .Some((1u64 << 11u64, false)) } else if osh.core.bytes_eq(raw, "shortloops") { .Some((1u64 << 28u64, false)) } else if osh.core.bytes_eq(raw, "shortrepeat") { .Some((1u64 << 29u64, false)) } else if osh.core.bytes_eq(raw, "shglob") { .Some((1u64 << 43u64, false)) } else { .None },
-        'w' => if osh.core.bytes_eq(raw, "warncreateglobal") { .Some((1u64 << 18u64, false)) } else if osh.core.bytes_eq(raw, "warnnestedvar") { .Some((1u64 << 19u64, false)) } else { .None },
-        'x' => if osh.core.bytes_eq(raw, "xtrace") { .Some((1u64 << 38u64, false)) } else { .None },
-        _ => .None,
-    }
-}
-
-/// Returns `true` when `raw` matches one of the 61 bit-cached hot Zsh options.
-pub fn is_zsh_hot_opt(raw: [u8]) -> bool {
-    zsh_hot_opt_bit(raw).is_some()
-}
-
-/// Pushes an incremental option undo marker for a Zsh function scope.
-@inline
-pub fn ZshState.push_opt_scope(mut zs: ZshState) {
-    zs.opt_undo_marks.push(zs.opt_undo_log.len())
-}
-
-/// Returns the active Zsh option scope nesting depth.
-@inline
-pub fn ZshState.opt_scope_depth(zs: ZshState) -> u64 {
-    zs.opt_undo_marks.len()
-}
-
-/// Captures `zs.zsh_opts` into `zs.opt_undo_log` prior to a bulk map replacement.
-pub fn ZshState.snapshot_opts_if_needed(mut zs: ZshState) {
-    zs.emulate_clean_mode = 0u8
-    if zs.opt_undo_marks.len() == 0u64 { return }
-    let ks = zs.zsh_opts.keys_view()
-    let vs = zs.zsh_opts.values_view()
-    let snap: Vec<(osh.core.ByteStr, bool)> = Vec.with_capacity(ks.len)
-    for i in 0u64..ks.len { snap.push((ks[i].clone(), vs[i])) }
-    zs.opt_undo_log.push(.Bulk { prev: move snap })
-}
-
-@inline
-pub fn ZshState.update_opt_bit_for(mut zs: ZshState, k: [u8], enabled: bool) {
-    if zsh_hot_opt_bit(k) is .Some((bit, _)) {
-        if enabled { zs.opt_bits = zs.opt_bits | bit } else { zs.opt_bits = zs.opt_bits & ~bit }
-    } else if osh.core.bytes_eq(k, "functionargzero") {
-        if !enabled { zs.opt_bits = zs.opt_bits | (1u64 << 39u64) } else { zs.opt_bits = zs.opt_bits & ~(1u64 << 39u64) }
-    } else if osh.core.bytes_eq(k, "exec") {
-        if !enabled { zs.opt_bits = zs.opt_bits | (1u64 << 41u64) } else { zs.opt_bits = zs.opt_bits & ~(1u64 << 41u64) }
-    } else if zsh_hi_opt_bit(k) is .Some(hbit) {
-        let mask = 1u64 << hbit
-        if enabled { zs.opt_bits_hi = zs.opt_bits_hi | mask } else { zs.opt_bits_hi = zs.opt_bits_hi & ~mask }
-    }
-}
-
-/// Recomputes the cached `opt_bits` mask from `zs.zsh_opts` after bulk map replacement.
-pub fn ZshState.sync_opt_bits(mut zs: ZshState) {
-    zs.emulate_clean_mode = 0u8
-    let bits: u64 = 7u64 | (1u64 << ZOPT_SHORTLOOPS) | (1u64 << ZOPT_SHORTREPEAT)
-    let hi_bits: u64 = ZOPT_HI_DEFAULT
-    let ks = zs.zsh_opts.keys_view()
-    let vs = zs.zsh_opts.values_view()
-    for i in 0u64..ks.len {
-        let on = vs[i]; let k = ks[i]
-        if zsh_hot_opt_bit(k.as_slice()) is .Some((bit, _)) {
-            if on { bits = bits | bit } else { bits = bits & ~bit }
-        } else if k.eq_str("functionargzero") {
-            if !on { bits = bits | (1u64 << 39u64) } else { bits = bits & ~(1u64 << 39u64) }
-        } else if k.eq_str("exec") {
-            if !on { bits = bits | (1u64 << 41u64) } else { bits = bits & ~(1u64 << 41u64) }
-        } else if zsh_hi_opt_bit(k.as_slice()) is .Some(hbit) {
-            let mask = 1u64 << hbit
-            if on { hi_bits = hi_bits | mask } else { hi_bits = hi_bits & ~mask }
-        }
-    }
-    zs.opt_bits = bits
-    zs.opt_bits_hi = hi_bits
-}
-
-pub fn zsh_opt_default(k: [u8]) -> bool {
-    if k.len == 0u64 { return false }
-    match k[0] {
-        'a' => osh.core.bytes_eq(k, "appendhistory"),
-        'b' => osh.core.bytes_eq(k, "banghist"),
-        'c' => osh.core.bytes_eq(k, "clobber"),
-        'e' => osh.core.bytes_eq(k, "exec") || osh.core.bytes_eq(k, "evallineno"),
-        'f' => osh.core.bytes_eq(k, "functionargzero"),
-        'g' => osh.core.bytes_eq(k, "glob") || osh.core.bytes_eq(k, "globalexport") || osh.core.bytes_eq(k, "globalrcs"),
-        'h' => osh.core.bytes_eq(k, "hashcmds"),
-        'm' => osh.core.bytes_eq(k, "multibyte") || osh.core.bytes_eq(k, "multifuncdef") || osh.core.bytes_eq(k, "multios"),
-        'p' => osh.core.bytes_eq(k, "promptpercent") || osh.core.bytes_eq(k, "promptcr"),
-        'r' => osh.core.bytes_eq(k, "rcs"),
-        's' => osh.core.bytes_eq(k, "shortloops") || osh.core.bytes_eq(k, "shortrepeat"),
-        'u' => osh.core.bytes_eq(k, "unset"),
-        _ => false,
-    }
-}
-
-/// Sets a Zsh option toggle (normalized key), recording a single undo entry when scoped.
-pub fn ZshState.set_opt(mut zs: ZshState, raw_name: [u8], enabled: bool) {
-    let k = normalize_zsh_opt_name(raw_name)
-    if k.is_empty() { return }
-    let prev_opt: Option<bool> = match zs.zsh_opts.get_view(k) {
-        .Some(cur) => .Some(cur),
-        .None => .None,
-    }
-    let cur_eff = match prev_opt { .Some(v) => v, .None => zsh_opt_default(k.as_slice()) }
-    if cur_eff == enabled && (prev_opt.is_some() || zs.opt_undo_marks.len() > 0u64) { return }
-    if zs.opt_undo_marks.len() > 0u64 {
-        zs.opt_undo_log.push(.Set { key: k.clone(), prev: prev_opt })
-    }
-    zs.emulate_clean_mode = 0u8
-    zs.update_opt_bit_for(k.as_slice(), enabled)
-    zs.zsh_opts.insert(k, enabled)
-}
-
-pub const ZOPT_MULTIBYTE: u64 = 0u64
-pub const ZOPT_PROMPTPERCENT: u64 = 1u64
-pub const ZOPT_MULTIFUNCDEF: u64 = 2u64
-pub const ZOPT_GLOBASSIGN: u64 = 3u64
-pub const ZOPT_CSHNULLGLOB: u64 = 4u64
-pub const ZOPT_KSHARRAYS: u64 = 5u64
-pub const ZOPT_KSHGLOB: u64 = 6u64
-pub const ZOPT_SHWORDSPLIT: u64 = 7u64
-pub const ZOPT_EXTENDEDGLOB: u64 = 8u64
-pub const ZOPT_BAREGLOBQUAL: u64 = 9u64
-pub const ZOPT_MAGICEQUALSUBST: u64 = 10u64
-pub const ZOPT_SHFILEEXPANSION: u64 = 11u64
-pub const ZOPT_IGNOREBRACES: u64 = 12u64
-pub const ZOPT_RCEXPANDPARAM: u64 = 13u64
-pub const ZOPT_RCQUOTES: u64 = 14u64
-pub const ZOPT_NULLGLOB: u64 = 15u64
-pub const ZOPT_NOMATCH: u64 = 16u64
-pub const ZOPT_GLOBSUBST: u64 = 17u64
-pub const ZOPT_WARNCREATEGLOBAL: u64 = 18u64
-pub const ZOPT_WARNNESTEDVAR: u64 = 19u64
-pub const ZOPT_DEBUGBEFORECMD: u64 = 20u64
-pub const ZOPT_KSHTYPESET: u64 = 21u64
-pub const ZOPT_POSIXBUILTINS: u64 = 22u64
-pub const ZOPT_ALIASES: u64 = 23u64
-pub const ZOPT_CPRECEDENCES: u64 = 24u64
-pub const ZOPT_OCTALZEROES: u64 = 25u64
-pub const ZOPT_CBASES: u64 = 26u64
-pub const ZOPT_KSHZEROSUBSCRIPT: u64 = 27u64
-pub const ZOPT_SHORTLOOPS: u64 = 28u64
-pub const ZOPT_SHORTREPEAT: u64 = 29u64
-pub const ZOPT_NOFUNCTIONARGZERO: u64 = 30u64
-pub const ZOPT_KSHAUTOLOAD: u64 = 31u64
-pub const ZOPT_LOCALOPTIONS: u64 = 32u64
-pub const ZOPT_LOCALTRAPS: u64 = 33u64
-pub const ZOPT_POSIXTRAPS: u64 = 34u64
-pub const ZOPT_LOCALPATTERNS: u64 = 35u64
-pub const ZOPT_LOCALLOOPS: u64 = 36u64
-pub const ZOPT_ERRRETURN: u64 = 37u64
-pub const ZOPT_XTRACE: u64 = 38u64
-pub const ZOPT_NOEXEC: u64 = 40u64
-pub const ZOPT_POSIXIDENTIFIERS: u64 = 42u64
-pub const ZOPT_SHGLOB: u64 = 43u64
-pub const ZOPT_BADPATTERN: u64 = 44u64
-pub const ZOPT_BASHREMATCH: u64 = 45u64
-pub const ZOPT_POSIXSTRINGS: u64 = 46u64
-pub const ZOPT_BRACECCL: u64 = 47u64
-pub const ZOPT_CASEGLOB: u64 = 48u64
-pub const ZOPT_GLOBDOTS: u64 = 49u64
-pub const ZOPT_IGNORECLOSEBRACES: u64 = 50u64
-pub const ZOPT_POSIXALIASES: u64 = 51u64
-pub const ZOPT_ALIASFUNCDEF: u64 = 52u64
-pub const ZOPT_CONTINUEONERROR: u64 = 53u64
-pub const ZOPT_NUMERICGLOBSORT: u64 = 54u64
-pub const ZOPT_MARKDIRS: u64 = 55u64
-pub const ZOPT_REMATCHPCRE: u64 = 56u64
-pub const ZOPT_CSHJUNKIELOOPS: u64 = 57u64
-pub const ZOPT_CSHJUNKIEQUOTES: u64 = 58u64
-pub const ZOPT_GLOBSTARSHORT: u64 = 59u64
-pub const ZOPT_EQUALS: u64 = 60u64
-pub const ZOPT_FORCEFLOAT: u64 = 61u64
-pub const ZOPT_PROMPTSUBST: u64 = 62u64
-
-pub const ZOPT_HI_GLOBALRCS: u64 = 0u64
-pub const ZOPT_HI_RCS: u64 = 1u64
-pub const ZOPT_HI_APPENDHISTORY: u64 = 2u64
-pub const ZOPT_HI_BANGHIST: u64 = 3u64
-pub const ZOPT_HI_PROMPTCR: u64 = 4u64
-pub const ZOPT_HI_AUTOCD: u64 = 5u64
-pub const ZOPT_HI_AUTONAMEDIRS: u64 = 6u64
-pub const ZOPT_HI_SHAREHISTORY: u64 = 7u64
-pub const ZOPT_HI_EXTENDEDHISTORY: u64 = 8u64
-pub const ZOPT_HI_INCAPPENDHISTORY: u64 = 9u64
-pub const ZOPT_HI_INCAPPENDHISTORYTIME: u64 = 10u64
-pub const ZOPT_HI_HISTIGNOREDUPS: u64 = 11u64
-pub const ZOPT_HI_HISTIGNORESPACE: u64 = 12u64
-pub const ZOPT_HI_RMSTARSILENT: u64 = 13u64
-pub const ZOPT_HI_SINGLECOMMAND: u64 = 14u64
-pub const ZOPT_HI_LOGIN: u64 = 15u64
-pub const ZOPT_HI_ZLE: u64 = 16u64
-pub const ZOPT_HI_TYPESETTOUNSET: u64 = 17u64
-pub const ZOPT_HI_GLOBALEXPORT: u64 = 18u64
-pub const ZOPT_HI_DEFAULT: u64 = 0x1Fu64 | (1u64 << 18u64)
-
 /// Returns whether a cached hot Zsh option bit (`ZOPT_*`) is enabled.
-@inline
-pub fn ZshState.opt_bit(zs: ZshState, bit: u64) -> bool {
-    ((zs.opt_bits >> bit) & 1u64) != 0u64
-}
+@inline(always)
+pub fn ZshState.opt_bit(zs: ZshState, bit: u64) -> bool { zs.opts.opt_bit(bit) }
 
 /// Returns whether a cached secondary Zsh option bit (`ZOPT_HI_*`) is enabled.
-@inline
-pub fn ZshState.opt_hi(zs: ZshState, bit: u64) -> bool {
-    ((zs.opt_bits_hi >> bit) & 1u64) != 0u64
-}
+@inline(always)
+pub fn ZshState.opt_hi(zs: ZshState, bit: u64) -> bool { zs.opts.opt_hi(bit) }
+
+/// Pushes an incremental option undo marker for a Zsh function scope.
+@inline(always)
+pub fn ZshState.push_opt_scope(mut zs: ZshState) { zs.opts.push_scope() }
+
+/// Returns the active Zsh option scope nesting depth.
+@inline(always)
+pub fn ZshState.opt_scope_depth(zs: ZshState) -> u64 { zs.opts.scope_depth() }
+
+/// Captures option state into the undo log prior to a bulk map replacement.
+@inline(always)
+pub fn ZshState.snapshot_opts_if_needed(mut zs: ZshState) { zs.opts.snapshot_if_needed() }
+
+/// Updates the cached bit for a single normalized option key.
+@inline(always)
+pub fn ZshState.update_opt_bit_for(mut zs: ZshState, k: [u8], enabled: bool) { zs.opts.update_bit_for(k, enabled) }
+
+/// Recomputes the cached `opt_bits` mask from `zs.opts.map`.
+@inline(always)
+pub fn ZshState.sync_opt_bits(mut zs: ZshState) { zs.opts.sync_bits() }
+
+/// Sets a Zsh option toggle (normalized key), recording a single undo entry when scoped.
+@inline(always)
+pub fn ZshState.set_opt(mut zs: ZshState, raw_name: [u8], enabled: bool) { zs.opts.set(raw_name, enabled) }
 
 /// Pops one option undo scope; replays undo entries in reverse if `localoptions` is active.
-pub fn ZshState.pop_opt_snap_restore(mut zs: ZshState) -> bool {
-    if zs.opt_undo_marks.len() == 0u64 { return false }
-    let mark = (try { zs.opt_undo_marks.pop()? }).ok() ?? 0u64
-    if !zs.opt_bit(ZOPT_LOCALOPTIONS) {
-        if zs.opt_undo_marks.len() == 0u64 && !zs.opt_undo_log.is_empty() { zs.opt_undo_log.clear() }
-        return false
-    }
-    if zs.opt_undo_log.len() <= mark { return false }
-    while zs.opt_undo_log.len() > mark {
-        match (try { zs.opt_undo_log.pop()? }).ok() {
-            .Some(.Set { key, prev }) => {
-                if prev is .Some(old_v) {
-                    zs.zsh_opts.insert(key.clone(), old_v)
-                    zs.update_opt_bit_for(key.as_slice(), old_v)
-                } else {
-                    let _ = zs.zsh_opts.remove(key)
-                    zs.update_opt_bit_for(key.as_slice(), zsh_opt_default(key.as_slice()))
-                }
-            },
-            .Some(.Bulk { prev }) => {
-                if !zs.zsh_opts.is_empty() { zs.zsh_opts.clear() }
-                for op in prev { zs.zsh_opts.insert(op.0.clone(), op.1) }
-                zs.sync_opt_bits()
-            },
-            .None => break,
-        }
-    }
-    zs.emulate_clean_mode = 0u8
-    true
-}
+@inline(always)
+pub fn ZshState.pop_opt_snap_restore(mut zs: ZshState) -> bool { zs.opts.pop_snap_restore() }
 
-/// Reads a Zsh option toggle (returns `true` for default-on Zsh options like `multibyte`/`promptpercent`).
-pub fn ZshState.get_opt(zs: ZshState, raw_name: [u8]) -> bool {
-    if zsh_hot_opt_bit(raw_name) is .Some((bit, _)) {
-        return (zs.opt_bits & bit) != 0u64
-    }
-    if zsh_hi_opt_bit(raw_name) is .Some(hbit) {
-        return ((zs.opt_bits_hi >> hbit) & 1u64) != 0u64
-    }
-    let k = normalize_zsh_opt_name(raw_name)
-    if zs.zsh_opts.len() == 0u64 {
-        return zsh_opt_default(k.as_slice())
-    }
-    match zs.zsh_opts.get_view(k) {
-        .Some(v) => v,
-        .None => zsh_opt_default(k.as_slice()),
-    }
+/// Reads a Zsh option toggle (returns `true` for default-on Zsh options).
+@inline(always)
+pub fn ZshState.get_opt(zs: ZshState, raw_name: [u8]) -> bool { zs.opts.get(raw_name) }
+
+/// Resets to the `zsh` emulation baseline (with optional local flags).
+@inline(always)
+pub fn ZshState.reset_for_emulate_zsh(mut zs: ZshState, local_opts: bool) { zs.opts.reset_for_emulate_zsh(local_opts) }
+
+/// Resets Zsh options and sets baseline defaults for `emulate` (`zsh`, `sh`, `bash`, `ksh`).
+pub fn ZshState.reset_for_emulate(mut zs: ZshState, mode: str) {
+    zs.ensure_seeded()
+    if mode == "zsh" { zs.opts.reset_for_emulate_zsh(false); return }
+    zs.opts.reset_for_emulate_non_zsh(mode)
 }
