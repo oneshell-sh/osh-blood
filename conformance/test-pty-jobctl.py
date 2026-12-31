@@ -624,7 +624,7 @@ def main() -> int:
             fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
 
         proc = subprocess.Popen(
-            [shell_path, "-i"],
+            [shell_path, "sh", "-i"],
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,

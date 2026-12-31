@@ -37,20 +37,49 @@ class Workload:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline-bin", required=True)
-    parser.add_argument("--blood-bin", required=True)
-    parser.add_argument("--rust-bin", required=True)
+    parser.add_argument("--baseline-bin", help="Path to baseline osh-blood binary")
+    parser.add_argument("--blood-bin", help="Path to osh-blood binary")
+    parser.add_argument("--rust-bin", help="Path to osh-rust binary")
+    parser.add_argument(
+        "--bin",
+        dest="extra_bins",
+        action="append",
+        default=[],
+        help="Additional target binary as NAME=PATH (repeatable)",
+    )
+    parser.add_argument(
+        "--no-ref-zsh",
+        action="store_true",
+        help="Do not include /usr/bin/zsh -f as a reference configuration",
+    )
     parser.add_argument("--rounds", type=int, default=5)
     args = parser.parse_args()
 
-    base_bin = str(Path(args.baseline_bin).resolve())
-    blood_bin = str(Path(args.blood_bin).resolve())
-    rust_bin = str(Path(args.rust_bin).resolve())
+    targets: list[tuple[str, str]] = []
+    if args.baseline_bin:
+        targets.append(("blood-base", str(Path(args.baseline_bin).resolve())))
+    if args.blood_bin:
+        label = "blood-new" if args.baseline_bin else "osh-blood"
+        targets.append((label, str(Path(args.blood_bin).resolve())))
+    if args.rust_bin:
+        targets.append(("osh-rust", str(Path(args.rust_bin).resolve())))
+    for spec in args.extra_bins:
+        if "=" not in spec:
+            print(f"error: --bin expects NAME=PATH, got {spec!r}", file=sys.stderr)
+            return 2
+        name, path = spec.split("=", 1)
+        targets.append((name, str(Path(path).resolve())))
+    if not targets:
+        print("error: specify at least one of --baseline-bin, --blood-bin, --rust-bin, or --bin NAME=PATH", file=sys.stderr)
+        return 2
 
     print("=== HOST & BINARIES ===")
     print("uptime:", subprocess.check_output(["uptime"], text=True).strip())
     print("nproc:", subprocess.check_output(["nproc"], text=True).strip())
-    for p in [base_bin, blood_bin, rust_bin, "/usr/bin/zsh"]:
+    printed_paths = [p for _, p in targets]
+    if not args.no_ref_zsh:
+        printed_paths.append("/usr/bin/zsh")
+    for p in printed_paths:
         if Path(p).exists():
             st = Path(p).stat()
             print(f"  {p}: {st.st_size:,} bytes ({st.st_size/1024:.1f} KiB)")
@@ -115,20 +144,16 @@ def main() -> int:
     ]
 
     with tempfile.TemporaryDirectory(prefix="osh-zbench-") as td:
-        base_zsh = Path(td) / "zsh-base"
-        new_zsh = Path(td) / "zsh-new"
-        rust_zsh = Path(td) / "zsh-rust"
+        configs: list[ShellCfg] = []
         # Use separate dirs so argv[0] is literally "zsh" for each binary.
-        for d, target in [(base_zsh, base_bin), (new_zsh, blood_bin), (rust_zsh, rust_bin)]:
+        for idx, (label, target) in enumerate(targets):
+            d = Path(td) / f"zsh-{idx}"
             d.mkdir()
             (d / "zsh").symlink_to(target)
-
-        configs = [
-            ShellCfg("blood-base", [str(base_zsh / "zsh")], dict(base_env)),
-            ShellCfg("blood-new", [str(new_zsh / "zsh")], dict(base_env)),
-            ShellCfg("osh-rust", [str(rust_zsh / "zsh")], dict(base_env)),
-            ShellCfg("/usr/bin/zsh", ["/usr/bin/zsh", "-f"], dict(base_env)),
-        ]
+            configs.append(ShellCfg(label, [str(d / "zsh")], dict(base_env)))
+        if not args.no_ref_zsh and Path("/usr/bin/zsh").exists():
+            configs.append(ShellCfg("/usr/bin/zsh", ["/usr/bin/zsh", "-f"], dict(base_env)))
+        ref_name = "blood-base" if any(c.name == "blood-base" for c in configs) else configs[0].name
 
         for w in workloads:
             print(f"\n=== {w.name}: {w.desc} (expected={w.expected.strip()!r}, rounds={args.rounds}, 1 warmup) ===")
@@ -163,7 +188,7 @@ def main() -> int:
                     if not ok:
                         errors[c.name] += 1
 
-            base_p50 = statistics.median(timings["blood-base"])
+            base_p50 = statistics.median(timings[ref_name])
             print(f"{'Config':<16} {'p50 (ms)':>10} {'min-max':>22} {'speedup':>10} {'err':>5}")
             for c in configs:
                 xs = timings[c.name]

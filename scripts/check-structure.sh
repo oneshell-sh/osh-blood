@@ -181,7 +181,12 @@ if [ -n "$vm_arith_bad" ]; then
   status=1
 fi
 
+# 15. Shared conformance manifest gate (single source of truth shared with oneshell-sh/osh)
+if ! python3 "$ROOT/conformance/sync.py" --check; then
+  status=1
+fi
+
 if (( status == 0 )); then
-  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets + waitpid owner gate + EvalPolicy gate + vm.jobs boundary gate + vm.arith/domain-naming gate)"
+  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets + waitpid owner gate + EvalPolicy gate + vm.jobs boundary gate + vm.arith/domain-naming gate + conformance manifest gate)"
 fi
 exit "$status"

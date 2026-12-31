@@ -638,8 +638,7 @@ bash "$ROOT/scripts/run-live-smoke.sh" "$INST_BIN" "osh-blood-cov"
 SYM_E2E_DIR="$TMP_DIR/sym-e2e"
 mkdir -p "$SYM_E2E_DIR"
 ln -sf "$INST_BIN" "$SYM_E2E_DIR/osh"
-python3 "$ROOT/scripts/test-dialect-isolation.py" --osh "$SYM_E2E_DIR/osh" --edition blood
-python3 "$ROOT/scripts/test-mcp-contract.py" --osh "$SYM_E2E_DIR/osh"
+python3 "$ROOT/conformance/run.py" --osh "$SYM_E2E_DIR/osh" --edition blood --suite ci
 
 if [[ "$SUITE" == "full" ]]; then
     if [[ -f "$OSH_REF/scripts/run-bash-tests.py" ]]; then
