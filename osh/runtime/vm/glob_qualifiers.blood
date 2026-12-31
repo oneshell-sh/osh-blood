@@ -22,29 +22,24 @@ priv fn split_zsh_qual_with_mods(pat: [u8], q: [bool]) -> Option<(osh.core.ByteS
     .None
 }
 
-/// Strips a `-` follow-symlinks qualifier inside trailing `(...)` (e.g. `(-/)`, `(-.)`).
-priv fn strip_zsh_follow_symlink_qual(pat: [u8], q: [bool]) -> Option<(osh.core.ByteStr, bool)> {
-    if pat.len < 4u64 || pat[pat.len - 1u64] != ')' { return .None }
-    let i = pat.len - 1u64
-    while i > 0u64 {
-        i -= 1u64
-        if !(i < q.len && q[i]) && pat[i] == '(' {
-            let inner: view [u8] = pat[i + 1u64..pat.len - 1u64]
-            let dash_i: Option<u64> = .None
-            for k in 0..inner.len {
-                if inner[k] == '-' { dash_i = .Some(k); break }
-                if !(inner[k] == 'N' || inner[k] == 'D' || inner[k] == '.' || inner[k] == '/' || inner[k] == '@' || inner[k] == '^') { return .None }
-            }
-            let di = dash_i?;
-            let out = osh.core.ByteStr.from_bytes(pat[0..i + 1u64])
-            for k in 0..inner.len {
-                if k != di { out.push_byte(inner[k]) }
-            }
-            out.push_byte(')')
-            return .Some((move out, true))
-        }
+priv fn branch_has_type_filter(b: osh.parse.ZshGlobQualBranch) -> bool {
+    b.files_only || b.dirs_only || b.symlinks_only || b.exec_only
+}
+
+priv fn branch_matches_path(path: [u8], b: osh.parse.ZshGlobQualBranch) -> bool needs { osh.sys.FsOps } {
+    let stat_opt: Option<osh.sys.FileStat> = (try {
+        if b.follow_symlink { osh.sys.FsOps.stat(path)? } else { osh.sys.FsOps.lstat(path)? }
+    }).ok()
+    match stat_opt {
+        .None => false,
+        .Some(fs) => {
+            let hit = (!b.files_only || fs.is_file())
+                && (!b.dirs_only || fs.is_dir())
+                && (!b.symlinks_only || fs.is_symlink())
+                && (!b.exec_only || (fs.is_file() && (fs.mode & 0o111u32) != 0u32))
+            if b.negated { !hit } else { hit }
+        },
     }
-    .None
 }
 
 /// Evaluates Zsh `(Y<n>)` / `(NY<n>)` / `(Y<n>^Y)` / `(Y<n>On)` / `(NY<n>.)` qualifiers (`D02glob #30`).
@@ -232,23 +227,16 @@ pub fn expand_zsh_glob_field(
     if try_expand_zsh_y_qual(pat_bytes, quoted, st, globignore, globsort) is .Some(yr) {
         return move yr
     }
-    let follow_sym = false
-    let eff_pat_bs = osh.core.ByteStr.from_bytes(pat_bytes)
-    if strip_zsh_follow_symlink_qual(pat_bytes, quoted) is .Some((stripped, fs_flag)) {
-        eff_pat_bs = move stripped
-        follow_sym = fs_flag
-    }
-    let eff_pat = eff_pat_bs.as_slice()
+    let parse_pat = pat_bytes
     let norm_qual_bs = osh.core.ByteStr.empty()
-    let parse_pat = eff_pat
-    if extg && eff_pat.len >= 5u64 && eff_pat[eff_pat.len - 1u64] == ')' {
-        let qi = eff_pat.len - 1u64
+    if extg && pat_bytes.len >= 5u64 && pat_bytes[pat_bytes.len - 1u64] == ')' {
+        let qi = pat_bytes.len - 1u64
         while qi > 0u64 {
             qi -= 1u64
-            if !(qi < quoted.len && quoted[qi]) && eff_pat[qi] == '(' {
-                if qi + 3u64 < eff_pat.len && eff_pat[qi + 1u64] == '#' && eff_pat[qi + 2u64] == 'q' {
-                    norm_qual_bs.push_slice(eff_pat[0..qi + 1u64])
-                    norm_qual_bs.push_slice(eff_pat[qi + 3u64..eff_pat.len])
+            if !(qi < quoted.len && quoted[qi]) && pat_bytes[qi] == '(' {
+                if qi + 3u64 < pat_bytes.len && pat_bytes[qi + 1u64] == '#' && pat_bytes[qi + 2u64] == 'q' {
+                    norm_qual_bs.push_slice(pat_bytes[0..qi + 1u64])
+                    norm_qual_bs.push_slice(pat_bytes[qi + 3u64..pat_bytes.len])
                     parse_pat = norm_qual_bs.as_slice()
                 }
                 break
@@ -272,15 +260,24 @@ pub fn expand_zsh_glob_field(
     if plen == 0u64 && eff.nullglob { return ([], false) }
     let pq: [bool] = if plen <= quoted.len { quoted[0..plen] } else { quoted }
     let (matches, failed) = expand_zsh_pattern_glob_ext(q.pattern.as_slice(), pq, eff, globignore, globsort, extg)
-    if failed || (!q.files_only && !q.dirs_only && !q.symlinks_only && !eff.nullglob) { return (move matches, failed) }
-    if !q.files_only && !q.dirs_only && !q.symlinks_only {
+    let has_any_filter = for b in q.branches { if branch_has_type_filter(b) { break true } } else { false }
+    let any_follow = for b in q.branches { if b.follow_symlink { break true } } else { false }
+    if failed || (!has_any_filter && !eff.nullglob) { return (move matches, failed) }
+    if !has_any_filter {
         let ex: Vec<osh.core.ByteStr> = []
-        for m in matches { if path_exists_lstat(m.as_slice()) { ex.push(m.clone()) } }
+        for m in matches {
+            let ok_m: bool = if any_follow {
+                (try { let _ = osh.sys.FsOps.stat(m.as_slice())?; true }).ok() ?? false
+            } else {
+                path_exists_lstat(m.as_slice())
+            }
+            if ok_m { ex.push(m.clone()) }
+        }
         return (move ex, false)
     }
     if matches.len() == 1u64 && osh.core.bytes_eq(matches[0].as_slice(), q.pattern.as_slice()) {
         let ok_ex: bool = (try {
-            let _ = if follow_sym { osh.sys.FsOps.stat(matches[0].as_slice())? } else { osh.sys.FsOps.lstat(matches[0].as_slice())? }
+            let _ = if any_follow { osh.sys.FsOps.stat(matches[0].as_slice())? } else { osh.sys.FsOps.lstat(matches[0].as_slice())? }
             true
         }).ok() ?? false
         if !ok_ex {
@@ -290,15 +287,11 @@ pub fn expand_zsh_glob_field(
     }
     let kept: Vec<osh.core.ByteStr> = []
     for m in matches {
-        let stat_opt: Option<osh.sys.FileStat> = (try { if follow_sym { osh.sys.FsOps.stat(m.as_slice())? } else { osh.sys.FsOps.lstat(m.as_slice())? } }).ok()
-        let ok = match stat_opt {
-            .None => false,
-            .Some(fs) => {
-                let hit = (q.files_only && fs.is_file())
-                    || (q.dirs_only && fs.is_dir())
-                    || (q.symlinks_only && fs.is_symlink())
-                if q.negated { !hit } else { hit }
-            },
+        let ms = m.as_slice()
+        let ok = for b in q.branches {
+            if branch_has_type_filter(b) && branch_matches_path(ms, b) { break true }
+        } else {
+            false
         }
         if ok { kept.push(m.clone()) }
     }
