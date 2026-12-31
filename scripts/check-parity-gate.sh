@@ -21,6 +21,9 @@ trap cleanup EXIT
 
 echo "=== [0/7] Static structural guardrails and blood lint ==="
 bash "$ROOT/scripts/check-structure.sh" "$ROOT"
+if [ -d "$OSH_REF/conformance" ]; then
+  python3 "$ROOT/conformance/sync.py" --check --peer "$OSH_REF"
+fi
 
 # `blood lint` clean check (warnings == 0, errors == 0)
 LINT_DIR="$(mktemp -d /tmp/osh-gate-lint.XXXXXX)"

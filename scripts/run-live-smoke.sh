@@ -562,17 +562,17 @@ run_pty() {
     python3 "$@" >"$log" 2>&1
 }
 
-run_pty "$PTY_TMP/zle.log" ./scripts/test-pty-zle.py --shell "$BIN" --mode zsh --expect-ghost &
+run_pty "$PTY_TMP/zle.log" ./conformance/test-pty-zle.py --shell "$BIN" --mode zsh --expect-ghost &
 PID_ZLE=$!
-run_pty "$PTY_TMP/zle-bash.log" ./scripts/test-pty-zle.py --shell "$BIN" --mode bash &
+run_pty "$PTY_TMP/zle-bash.log" ./conformance/test-pty-zle.py --shell "$BIN" --mode bash &
 PID_ZLE_BASH=$!
-run_pty "$PTY_TMP/zle-sh.log" ./scripts/test-pty-zle.py --shell "$BIN" --mode sh &
+run_pty "$PTY_TMP/zle-sh.log" ./conformance/test-pty-zle.py --shell "$BIN" --mode sh &
 PID_ZLE_SH=$!
-run_pty "$PTY_TMP/jobctl.log" ./scripts/test-pty-jobctl.py --shell "$BIN" &
+run_pty "$PTY_TMP/jobctl.log" ./conformance/test-pty-jobctl.py --shell "$BIN" &
 PID_JOBCTL=$!
-run_pty "$PTY_TMP/autosuggest.log" ./scripts/test-pty-autosuggest.py --shell "$BIN" &
+run_pty "$PTY_TMP/autosuggest.log" ./conformance/test-pty-autosuggest.py --shell "$BIN" &
 PID_AUTOSUGGEST=$!
-run_pty "$PTY_TMP/atuin.log" ./scripts/test-pty-atuin.py --shell "$BIN" &
+run_pty "$PTY_TMP/atuin.log" ./conformance/test-pty-atuin.py --shell "$BIN" &
 PID_ATUIN=$!
 
 PTY_FAIL=0

@@ -39,6 +39,17 @@ osh-blood/
 │   ├── package.blood
 │   ├── builtins/                    # Static enum-dispatched POSIX, Bash, and Zsh builtins
 │   └── vm/                          # Tier-1 bytecode VM, OBC1 v5 cache, OSR bridge, expansions
+├── conformance/                     # Shared behavioral, MCP, PTY, and Zsh bench suites (synced with osh)
+│   ├── run.py                       # Unified suite runner (--edition blood|rust --suite ci|pty|bench|all)
+│   ├── sync.py                      # Manifest generator and dual-repo SHA-256 drift verifier
+│   ├── MANIFEST.sha256              # Deterministic file digest manifest
+│   ├── test-dialect-isolation.py    # Differential cross-dialect isolation harness vs zsh/bash/dash
+│   ├── test-mcp-contract.py         # Standalone MCP contract and semantic regression suite
+│   ├── bench-zsh-hot.py             # 9-scene Zsh hot-path benchmark harness (Z1-Z8 + Z7b)
+│   ├── test-pty-zle.py              # PTY ZLE editing, paste, and completion tests
+│   ├── test-pty-jobctl.py           # PTY foreground tpgid, disown, and job-control tests
+│   ├── test-pty-autosuggest.py      # PTY autosuggest, wrapped Tab, and Bash bind -x tests
+│   └── test-pty-atuin.py            # PTY Atuin inline protocol and multiline ZLE tests
 ├── scripts/
 │   ├── check-parity-gate.sh         # Seven-step release gate
 │   ├── check-formal.sh              # TLA+ everystate runner and conformance test driver
@@ -46,12 +57,7 @@ osh-blood/
 │   ├── diff-posix.sh                # 65-case differential suite vs /bin/sh
 │   ├── run-rust-posix-tests.py      # 33-case shared POSIX suite
 │   ├── bench-vs-rust.py             # Interleaved B1-B6 POSIX benchmark harness
-│   ├── bench-zsh-hot.py             # Zsh hot-path benchmark harness
-│   ├── test-dogfood-zshrc.py        # End-to-end ~/.zshrc smoke and startup profiler
-│   ├── test-pty-zle.py              # PTY ZLE editing, paste, and completion tests
-│   ├── test-pty-jobctl.py           # PTY foreground tpgid, disown, and job-control tests
-│   ├── test-pty-autosuggest.py      # PTY autosuggest, wrapped Tab, and Bash bind -x tests
-│   └── test-pty-atuin.py            # PTY Atuin inline protocol and multiline ZLE tests
+│   └── test-dogfood-zshrc.py        # End-to-end ~/.zshrc smoke and startup profiler
 └── docs/
     ├── assets/                      # Dark/light brand and benchmark SVGs
     ├── architecture.md
