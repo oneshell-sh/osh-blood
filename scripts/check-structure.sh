@@ -158,7 +158,16 @@ if [ -n "$eval_policy_bad" ]; then
   status=1
 fi
 
+# 13. vm.jobs boundary gate (confine ProcessOps fork/execve/exit_raw/kill/waitpid and JobCtlOps to vm.jobs owners)
+vm_jobs_allowed="^(osh/runtime/vm/cmd_subst_spawn\.blood|osh/runtime/vm/coproc\.blood|osh/runtime/vm/exec_policy_vm\.blood|osh/runtime/vm/jobctl_exec\.blood|osh/runtime/vm/pipeline_subshell\.blood|osh/runtime/vm/proc_subst_exec\.blood|osh/runtime/vm/redir\.blood|osh/runtime/vm/spawn_fast\.blood|osh/runtime/vm/zsh_multio\.blood)$"
+vm_jobs_bad="$(rg -n 'ProcessOps\.(fork|execve|exit_raw|kill|waitpid)\(|JobCtlOps\.' osh/runtime/vm --glob '*.blood' --glob '!*_tests.blood' | rg -v ':[0-9]+:[[:space:]]*//' | cut -d: -f1 | sort -u | grep -vE "$vm_jobs_allowed" || true)"
+if [ -n "$vm_jobs_bad" ]; then
+  echo "FAIL: unallowed ProcessOps/JobCtlOps call(s) outside vm.jobs owners:" >&2
+  echo "$vm_jobs_bad" >&2
+  status=1
+fi
+
 if (( status == 0 )); then
-  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets + waitpid owner gate + EvalPolicy gate)"
+  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets + waitpid owner gate + EvalPolicy gate + vm.jobs boundary gate)"
 fi
 exit "$status"
