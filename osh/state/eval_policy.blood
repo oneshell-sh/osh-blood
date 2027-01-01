@@ -7,6 +7,8 @@ namespace osh.state
 /// code avoid repeating raw `dialect is .Zsh && opt_bit(...)` branches.
 @derive(Copy, Eq, Show)
 pub struct EvalPolicy {
+    pub profile: osh.core.ShellProfile
+    pub caps: osh.core.DialectCaps
     pub one_based_arrays: bool
     pub ksh_zero_subscript: bool
     pub word_split_unquoted: bool
@@ -21,18 +23,45 @@ pub struct EvalPolicy {
     pub c_bases: bool
     pub octal_zeroes: bool
     pub rematch_pcre: bool
+    pub posix_mode: bool
+    pub posix_builtins: bool
+    pub restricted: bool
+    pub special_builtin: osh.core.SpecialBuiltinMode
+    pub echo_mode: osh.core.EchoMode
 }
 
 /// Computes the effective `EvalPolicy` snapshot for the current shell state.
 @inline(always)
 pub fn ShellState.eval_policy(st: ShellState) -> EvalPolicy {
     let d = st.core.options.dialect
-    let is_zsh = d is .Zsh
-    let is_bash = d is .Bash
+    let p = st.core.options.profile
+    let caps = d.caps()
+    let is_zsh = caps.zsh_ext
+    let is_bash = caps.bash_ext
     let zbits = st.session.zsh.opts.opt_bits
     let sh = st.core.shopt
     let patsub_on = is_bash && (((sh.extra_bits >> 41u64) & 1u64) == 0u64)
+    let xpg_echo = ((sh.extra_bits >> 49u64) & 1u64) != 0u64
+    let bsd_echo = is_zsh && st.session.zsh.get_opt("bsdecho")
+    let posix_mode = caps.strict_posix || (is_bash && st.core.options.posix)
+    let zsh_pb = is_zsh && (((zbits >> ZOPT_POSIXBUILTINS) & 1u64) != 0u64)
+    let posix_builtins = posix_mode || zsh_pb
+    let special_builtin: osh.core.SpecialBuiltinMode = if posix_mode || zsh_pb {
+        .PosixStrict
+    } else if is_zsh {
+        .ZshDefault
+    } else {
+        .BashDefault
+    }
+    let echo_mode: osh.core.EchoMode = match p {
+        .Dash => .DashEscapes,
+        .PosixSh => .PosixLiteral,
+        .Bash | .Rbash => if xpg_echo { .BashXpgEcho } else { .BashLiteral },
+        .Zsh | .Ksh => if bsd_echo { .ZshBsdEcho } else { .ZshEscapes },
+    }
     EvalPolicy {
+        profile: p,
+        caps,
         one_based_arrays: is_zsh && (((zbits >> ZOPT_KSHARRAYS) & 1u64) == 0u64),
         ksh_zero_subscript: is_zsh && (((zbits >> ZOPT_KSHZEROSUBSCRIPT) & 1u64) != 0u64),
         word_split_unquoted: !is_zsh || (((zbits >> ZOPT_SHWORDSPLIT) & 1u64) != 0u64),
@@ -47,5 +76,96 @@ pub fn ShellState.eval_policy(st: ShellState) -> EvalPolicy {
         c_bases: !is_zsh || (((zbits >> ZOPT_CBASES) & 1u64) != 0u64),
         octal_zeroes: !is_zsh || (((zbits >> ZOPT_OCTALZEROES) & 1u64) != 0u64),
         rematch_pcre: is_zsh && (((zbits >> ZOPT_REMATCHPCRE) & 1u64) != 0u64),
+        posix_mode,
+        posix_builtins,
+        restricted: st.core.options.restricted,
+        special_builtin,
+        echo_mode,
+    }
+}
+
+/// Deterministically packs every semantic field of `EvalPolicy` into a 64-bit invalidation key
+/// for JIT guards, bytecode caches, and MCP static policy caches.
+@inline(always)
+pub fn EvalPolicy.policy_key(p: EvalPolicy) -> u64 {
+    let k: u64 = 0u64
+    let pf: u64 = match p.profile {
+        .PosixSh => 0u64,
+        .Dash => 1u64,
+        .Bash => 2u64,
+        .Rbash => 3u64,
+        .Zsh => 4u64,
+        .Ksh => 5u64,
+    }
+    let sb: u64 = match p.special_builtin {
+        .PosixStrict => 0u64,
+        .BashDefault => 1u64,
+        .ZshDefault => 2u64,
+    }
+    let em: u64 = match p.echo_mode {
+        .PosixLiteral => 0u64,
+        .DashEscapes => 1u64,
+        .BashLiteral => 2u64,
+        .BashXpgEcho => 3u64,
+        .ZshEscapes => 4u64,
+        .ZshBsdEcho => 5u64,
+    }
+    k = k | pf // bits 0..3
+    k = k | (sb << 3u64) // bits 3..5
+    k = k | (em << 5u64) // bits 5..8
+    if p.one_based_arrays { k = k | (1u64 << 8u64) }
+    if p.ksh_zero_subscript { k = k | (1u64 << 9u64) }
+    if p.word_split_unquoted { k = k | (1u64 << 10u64) }
+    if p.glob_subst { k = k | (1u64 << 11u64) }
+    if p.extended_glob { k = k | (1u64 << 12u64) }
+    if p.null_glob { k = k | (1u64 << 13u64) }
+    if p.nocase_glob { k = k | (1u64 << 14u64) }
+    if p.nocase_match { k = k | (1u64 << 15u64) }
+    if p.patsub_replacement { k = k | (1u64 << 16u64) }
+    if p.prompt_subst { k = k | (1u64 << 17u64) }
+    if p.posix_strings { k = k | (1u64 << 18u64) }
+    if p.c_bases { k = k | (1u64 << 19u64) }
+    if p.octal_zeroes { k = k | (1u64 << 20u64) }
+    if p.rematch_pcre { k = k | (1u64 << 21u64) }
+    if p.posix_mode { k = k | (1u64 << 22u64) }
+    if p.posix_builtins { k = k | (1u64 << 23u64) }
+    if p.restricted { k = k | (1u64 << 24u64) }
+    k
+}
+
+/// Derives the immutable parse-time `SyntaxPolicy` snapshot for `st`.
+@inline(always)
+pub fn ShellState.syntax_policy(st: ShellState) -> osh.core.SyntaxPolicy {
+    let base = osh.core.SyntaxPolicy.for_profile(st.core.options.profile)
+    let ep = st.eval_policy()
+    if ep.caps.zsh_ext {
+        let z = st.session.zsh
+        osh.core.SyntaxPolicy {
+            grammar: base.grammar,
+            rc_quotes: z.get_opt("rcquotes"),
+            ignore_braces: z.get_opt("ignorebraces"),
+            csh_junkie_loops: z.get_opt("cshjunkieloops"),
+            csh_junkie_quotes: z.get_opt("cshjunkiequotes"),
+            short_loops: z.get_opt("shortloops"),
+            short_repeat: z.get_opt("shortrepeat"),
+            posix_ident: z.get_opt("posixidentifiers"),
+            extglob: z.get_opt("kshglob"),
+            extended_glob: ep.extended_glob,
+            interactive_comments: !st.core.options.interactive || z.get_opt("interactivecomments"),
+        }
+    } else {
+        osh.core.SyntaxPolicy {
+            grammar: base.grammar,
+            rc_quotes: false,
+            ignore_braces: !st.core.options.braceexpand,
+            csh_junkie_loops: false,
+            csh_junkie_quotes: false,
+            short_loops: false,
+            short_repeat: false,
+            posix_ident: true,
+            extglob: ep.caps.bash_ext && st.core.shopt.extglob,
+            extended_glob: false,
+            interactive_comments: true,
+        }
     }
 }

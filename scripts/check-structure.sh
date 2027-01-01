@@ -186,7 +186,39 @@ if ! python3 "$ROOT/conformance/sync.py" --check; then
   status=1
 fi
 
+# 16. Raw dialect check ratchet (use DialectCaps / EvalPolicy / SyntaxPolicy instead of raw dialect branches)
+MAX_RAW_DIALECT_CHECKS="${OSH_MAX_RAW_DIALECT_CHECKS:-709}"
+if ! python3 - "$ROOT" "$MAX_RAW_DIALECT_CHECKS" <<'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+cap = int(sys.argv[2])
+rx = re.compile(r'dialect\s*(?:is|==|!=)\s*\.(?:Zsh|Bash|Posix)')
+excluded = {
+    "osh/core/dialect_caps.blood",
+    "osh/state/eval_policy.blood",
+}
+total = 0
+for sub in ("app", "osh"):
+    for p in (root / sub).rglob("*.blood"):
+        rel = p.relative_to(root).as_posix()
+        if rel in excluded or "tests" in p.parts or p.name.endswith("_tests.blood"):
+            continue
+        for line in p.read_text(errors="ignore").splitlines():
+            if line.lstrip().startswith("//"):
+                continue
+            if rx.search(line):
+                total += 1
+if total > cap:
+    print(f"FAIL: raw dialect checks {total} exceeds ratchet {cap}", file=sys.stderr)
+    sys.exit(1)
+print(f"raw_dialect_checks={total}/{cap}")
+PY
+then
+  status=1
+fi
+
 if (( status == 0 )); then
-  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets + waitpid owner gate + EvalPolicy gate + vm.jobs boundary gate + vm.arith/domain-naming gate + conformance manifest gate)"
+  echo "OK: structural gates passed (layer DAG + FFI/provide + <= ${MAX_LOC} LOC + zero .unwrap( + hygiene + single-source version_str + DialectCaps + explicit pub/priv + silent-clone ratchets + waitpid owner gate + EvalPolicy gate + vm.jobs boundary gate + vm.arith/domain-naming gate + conformance manifest gate + raw_dialect_checks ratchet)"
 fi
 exit "$status"
