@@ -4,6 +4,20 @@ All notable changes to `osh-blood` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.11] - 2027-01-01
+
+### Added
+- Added Shape A multi-dialect contracts (`ShellProfile`, `SpecialBuiltinMode`, `EchoMode`, `SyntaxPolicy`, and `EvalPolicy.policy_key() -> u64`) and Gate #16 `raw_dialect_checks` ratchet (`#79`).
+- Added shared 6-mode conformance matrix `conformance/dialect_matrix.py` verified against host `dash`, `bash`, and `zsh` (`#79`).
+
+### Fixed
+- Fixed `dash -c 'echo "a\nb"'` escape expansion via `EchoMode.DashEscapes` and preserved Bash dialect identity under `bash --posix` (`#79`).
+- Fixed `GrammarFamily.DashExt` routing in `parse_script_with_policy` so `dash` strictly rejects Bash-only syntax (`#82`).
+
+### Changed
+- Drained all **723** raw dialect checks in production code to `DialectCaps`/`EvalPolicy` and locked `OSH_MAX_RAW_DIALECT_CHECKS=0` (`#79`, `#80`, `#81`).
+- Wired `SyntaxPolicy` and `EvalPolicy.policy_key()` into VM parse entrypoints and `bc_cache_key` (`#82`).
+
 ## [0.1.0-alpha.10] - 2027-01-01
 
 ### Changed
