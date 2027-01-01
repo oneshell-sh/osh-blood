@@ -187,7 +187,7 @@ if ! python3 "$ROOT/conformance/sync.py" --check; then
 fi
 
 # 16. Raw dialect check ratchet (use DialectCaps / EvalPolicy / SyntaxPolicy instead of raw dialect branches)
-MAX_RAW_DIALECT_CHECKS="${OSH_MAX_RAW_DIALECT_CHECKS:-165}"
+MAX_RAW_DIALECT_CHECKS="${OSH_MAX_RAW_DIALECT_CHECKS:-0}"
 if ! python3 - "$ROOT" "$MAX_RAW_DIALECT_CHECKS" <<'PY'
 import pathlib, re, sys
 
