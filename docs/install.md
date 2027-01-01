@@ -47,7 +47,7 @@ Homebrew 6.0+ requires trusting third-party taps first (omit `brew trust` on Hom
 
 ## Build from source
 
-Building from source requires Blood `0.0.29` (pinned in `workspace.blood`) and Clang 16 or newer.
+Building from source requires Blood `0.0.30` (pinned in `workspace.blood`) and Clang 16 or newer.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
