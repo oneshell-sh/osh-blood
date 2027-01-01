@@ -4,6 +4,11 @@ All notable changes to `osh-blood` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.10] - 2027-01-01
+
+### Changed
+- Upgraded Blood toolchain pin, locked dependencies (`jsonrpc`, `mcp`, `mcp.client`, `mcp.tasks`, `mcp.testing`, `regex`, `verify`), and CI/release checksums from `0.0.29` to `0.0.30` (`#77`).
+
 ## [0.1.0-alpha.9] - 2027-01-01
 
 ### Changed
